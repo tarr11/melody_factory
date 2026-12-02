@@ -236,6 +236,7 @@ def build_item_detail_payload(
     latest_run = runs[0] if runs else None
     latest_log_tail = ""
     latest_result_text = ""
+    latest_worker_exited = False
     base_sha: str | None = None
     if latest_run is not None:
         run_id = str(latest_run["run_id"])
@@ -246,6 +247,7 @@ def build_item_detail_payload(
             else (config.effective_runs_dir / run_id / "worker.log")
         )
         latest_log_tail = _safe_read_tail(log_p, allowed_roots, max_bytes=20480, max_lines=80)
+        latest_worker_exited = (config.effective_runs_dir / run_id / "exit.json").is_file()
         res_p = config.effective_runs_dir / run_id / "worker_result.txt"
         latest_result_text = _safe_read_tail(res_p, allowed_roots, max_bytes=16384, max_lines=80)
 
@@ -283,6 +285,7 @@ def build_item_detail_payload(
         "reviews": reviews,
         "phase_spans": spans,
         "gate_logs": gate_logs,
+        "latest_worker_exited": latest_worker_exited,
         "latest_result_text": latest_result_text,
         "latest_log_tail": latest_log_tail,
         "worktree_diff_summary": _worktree_diff_summary(config, item_id, base_sha),
@@ -368,6 +371,93 @@ def _build_plain_summary(
     return " ".join(parts) or f"Current state: {_esc(status)}."
 
 
+def _extract_plain_goal(it: dict[str, Any]) -> str:
+    """Return human_summary if set, else extract a clean plain-English goal sentence from ## Outcome."""
+    explicit = str(it.get("human_summary") or "").strip()
+    if explicit:
+        return explicit
+    spec = str(it.get("spec_text") or "")
+    in_outcome = False
+    for raw_ln in spec.splitlines():
+        ln = raw_ln.strip()
+        if ln.lower().startswith("## outcome"):
+            in_outcome = True
+            continue
+        if in_outcome:
+            if ln.startswith("## "):
+                break
+            if ln:
+                # Strip inline repo paths or code backticks for human readability
+                cleaned = re.sub(r"`[^`]+`", "", ln)
+                cleaned = re.sub(r"\b(?:open|dev|docs|demos)/[A-Za-z0-9_./-]+", "", cleaned)
+                cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+                if cleaned:
+                    return cleaned
+    return str(it.get("title") or "")
+
+
+def _build_human_card_bullets(
+    it: dict[str, Any],
+    detail: dict[str, Any],
+    runs: list[dict[str, Any]],
+) -> tuple[str, str, str]:
+    """Return `(goal_sentence, progress_sentence, status_sentence)` in plain English."""
+    goal = _extract_plain_goal(it)
+    status = str(it.get("status") or "")
+    needs_spec = bool(it.get("spec_text") and not it.get("spec_approved_by"))
+    needs_des = bool(it.get("design_text") and not it.get("design_approved_by"))
+
+    diff_txt = str(detail.get("worktree_diff_summary") or "")
+    stat_m = re.search(r"(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?", diff_txt)
+    if status == "landed":
+        progress = "Finished, verified by push-gate, and merged onto master."
+    elif stat_m:
+        f_cnt = stat_m.group(1)
+        ins = stat_m.group(2)
+        dels = stat_m.group(3)
+        delta_bits = []
+        if ins:
+            delta_bits.append(f"+{ins}")
+        if dels:
+            delta_bits.append(f"-{dels}")
+        delta_str = f" ({' / '.join(delta_bits)} lines)" if delta_bits else ""
+        progress = f"Updated {f_cnt} file(s){delta_str} on the feature branch."
+    elif runs:
+        progress = f"{len(runs)} attempt(s) run so far; exploring and testing changes."
+    else:
+        progress = "No code changes written yet."
+
+    if needs_des and not needs_spec:
+        right_now = "Needs your approval on the design below before implementation starts."
+    elif needs_spec:
+        right_now = "Needs your approval on the spec below before work starts."
+    elif status == "landed":
+        right_now = "Complete — nothing needed from you."
+    elif status == "ready_to_land":
+        right_now = "Nothing needed from you — approved by code review and queued to merge onto master."
+    elif status == "running" and runs:
+        latest = runs[0]
+        ph = str(latest.get("current_phase") or "")
+        run_dir_exited = bool(latest.get("ended_at"))
+        if ph == "adversarial_review" or run_dir_exited or "Cold code review" in _human_phase_label(ph):
+            right_now = "Nothing needed from you — coding is done and an independent reviewer is checking the changes before merging."
+        elif ph == "pc_cargo":
+            right_now = "Nothing needed from you — running build and test checks on the build PC right now."
+        else:
+            right_now = "Nothing needed from you — a worker is actively editing and testing on the branch right now."
+    elif status in {"paused_escalated", "paused_diagnosis"}:
+        note = str(it.get("diagnosis_note") or it.get("park_reason") or "hit repeated failures")
+        right_now = f"Paused and waiting on your direction ({note}). Leave a note below to resume."
+    elif status == "parked_score_gap":
+        right_now = "Parked waiting on a Score compiler capability before resuming."
+    elif status == "queued":
+        right_now = "Nothing needed from you — queued to start on the next 60-second check."
+    else:
+        right_now = f"Status: {status.replace('_', ' ')}."
+
+    return (goal, progress, right_now)
+
+
 def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     now = float(detail["now"])
     it = detail["item"]
@@ -436,27 +526,35 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 + "</div>"
             )
 
+    if runs and detail.get("latest_worker_exited") and runs[0].get("status") == "running":
+        runs = [dict(runs[0], current_phase="adversarial_review"), *runs[1:]]
+    goal_txt, prog_txt, now_txt = _build_human_card_bullets(it, detail, runs)
+    clean_title = re.sub(r"^#\d+\s*·\s*", "", str(it["title"])).strip()
+
     header_card = f"""
     <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
         <div>
           {group_banner}
-          <h2 style="font-size:18px;margin-bottom:3px;">{_esc(it['title'])}</h2>
-          <div class="muted"><code>{_esc(item_id)}</code> · class <code>{_esc(it['melody_class'])}</code> · stage <code>{_esc(it['pipeline_stage'])}</code> · languages: <code>{_esc(langs)}</code></div>
+          <h2 style="font-size:19px;margin-bottom:2px;">{_esc(clean_title)}</h2>
         </div>
         {_human_item_badge(str(it['status']))}
       </div>
-      <div class="callout">{plain_summary}</div>
+      <ul class="human-list">
+        <li><span class="human-label">What this does</span>{_esc(goal_txt)}</li>
+        <li><span class="human-label">Progress so far</span>{_esc(prog_txt)}</li>
+        <li><span class="human-label">Right now</span>{_esc(now_txt)}</li>
+      </ul>
       {siblings_html}
       {approve_btn}
       <details class="fold"{steer_open} style="margin-top:10px;">
-        <summary>Steer item or leave a note for the next run</summary>
+        <summary>Leave guidance or steer this item</summary>
         <form method="post" action="/action/comment" style="margin-top:8px;">
           <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
           <input type="hidden" name="item" value="{_esc(item_id)}">
           <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <textarea name="feedback" rows="2" placeholder="Give direction or unpause this item..."></textarea>
+          <textarea name="feedback" rows="2" placeholder="Give plain-English direction or unpause this item..."></textarea>
           <button class="btn btn-secondary" type="submit">Save Guidance Note</button>
         </form>
       </details>
@@ -549,7 +647,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 f"</div>"
             )
         attempts_section = (
-            f'<div class="card"><h2>Attempt History ({total_runs})</h2>'
+            f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px;"><h2 style="margin:0;">Attempt History ({total_runs})</h2><span class="muted" style="font-size:12px;">id <code>{_esc(item_id)}</code> &middot; class <code>{_esc(it["melody_class"])}</code> &middot; allowed <code>{_esc(langs)}</code></span></div>'
             + "".join(attempt_cards)
             + "</div>"
         )

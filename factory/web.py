@@ -168,6 +168,17 @@ details.fold > summary:hover { color: var(--accent); }
   display: flex; align-items: center; gap: 12px; margin-top: 8px; flex-wrap: wrap;
 }
 .lane-prog-row .prog-track { width: 150px; flex-shrink: 0; margin: 0; }
+.human-list {
+  margin: 12px 0 4px 0; padding: 0; list-style: none; display: grid; gap: 8px;
+}
+.human-list li {
+  background: #0b1120; border: 1px solid var(--border); border-radius: 8px;
+  padding: 9px 12px; font-size: 14px; line-height: 1.5;
+}
+.human-label {
+  color: var(--accent); font-weight: 700; font-size: 12px; text-transform: uppercase;
+  letter-spacing: 0.4px; display: block; margin-bottom: 2px;
+}
 .last-cmd-wide {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
   color: #cbd5e1; background: #0b1120; border: 1px solid var(--border); border-radius: 6px;

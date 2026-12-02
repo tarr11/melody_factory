@@ -285,6 +285,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "design_approved_by", "TEXT"),
     ("work_items", "group_id", "TEXT"),
     ("work_items", "group_title", "TEXT"),
+    ("work_items", "human_summary", "TEXT"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
     ("runs", "model", "TEXT"),
@@ -339,6 +340,7 @@ class WorkItemRow:
     design_approved_by: str | None = None
     group_id: str | None = None
     group_title: str | None = None
+    human_summary: str | None = None
     updated_at: float = 0.0
 
 
@@ -402,6 +404,7 @@ class FactoryStore:
         max_rounds: int = 4,
         group_id: str | None = None,
         group_title: str | None = None,
+        human_summary: str | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -415,8 +418,8 @@ class FactoryStore:
                 """
                 INSERT INTO work_items (
                     item, title, tier, task_class, pipeline_stage, requires_spec, on_milestone,
-                    estimated_hours, group_id, group_title, status, max_rounds, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                    estimated_hours, group_id, group_title, human_summary, status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
                 ON CONFLICT(item) DO UPDATE SET
                     title = excluded.title,
                     tier = excluded.tier,
@@ -427,6 +430,7 @@ class FactoryStore:
                     estimated_hours = excluded.estimated_hours,
                     group_id = COALESCE(excluded.group_id, work_items.group_id),
                     group_title = COALESCE(excluded.group_title, work_items.group_title),
+                    human_summary = COALESCE(excluded.human_summary, work_items.human_summary),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -440,6 +444,7 @@ class FactoryStore:
                     max(0.1, float(estimated_hours)),
                     group_id,
                     group_title,
+                    human_summary,
                     max_rounds,
                     ts,
                     ts,
@@ -815,6 +820,7 @@ class FactoryStore:
             design_approved_by=row["design_approved_by"],
             group_id=row["group_id"],
             group_title=row["group_title"],
+            human_summary=row["human_summary"],
             updated_at=float(row["updated_at"] or 0.0),
         )
 
