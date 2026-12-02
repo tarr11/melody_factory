@@ -328,7 +328,7 @@ def _build_plain_summary(
 ) -> str:
     total = len(runs)
     status = str(it.get("status") or "")
-    needs_spec = bool(it.get("spec_text") and not it.get("spec_approved_by"))
+    needs_spec = bool(it.get("pipeline_stage") != "design" and it.get("spec_text") and not it.get("spec_approved_by"))
     needs_des = bool(it.get("design_text") and not it.get("design_approved_by"))
     if needs_des and not needs_spec:
         return "Waiting on your approval of the design below before starting implementation."
@@ -445,6 +445,8 @@ def _build_human_card_bullets(
             right_now = "Nothing needed from you — coding is done and an independent reviewer is checking the changes before merging."
         elif ph == "pc_cargo":
             right_now = "Nothing needed from you — running build and test checks on the build PC right now."
+        elif it.get("pipeline_stage") == "design":
+            right_now = "Nothing needed from you — drafting the design document right now (you'll review it once cold design review finishes)."
         else:
             right_now = "Nothing needed from you — a worker is actively editing and testing on the branch right now."
     elif status in {"paused_escalated", "paused_diagnosis"}:
@@ -482,7 +484,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         spans_by_run.setdefault(rid, []).append(sp)
     gates_by_run = _associate_gate_spans(runs, spans)
 
-    needs_spec_app = bool(it.get("spec_text") and not it.get("spec_approved_by"))
+    needs_spec_app = bool(it.get("pipeline_stage") != "design" and it.get("spec_text") and not it.get("spec_approved_by"))
     needs_des_app = bool(it.get("design_text") and not it.get("design_approved_by"))
     approve_btn = ""
     if needs_spec_app or needs_des_app:
