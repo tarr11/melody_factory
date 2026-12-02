@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 from pathlib import Path
+import re
 import secrets
 import time
 from typing import Any
@@ -66,10 +67,10 @@ nav a {
   padding: 9px 4px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
 }
 nav a.active { color: #0b1120; background: var(--accent); border-color: var(--accent); }
-main { max-width: 780px; margin: 0 auto; padding: 14px; }
+main { max-width: 900px; margin: 0 auto; padding: 14px; }
 .card {
   background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-  padding: 14px; margin-bottom: 12px;
+  padding: 14px; margin-bottom: 12px; overflow: hidden;
 }
 .card h2 { margin: 0 0 8px 0; font-size: 15px; }
 .card h3 { margin: 0 0 6px 0; font-size: 14px; }
@@ -144,6 +145,34 @@ details.fold > summary:hover { color: var(--accent); }
   border: 1px solid var(--border); color: var(--accent); text-decoration: none;
 }
 .sib-current { color: var(--fg); border-color: var(--accent); font-weight: 700; }
+.epic-bar {
+  display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: #0b1120; border: 1px solid var(--border); border-radius: 8px;
+  padding: 8px 12px; margin-top: 10px; font-size: 13px;
+}
+.epic-bar:first-of-type { margin-top: 4px; }
+.lane-block {
+  padding: 12px 10px 10px 14px; border-bottom: 1px solid var(--border);
+  cursor: pointer; transition: background 0.12s ease; border-radius: 6px;
+}
+.lane-block:last-child { border-bottom: none; padding-bottom: 4px; }
+.lane-block:hover { background: rgba(56,189,248,0.08); }
+.lane-top {
+  display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.lane-chip {
+  font-size: 12px; padding: 2px 8px; border-radius: 6px; background: #0b1120;
+  border: 1px solid var(--border); color: #e2e8f0; font-weight: 600;
+}
+.lane-prog-row {
+  display: flex; align-items: center; gap: 12px; margin-top: 8px; flex-wrap: wrap;
+}
+.lane-prog-row .prog-track { width: 150px; flex-shrink: 0; margin: 0; }
+.last-cmd-wide {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px;
+  color: #cbd5e1; background: #0b1120; border: 1px solid var(--border); border-radius: 6px;
+  padding: 5px 8px; margin-top: 7px; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 """
 
 
@@ -189,16 +218,29 @@ def ensure_csrf_token(store: FactoryStore) -> str:
 
 
 
+def _fmt_dur_short(seconds: float) -> str:
+    s = max(0.0, float(seconds))
+    if s < 60.0:
+        return f"{s:.0f}s"
+    m = s / 60.0
+    if m < 60.0:
+        return f"{m:.1f}m"
+    h = int(m // 60)
+    rem = int(m % 60)
+    return f"{h}h {rem}m"
+
+
 def _fmt_ago(seconds: float | None) -> str:
     if seconds is None:
         return "unknown"
-    s = max(0.0, float(seconds))
-    if s < 60.0:
-        return f"{s:.0f}s ago"
-    m = s / 60.0
-    if m < 60.0:
-        return f"{m:.1f}m ago"
-    return f"{m / 60.0:.1f}h ago"
+    return f"{_fmt_dur_short(seconds)} ago"
+
+
+def _strip_md_inline(text: str) -> str:
+    cleaned = re.sub(r"\*\*(.+?)\*\*", r"\1", text)
+    cleaned = cleaned.replace("**", "").replace("`", "")
+    cleaned = re.sub(r"^#+\s*", "", cleaned.strip())
+    return cleaned.strip()
 
 
 def _extract_last_action_line(raw_tail: str) -> str:
@@ -234,7 +276,7 @@ def _extract_last_action_line(raw_tail: str) -> str:
             continue
         if not ln.startswith(skip_prefixes) and len(ln) > 8 and not ln.startswith(("+", "-", "{", "}", "[")):
             candidates.append(ln[:100])
-    return candidates[-1] if candidates else ""
+    return _strip_md_inline(candidates[-1]) if candidates else ""
 
 
 def _enrich_moving_lane(config: FactoryConfig, m: dict[str, Any], now: float) -> dict[str, Any]:
@@ -352,10 +394,24 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
     now_ts = time.time()
     inbox = store.export_mobile_snapshot(now=now_ts)
     inbox["moving"] = [_enrich_moving_lane(config, m, now_ts) for m in inbox["moving"]]
+    recent_reviews = store.list_reviews(limit=20)
+    recent_landings = store.list_landings(limit=20)
     raw_last_tick = store.get_flag("last_tick_at", "")
+    candidate_stamps: list[float] = []
+    if raw_last_tick:
+        candidate_stamps.append(float(raw_last_tick))
+    for rv_item in recent_reviews[:3]:
+        if rv_item.get("created_at"):
+            candidate_stamps.append(float(rv_item["created_at"]))
+    for ld_item in recent_landings[:3]:
+        if ld_item.get("created_at"):
+            candidate_stamps.append(float(ld_item["created_at"]))
+    for act_r in store.list_active_runs():
+        if act_r.get("last_heartbeat_at"):
+            candidate_stamps.append(float(act_r["last_heartbeat_at"]))
     last_tick_age_sec = (
-        round(max(0.0, now_ts - float(raw_last_tick)), 1)
-        if raw_last_tick
+        round(max(0.0, now_ts - max(candidate_stamps)), 1)
+        if candidate_stamps
         else None
     )
     pool_quotas = load_persisted_quotas(store)
@@ -368,8 +424,8 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "pool_quotas": pool_quotas,
         "inbox": inbox,
         "last_tick_age_sec": last_tick_age_sec,
-        "recent_reviews": store.list_reviews(limit=20),
-        "recent_landings": store.list_landings(limit=20),
+        "recent_reviews": recent_reviews,
+        "recent_landings": recent_landings,
     }
 
 
@@ -482,9 +538,9 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     last_tick_age = payload.get("last_tick_age_sec")
 
     tick_badge = (
-        f"Last orchestrator tick: {_fmt_ago(last_tick_age)}"
+        f"Updated {_fmt_ago(last_tick_age)}"
         if last_tick_age is not None
-        else "Orchestrator tick: waiting for first cycle"
+        else ""
     )
 
     kpis = f"""
@@ -498,17 +554,15 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 
     if moving:
         grouped = _group_items_for_table(moving, group_rollups)
-        t_rows: list[str] = []
+        blocks: list[str] = []
         for gid, gtitle, rollup, items in grouped:
             if gid != "standalone" or len(grouped) > 1:
-                stat_txt = ""
-                if rollup:
-                    stat_txt = f"{rollup['landed']}/{rollup['total']} landed · {rollup['running']} active"
-                t_rows.append(
-                    f"<tr class='group-row'><td colspan='4'>"
+                stat_txt = f"{rollup['landed']}/{rollup['total']} landed · {rollup['running']} active" if rollup else ""
+                blocks.append(
+                    f"<div class='epic-bar'>"
                     f"<span class='group-title'>{_esc(gtitle)}</span>"
-                    f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span>"
-                    f"</td></tr>"
+                    f"<span class='muted' style='font-size:12px;'>{_esc(stat_txt)}</span>"
+                    f"</div>"
                 )
             for idx, m in enumerate(items):
                 is_last = idx == len(items) - 1
@@ -532,51 +586,45 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                     pulse_cls = "pulse-warn"
                     act_txt = "Starting..."
 
-                work_bits: list[str] = []
+                meta_parts = [f"{step_lbl}", f"Attempt #{max(1, int(m['round']))}"]
                 if m.get("commits_ahead"):
-                    work_bits.append(f"{m['commits_ahead']} commit(s)")
+                    meta_parts.append(f"{m['commits_ahead']} commit(s)")
                 if m.get("changed_files"):
-                    work_bits.append(f"{m['changed_files']} file(s) touched")
-                if m.get("log_kb"):
-                    work_bits.append(f"{m['log_kb']} KB log")
-                work_summary = " · ".join(work_bits)
-                last_act = str(m.get("last_action") or "")
-                act_line = (
-                    f"<div class='last-cmd'>{_esc(last_act)}</div>"
-                    if last_act
-                    else ""
-                )
-                meta_line = (
-                    f"<div class='muted' style='font-size:11.5px;margin-top:2px;'>{_esc(work_summary)}</div>"
-                    if work_summary
-                    else ""
-                )
+                    meta_parts.append(f"{m['changed_files']} file(s)")
+                prog_meta = " · ".join(meta_parts)
 
-                t_rows.append(
-                    f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
-                    f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
+                last_act = _strip_md_inline(str(m.get("last_action") or ""))
+                act_line = f"<div class='last-cmd-wide'>{_esc(last_act)}</div>" if last_act else ""
+                model_str = f"{m.get('pool') or '-'} · {m.get('model') or '-'} ({m.get('effort') or 'high'})"
+                elapsed_str = _fmt_dur_short(float(m.get("age_min") or 0.0) * 60.0)
+
+                blocks.append(
+                    f"<div class='lane-block' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
+                    f"<div class='lane-top'>"
+                    f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap;'>"
                     f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
                     f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a>"
-                    f"<div class='muted' style='margin-top:2px;'>{_esc(m['title'])}</div>"
-                    f"{meta_line}{act_line}</td>"
-                    f"<td style='vertical-align:top;'>{_esc(m.get('pool') or '-')}:{_esc(m.get('model') or '-')}+{_esc(m.get('effort') or 'high')}"
-                    f"<br><span class='muted'>{_esc(m.get('task_class') or '')}</span></td>"
-                    f"<td style='vertical-align:top;min-width:155px;'>"
-                    f"<div style='font-size:12.5px;font-weight:600;'>{_esc(step_lbl)}</div>"
+                    f"<span class='lane-chip'>{_esc(model_str)}</span>"
+                    f"<span class='muted' style='font-size:12px;'>{_esc(m.get('task_class') or '')}</span>"
+                    f"</div>"
+                    f"<div style='font-size:12.5px;'>"
+                    f"<span class='pulse {pulse_cls}'></span><strong>{_esc(act_txt)}</strong>"
+                    f"<span class='muted'> · {_esc(elapsed_str)}</span>"
+                    f"</div></div>"
+                    f"<div class='muted' style='margin-top:4px;padding-left:{'18px' if gid != 'standalone' else '0'};'>{_esc(m['title'])}</div>"
+                    f"<div class='lane-prog-row' style='padding-left:{'18px' if gid != 'standalone' else '0'};'>"
                     f"<div class='prog-track'><div class='prog-fill' style='width:{pct}%;'></div></div>"
-                    f"<span class='muted' style='font-size:11.5px;'>Attempt #{max(1, int(m['round']))}</span></td>"
-                    f"<td style='vertical-align:top;white-space:nowrap;'>"
-                    f"<div><span class='pulse {pulse_cls}'></span><strong style='font-size:12.5px;'>{_esc(act_txt)}</strong></div>"
-                    f"<div class='muted' style='font-size:11.5px;margin-top:2px;'>{m.get('age_min', 0.0)}m elapsed</div>"
-                    f"</td></tr>"
+                    f"<span style='font-size:12px;font-weight:600;color:#e2e8f0;'>{_esc(prog_meta)}</span>"
+                    f"</div>"
+                    f"<div style='padding-left:{'18px' if gid != 'standalone' else '0'};'>{act_line}</div>"
+                    f"</div>"
                 )
         moving_html = (
             f"<div class='card'>"
             f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px;'>"
-            f"<h2 style='margin:0;'>Active &amp; Ready Lanes — tap any item for details</h2>"
+            f"<h2 style='margin:0;'>Active &amp; Ready Lanes</h2>"
             f"<span class='muted' style='font-size:12px;'>{_esc(tick_badge)}</span></div>"
-            f"<table><tr><th>Epic / Item &amp; Latest Activity</th><th>Model</th><th>Stage Progress</th><th>Live Activity</th></tr>"
-            f"{''.join(t_rows)}</table></div>"
+            f"{''.join(blocks)}</div>"
         )
     else:
         moving_html = (
@@ -606,30 +654,34 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                     f"<a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
                     f"<br><span class='muted'>{_esc(q.get('task_class') or '')} · {_esc(q['title'])}</span></td>"
                     f"<td><code>{_esc(q['status'])}</code></td>"
-                    f"<td>r{q['round']}/{q['max_rounds']}</td>"
+                    f"<td>#{q['round']}</td>"
                     f"<td class='muted'>{_esc(q.get('last_failure_sig') or '-')}</td></tr>"
                 )
-        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th>Round</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
+        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th>Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
 
     if landings:
-        lrows = "".join(
-            "<tr><td>"
-            + ", ".join(
+        lrows: list[str] = []
+        for l in landings:
+            rc = int(l["gate_exit_code"])
+            gate_badge = (
+                "<span class='badge badge-ok'>Landed</span>"
+                if rc == 0
+                else f"<span class='badge badge-bad'>Gate failed ({rc})</span>"
+            )
+            dur_lbl = _fmt_dur_short(float(l.get("duration_sec") or 0.0))
+            items_links = ", ".join(
                 f"<a class='item-link' href='{_esc(item_href(str(it)))}'>{_esc(it)}</a>"
                 for it in l["items"]
             )
-            + "</td>"
-            f"<td><code>{_esc((l.get('landed_sha') or l.get('candidate_sha') or '-')[:10])}</code></td>"
-            f"<td>rc={l['gate_exit_code']}</td>"
-            f"<td>{l['duration_sec']:.1f}s</td></tr>"
-            for l in landings
-        )
-        landed_html = f'<div class="card"><h2>Recent Batch Landings</h2><table><tr><th>Items</th><th>Commit</th><th>Gate</th><th>Time</th></tr>{lrows}</table></div>'
+            sha10 = _esc((l.get("landed_sha") or l.get("candidate_sha") or "-")[:10])
+            lrows.append(
+                f"<tr><td>{items_links}</td><td><code>{sha10}</code></td><td>{gate_badge}</td><td>{_esc(dur_lbl)}</td></tr>"
+            )
+        landed_html = f'<div class="card"><h2>Recent Gate &amp; Landing Runs</h2><table><tr><th>Items</th><th>Commit</th><th>Outcome</th><th>Duration</th></tr>{"".join(lrows)}</table></div>'
     else:
-        landed_html = '<div class="card"><h2>Recent Batch Landings</h2><p class="muted">No batch landings recorded in SQLite yet.</p></div>'
+        landed_html = '<div class="card"><h2>Recent Gate &amp; Landing Runs</h2><p class="muted">No batch landings recorded in SQLite yet.</p></div>'
 
     return kpis + moving_html + qp_html + landed_html
-
 
 def render_telemetry_tab(payload: dict[str, Any]) -> str:
     t = payload["telemetry"]
@@ -666,7 +718,7 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
 
     if t["phase_breakdown"]:
         ph_rows = "".join(
-            f"<tr><td><code>{_esc(p['phase'])}</code></td><td>{p['span_count']}</td><td>{p['total_sec']:.1f}s</td><td><strong>{p['share_pct']:.1f}%</strong></td></tr>"
+            f"<tr><td><code>{_esc(p['phase'])}</code></td><td>{p['span_count']}</td><td>{_esc(_fmt_dur_short(float(p['total_sec'])))}</td><td><strong>{p['share_pct']:.1f}%</strong></td></tr>"
             for p in t["phase_breakdown"]
         )
         ph_card = f'<div class="card"><h2>Wall-Clock Bottleneck Split (SQLite phase_spans)</h2><table><tr><th>Phase</th><th>Spans</th><th>Total</th><th>Share</th></tr>{ph_rows}</table></div>'
