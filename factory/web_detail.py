@@ -1,4 +1,4 @@
-"""Item and Run drilldown payload builders and HTML renderers for the Factory Web UI."""
+"""Clean, human-first Item and Run detail pages for the Melody Software Factory."""
 
 from __future__ import annotations
 
@@ -17,6 +17,10 @@ from .bandit import normalize_melody_class
 from .config import FactoryConfig
 from .state import FactoryStore
 
+_NOISY_LOG_SUBSTRINGS: tuple[str, ...] = (
+    "failed to record rollout items: thread-store internal error",
+)
+
 
 def _esc(val: Any) -> str:
     return html.escape(str(val if val is not None else ""))
@@ -28,6 +32,13 @@ def item_href(item_id: str) -> str:
 
 def run_href(run_id: str) -> str:
     return f"/run/{quote(str(run_id), safe='')}"
+
+
+def _clean_log_lines(lines: list[str]) -> list[str]:
+    return [
+        ln for ln in lines
+        if not any(noise in ln for noise in _NOISY_LOG_SUBSTRINGS)
+    ]
 
 
 def _safe_read_tail(
@@ -58,7 +69,8 @@ def _safe_read_tail(
         lines = raw.splitlines()
         if size > max_bytes and lines:
             lines = lines[1:]
-        return "\n".join(lines[-max_lines:])
+        cleaned = _clean_log_lines(lines)
+        return "\n".join(cleaned[-max_lines:])
     except OSError:
         return ""
 
@@ -99,20 +111,22 @@ def _worktree_diff_summary(config: FactoryConfig, item_id: str, base_sha: str | 
             check=False,
         )
         if dirty_p.returncode == 0 and dirty_p.stdout.strip():
-            chunks.append("# Working tree changes\n" + dirty_p.stdout.strip())
+            chunks.append("# Uncommitted working tree files\n" + dirty_p.stdout.strip())
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return "\n\n".join(chunks)
 
 
-def _status_badge(status: str) -> str:
-    if status in {"landed", "succeeded", "approve", "ready_to_land"}:
-        cls = "badge-ok"
-    elif status in {"running", "queued"}:
-        cls = "badge-warn"
-    else:
-        cls = "badge-bad"
-    return f'<span class="badge {cls}">{_esc(status)}</span>'
+def _fmt_dur(seconds: float) -> str:
+    secs = max(0.0, float(seconds))
+    if secs < 60.0:
+        return f"{secs:.0f}s"
+    mins = secs / 60.0
+    if mins < 60.0:
+        return f"{mins:.1f}m"
+    hrs = int(mins // 60)
+    rem = int(mins % 60)
+    return f"{hrs}h {rem}m"
 
 
 def _format_duration_min(run: dict[str, Any], now: float) -> str:
@@ -120,8 +134,89 @@ def _format_duration_min(run: dict[str, Any], now: float) -> str:
     if start <= 0.0:
         return "-"
     end = float(run["ended_at"]) if run.get("ended_at") else now
-    mins = max(0.0, (end - start) / 60.0)
-    return f"{mins:.1f}m"
+    return _fmt_dur(end - start)
+
+
+def _human_phase_label(phase: str | None) -> str:
+    mapping = {
+        "worker_exec": "Editing & testing",
+        "pc_cargo": "Running Cargo on PC",
+        "adversarial_review": "Cold code review",
+        "push_gate": "Running push-gate",
+        "worktree_setup": "Preparing worktree",
+    }
+    return mapping.get(str(phase or ""), str(phase or "Working"))
+
+
+def _human_item_badge(status: str) -> str:
+    labels = {
+        "running": ("Running now", "badge-warn"),
+        "queued": ("Queued", "badge-warn"),
+        "ready_to_land": ("Approved · Ready to land", "badge-ok"),
+        "landed": ("Landed on master", "badge-ok"),
+        "paused_escalated": ("Paused · Needs guidance", "badge-bad"),
+        "paused_diagnosis": ("Paused · Diagnosis ready", "badge-bad"),
+        "paused_spec_feedback": ("Waiting on spec update", "badge-warn"),
+        "parked_score_gap": ("Parked · Score compiler gap", "badge-warn"),
+    }
+    txt, cls = labels.get(status, (status.replace("_", " "), "badge-bad"))
+    return f'<span class="badge {cls}">{_esc(txt)}</span>'
+
+
+def _describe_attempt_outcome(
+    run: dict[str, Any],
+    review: dict[str, Any] | None,
+    gate_span: dict[str, Any] | None,
+    item_status: str,
+) -> tuple[str, str]:
+    """Return `(human_label, badge_class)` for a single attempt."""
+    st = str(run.get("status") or "")
+    fcls = str(run.get("failure_class") or "")
+    exit_code = run.get("exit_code")
+
+    if st == "running":
+        return (f"Running · {_human_phase_label(run.get('current_phase'))}", "badge-warn")
+    if st == "stopped" or exit_code in {-15, 137, 143}:
+        return ("Stopped / Interrupted", "badge-warn")
+    if fcls.startswith("gate_rc:") or (gate_span and str(gate_span.get("detail", "")).startswith("rc=") and gate_span.get("detail") != "rc=0"):
+        rc = fcls.split(":", 1)[1] if ":" in fcls else str(gate_span.get("detail", "")).replace("rc=", "")
+        hint = " (tool missing on PATH)" if rc == "127" else ""
+        return (f"Code Approved · Push-Gate Failed (exit {rc}{hint})", "badge-bad")
+    if review is not None and review.get("verdict") == "reject":
+        reason = str(review.get("rejection_reason") or "rejected").replace("_", " ")
+        return (f"Rejected in Review · {reason}", "badge-bad")
+    if fcls.startswith("review_reject:"):
+        reason = fcls.split(":", 1)[1].replace("_", " ")
+        return (f"Rejected in Review · {reason}", "badge-bad")
+    if review is not None and review.get("verdict") == "approve":
+        if item_status == "landed":
+            return ("Approved & Landed", "badge-ok")
+        return ("Approved in Review", "badge-ok")
+    if st == "succeeded":
+        return ("Completed", "badge-ok")
+    if exit_code is not None and int(exit_code) != 0:
+        return (f"Worker Exited ({exit_code})", "badge-bad")
+    return (st.replace("_", " ").title() or "Failed", "badge-bad")
+
+
+def _associate_gate_spans(
+    runs: list[dict[str, Any]],
+    spans: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Match `land-<item>-...` `push_gate` spans to the run that immediately preceded them."""
+    gate_spans = [s for s in spans if s.get("phase") == "push_gate"]
+    asc_runs = sorted(runs, key=lambda r: float(r.get("started_at") or 0.0))
+    by_run: dict[str, dict[str, Any]] = {}
+    for gs in gate_spans:
+        g_start = float(gs.get("started_at") or 0.0)
+        candidate_run: dict[str, Any] | None = None
+        for r in asc_runs:
+            r_end = float(r.get("ended_at") or 0.0)
+            if r_end > 0.0 and r_end <= g_start + 5.0:
+                candidate_run = r
+        if candidate_run is not None:
+            by_run[str(candidate_run["run_id"])] = gs
+    return by_run
 
 
 def build_item_detail_payload(
@@ -135,7 +230,7 @@ def build_item_detail_payload(
     now = time.time()
     runs = store.list_runs(item=item_id, limit=30)
     reviews = store.list_reviews(item=item_id, limit=30)
-    spans = store.list_phase_spans(item=item_id, limit=60)
+    spans = store.list_phase_spans(item=item_id, limit=80)
     allowed_roots = (config.effective_runs_dir, config.worktrees_root)
 
     latest_run = runs[0] if runs else None
@@ -150,9 +245,18 @@ def build_item_detail_payload(
             if latest_run.get("log_path")
             else (config.effective_runs_dir / run_id / "worker.log")
         )
-        latest_log_tail = _safe_read_tail(log_p, allowed_roots, max_bytes=20480, max_lines=90)
+        latest_log_tail = _safe_read_tail(log_p, allowed_roots, max_bytes=20480, max_lines=80)
         res_p = config.effective_runs_dir / run_id / "worker_result.txt"
         latest_result_text = _safe_read_tail(res_p, allowed_roots, max_bytes=16384, max_lines=80)
+
+    gate_logs: dict[str, str] = {}
+    for s in spans:
+        if s.get("phase") == "push_gate":
+            s_run_id = str(s.get("run_id") or "")
+            gl_path = config.effective_runs_dir / f"{s_run_id}.log"
+            tail = _safe_read_tail(gl_path, allowed_roots, max_bytes=12288, max_lines=45)
+            if tail:
+                gate_logs[s_run_id] = tail
 
     item_dict = asdict(row)
     item_dict["melody_class"] = normalize_melody_class(row.task_class)
@@ -162,6 +266,7 @@ def build_item_detail_payload(
         "runs": runs,
         "reviews": reviews,
         "phase_spans": spans,
+        "gate_logs": gate_logs,
         "latest_result_text": latest_result_text,
         "latest_log_tail": latest_log_tail,
         "worktree_diff_summary": _worktree_diff_summary(config, item_id, base_sha),
@@ -195,6 +300,58 @@ def build_run_detail_payload(
     }
 
 
+def _build_plain_summary(
+    it: dict[str, Any],
+    runs: list[dict[str, Any]],
+    reviews_by_run: dict[str, dict[str, Any]],
+    gates_by_run: dict[str, dict[str, Any]],
+    now: float,
+) -> str:
+    total = len(runs)
+    status = str(it.get("status") or "")
+    needs_spec = bool(it.get("spec_text") and not it.get("spec_approved_by"))
+    needs_des = bool(it.get("design_text") and not it.get("design_approved_by"))
+    if needs_des and not needs_spec:
+        return "Waiting on your approval of the design below before starting implementation."
+    if needs_spec:
+        return "Waiting on your approval of the acceptance spec below before dispatching a worker."
+    if status == "landed":
+        sha = str(it.get("head_sha") or "")[:10]
+        return f"Completed and landed onto master ({sha}) after {max(1, total)} attempt(s)."
+    if status == "ready_to_land":
+        return "Code changes passed cold cross-vendor review and are queued for batch push-gate landing."
+
+    parts: list[str] = []
+    if runs:
+        latest = runs[0]
+        latest_num = total
+        model_lbl = f"{latest.get('pool') or '-'} · {latest.get('model') or '-'} ({latest.get('effort') or 'high'})"
+        dur = _format_duration_min(latest, now)
+        if latest.get("status") == "running":
+            phase = _human_phase_label(latest.get("current_phase"))
+            parts.append(f"<strong>Attempt #{latest_num}</strong> is running now on <code>{_esc(model_lbl)}</code> — {_esc(phase)} ({_esc(dur)} elapsed).")
+            if len(runs) >= 2:
+                prev = runs[1]
+                prev_rev = reviews_by_run.get(str(prev["run_id"]))
+                prev_gate = gates_by_run.get(str(prev["run_id"]))
+                prev_lbl, _ = _describe_attempt_outcome(prev, prev_rev, prev_gate, status)
+                parts.append(f"Previous attempt (#{latest_num - 1}) outcome: <strong>{_esc(prev_lbl)}</strong>.")
+        else:
+            rev = reviews_by_run.get(str(latest["run_id"]))
+            gate = gates_by_run.get(str(latest["run_id"]))
+            lbl, _ = _describe_attempt_outcome(latest, rev, gate, status)
+            parts.append(f"Latest attempt (#{latest_num} on <code>{_esc(model_lbl)}</code>) finished with: <strong>{_esc(lbl)}</strong>.")
+    elif status == "queued":
+        parts.append("Queued and waiting for the next 60-second factory tick to dispatch a worker.")
+
+    if it.get("diagnosis_note"):
+        parts.append(f"Guidance note: <em>{_esc(it['diagnosis_note'])}</em>")
+    elif it.get("park_reason") and status.startswith(("paused", "parked")):
+        parts.append(f"Reason: {_esc(it['park_reason'])}")
+
+    return " ".join(parts) or f"Current state: {_esc(status)}."
+
+
 def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     now = float(detail["now"])
     it = detail["item"]
@@ -202,21 +359,24 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     runs = detail["runs"]
     reviews = detail["reviews"]
     spans = detail["phase_spans"]
+    gate_logs: dict[str, str] = detail.get("gate_logs") or {}
     self_url = item_href(item_id)
 
-    langs = ", ".join(it.get("allowed_languages") or ()) or "unrestricted"
-    notes_html = ""
-    for label, key in (
-        ("Last Failure", "last_failure_sig"),
-        ("Diagnosis / Feedback", "diagnosis_note"),
-        ("Park Reason", "park_reason"),
-    ):
-        if it.get(key):
-            notes_html += f"<div style='margin-top:8px;'><strong>{_esc(label)}:</strong><pre>{_esc(it[key])}</pre></div>"
+    reviews_by_run: dict[str, dict[str, Any]] = {}
+    for rv in reviews:
+        rid = str(rv.get("run_id") or "")
+        if rid and rid not in reviews_by_run:
+            reviews_by_run[rid] = rv
 
-    approve_btn = ""
+    spans_by_run: dict[str, list[dict[str, Any]]] = {}
+    for sp in spans:
+        rid = str(sp.get("run_id") or "")
+        spans_by_run.setdefault(rid, []).append(sp)
+    gates_by_run = _associate_gate_spans(runs, spans)
+
     needs_spec_app = bool(it.get("spec_text") and not it.get("spec_approved_by"))
     needs_des_app = bool(it.get("design_text") and not it.get("design_approved_by"))
+    approve_btn = ""
     if needs_spec_app or needs_des_app:
         lbl = "Approve Design" if (needs_des_app and not needs_spec_app) else "Approve Spec"
         approve_btn = f"""
@@ -228,119 +388,181 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         </form>
         """
 
-    stop_btn = ""
     active_run = next((r for r in runs if r.get("status") == "running"), None)
+    stop_btn = ""
     if active_run is not None:
         ar_id = str(active_run["run_id"])
         stop_btn = f"""
-        <form method="post" action="/action/stop-run">
+        <form method="post" action="/action/stop-run" style="margin-top:8px;">
           <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
           <input type="hidden" name="run_id" value="{_esc(ar_id)}">
           <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <button class="btn btn-danger" type="submit">Stop Active Session ({_esc(ar_id)})</button>
+          <button class="btn btn-danger" type="submit">Stop Current Run</button>
         </form>
         """
 
+    plain_summary = _build_plain_summary(it, runs, reviews_by_run, gates_by_run, now)
+    langs = ", ".join(it.get("allowed_languages") or ()) or "any"
+    steer_open = " open" if str(it.get("status") or "").startswith("paused") else ""
+
     header_card = f"""
-    <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Lanes</a></div>
+    <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
         <div>
-          <h2 style="font-size:17px;">{_esc(item_id)}</h2>
-          <div class="muted">{_esc(it['title'])}</div>
+          <h2 style="font-size:18px;margin-bottom:3px;">{_esc(it['title'])}</h2>
+          <div class="muted"><code>{_esc(item_id)}</code> · class <code>{_esc(it['melody_class'])}</code> · stage <code>{_esc(it['pipeline_stage'])}</code> · languages: <code>{_esc(langs)}</code></div>
         </div>
-        {_status_badge(str(it['status']))}
+        {_human_item_badge(str(it['status']))}
       </div>
-      <div class="kpi-grid" style="margin-top:10px;margin-bottom:6px;">
-        <div class="kpi"><div class="muted">Melody Class / Stage</div><div style="font-weight:700;margin-top:2px;"><code>{_esc(it['melody_class'])}</code> · {_esc(it['pipeline_stage'])}</div></div>
-        <div class="kpi"><div class="muted">Round / Tier / Est</div><div style="font-weight:700;margin-top:2px;">r{it['round_count']}/{it['max_rounds']} · T{it['tier']} · {float(it['estimated_hours']):.1f}h</div></div>
-        <div class="kpi"><div class="muted">Allowed Languages</div><div style="font-weight:700;margin-top:2px;"><code>{_esc(langs)}</code></div></div>
-        <div class="kpi"><div class="muted">Head SHA / Failures</div><div style="font-weight:700;margin-top:2px;"><code>{_esc((it.get('head_sha') or '-')[:10])}</code> · fail={it['consecutive_failures']}</div></div>
-      </div>
-      {notes_html}
+      <div class="callout">{plain_summary}</div>
       {approve_btn}
       {stop_btn}
-      <form method="post" action="/action/comment" style="margin-top:8px;">
-        <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-        <input type="hidden" name="item" value="{_esc(item_id)}">
-        <input type="hidden" name="return_to" value="{_esc(self_url)}">
-        <textarea name="feedback" rows="2" placeholder="Add guidance or unpause/requeue with direction..."></textarea>
-        <button class="btn btn-secondary" type="submit">Save Note / Steer Item</button>
-      </form>
+      <details class="fold"{steer_open} style="margin-top:10px;">
+        <summary>Steer item or leave a note for the next run</summary>
+        <form method="post" action="/action/comment" style="margin-top:8px;">
+          <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
+          <input type="hidden" name="item" value="{_esc(item_id)}">
+          <input type="hidden" name="return_to" value="{_esc(self_url)}">
+          <textarea name="feedback" rows="2" placeholder="Give direction or unpause this item..."></textarea>
+          <button class="btn btn-secondary" type="submit">Save Guidance Note</button>
+        </form>
+      </details>
     </div>
     """
 
-    spec_blocks = ""
-    if it.get("spec_text"):
-        app_by = it.get("spec_approved_by") or "unapproved"
-        sha12 = (it.get("spec_sha256") or "")[:12]
-        spec_blocks += (
-            f'<div class="card"><h2>Sealed Acceptance Spec <span class="muted">(approved: {_esc(app_by)} · {sha12})</span></h2>'
-            f"<pre>{_esc(it['spec_text'])}</pre></div>"
-        )
-    if it.get("design_text"):
-        d_by = it.get("design_approved_by") or "unapproved"
-        spec_blocks += (
-            f'<div class="card"><h2>Approved Design <span class="muted">({_esc(d_by)})</span></h2>'
-            f"<pre>{_esc(it['design_text'])}</pre></div>"
-        )
+    # 2. Unified Attempt History (newest first, numbered #N..#1)
+    total_runs = len(runs)
+    if runs:
+        attempt_cards: list[str] = []
+        for idx, r in enumerate(runs):
+            att_num = total_runs - idx
+            rid = str(r["run_id"])
+            rv = reviews_by_run.get(rid)
+            gs = gates_by_run.get(rid)
+            outcome_lbl, outcome_cls = _describe_attempt_outcome(r, rv, gs, str(it["status"]))
+            model_str = f"{r.get('pool') or '-'} · {r.get('model') or '-'} ({r.get('effort') or 'high'})"
+            dur_str = _format_duration_min(r, now)
 
-    live_blocks = ""
+            # Build readable step pipeline for this attempt
+            r_spans = sorted(
+                spans_by_run.get(rid, []),
+                key=lambda s: float(s.get("started_at") or 0.0),
+            )
+            step_pills: list[str] = []
+            for sp in r_spans:
+                ph = str(sp.get("phase") or "")
+                if ph == "worktree_setup" or ph == "sealed_diff_check":
+                    continue
+                sdur = _fmt_dur(float(sp.get("duration_sec") or 0.0))
+                if ph == "worker_exec":
+                    step_pills.append(f"Coding: {sdur}")
+                elif ph == "adversarial_review":
+                    v_word = "Approved" if (rv and rv.get("verdict") == "approve") else "Rejected"
+                    step_pills.append(f"Code Review: {sdur} ({v_word})")
+                else:
+                    step_pills.append(f"{ph}: {sdur}")
+            if gs is not None:
+                gdur = _fmt_dur(float(gs.get("duration_sec") or 0.0))
+                gdet = str(gs.get("detail") or "")
+                gword = "Passed" if gdet == "rc=0" else f"Failed ({gdet.replace('rc=', 'exit ')})"
+                step_pills.append(f"Push-Gate: {gdur} ({gword})")
+            elif r.get("status") == "running":
+                pc_note = f" · PC job {str(r['pc_job_id'])[:8]}" if r.get("pc_job_id") else ""
+                step_pills.append(f"Now: {_human_phase_label(r.get('current_phase'))} ({dur_str}{pc_note})")
+
+            pipeline_html = (
+                f"<div class='muted' style='margin-top:6px;'>{' &rarr; '.join(_esc(p) for p in step_pills)}</div>"
+                if step_pills
+                else ""
+            )
+
+            rev_box = ""
+            if rv is not None:
+                is_ok = rv.get("verdict") == "approve"
+                box_cls = "review-ok" if is_ok else "review-bad"
+                rev_who = f"{rv['reviewer_pool']} · {rv['reviewer_model']}"
+                verdict_title = (
+                    f"Code Review Approved ({rev_who})"
+                    if is_ok
+                    else f"Code Review Rejected ({rev_who} — {str(rv.get('rejection_reason') or '').replace('_', ' ')})"
+                )
+                rev_box = (
+                    f"<div class='review-box {box_cls}'>"
+                    f"<div style='font-weight:700;font-size:12px;margin-bottom:4px;'>{_esc(verdict_title)}</div>"
+                    f"<div style='font-size:13px;'>{_esc(rv.get('notes') or '')}</div>"
+                    f"</div>"
+                )
+
+            gate_box = ""
+            if gs is not None:
+                gs_id = str(gs.get("run_id") or "")
+                gtail = gate_logs.get(gs_id, "")
+                if gtail:
+                    gate_box = (
+                        f"<details class='fold' style='margin-top:6px;'>"
+                        f"<summary>Push-gate failure output</summary><pre>{_esc(gtail)}</pre></details>"
+                    )
+
+            attempt_cards.append(
+                f"<div class='attempt-row'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>"
+                f"<div><strong>Attempt #{att_num}</strong> · <span class='muted'>{_esc(model_str)} · {_esc(dur_str)}</span> "
+                f"· <a class='item-link' style='font-size:12px;' href='{_esc(run_href(rid))}'>Full log &rarr;</a></div>"
+                f"<span class='badge {outcome_cls}'>{_esc(outcome_lbl)}</span>"
+                f"</div>"
+                f"{pipeline_html}"
+                f"{rev_box}"
+                f"{gate_box}"
+                f"</div>"
+            )
+        attempts_section = (
+            f'<div class="card"><h2>Attempt History ({total_runs})</h2>'
+            + "".join(attempt_cards)
+            + "</div>"
+        )
+    else:
+        attempts_section = '<div class="card"><h2>Attempt History</h2><p class="muted">No worker attempts have started yet.</p></div>'
+
+    # 3. Clean Collapsible Reference Cards (Current Branch Diff, Live Terminal Output, Spec, Design)
+    ref_blocks = ""
     if detail["worktree_diff_summary"]:
-        live_blocks += (
-            '<div class="card"><h2>Worktree Git State</h2>'
-            f"<pre>{_esc(detail['worktree_diff_summary'])}</pre></div>"
+        ref_blocks += (
+            '<div class="card"><details class="fold" open>'
+            "<summary><strong>Current Branch Commits &amp; Diffstat</strong></summary>"
+            f"<pre>{_esc(detail['worktree_diff_summary'])}</pre></details></div>"
         )
     if detail["latest_result_text"]:
-        live_blocks += (
-            '<div class="card"><h2>Latest Worker Summary</h2>'
-            f"<pre>{_esc(detail['latest_result_text'])}</pre></div>"
+        ref_blocks += (
+            '<div class="card"><details class="fold" open>'
+            "<summary><strong>Latest Worker Summary</strong></summary>"
+            f"<pre>{_esc(detail['latest_result_text'])}</pre></details></div>"
         )
     if detail["latest_log_tail"]:
-        live_blocks += (
-            '<div class="card"><h2>Latest Worker Log (tail)</h2>'
-            f"<pre>{_esc(detail['latest_log_tail'])}</pre></div>"
+        log_open = " open" if active_run is not None else ""
+        ref_blocks += (
+            f'<div class="card"><details class="fold"{log_open}>'
+            "<summary><strong>Live Worker Terminal Output (recent lines)</strong></summary>"
+            f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
+        )
+    if it.get("design_text"):
+        d_by = it.get("design_approved_by") or "awaiting approval"
+        des_open = " open" if needs_des_app else ""
+        ref_blocks += (
+            f'<div class="card"><details class="fold"{des_open}>'
+            f"<summary><strong>Design Document</strong> <span class='muted'>({_esc(d_by)})</span></summary>"
+            f"<pre>{_esc(it['design_text'])}</pre></details></div>"
+        )
+    if it.get("spec_text"):
+        app_by = f"approved by {it['spec_approved_by']}" if it.get("spec_approved_by") else "awaiting approval"
+        spec_open = " open" if needs_spec_app else ""
+        ref_blocks += (
+            f'<div class="card"><details class="fold"{spec_open}>'
+            f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by)})</span></summary>"
+            f"<pre>{_esc(it['spec_text'])}</pre></details></div>"
         )
 
-    if runs:
-        r_rows = "".join(
-            f"<tr class='clickable-row' onclick=\"window.location='{_esc(run_href(str(r['run_id'])))}'\">"
-            f"<td><a class='item-link' href='{_esc(run_href(str(r['run_id'])))}'>r{r['round_number']} · {_esc(str(r['run_id'])[-8:])}</a>"
-            f"<br><span class='muted'>{_esc(r.get('stage') or 'build')} · {_esc(r.get('pc_job_id') or '')}</span></td>"
-            f"<td>{_esc(r.get('pool') or '-')}:{_esc(r.get('model') or '-')}+{_esc(r.get('effort') or 'high')}</td>"
-            f"<td>{_status_badge(str(r['status']))}<br><span class='muted'>exit={_esc(r.get('exit_code'))}</span></td>"
-            f"<td>{_format_duration_min(r, now)}<br><span class='muted'>Δq={_esc(r.get('quota_delta_pct'))}%</span></td></tr>"
-            for r in runs
-        )
-        runs_card = f'<div class="card"><h2>Runs ({len(runs)}) — tap a run for full log</h2><table><tr><th>Run</th><th>Model</th><th>Status</th><th>Time</th></tr>{r_rows}</table></div>'
-    else:
-        runs_card = '<div class="card"><h2>Runs</h2><p class="muted">No runs recorded yet.</p></div>'
-
-    if reviews:
-        rev_cards = "".join(
-            f"<div style='border-top:1px solid var(--border);padding-top:10px;margin-top:10px;'>"
-            f"<div style='display:flex;justify-content:space-between;align-items:center;'>"
-            f"<span><a class='item-link' href='{_esc(run_href(str(rv['run_id'])))}'>{_esc(str(rv['run_id'])[-12:])}</a> · "
-            f"{_esc(rv['reviewer_pool'])}:{_esc(rv['reviewer_model'])}+{_esc(rv.get('reviewer_effort') or 'high')} ({rv['duration_sec']:.1f}s)</span>"
-            f"{_status_badge(str(rv['verdict']))}</div>"
-            f"<div class='muted' style='margin-top:4px;'>stage={_esc(rv.get('stage') or 'diff_review')} · reason=<code>{_esc(rv['rejection_reason'])}</code></div>"
-            f"<pre>{_esc(rv['notes'])}</pre></div>"
-            for rv in reviews
-        )
-        rev_section = f'<div class="card"><h2>Cold Reviews ({len(reviews)})</h2>{rev_cards}</div>'
-    else:
-        rev_section = '<div class="card"><h2>Cold Reviews</h2><p class="muted">No reviews recorded yet.</p></div>'
-
-    span_section = ""
-    if spans:
-        sp_rows = "".join(
-            f"<tr><td><code>{_esc(s['phase'])}</code></td><td>{float(s['duration_sec']):.1f}s</td>"
-            f"<td class='muted'>{_esc(str(s['run_id'])[-8:])} · {_esc(s.get('detail') or '')}</td></tr>"
-            for s in spans[:20]
-        )
-        span_section = f'<div class="card"><h2>Phase Spans</h2><table><tr><th>Phase</th><th>Duration</th><th>Detail</th></tr>{sp_rows}</table></div>'
-
-    return header_card + spec_blocks + live_blocks + runs_card + rev_section + span_section
+    return header_card + attempts_section + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
@@ -349,6 +571,9 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     run_id = str(r["run_id"])
     item_id = str(r["item"])
     self_url = run_href(run_id)
+
+    rv = detail["reviews"][0] if detail["reviews"] else None
+    outcome_lbl, outcome_cls = _describe_attempt_outcome(r, rv, None, "")
 
     stop_btn = ""
     if r.get("status") == "running":
@@ -361,33 +586,38 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         </form>
         """
 
+    model_str = f"{r.get('pool') or '-'} · {r.get('model') or '-'} ({r.get('effort') or 'high'})"
+    pc_job = str(r.get("pc_job_id") or "none")
+    q_delta = f"{r['quota_delta_pct']}%" if r.get("quota_delta_pct") is not None else "in progress"
+
     head_card = f"""
     <div style="margin-bottom:10px;"><a class="item-link" href="{_esc(item_href(item_id))}">&larr; Back to {_esc(item_id)}</a></div>
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;">
         <div>
-          <h2 style="font-size:16px;">{_esc(run_id)}</h2>
-          <div class="muted">Item <a class="item-link" href="{_esc(item_href(item_id))}">{_esc(item_id)}</a> · Round {r['round_number']} · {_esc(r.get('stage') or 'build')}</div>
+          <h2 style="font-size:16px;">Run Details · <a class="item-link" href="{_esc(item_href(item_id))}">{_esc(item_id)}</a></h2>
+          <div class="muted"><code>{_esc(run_id)}</code> · {_esc(r.get('stage') or 'build')}</div>
         </div>
-        {_status_badge(str(r['status']))}
+        <span class="badge {outcome_cls}">{_esc(outcome_lbl)}</span>
       </div>
       <div class="kpi-grid" style="margin-top:10px;">
-        <div class="kpi"><div class="muted">Model + Strength</div><div style="font-weight:700;margin-top:2px;">{_esc(r.get('pool') or '-')}:{_esc(r.get('model') or '-')}+{_esc(r.get('effort') or 'high')}</div></div>
-        <div class="kpi"><div class="muted">Duration / Exit</div><div style="font-weight:700;margin-top:2px;">{_format_duration_min(r, now)} · exit={_esc(r.get('exit_code'))}</div></div>
-        <div class="kpi"><div class="muted">Quota Before / Delta</div><div style="font-weight:700;margin-top:2px;">{_esc(r.get('quota_before_pct'))}% / Δ{_esc(r.get('quota_delta_pct'))}%</div></div>
-        <div class="kpi"><div class="muted">PID/PGID · PC Job</div><div style="font-weight:700;margin-top:2px;">{r['pid']}/{r['pgid']} · <code>{_esc(r.get('pc_job_id') or '-')}</code></div></div>
+        <div class="kpi"><div class="muted">Model</div><div style="font-weight:700;margin-top:2px;">{_esc(model_str)}</div></div>
+        <div class="kpi"><div class="muted">Elapsed Time</div><div style="font-weight:700;margin-top:2px;">{_format_duration_min(r, now)}</div></div>
+        <div class="kpi"><div class="muted">Quota Used</div><div style="font-weight:700;margin-top:2px;">{_esc(q_delta)}</div></div>
+        <div class="kpi"><div class="muted">PC Cargo Job</div><div style="font-weight:700;margin-top:2px;"><code>{_esc(pc_job[:18])}</code></div></div>
       </div>
-      <div class="muted">base=<code>{_esc((r.get('base_sha') or '-')[:12])}</code> · head=<code>{_esc((r.get('head_sha') or '-')[:12])}</code> · files={_esc(r.get('changed_files_count'))} · crates={_esc(r.get('changed_crates_count'))} · fail_sig=<code>{_esc(r.get('failure_class') or '-')}</code></div>
       {stop_btn}
     </div>
     """
 
     rev_html = ""
-    for rv in detail["reviews"]:
+    for rev in detail["reviews"]:
+        is_ok = rev.get("verdict") == "approve"
+        b_cls = "badge-ok" if is_ok else "badge-bad"
         rev_html += (
-            f'<div class="card"><h2>Cold Review — {_status_badge(str(rv["verdict"]))} '
-            f'<span class="muted">({_esc(rv["reviewer_pool"])}:{_esc(rv["reviewer_model"])} · <code>{_esc(rv["rejection_reason"])}</code>)</span></h2>'
-            f"<pre>{_esc(rv['notes'])}</pre></div>"
+            f'<div class="card"><h2>Cold Code Review <span class="badge {b_cls}">{_esc(rev["verdict"])}</span> '
+            f'<span class="muted">({_esc(rev["reviewer_pool"])} · {_esc(rev["reviewer_model"])})</span></h2>'
+            f"<p style='font-size:13px;margin:6px 0 0 0;'>{_esc(rev['notes'])}</p></div>"
         )
 
     res_html = (
@@ -396,23 +626,14 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         else ""
     )
     log_html = (
-        f'<div class="card"><h2>Worker Log (tail)</h2><pre>{_esc(detail["log_tail"])}</pre></div>'
+        f'<div class="card"><h2>Worker Terminal Log (recent lines)</h2><pre>{_esc(detail["log_tail"])}</pre></div>'
         if detail["log_tail"]
-        else '<div class="card"><h2>Worker Log</h2><p class="muted">Log empty or not yet written.</p></div>'
+        else '<div class="card"><h2>Worker Terminal Log</h2><p class="muted">No log lines written yet.</p></div>'
     )
     brief_html = (
-        f'<div class="card"><h2>Sealed Worker Brief</h2><pre>{_esc(detail["brief_text"])}</pre></div>'
+        f'<div class="card"><details class="fold"><summary><strong>Sealed Worker Brief</strong></summary><pre>{_esc(detail["brief_text"])}</pre></details></div>'
         if detail["brief_text"]
         else ""
     )
 
-    spans = detail["phase_spans"]
-    sp_html = ""
-    if spans:
-        sp_rows = "".join(
-            f"<tr><td><code>{_esc(s['phase'])}</code></td><td>{float(s['duration_sec']):.1f}s</td><td>{_esc(s.get('detail') or '')}</td></tr>"
-            for s in spans
-        )
-        sp_html = f'<div class="card"><h2>Phase Spans</h2><table><tr><th>Phase</th><th>Duration</th><th>Detail</th></tr>{sp_rows}</table></div>'
-
-    return head_card + rev_html + res_html + log_html + brief_html + sp_html
+    return head_card + rev_html + res_html + log_html + brief_html

@@ -99,6 +99,23 @@ input[type=text], textarea {
   border-radius: 8px; padding: 10px; font-size: 14px; margin-top: 6px;
 }
 .flash { background: rgba(56,189,248,0.16); border: 1px solid var(--accent); padding: 10px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+.callout {
+  background: #0b1120; border-left: 3px solid var(--accent); border-radius: 8px;
+  padding: 10px 12px; margin-top: 10px; font-size: 13.5px; line-height: 1.5;
+}
+.attempt-row {
+  border-top: 1px solid var(--border); padding: 12px 0 4px 0; margin-top: 10px;
+}
+.attempt-row:first-of-type { border-top: none; padding-top: 2px; margin-top: 4px; }
+.review-box {
+  border-radius: 8px; padding: 9px 11px; margin-top: 8px; border: 1px solid var(--border); background: #0b1120;
+}
+.review-ok { border-left: 3px solid var(--ok); }
+.review-bad { border-left: 3px solid var(--bad); }
+details.fold > summary {
+  cursor: pointer; font-size: 13.5px; color: var(--fg); padding: 4px 0; user-select: none;
+}
+details.fold > summary:hover { color: var(--accent); }
 """
 
 

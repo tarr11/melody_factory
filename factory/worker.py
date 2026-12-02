@@ -916,8 +916,13 @@ def build_real_merge_and_gate_fn(
             for m in _GATE_STEP_TIME_RE.finditer(combined_gate_out)
         }
         for row in ready_rows:
+            span_run_id = f"land-{row.item}-{cand_sha[:8]}"
+            if gate_proc.returncode != 0:
+                gate_log_path = config.effective_runs_dir / f"{span_run_id}.log"
+                gate_log_path.parent.mkdir(parents=True, exist_ok=True)
+                gate_log_path.write_text(combined_gate_out, encoding="utf-8")
             store.record_phase_span(
-                run_id=f"land-{row.item}-{cand_sha[:8]}",
+                run_id=span_run_id,
                 item=row.item,
                 phase="push_gate",
                 started_at=gate_start,
