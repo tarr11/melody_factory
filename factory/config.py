@@ -53,6 +53,7 @@ class FactoryConfig:
     score_gaps_dir: Path
     repo_root: Path = field(default_factory=Path.cwd)
     runs_dir: Path | None = None
+    cargo_offload_dir: Path | None = None
     usage_history_tsv: Path | None = None
     deferred_failed_file: Path | None = None
     deferred_check_cmd: tuple[str, ...] = ()

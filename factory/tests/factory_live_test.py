@@ -357,7 +357,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                     store.close()
 
                 # Verify all 4 mobile UI tabs and /api/status reflect landed run + telemetry
-                for route in ("/", "/moving", "/telemetry", "/milestone", "/api/status", "/api/health"):
+                for route in ("/", "/moving", "/builds", "/telemetry", "/milestone", "/api/status", "/api/builds", "/api/health"):
                     conn.request("GET", route)
                     r = conn.getresponse()
                     body = r.read().decode("utf-8")
@@ -1217,6 +1217,40 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                     csrf_token="tok",
                 )
                 self.assertNotIn("/item/master", needs_html)
+                # 7. Hermetic /builds Cargo offload receipt leaderboard check
+                from factory.web_builds import scan_cargo_offload_jobs
+
+                fake_off = root / "offload"
+                rj_dir = fake_off / "requests" / "bucket-a" / "job-1"
+                rj_dir.mkdir(parents=True, exist_ok=True)
+                now_f = time.time()
+                (rj_dir / "request.json").write_text(
+                    json.dumps({
+                        "job": "job-1",
+                        "repo": "/home/doug/dev/db/.claude/worktrees/r47-55-01",
+                        "args": ["test", "-p", "melody-score-package", "--lib", "canonical_tests"],
+                        "phase": "terminal",
+                        "host": "pc",
+                        "captured_at": now_f - 130.0,
+                        "result": 0,
+                        "receipt": {
+                            "execution": {
+                                "slot": "2",
+                                "preparation-started": str(now_f - 125.0),
+                                "preparation-finished": str(now_f - 120.0),
+                                "command-started": str(now_f - 120.0),
+                                "command-finished": str(now_f - 10.0),
+                            }
+                        },
+                    }),
+                    encoding="utf-8",
+                )
+                scanned = scan_cargo_offload_jobs(fake_off, now=now_f)
+                self.assertEqual(len(scanned), 1)
+                self.assertAlmostEqual(scanned[0]["cmd_sec"], 110.0, places=1)
+                self.assertAlmostEqual(scanned[0]["queue_sec"], 5.0, places=1)
+                self.assertIn("melody-score-package", scanned[0]["shape"])
+
             finally:
                 store.close()
 

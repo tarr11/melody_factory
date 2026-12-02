@@ -32,6 +32,7 @@ from .config import FactoryConfig
 from .dispatcher import Dispatcher
 from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore
+from .web_builds import build_builds_payload, render_builds_tab
 from .web_detail import (
     build_item_detail_payload,
     build_run_detail_payload,
@@ -61,7 +62,7 @@ header {
 .badge-ok { background: rgba(34,197,94,0.18); color: #86efac; }
 .badge-warn { background: rgba(245,158,11,0.2); color: #fcd34d; }
 .badge-bad { background: rgba(239,68,68,0.22); color: #fca5a5; }
-nav { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+nav { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
 nav a {
   text-align: center; text-decoration: none; color: var(--muted); font-size: 13px; font-weight: 600;
   padding: 9px 4px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
@@ -455,6 +456,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     tabs = [
         ("/", "needs", f"Needs ({needs_cnt})"),
         ("/moving", "moving", f"Moving ({moving_cnt})"),
+        ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Telemetry"),
         ("/milestone", "milestone", f"Milestone ({ms_cnt})"),
     ]
@@ -848,7 +850,7 @@ def _sanitize_return_to(raw_ret: str) -> str:
     if parsed_ret.scheme or parsed_ret.netloc:
         return "/"
     path = parsed_ret.path
-    if path in {"/", "/moving", "/telemetry", "/milestone"} or path.startswith(("/item/", "/run/")):
+    if path in {"/", "/moving", "/builds", "/telemetry", "/milestone"} or path.startswith(("/item/", "/run/")):
         return cleaned
     return "/"
 
@@ -927,6 +929,11 @@ def create_web_server(
             flash = qs.get("msg", [""])[0]
             store = FactoryStore(db_path)
             try:
+                if parsed.path == "/api/builds":
+                    b_payload = build_builds_payload(config, store)
+                    body = json.dumps(b_payload, indent=2, sort_keys=True).encode("utf-8")
+                    self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
+                    return
                 if parsed.path == "/api/health":
                     body = json.dumps({"ok": True, "state_db": str(db_path)}).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
@@ -979,6 +986,11 @@ def create_web_server(
                     return
                 if parsed.path == "/moving":
                     html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == "/builds":
+                    b_payload = build_builds_payload(config, store)
+                    html_bytes = _layout("Builds", "builds", payload, render_builds_tab(b_payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/telemetry":
