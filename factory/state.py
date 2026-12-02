@@ -497,7 +497,7 @@ class FactoryStore:
                     spec.item,
                 ),
             )
-            if not spec.is_approved:
+            if not spec.is_approved and existing.pipeline_stage != "design":
                 self._add_inbox_event_tx(
                     category="needs_you",
                     item=spec.item,
@@ -590,8 +590,8 @@ class FactoryStore:
                     self._add_inbox_event_tx(
                         category="needs_you",
                         item=item,
-                        summary=f"Approve Acceptance Spec for {item}",
-                        detail=existing.spec_text or canon,
+                        summary=f"Approve Design for {item}",
+                        detail=canon,
                         push_notify=True,
                         now=ts,
                     )

@@ -429,6 +429,8 @@ def _build_human_card_bullets(
 
     if needs_des and not needs_spec:
         right_now = "Needs your approval on the design below before implementation starts."
+    elif needs_spec and it.get("design_text"):
+        right_now = "Design is drafted and reviewed — ready for you to read below before any build starts."
     elif needs_spec:
         right_now = "Needs your approval on the spec below before work starts."
     elif status == "landed":
@@ -677,7 +679,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         )
     if it.get("design_text"):
         d_by = it.get("design_approved_by") or "awaiting approval"
-        des_open = " open" if needs_des_app else ""
+        des_open = " open" if (needs_des_app or needs_spec_app or int(it.get("round_count") or 0) == 0) else ""
         ref_blocks += (
             f'<div class="card"><details class="fold"{des_open}>'
             f"<summary><strong>Design Document</strong> <span class='muted'>({_esc(d_by)})</span></summary>"
