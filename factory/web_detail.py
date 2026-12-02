@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from .bandit import normalize_melody_class
 from .config import FactoryConfig
-from .state import FactoryStore
+from .state import FactoryStore, derive_item_group
 
 _NOISY_LOG_SUBSTRINGS: tuple[str, ...] = (
     "failed to record rollout items: thread-store internal error",
@@ -260,9 +260,25 @@ def build_item_detail_payload(
 
     item_dict = asdict(row)
     item_dict["melody_class"] = normalize_melody_class(row.task_class)
+    gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+    item_dict["resolved_group_id"] = gid
+    item_dict["resolved_group_title"] = gtitle
+    siblings: list[dict[str, Any]] = []
+    if gid != "standalone":
+        for other in store.list_items():
+            o_gid, _ = derive_item_group(other.item, other.group_id, other.group_title)
+            if o_gid == gid:
+                siblings.append(
+                    {
+                        "item": other.item,
+                        "title": other.title,
+                        "status": other.status,
+                    }
+                )
     return {
         "now": now,
         "item": item_dict,
+        "siblings": siblings,
         "runs": runs,
         "reviews": reviews,
         "phase_spans": spans,
@@ -389,35 +405,51 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         """
 
     active_run = next((r for r in runs if r.get("status") == "running"), None)
-    stop_btn = ""
-    if active_run is not None:
-        ar_id = str(active_run["run_id"])
-        stop_btn = f"""
-        <form method="post" action="/action/stop-run" style="margin-top:8px;">
-          <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-          <input type="hidden" name="run_id" value="{_esc(ar_id)}">
-          <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <button class="btn btn-danger" type="submit">Stop Current Run</button>
-        </form>
-        """
-
     plain_summary = _build_plain_summary(it, runs, reviews_by_run, gates_by_run, now)
     langs = ", ".join(it.get("allowed_languages") or ()) or "any"
     steer_open = " open" if str(it.get("status") or "").startswith("paused") else ""
+
+    siblings = detail.get("siblings") or []
+    group_banner = ""
+    siblings_html = ""
+    if it.get("resolved_group_id") and it.get("resolved_group_id") != "standalone":
+        landed_cnt = sum(1 for s in siblings if s["status"] == "landed")
+        tot_cnt = max(1, len(siblings))
+        group_banner = (
+            f"<div class='muted' style='font-size:12px;font-weight:700;color:var(--accent);margin-bottom:4px;'>"
+            f"{_esc(it['resolved_group_title'])} &middot; {landed_cnt}/{tot_cnt} landed</div>"
+        )
+        if len(siblings) >= 2:
+            sib_links: list[str] = []
+            for s in siblings:
+                sid = str(s["item"])
+                if sid == item_id:
+                    sib_links.append(f"<span class='sib-pill sib-current'>{_esc(sid)} (viewing)</span>")
+                else:
+                    sib_links.append(
+                        f"<a class='sib-pill' href='{_esc(item_href(sid))}'>{_esc(sid)} &middot; {_esc(s['status'].replace('_', ' '))}</a>"
+                    )
+            siblings_html = (
+                "<div style='margin-top:10px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;'>"
+                "<span class='muted' style='font-size:12px;'>Siblings in epic:</span>"
+                + "".join(sib_links)
+                + "</div>"
+            )
 
     header_card = f"""
     <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
         <div>
+          {group_banner}
           <h2 style="font-size:18px;margin-bottom:3px;">{_esc(it['title'])}</h2>
           <div class="muted"><code>{_esc(item_id)}</code> · class <code>{_esc(it['melody_class'])}</code> · stage <code>{_esc(it['pipeline_stage'])}</code> · languages: <code>{_esc(langs)}</code></div>
         </div>
         {_human_item_badge(str(it['status']))}
       </div>
       <div class="callout">{plain_summary}</div>
+      {siblings_html}
       {approve_btn}
-      {stop_btn}
       <details class="fold"{steer_open} style="margin-top:10px;">
         <summary>Steer item or leave a note for the next run</summary>
         <form method="post" action="/action/comment" style="margin-top:8px;">
@@ -566,25 +598,14 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
+    del csrf_token
     now = float(detail["now"])
     r = detail["run"]
     run_id = str(r["run_id"])
     item_id = str(r["item"])
-    self_url = run_href(run_id)
 
     rv = detail["reviews"][0] if detail["reviews"] else None
     outcome_lbl, outcome_cls = _describe_attempt_outcome(r, rv, None, "")
-
-    stop_btn = ""
-    if r.get("status") == "running":
-        stop_btn = f"""
-        <form method="post" action="/action/stop-run">
-          <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-          <input type="hidden" name="run_id" value="{_esc(run_id)}">
-          <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <button class="btn btn-danger" type="submit">Stop Session ({_esc(run_id)})</button>
-        </form>
-        """
 
     model_str = f"{r.get('pool') or '-'} · {r.get('model') or '-'} ({r.get('effort') or 'high'})"
     pc_job = str(r.get("pc_job_id") or "none")
@@ -606,7 +627,6 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         <div class="kpi"><div class="muted">Quota Used</div><div style="font-weight:700;margin-top:2px;">{_esc(q_delta)}</div></div>
         <div class="kpi"><div class="muted">PC Cargo Job</div><div style="font-weight:700;margin-top:2px;"><code>{_esc(pc_job[:18])}</code></div></div>
       </div>
-      {stop_btn}
     </div>
     """
 

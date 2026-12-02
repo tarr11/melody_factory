@@ -23,6 +23,7 @@ import ipaddress
 import json
 from pathlib import Path
 import secrets
+import time
 from typing import Any
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
@@ -116,6 +117,33 @@ details.fold > summary {
   cursor: pointer; font-size: 13.5px; color: var(--fg); padding: 4px 0; user-select: none;
 }
 details.fold > summary:hover { color: var(--accent); }
+.group-row td {
+  background: #0b1120; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  padding: 7px 10px; font-size: 12.5px;
+}
+.group-title { color: var(--accent); font-weight: 700; letter-spacing: 0.2px; }
+.tree-branch { color: var(--muted); font-family: monospace; margin-right: 3px; }
+.prog-track {
+  width: 100%; height: 6px; background: #0b1120; border: 1px solid var(--border);
+  border-radius: 999px; overflow: hidden; margin: 5px 0 3px 0;
+}
+.prog-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+.pulse {
+  display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; vertical-align: middle;
+}
+.pulse-ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+.pulse-warn { background: var(--warn); }
+.pulse-bad { background: var(--bad); }
+.last-cmd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+  color: #cbd5e1; background: #0b1120; border: 1px solid var(--border); border-radius: 5px;
+  padding: 3px 6px; margin-top: 4px; max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sib-pill {
+  font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #0b1120;
+  border: 1px solid var(--border); color: var(--accent); text-decoration: none;
+}
+.sib-current { color: var(--fg); border-color: var(--accent); font-weight: 700; }
 """
 
 
@@ -160,12 +188,176 @@ def ensure_csrf_token(store: FactoryStore) -> str:
     return tok
 
 
+
+def _fmt_ago(seconds: float | None) -> str:
+    if seconds is None:
+        return "unknown"
+    s = max(0.0, float(seconds))
+    if s < 60.0:
+        return f"{s:.0f}s ago"
+    m = s / 60.0
+    if m < 60.0:
+        return f"{m:.1f}m ago"
+    return f"{m / 60.0:.1f}h ago"
+
+
+def _extract_last_action_line(raw_tail: str) -> str:
+    """Pull the latest meaningful command, Cargo step, or status line from worker.log."""
+    skip_prefixes = (
+        "2026-",
+        "succeeded in ",
+        "exited ",
+        "thinking",
+        "tokens used",
+        "---",
+        "+++",
+        "@@",
+        "index ",
+    )
+    candidates: list[str] = []
+    lines = [ln.strip() for ln in raw_tail.splitlines() if ln.strip()]
+    for idx, ln in enumerate(lines):
+        if "failed to record rollout items" in ln:
+            continue
+        if ln == "exec" and idx + 1 < len(lines):
+            nxt = lines[idx + 1]
+            # Strip `/bin/bash -lc "..." in /path` wrapper for readability
+            if nxt.startswith("/bin/bash -lc "):
+                nxt = nxt[len("/bin/bash -lc ") :]
+                if " in /home/" in nxt:
+                    nxt = nxt.split(" in /home/", 1)[0]
+                nxt = nxt.strip().strip('"').strip("'")
+            candidates.append(f"$ {nxt[:110]}")
+            continue
+        if any(k in ln for k in ("Compiling ", "Finished ", "Running ", "test result:", "cargo-on-pc.sh", "push-gate")):
+            candidates.append(ln[:110])
+            continue
+        if not ln.startswith(skip_prefixes) and len(ln) > 8 and not ln.startswith(("+", "-", "{", "}", "[")):
+            candidates.append(ln[:100])
+    return candidates[-1] if candidates else ""
+
+
+def _enrich_moving_lane(config: FactoryConfig, m: dict[str, Any], now: float) -> dict[str, Any]:
+    """Read live worker.log mtime/size, exit.json, and worktree commit/diff count (<3ms)."""
+    import subprocess as _sp
+
+    enriched = dict(m)
+    item_id = str(m["item"])
+    run_id = str(m.get("run_id") or "")
+    slug = item_id.lower().replace(".", "-")
+    run_dir = config.effective_runs_dir / run_id if run_id else None
+    log_p = Path(str(m["log_path"])) if m.get("log_path") else ((run_dir / "worker.log") if run_dir else None)
+
+    log_age_sec: float | None = None
+    log_kb = 0
+    last_action = ""
+    worker_exited = bool(run_dir and (run_dir / "exit.json").is_file())
+
+    if log_p is not None and log_p.is_file():
+        try:
+            st = log_p.stat()
+            log_age_sec = max(0.0, now - st.st_mtime)
+            log_kb = max(1, int(st.st_size // 1024)) if st.st_size > 0 else 0
+            with log_p.open("rb") as fh:
+                if st.st_size > 8192:
+                    fh.seek(st.st_size - 8192)
+                tail = fh.read().decode("utf-8", errors="replace")
+            last_action = _extract_last_action_line(tail)
+        except OSError:
+            pass
+
+    commits_ahead = 0
+    changed_files = 0
+    wt = config.worktrees_root / slug
+    base_sha = str(m.get("base_sha") or "")
+    if (wt / ".git").is_file():
+        git_base = ["git", "-c", "core.fsmonitor=false", "-C", str(wt)]
+        try:
+            if len(base_sha) == 40:
+                cnt_p = _sp.run(
+                    [*git_base, "rev-list", "--count", f"{base_sha}..HEAD"],
+                    capture_output=True, text=True, timeout=1, check=False,
+                )
+                if cnt_p.returncode == 0 and cnt_p.stdout.strip().isdigit():
+                    commits_ahead = int(cnt_p.stdout.strip())
+                files_p = _sp.run(
+                    [*git_base, "diff", "--name-only", base_sha, "HEAD", "--"],
+                    capture_output=True, text=True, timeout=1, check=False,
+                )
+                if files_p.returncode == 0:
+                    changed_files = len([x for x in files_p.stdout.splitlines() if x.strip()])
+            if changed_files == 0:
+                st_p = _sp.run(
+                    [*git_base, "status", "--porcelain"],
+                    capture_output=True, text=True, timeout=1, check=False,
+                )
+                if st_p.returncode == 0:
+                    changed_files = len([x for x in st_p.stdout.splitlines() if x.strip()])
+        except (OSError, _sp.TimeoutExpired):
+            pass
+
+    status = str(m.get("status") or "")
+    phase = str(m.get("phase") or "")
+    if status == "ready_to_land" or phase == "push_gate":
+        step_num, step_label, pct = 4, "Step 4/4 · Ready for Push-Gate", 92
+    elif worker_exited or phase == "adversarial_review":
+        step_num, step_label, pct = 3, "Step 3/4 · Cold Code Review", 78
+    elif phase == "pc_cargo" or "cargo-on-pc" in last_action or commits_ahead > 0:
+        step_num = 2
+        step_label = "Step 2/4 · Cargo Build & Tests" if ("cargo" in last_action.lower() or phase == "pc_cargo") else "Step 2/4 · Verifying Commit"
+        pct = 55 if commits_ahead > 0 else 45
+    else:
+        step_num, step_label, pct = 1, "Step 1/4 · Exploring & Editing", 25
+
+    enriched.update(
+        {
+            "step_num": step_num,
+            "step_label": step_label,
+            "progress_pct": pct,
+            "log_age_sec": round(log_age_sec, 1) if log_age_sec is not None else None,
+            "log_kb": log_kb,
+            "last_action": last_action,
+            "commits_ahead": commits_ahead,
+            "changed_files": changed_files,
+            "worker_exited": worker_exited,
+        }
+    )
+    return enriched
+
+
+def _group_items_for_table(
+    rows: list[dict[str, Any]],
+    group_rollups: dict[str, dict[str, Any]],
+) -> list[tuple[str, str, dict[str, Any] | None, list[dict[str, Any]]]]:
+    """Preserve order of first appearance while grouping sibling tasks under their Epic/Batch."""
+    order: list[str] = []
+    by_gid: dict[str, list[dict[str, Any]]] = {}
+    titles: dict[str, str] = {}
+    for r in rows:
+        gid = str(r.get("group_id") or "standalone")
+        gtitle = str(r.get("group_title") or "Standalone Items")
+        if gid not in by_gid:
+            order.append(gid)
+            by_gid[gid] = []
+            titles[gid] = gtitle
+        by_gid[gid].append(r)
+    return [(gid, titles[gid], group_rollups.get(gid), by_gid[gid]) for gid in order]
+
+
 def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str, Any]:
     disp = Dispatcher(config, store)
     budget = disp.current_budget()
     snap = disp.metrics.summarize(store.list_metrics(), master_green=disp.is_master_green())
     telem = disp.telemetry_report()
-    inbox = store.export_mobile_snapshot()
+    now_ts = time.time()
+    inbox = store.export_mobile_snapshot(now=now_ts)
+    inbox["moving"] = [_enrich_moving_lane(config, m, now_ts) for m in inbox["moving"]]
+    raw_last_tick = store.get_flag("last_tick_at", "")
+    last_tick_age_sec = (
+        round(max(0.0, now_ts - float(raw_last_tick)), 1)
+        if raw_last_tick
+        else None
+    )
     pool_quotas = load_persisted_quotas(store)
     if not pool_quotas:
         pool_quotas = {pid: asdict(s) for pid, s in collect_live_quotas(config, None).items()}
@@ -175,6 +367,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "telemetry": asdict(telem),
         "pool_quotas": pool_quotas,
         "inbox": inbox,
+        "last_tick_age_sec": last_tick_age_sec,
         "recent_reviews": store.list_reviews(limit=20),
         "recent_landings": store.list_landings(limit=20),
     }
@@ -285,6 +478,14 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     metrics = payload["metrics"]
     moving = payload["inbox"]["moving"]
     landings = payload["recent_landings"]
+    group_rollups = payload["inbox"].get("groups", {})
+    last_tick_age = payload.get("last_tick_age_sec")
+
+    tick_badge = (
+        f"Last orchestrator tick: {_fmt_ago(last_tick_age)}"
+        if last_tick_age is not None
+        else "Orchestrator tick: waiting for first cycle"
+    )
 
     kpis = f"""
     <div class="kpi-grid">
@@ -296,33 +497,119 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     """
 
     if moving:
-        rows = "".join(
-            f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
-            f"<td><a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a>"
-            f"<br><span class='muted'>{_esc(m.get('task_class') or '')} · {_esc(m['title'])}</span></td>"
-            f"<td>{_esc(m.get('pool') or '-')}:{_esc(m.get('model') or '-')}+{_esc(m.get('effort') or 'high')}</td>"
-            f"<td>{_esc(m.get('phase') or m['status'])}<br><span class='muted'>r{m['round']}/{m['max_rounds']}"
-            f"{' · ' + _esc(m['pc_job_id']) if m.get('pc_job_id') else ''}</span></td>"
-            f"<td>{m.get('age_min', 0.0)}m</td></tr>"
-            for m in moving
+        grouped = _group_items_for_table(moving, group_rollups)
+        t_rows: list[str] = []
+        for gid, gtitle, rollup, items in grouped:
+            if gid != "standalone" or len(grouped) > 1:
+                stat_txt = ""
+                if rollup:
+                    stat_txt = f"{rollup['landed']}/{rollup['total']} landed · {rollup['running']} active"
+                t_rows.append(
+                    f"<tr class='group-row'><td colspan='4'>"
+                    f"<span class='group-title'>{_esc(gtitle)}</span>"
+                    f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span>"
+                    f"</td></tr>"
+                )
+            for idx, m in enumerate(items):
+                is_last = idx == len(items) - 1
+                branch_chr = ("└─ " if is_last else "├─ ") if gid != "standalone" else ""
+                pct = int(m.get("progress_pct") or 25)
+                step_lbl = str(m.get("step_label") or m.get("phase") or m["status"])
+                log_age = m.get("log_age_sec")
+                if m.get("worker_exited"):
+                    pulse_cls = "pulse-ok"
+                    act_txt = "Code done · reviewing"
+                elif log_age is not None and float(log_age) <= 90.0:
+                    pulse_cls = "pulse-ok"
+                    act_txt = f"Active {_fmt_ago(float(log_age))}"
+                elif log_age is not None and float(log_age) <= 300.0:
+                    pulse_cls = "pulse-warn"
+                    act_txt = f"Waiting ({_fmt_ago(float(log_age))})"
+                elif log_age is not None:
+                    pulse_cls = "pulse-bad"
+                    act_txt = f"Quiet {_fmt_ago(float(log_age))}"
+                else:
+                    pulse_cls = "pulse-warn"
+                    act_txt = "Starting..."
+
+                work_bits: list[str] = []
+                if m.get("commits_ahead"):
+                    work_bits.append(f"{m['commits_ahead']} commit(s)")
+                if m.get("changed_files"):
+                    work_bits.append(f"{m['changed_files']} file(s) touched")
+                if m.get("log_kb"):
+                    work_bits.append(f"{m['log_kb']} KB log")
+                work_summary = " · ".join(work_bits)
+                last_act = str(m.get("last_action") or "")
+                act_line = (
+                    f"<div class='last-cmd'>{_esc(last_act)}</div>"
+                    if last_act
+                    else ""
+                )
+                meta_line = (
+                    f"<div class='muted' style='font-size:11.5px;margin-top:2px;'>{_esc(work_summary)}</div>"
+                    if work_summary
+                    else ""
+                )
+
+                t_rows.append(
+                    f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
+                    f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
+                    f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
+                    f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a>"
+                    f"<div class='muted' style='margin-top:2px;'>{_esc(m['title'])}</div>"
+                    f"{meta_line}{act_line}</td>"
+                    f"<td style='vertical-align:top;'>{_esc(m.get('pool') or '-')}:{_esc(m.get('model') or '-')}+{_esc(m.get('effort') or 'high')}"
+                    f"<br><span class='muted'>{_esc(m.get('task_class') or '')}</span></td>"
+                    f"<td style='vertical-align:top;min-width:155px;'>"
+                    f"<div style='font-size:12.5px;font-weight:600;'>{_esc(step_lbl)}</div>"
+                    f"<div class='prog-track'><div class='prog-fill' style='width:{pct}%;'></div></div>"
+                    f"<span class='muted' style='font-size:11.5px;'>Attempt #{max(1, int(m['round']))}</span></td>"
+                    f"<td style='vertical-align:top;white-space:nowrap;'>"
+                    f"<div><span class='pulse {pulse_cls}'></span><strong style='font-size:12.5px;'>{_esc(act_txt)}</strong></div>"
+                    f"<div class='muted' style='font-size:11.5px;margin-top:2px;'>{m.get('age_min', 0.0)}m elapsed</div>"
+                    f"</td></tr>"
+                )
+        moving_html = (
+            f"<div class='card'>"
+            f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px;'>"
+            f"<h2 style='margin:0;'>Active &amp; Ready Lanes — tap any item for details</h2>"
+            f"<span class='muted' style='font-size:12px;'>{_esc(tick_badge)}</span></div>"
+            f"<table><tr><th>Epic / Item &amp; Latest Activity</th><th>Model</th><th>Stage Progress</th><th>Live Activity</th></tr>"
+            f"{''.join(t_rows)}</table></div>"
         )
-        moving_html = f'<div class="card"><h2>Active & Ready Lanes — tap any lane for details</h2><table><tr><th>Item</th><th>Model</th><th>Phase</th><th>Age</th></tr>{rows}</table></div>'
     else:
-        moving_html = '<div class="card"><h2>Active & Ready Lanes</h2><p class="muted">No active worker sessions running right now.</p></div>'
+        moving_html = (
+            f"<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;'>"
+            f"<h2 style='margin:0;'>Active &amp; Ready Lanes</h2><span class='muted' style='font-size:12px;'>{_esc(tick_badge)}</span></div>"
+            "<p class='muted' style='margin-top:8px;'>No active worker sessions running right now.</p></div>"
+        )
 
     queued_paused = payload["inbox"].get("queued_or_paused", [])
     qp_html = ""
     if queued_paused:
-        qp_rows = "".join(
-            f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
-            f"<td><a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
-            f"<br><span class='muted'>{_esc(q.get('task_class') or '')} · {_esc(q['title'])}</span></td>"
-            f"<td><code>{_esc(q['status'])}</code></td>"
-            f"<td>r{q['round']}/{q['max_rounds']}</td>"
-            f"<td class='muted'>{_esc(q.get('last_failure_sig') or '-')}</td></tr>"
-            for q in queued_paused
-        )
-        qp_html = f'<div class="card"><h2>Queued & Paused Items</h2><table><tr><th>Item</th><th>Status</th><th>Round</th><th>Last Note</th></tr>{qp_rows}</table></div>'
+        grouped_qp = _group_items_for_table(queued_paused, group_rollups)
+        qp_rows_list: list[str] = []
+        for gid, gtitle, rollup, items in grouped_qp:
+            if gid != "standalone" or len(grouped_qp) > 1:
+                stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
+                qp_rows_list.append(
+                    f"<tr class='group-row'><td colspan='4'><span class='group-title'>{_esc(gtitle)}</span>"
+                    f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
+                )
+            for idx, q in enumerate(items):
+                branch_chr = ("└─ " if idx == len(items) - 1 else "├─ ") if gid != "standalone" else ""
+                qp_rows_list.append(
+                    f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
+                    f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
+                    f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
+                    f"<a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
+                    f"<br><span class='muted'>{_esc(q.get('task_class') or '')} · {_esc(q['title'])}</span></td>"
+                    f"<td><code>{_esc(q['status'])}</code></td>"
+                    f"<td>r{q['round']}/{q['max_rounds']}</td>"
+                    f"<td class='muted'>{_esc(q.get('last_failure_sig') or '-')}</td></tr>"
+                )
+        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th>Round</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
 
     if landings:
         lrows = "".join(
@@ -457,6 +744,7 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
 def render_milestone_tab(payload: dict[str, Any]) -> str:
     t = payload["telemetry"]
     items = payload["inbox"]["left_to_milestone"]
+    group_rollups = payload["inbox"].get("groups", {})
     header = (
         f'<div class="card"><h2>Left to Milestone — {t["scaled_milestone_eta_hours"]:.1f} clock hours (scaled)</h2>'
         f'<p class="muted">{len(items)} unlanded milestone item(s), {t["raw_milestone_hours"]:.1f}h unscaled estimate '
@@ -464,14 +752,27 @@ def render_milestone_tab(payload: dict[str, Any]) -> str:
     )
     if not items:
         return header + '<div class="card"><p class="muted">No unlanded milestone items queued.</p></div>'
-    rows = "".join(
-        f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
-        f"<td><a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a></td><td>T{m['tier']}</td>"
-        f"<td>{_esc(m['status'])}</td><td>{float(m.get('estimated_hours', 1.0)):.1f}h</td>"
-        f"<td>{_esc(m['title'])}</td></tr>"
-        for m in items
-    )
-    return header + f'<div class="card"><table><tr><th>Item</th><th>Tier</th><th>Status</th><th>Est</th><th>Title</th></tr>{rows}</table></div>'
+    grouped = _group_items_for_table(items, group_rollups)
+    t_rows: list[str] = []
+    for gid, gtitle, rollup, gitems in grouped:
+        if gid != "standalone" or len(grouped) > 1:
+            stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
+            t_rows.append(
+                f"<tr class='group-row'><td colspan='5'><span class='group-title'>{_esc(gtitle)}</span>"
+                f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
+            )
+        for idx, m in enumerate(gitems):
+            branch_chr = ("└─ " if idx == len(gitems) - 1 else "├─ ") if gid != "standalone" else ""
+            t_rows.append(
+                f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
+                f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
+                f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
+                f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a></td>"
+                f"<td>T{m['tier']}</td>"
+                f"<td>{_esc(m['status'])}</td><td>{float(m.get('estimated_hours', 1.0)):.1f}h</td>"
+                f"<td>{_esc(m['title'])}</td></tr>"
+            )
+    return header + f'<div class="card"><table><tr><th>Epic / Item</th><th>Tier</th><th>Status</th><th>Est</th><th>Title</th></tr>{"".join(t_rows)}</table></div>'
 
 
 def _sanitize_return_to(raw_ret: str) -> str:
@@ -674,13 +975,6 @@ def create_web_server(
                         return
                     store.comment_on_item(item, "Doug", feedback, event_id=ev_id)
                     self._redirect(f"{base_dest}{sep}msg={quote_plus(f'Recorded feedback on {item}')}")
-                    return
-
-                if parsed.path == "/action/stop-run":
-                    run_id = form.get("run_id", "").strip()
-                    stopped = Dispatcher(config, store).stop_run_by_session_id(run_id)
-                    msg = f"Stopped {run_id}" if stopped else f"Run {run_id} already finished"
-                    self._redirect(f"{base_dest}{sep}msg={quote_plus(msg)}")
                     return
 
                 self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"unknown action")

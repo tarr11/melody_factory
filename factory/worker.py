@@ -518,6 +518,7 @@ def poll_and_advance_runs(
         assert row is not None
         is_design_run = (str(run.get("stage") or row.pipeline_stage) == "design")
         rev_stage = "design_review" if is_design_run else "diff_review"
+        store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
         rev_t0 = time.time()
         try:
             rev: ReviewOutcome = review_completed_run(

@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any
@@ -254,6 +255,26 @@ CREATE TABLE IF NOT EXISTS bandit_posteriors (
 );
 """
 
+
+_MELODY_BATCH_ITEM_RE = re.compile(r"^(R\d+-\d+)\.\d+$")
+
+
+def derive_item_group(
+    item: str,
+    group_id: str | None = None,
+    group_title: str | None = None,
+) -> tuple[str, str]:
+    """Resolve `(group_id, group_title)` for hierarchical Epic/Batch views."""
+    cleaned_gid = (group_id or "").strip()
+    cleaned_title = (group_title or "").strip()
+    if cleaned_gid:
+        return (cleaned_gid, cleaned_title or cleaned_gid)
+    m = _MELODY_BATCH_ITEM_RE.match(item.strip())
+    if m:
+        batch = m.group(1)
+        return (batch, cleaned_title or f"Batch {batch}")
+    return ("standalone", "Standalone Items")
+
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
     ("work_items", "review_verdict", "TEXT"),
@@ -262,6 +283,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "design_text", "TEXT"),
     ("work_items", "design_sha256", "TEXT"),
     ("work_items", "design_approved_by", "TEXT"),
+    ("work_items", "group_id", "TEXT"),
+    ("work_items", "group_title", "TEXT"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
     ("runs", "model", "TEXT"),
@@ -314,6 +337,8 @@ class WorkItemRow:
     design_text: str | None = None
     design_sha256: str | None = None
     design_approved_by: str | None = None
+    group_id: str | None = None
+    group_title: str | None = None
     updated_at: float = 0.0
 
 
@@ -375,6 +400,8 @@ class FactoryStore:
         on_milestone: bool = False,
         estimated_hours: float = 1.0,
         max_rounds: int = 4,
+        group_id: str | None = None,
+        group_title: str | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -388,8 +415,8 @@ class FactoryStore:
                 """
                 INSERT INTO work_items (
                     item, title, tier, task_class, pipeline_stage, requires_spec, on_milestone,
-                    estimated_hours, status, max_rounds, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                    estimated_hours, group_id, group_title, status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
                 ON CONFLICT(item) DO UPDATE SET
                     title = excluded.title,
                     tier = excluded.tier,
@@ -398,6 +425,8 @@ class FactoryStore:
                     requires_spec = excluded.requires_spec,
                     on_milestone = excluded.on_milestone,
                     estimated_hours = excluded.estimated_hours,
+                    group_id = COALESCE(excluded.group_id, work_items.group_id),
+                    group_title = COALESCE(excluded.group_title, work_items.group_title),
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -409,6 +438,8 @@ class FactoryStore:
                     1 if requires_spec else 0,
                     1 if on_milestone else 0,
                     max(0.1, float(estimated_hours)),
+                    group_id,
+                    group_title,
                     max_rounds,
                     ts,
                     ts,
@@ -782,6 +813,8 @@ class FactoryStore:
             design_text=row["design_text"],
             design_sha256=row["design_sha256"],
             design_approved_by=row["design_approved_by"],
+            group_id=row["group_id"],
+            group_title=row["group_title"],
             updated_at=float(row["updated_at"] or 0.0),
         )
 
@@ -1462,9 +1495,26 @@ class FactoryStore:
             for e in self.list_inbox_events(unresolved_only=True)
             if e["category"] in {"needs_you", "budget_trip"}
         ]
+        all_items = self.list_items()
+        groups: dict[str, dict[str, Any]] = {}
+        for r_it in all_items:
+            gid, gtitle = derive_item_group(r_it.item, r_it.group_id, r_it.group_title)
+            g = groups.setdefault(
+                gid,
+                {"group_id": gid, "group_title": gtitle, "total": 0, "landed": 0, "running": 0, "queued": 0},
+            )
+            g["total"] += 1
+            if r_it.status == "landed":
+                g["landed"] += 1
+            elif r_it.status in {"running", "ready_to_land"}:
+                g["running"] += 1
+            else:
+                g["queued"] += 1
+
         active_by_item = {str(r["item"]): r for r in self.list_active_runs()}
         moving = []
-        for row in self.list_items():
+        for row in all_items:
+            gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
             if row.status in {"running", "ready_to_land"}:
                 run = active_by_item.get(row.item)
                 age_min = (
@@ -1480,7 +1530,11 @@ class FactoryStore:
                 moving.append(
                     {
                         "item": row.item,
+                        "group_id": gid,
+                        "group_title": gtitle,
                         "run_id": run.get("run_id") if run else None,
+                        "log_path": run.get("log_path") if run else None,
+                        "base_sha": run.get("base_sha") if run else None,
                         "title": row.title,
                         "task_class": normalize_melody_class(row.task_class),
                         "status": row.status,
@@ -1495,19 +1549,23 @@ class FactoryStore:
                         "heartbeat_age_sec": hb_sec,
                     }
                 )
-        queued_or_paused = [
-            {
-                "item": row.item,
-                "title": row.title,
-                "task_class": normalize_melody_class(row.task_class),
-                "status": row.status,
-                "round": row.round_count,
-                "max_rounds": row.max_rounds,
-                "last_failure_sig": row.last_failure_sig,
-            }
-            for row in self.list_items()
-            if row.status not in {"running", "ready_to_land", "landed"}
-        ]
+        queued_or_paused = []
+        for row in all_items:
+            if row.status not in {"running", "ready_to_land", "landed"}:
+                gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+                queued_or_paused.append(
+                    {
+                        "item": row.item,
+                        "group_id": gid,
+                        "group_title": gtitle,
+                        "title": row.title,
+                        "task_class": normalize_melody_class(row.task_class),
+                        "status": row.status,
+                        "round": row.round_count,
+                        "max_rounds": row.max_rounds,
+                        "last_failure_sig": row.last_failure_sig,
+                    }
+                )
         landed = [
             {
                 "item": row.item,
@@ -1515,21 +1573,27 @@ class FactoryStore:
                 "head_sha": row.head_sha,
                 "review_verdict": row.review_verdict,
             }
-            for row in self.list_items(status="landed")
+            for row in all_items
+            if row.status == "landed"
         ]
-        left_to_milestone = [
-            {
-                "item": row.item,
-                "title": row.title,
-                "status": row.status,
-                "tier": row.tier,
-                "estimated_hours": row.estimated_hours,
-            }
-            for row in self.list_items()
-            if row.on_milestone and row.status != "landed"
-        ]
+        left_to_milestone = []
+        for row in all_items:
+            if row.on_milestone and row.status != "landed":
+                gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+                left_to_milestone.append(
+                    {
+                        "item": row.item,
+                        "group_id": gid,
+                        "group_title": gtitle,
+                        "title": row.title,
+                        "status": row.status,
+                        "tier": row.tier,
+                        "estimated_hours": row.estimated_hours,
+                    }
+                )
         return {
             "needs_you": needs_you,
+            "groups": groups,
             "moving": moving,
             "queued_or_paused": queued_or_paused,
             "landed": landed,

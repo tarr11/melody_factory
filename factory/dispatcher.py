@@ -573,6 +573,7 @@ class Dispatcher:
         now: float | None = None,
     ) -> str:
         ts = time.time() if now is None else now
+        self.store.set_flag("last_tick_at", str(ts), now=ts)
         run = self.store.get_run(run_id)
         if run is None:
             raise KeyError(f"unknown run_id {run_id!r}")

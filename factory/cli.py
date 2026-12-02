@@ -35,6 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_p.add_argument("--estimated-hours", type=float, default=1.0)
     add_p.add_argument("--no-spec-required", action="store_true")
     add_p.add_argument("--on-milestone", action="store_true")
+    add_p.add_argument("--group", default=None, help="Parent epic/batch slug")
+    add_p.add_argument("--group-title", default=None, help="Parent epic/batch human title")
 
     spec_p = sub.add_parser("attach-spec", help="Validate and attach a 15-25 line Acceptance Spec")
     spec_p.add_argument("--spec-file", required=True)
@@ -135,6 +137,8 @@ def main(argv: list[str] | None = None) -> int:
                 requires_spec=not args.no_spec_required,
                 on_milestone=args.on_milestone,
                 max_rounds=cfg.max_rounds_off_milestone,
+                group_id=args.group,
+                group_title=args.group_title,
             )
             print(f"enqueued: {args.item}")
             return 0
