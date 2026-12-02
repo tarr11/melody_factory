@@ -180,7 +180,7 @@ def _describe_attempt_outcome(
         return ("Stopped / Interrupted", "badge-warn")
     if fcls.startswith("gate_rc:") or (gate_span and str(gate_span.get("detail", "")).startswith("rc=") and gate_span.get("detail") != "rc=0"):
         rc = fcls.split(":", 1)[1] if ":" in fcls else str(gate_span.get("detail", "")).replace("rc=", "")
-        hint = " (tool missing on PATH)" if rc == "127" else ""
+        hint = ": tool missing on PATH" if rc == "127" else ""
         return (f"Code Approved · Push-Gate Failed (exit {rc}{hint})", "badge-bad")
     if review is not None and review.get("verdict") == "reject":
         reason = str(review.get("rejection_reason") or "rejected").replace("_", " ")

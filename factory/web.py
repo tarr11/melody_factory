@@ -659,27 +659,29 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                 )
         qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th>Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
 
-    if landings:
+    now_render = time.time()
+    actual_landings = [l for l in landings if int(l.get("gate_exit_code", 1)) == 0]
+    if actual_landings:
         lrows: list[str] = []
-        for l in landings:
-            rc = int(l["gate_exit_code"])
-            gate_badge = (
-                "<span class='badge badge-ok'>Landed</span>"
-                if rc == 0
-                else f"<span class='badge badge-bad'>Gate failed ({rc})</span>"
-            )
+        for l in actual_landings:
             dur_lbl = _fmt_dur_short(float(l.get("duration_sec") or 0.0))
+            when_lbl = (
+                _fmt_ago(max(0.0, now_render - float(l["created_at"])))
+                if l.get("created_at")
+                else "-"
+            )
             items_links = ", ".join(
                 f"<a class='item-link' href='{_esc(item_href(str(it)))}'>{_esc(it)}</a>"
                 for it in l["items"]
             )
             sha10 = _esc((l.get("landed_sha") or l.get("candidate_sha") or "-")[:10])
             lrows.append(
-                f"<tr><td>{items_links}</td><td><code>{sha10}</code></td><td>{gate_badge}</td><td>{_esc(dur_lbl)}</td></tr>"
+                f"<tr><td>{items_links}</td><td><code>{sha10}</code></td>"
+                f"<td>{_esc(dur_lbl)}</td><td class='muted'>{_esc(when_lbl)}</td></tr>"
             )
-        landed_html = f'<div class="card"><h2>Recent Gate &amp; Landing Runs</h2><table><tr><th>Items</th><th>Commit</th><th>Outcome</th><th>Duration</th></tr>{"".join(lrows)}</table></div>'
+        landed_html = f'<div class="card"><h2>Recent Landings on Master</h2><table><tr><th>Item</th><th>Commit</th><th>Gate Time</th><th>Landed</th></tr>{"".join(lrows)}</table></div>'
     else:
-        landed_html = '<div class="card"><h2>Recent Gate &amp; Landing Runs</h2><p class="muted">No batch landings recorded in SQLite yet.</p></div>'
+        landed_html = '<div class="card"><h2>Recent Landings on Master</h2><p class="muted">No completed landings recorded yet.</p></div>'
 
     return kpis + moving_html + qp_html + landed_html
 
