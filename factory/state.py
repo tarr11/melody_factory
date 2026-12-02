@@ -1,0 +1,1799 @@
+"""Durable SQLite WAL single source of truth for the Software Factory (#6, #8, #11).
+
+Owns every live and historical fact of the factory:
+  - Work items, sealed Approved Acceptance Specs, estimated hours, review verdicts
+  - Worktree locks (`worktree_locks` + PID/PGID + /proc starttime liveness)
+  - `setsid` session-leader runs (`runs` with model, pool, heartbeats, quota deltas, PC job ID)
+  - Fine-grained phase spans (`phase_spans` for wall-clock bottleneck % split)
+  - Cold adversarial diff reviews (`reviews` with structured `rejection_reason` enum)
+  - Serial batch landings (`landings` with per-step gate timings and LOC deltas)
+  - Zero-penalty `SCORE_GAP` receipts, Inbox events, canary epochs, and bandit posteriors
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import sqlite3
+import time
+from typing import Any
+
+from .bandit import ArmPosterior, ArmSpec, normalize_melody_class
+from .metrics import RunMetricRecord
+from .spec import (
+    AcceptanceSpec,
+    canonicalize_spec_text,
+    classify_melody_task,
+    compute_spec_sha256,
+    validate_acceptance_spec,
+)
+
+_UNSET: Any = object()
+
+VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
+VALID_REJECTION_REASONS: frozenset[str] = frozenset(
+    {"none", "workaround", "stub_or_mock", "language_violation", "unverified_claim", "bug"}
+)
+
+
+def read_proc_start_ticks(pid: int) -> int | None:
+    """Return Linux /proc/<pid>/stat field 22 (starttime ticks) to detect PID/PGID reuse."""
+    if pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return None
+        fields = raw[rparen + 2 :].split()
+        return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def is_proc_zombie(pid: int) -> bool:
+    """Return True if /proc/<pid>/stat reports state 'Z' (zombie session leader)."""
+    if pid <= 0:
+        return False
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = raw.rfind(")")
+        if rparen == -1:
+            return False
+        fields = raw[rparen + 2 :].split()
+        return bool(fields and fields[0] == "Z")
+    except OSError:
+        return False
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS factory_flags (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS work_items (
+    item TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    tier INTEGER NOT NULL DEFAULT 2,
+    task_class TEXT NOT NULL DEFAULT 'single_module_rust',
+    pipeline_stage TEXT NOT NULL DEFAULT 'build',
+    requires_spec INTEGER NOT NULL DEFAULT 1,
+    on_milestone INTEGER NOT NULL DEFAULT 0,
+    estimated_hours REAL NOT NULL DEFAULT 1.0,
+    status TEXT NOT NULL DEFAULT 'queued',
+    spec_text TEXT,
+    spec_sha256 TEXT,
+    allowed_languages TEXT,
+    spec_approved_by TEXT,
+    spec_approved_at REAL,
+    design_text TEXT,
+    design_sha256 TEXT,
+    design_approved_by TEXT,
+    round_count INTEGER NOT NULL DEFAULT 0,
+    max_rounds INTEGER NOT NULL DEFAULT 4,
+    cap_lifted INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_failure_sig TEXT,
+    diagnosis_note TEXT,
+    park_reason TEXT,
+    branch_ref TEXT,
+    head_sha TEXT,
+    review_verdict TEXT,
+    review_reason TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS worktree_locks (
+    worktree_slug TEXT PRIMARY KEY,
+    item TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    pgid INTEGER NOT NULL,
+    proc_start_ticks INTEGER,
+    acquired_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    item TEXT NOT NULL,
+    worktree_slug TEXT NOT NULL,
+    round_number INTEGER NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'build',
+    task_class TEXT,
+    arm_key TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    pool TEXT,
+    base_sha TEXT,
+    head_sha TEXT,
+    pid INTEGER NOT NULL,
+    pgid INTEGER NOT NULL,
+    proc_start_ticks INTEGER,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    current_phase TEXT,
+    last_heartbeat_at REAL,
+    pc_job_id TEXT,
+    log_path TEXT,
+    quota_before_pct REAL,
+    quota_after_pct REAL,
+    quota_delta_pct REAL,
+    changed_files_count INTEGER,
+    changed_crates_count INTEGER,
+    failure_class TEXT,
+    started_at REAL NOT NULL,
+    ended_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS phase_spans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    duration_sec REAL NOT NULL,
+    detail TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    stage TEXT NOT NULL DEFAULT 'diff_review',
+    reviewer_pool TEXT NOT NULL,
+    reviewer_model TEXT NOT NULL,
+    reviewer_effort TEXT NOT NULL DEFAULT 'high',
+    spec_sha256 TEXT NOT NULL,
+    diff_sha256 TEXT NOT NULL,
+    verdict TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    duration_sec REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS landings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_sha TEXT,
+    landed_sha TEXT,
+    items_json TEXT NOT NULL,
+    gate_exit_code INTEGER NOT NULL,
+    duration_sec REAL NOT NULL,
+    step_timings_json TEXT NOT NULL,
+    score_loc_delta INTEGER NOT NULL DEFAULT 0,
+    rust_loc_delta INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS score_gaps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    app_item TEXT NOT NULL,
+    compiler_item TEXT NOT NULL,
+    construct TEXT NOT NULL,
+    why TEXT NOT NULL,
+    repro TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inbox_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category TEXT NOT NULL,
+    item TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    push_notify INTEGER NOT NULL DEFAULT 0,
+    resolved INTEGER NOT NULL DEFAULT 0,
+    resolution TEXT,
+    created_at REAL NOT NULL,
+    resolved_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS metrics_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    first_pass INTEGER NOT NULL,
+    spec_to_land_min REAL,
+    gate_wait_min REAL,
+    score_loc_delta INTEGER NOT NULL DEFAULT 0,
+    rust_loc_delta INTEGER NOT NULL DEFAULT 0,
+    is_score_gap INTEGER NOT NULL DEFAULT 0,
+    canary_epoch_sha TEXT,
+    recorded_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS canary_epochs (
+    epoch_sha TEXT PRIMARY KEY,
+    remaining_runs INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bandit_posteriors (
+    arm_key TEXT PRIMARY KEY,
+    task_class TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    tier INTEGER NOT NULL,
+    alpha REAL NOT NULL,
+    beta REAL NOT NULL,
+    observations INTEGER NOT NULL,
+    ewma_quota_pct REAL NOT NULL,
+    ewma_wall_min REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+"""
+
+_COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
+    ("work_items", "review_verdict", "TEXT"),
+    ("work_items", "review_reason", "TEXT"),
+    ("work_items", "pipeline_stage", "TEXT NOT NULL DEFAULT 'build'"),
+    ("work_items", "design_text", "TEXT"),
+    ("work_items", "design_sha256", "TEXT"),
+    ("work_items", "design_approved_by", "TEXT"),
+    ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
+    ("runs", "task_class", "TEXT"),
+    ("runs", "model", "TEXT"),
+    ("runs", "effort", "TEXT"),
+    ("runs", "pool", "TEXT"),
+    ("runs", "base_sha", "TEXT"),
+    ("runs", "head_sha", "TEXT"),
+    ("runs", "current_phase", "TEXT"),
+    ("runs", "last_heartbeat_at", "REAL"),
+    ("runs", "pc_job_id", "TEXT"),
+    ("runs", "log_path", "TEXT"),
+    ("runs", "quota_before_pct", "REAL"),
+    ("runs", "quota_after_pct", "REAL"),
+    ("runs", "quota_delta_pct", "REAL"),
+    ("runs", "changed_files_count", "INTEGER"),
+    ("runs", "changed_crates_count", "INTEGER"),
+    ("runs", "failure_class", "TEXT"),
+    ("reviews", "stage", "TEXT NOT NULL DEFAULT 'diff_review'"),
+    ("reviews", "reviewer_effort", "TEXT NOT NULL DEFAULT 'high'"),
+)
+
+
+@dataclass(frozen=True)
+class WorkItemRow:
+    item: str
+    title: str
+    tier: int
+    task_class: str
+    requires_spec: bool
+    on_milestone: bool
+    status: str
+    spec_text: str | None
+    spec_sha256: str | None
+    allowed_languages: tuple[str, ...]
+    spec_approved_by: str | None
+    spec_approved_at: float | None
+    round_count: int
+    max_rounds: int
+    cap_lifted: bool
+    consecutive_failures: int
+    last_failure_sig: str | None
+    diagnosis_note: str | None
+    park_reason: str | None
+    branch_ref: str | None
+    head_sha: str | None
+    estimated_hours: float = 1.0
+    review_verdict: str | None = None
+    review_reason: str | None = None
+    pipeline_stage: str = "build"
+    design_text: str | None = None
+    design_sha256: str | None = None
+    design_approved_by: str | None = None
+    updated_at: float = 0.0
+
+
+class FactoryStore:
+    """Transactional SQLite store for all factory state."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.executescript(SCHEMA_SQL)
+        self._migrate_columns()
+        self._conn.commit()
+
+    def _migrate_columns(self) -> None:
+        existing_by_table: dict[str, set[str]] = {}
+        for table, col, ddl in _COLUMN_MIGRATIONS:
+            cols = existing_by_table.get(table)
+            if cols is None:
+                rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+                cols = {str(r["name"]) for r in rows}
+                existing_by_table[table] = cols
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+                cols.add(col)
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def set_flag(self, key: str, value: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO factory_flags (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                (key, value, ts),
+            )
+
+    def get_flag(self, key: str, default: str = "") -> str:
+        row = self._conn.execute(
+            "SELECT value FROM factory_flags WHERE key = ?",
+            (key,),
+        ).fetchone()
+        return str(row["value"]) if row else default
+
+    def upsert_item(
+        self,
+        item: str,
+        title: str,
+        *,
+        tier: int = 2,
+        task_class: str = "standard",
+        pipeline_stage: str = "build",
+        requires_spec: bool = True,
+        on_milestone: bool = False,
+        estimated_hours: float = 1.0,
+        max_rounds: int = 4,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        resolved_class = (
+            classify_melody_task(title=title, stage=pipeline_stage)
+            if pipeline_stage != "build" and task_class == "standard"
+            else task_class
+        )
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO work_items (
+                    item, title, tier, task_class, pipeline_stage, requires_spec, on_milestone,
+                    estimated_hours, status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                ON CONFLICT(item) DO UPDATE SET
+                    title = excluded.title,
+                    tier = excluded.tier,
+                    task_class = excluded.task_class,
+                    pipeline_stage = excluded.pipeline_stage,
+                    requires_spec = excluded.requires_spec,
+                    on_milestone = excluded.on_milestone,
+                    estimated_hours = excluded.estimated_hours,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    item,
+                    title,
+                    tier,
+                    resolved_class,
+                    pipeline_stage,
+                    1 if requires_spec else 0,
+                    1 if on_milestone else 0,
+                    max(0.1, float(estimated_hours)),
+                    max_rounds,
+                    ts,
+                    ts,
+                ),
+            )
+
+    def attach_spec(self, spec: AcceptanceSpec, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        approved_at = ts if spec.is_approved else None
+        existing = self.get_item(spec.item)
+        if existing is None:
+            raise KeyError(f"work item {spec.item!r} does not exist")
+        # Seal Melody task_class before Round 1 (reusing design_text if present); never rewrite after Round 1.
+        # Re-classify whenever revising a draft spec at round_count == 0.
+        sealed_class = existing.task_class
+        explicit_pre_spec = (
+            existing.spec_text is None
+            and existing.task_class not in {"", "standard", "single_module_rust"}
+            and "melody_class:" not in spec.raw_text
+        )
+        if existing.round_count == 0 and not explicit_pre_spec:
+            sealed_class = classify_melody_task(
+                spec_text=spec.raw_text,
+                design_text=existing.design_text,
+                allowed_languages=spec.allowed_languages,
+                stage=existing.pipeline_stage,
+                title=existing.title,
+            )
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET spec_text = ?,
+                    spec_sha256 = ?,
+                    allowed_languages = ?,
+                    spec_approved_by = ?,
+                    spec_approved_at = COALESCE(spec_approved_at, ?),
+                    task_class = ?,
+                    updated_at = ?
+                WHERE item = ?
+                """,
+                (
+                    spec.raw_text,
+                    spec.spec_sha256,
+                    ",".join(spec.allowed_languages),
+                    spec.approved_by,
+                    approved_at,
+                    sealed_class,
+                    ts,
+                    spec.item,
+                ),
+            )
+            if not spec.is_approved:
+                self._add_inbox_event_tx(
+                    category="needs_you",
+                    item=spec.item,
+                    summary=f"Approve Acceptance Spec for {spec.item}",
+                    detail=spec.raw_text,
+                    push_notify=True,
+                    now=ts,
+                )
+
+    def attach_design(
+        self,
+        item: str,
+        raw_design_text: str,
+        *,
+        approved_by: str | None = None,
+        reset_for_build: bool = False,
+        now: float | None = None,
+    ) -> str:
+        """Attach an architectural/implementation design and classify build tier from design + spec."""
+        ts = time.time() if now is None else now
+        existing = self.get_item(item)
+        if existing is None:
+            raise KeyError(f"work item {item!r} does not exist")
+        canon = canonicalize_spec_text(raw_design_text)
+        d_sha = compute_spec_sha256(canon)
+        approver = approved_by.strip() if approved_by and approved_by.strip() else None
+        effective_approver = approver or existing.design_approved_by
+        next_stage = (
+            "build"
+            if existing.pipeline_stage == "design" and effective_approver
+            else existing.pipeline_stage
+        )
+        next_round = 0 if reset_for_build else existing.round_count
+        next_failures = 0 if reset_for_build else existing.consecutive_failures
+        next_status = "queued" if reset_for_build else existing.status
+        sealed_class = existing.task_class
+        if next_round == 0:
+            sealed_class = classify_melody_task(
+                spec_text=existing.spec_text,
+                design_text=canon,
+                allowed_languages=existing.allowed_languages,
+                stage=next_stage,
+                title=existing.title,
+            )
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET design_text = ?,
+                    design_sha256 = ?,
+                    design_approved_by = COALESCE(?, design_approved_by),
+                    pipeline_stage = ?,
+                    task_class = ?,
+                    status = ?,
+                    round_count = ?,
+                    consecutive_failures = ?,
+                    diagnosis_note = CASE WHEN ? THEN NULL ELSE diagnosis_note END,
+                    updated_at = ?
+                WHERE item = ?
+                """,
+                (
+                    canon,
+                    d_sha,
+                    approver,
+                    next_stage,
+                    sealed_class,
+                    next_status,
+                    next_round,
+                    next_failures,
+                    1 if reset_for_build else 0,
+                    ts,
+                    item,
+                ),
+            )
+            if not effective_approver:
+                self._add_inbox_event_tx(
+                    category="needs_you",
+                    item=item,
+                    summary=f"Approve Design for {item}",
+                    detail=canon,
+                    push_notify=True,
+                    now=ts,
+                )
+            elif reset_for_build and existing.requires_spec and not existing.spec_approved_by:
+                unresolved = self._conn.execute(
+                    "SELECT 1 FROM inbox_events WHERE item = ? AND category = 'needs_you' AND resolved = 0 LIMIT 1",
+                    (item,),
+                ).fetchone()
+                if unresolved is None:
+                    self._add_inbox_event_tx(
+                        category="needs_you",
+                        item=item,
+                        summary=f"Approve Acceptance Spec for {item}",
+                        detail=existing.spec_text or canon,
+                        push_notify=True,
+                        now=ts,
+                    )
+        return d_sha
+
+    def approve_design(self, item: str, approved_by: str, *, now: float | None = None) -> None:
+        if not approved_by.strip():
+            raise ValueError("approved_by must be non-empty")
+        row = self.get_item(item)
+        if row is None or not row.design_text:
+            raise KeyError(f"work item {item!r} has no attached design")
+        self.attach_design(item, row.design_text, approved_by=approved_by, now=now)
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE inbox_events
+                SET resolved = 1, resolution = ?, resolved_at = ?
+                WHERE item = ? AND category = 'needs_you' AND summary LIKE 'Approve Design%' AND resolved = 0
+                """,
+                (f"approved:{approved_by.strip()}", ts, item),
+            )
+
+    def reclassify_items(
+        self,
+        *,
+        classifier_fn: Any = classify_melody_task,
+        now: float | None = None,
+    ) -> list[dict[str, str]]:
+        """Re-label stored items from `(design_text, spec_text, title)` when Melody classes evolve."""
+        ts = time.time() if now is None else now
+        changes: list[dict[str, str]] = []
+        with self._conn:
+            for row in self.list_items():
+                new_cls = str(
+                    classifier_fn(
+                        spec_text=row.spec_text,
+                        design_text=row.design_text,
+                        allowed_languages=row.allowed_languages,
+                        stage=row.pipeline_stage,
+                        title=row.title,
+                    )
+                )
+                if new_cls != row.task_class:
+                    self._conn.execute(
+                        "UPDATE work_items SET task_class = ?, updated_at = ? WHERE item = ?",
+                        (new_cls, ts, row.item),
+                    )
+                    changes.append({"item": row.item, "old_class": row.task_class, "new_class": new_cls})
+        return changes
+
+    def approve_spec(self, item: str, approved_by: str, *, now: float | None = None) -> AcceptanceSpec:
+        if not approved_by.strip():
+            raise ValueError("approved_by must be non-empty")
+        row = self.get_item(item)
+        if row is None or not row.spec_text:
+            raise KeyError(f"work item {item!r} has no draft Acceptance Spec")
+        ts = time.time() if now is None else now
+        if row.design_text and not row.design_approved_by:
+            self.approve_design(item, approved_by, now=ts)
+            row = self.get_item(item)
+            assert row is not None
+        spec = validate_acceptance_spec(row.spec_text, approved_by=approved_by, design_text=row.design_text)
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET spec_approved_by = ?, spec_approved_at = ?, updated_at = ?
+                WHERE item = ?
+                """,
+                (spec.approved_by, ts, ts, item),
+            )
+            self._conn.execute(
+                """
+                UPDATE inbox_events
+                SET resolved = 1, resolution = ?, resolved_at = ?
+                WHERE item = ? AND category = 'needs_you' AND resolved = 0
+                """,
+                (f"approved:{spec.approved_by}", ts, item),
+            )
+        return spec
+
+    def mark_latest_succeeded_run_failed(
+        self,
+        item: str,
+        failure_class: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        """Flip an item's latest `succeeded`/`plumbing_ready` run to `failed` when push-gate rejects it."""
+        ts = time.time() if now is None else now
+        with self._conn:
+            row = self._conn.execute(
+                """
+                SELECT run_id FROM runs
+                WHERE item = ? AND status IN ('succeeded', 'plumbing_ready')
+                ORDER BY started_at DESC LIMIT 1
+                """,
+                (item,),
+            ).fetchone()
+            if row is not None:
+                self._conn.execute(
+                    """
+                    UPDATE runs
+                    SET status = 'failed', exit_code = 1, failure_class = ?, ended_at = COALESCE(ended_at, ?)
+                    WHERE run_id = ?
+                    """,
+                    (failure_class, ts, str(row["run_id"])),
+                )
+
+    def comment_on_item(
+        self,
+        item: str,
+        author: str,
+        feedback: str,
+        *,
+        event_id: int | None = None,
+        now: float | None = None,
+    ) -> None:
+        cleaned_author = author.strip() or "Doug"
+        cleaned_feedback = feedback.strip()
+        if not cleaned_feedback:
+            raise ValueError("feedback must be non-empty")
+        ts = time.time() if now is None else now
+        note = f"feedback({cleaned_author}): {cleaned_feedback}"
+        row = self.get_item(item)
+        if row is None:
+            if event_id is not None:
+                self.resolve_inbox_event(event_id, note, now=ts)
+                return
+            raise KeyError(f"unknown work item {item!r}")
+        if row.pipeline_stage != "design" and row.requires_spec and not row.spec_approved_by:
+            next_status = "paused_spec_feedback"
+            next_failures = row.consecutive_failures
+            next_park_reason: str | None = note
+        elif row.status in {"paused_escalated", "paused_diagnosis"}:
+            next_status = "queued"
+            next_failures = 0
+            next_park_reason = None
+        else:
+            next_status = row.status
+            next_failures = row.consecutive_failures
+            next_park_reason = note if row.status.startswith("paused") else row.park_reason
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET status = ?,
+                    consecutive_failures = ?,
+                    diagnosis_note = ?,
+                    park_reason = ?,
+                    updated_at = ?
+                WHERE item = ?
+                """,
+                (next_status, next_failures, note, next_park_reason, ts, item),
+            )
+            if event_id is not None:
+                self._conn.execute(
+                    """
+                    UPDATE inbox_events
+                    SET resolved = 1, resolution = ?, resolved_at = ?
+                    WHERE id = ? AND resolved = 0
+                    """,
+                    (note, ts, event_id),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    UPDATE inbox_events
+                    SET resolved = 1, resolution = ?, resolved_at = ?
+                    WHERE item = ? AND category = 'needs_you' AND resolved = 0
+                    """,
+                    (note, ts, item),
+                )
+
+    def get_item(self, item: str) -> WorkItemRow | None:
+        row = self._conn.execute(
+            "SELECT * FROM work_items WHERE item = ?",
+            (item,),
+        ).fetchone()
+        return self._decode_item(row) if row else None
+
+    def list_items(self, *, status: str | None = None) -> list[WorkItemRow]:
+        if status is None:
+            rows = self._conn.execute(
+                "SELECT * FROM work_items ORDER BY tier ASC, created_at ASC, item ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM work_items WHERE status = ? ORDER BY tier ASC, created_at ASC, item ASC",
+                (status,),
+            ).fetchall()
+        return [self._decode_item(r) for r in rows]
+
+    @staticmethod
+    def _decode_item(row: sqlite3.Row) -> WorkItemRow:
+        langs = tuple(x for x in (row["allowed_languages"] or "").split(",") if x)
+        return WorkItemRow(
+            item=str(row["item"]),
+            title=str(row["title"]),
+            tier=int(row["tier"]),
+            task_class=str(row["task_class"]),
+            requires_spec=bool(row["requires_spec"]),
+            on_milestone=bool(row["on_milestone"]),
+            status=str(row["status"]),
+            spec_text=row["spec_text"],
+            spec_sha256=row["spec_sha256"],
+            allowed_languages=langs,
+            spec_approved_by=row["spec_approved_by"],
+            spec_approved_at=row["spec_approved_at"],
+            round_count=int(row["round_count"]),
+            max_rounds=int(row["max_rounds"]),
+            cap_lifted=bool(row["cap_lifted"]),
+            consecutive_failures=int(row["consecutive_failures"]),
+            last_failure_sig=row["last_failure_sig"],
+            diagnosis_note=row["diagnosis_note"],
+            park_reason=row["park_reason"],
+            branch_ref=row["branch_ref"],
+            head_sha=row["head_sha"],
+            estimated_hours=float(row["estimated_hours"] if row["estimated_hours"] is not None else 1.0),
+            review_verdict=row["review_verdict"],
+            review_reason=row["review_reason"],
+            pipeline_stage=str(row["pipeline_stage"] or "build"),
+            design_text=row["design_text"],
+            design_sha256=row["design_sha256"],
+            design_approved_by=row["design_approved_by"],
+            updated_at=float(row["updated_at"] or 0.0),
+        )
+
+    def acquire_worktree_lock(
+        self,
+        worktree_slug: str,
+        *,
+        item: str,
+        run_id: str,
+        pid: int,
+        pgid: int,
+        proc_start_ticks: int | None = None,
+        is_pgid_alive: Any = None,
+        read_proc_ticks: Any = read_proc_start_ticks,
+        now: float | None = None,
+    ) -> bool:
+        ts = time.time() if now is None else now
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM worktree_locks WHERE worktree_slug = ?",
+                (worktree_slug,),
+            ).fetchone()
+            if existing is not None:
+                alive = True
+                rec_ticks = existing["proc_start_ticks"]
+                if rec_ticks is not None and read_proc_ticks is not None:
+                    cur_ticks = read_proc_ticks(int(existing["pid"]))
+                    if cur_ticks != int(rec_ticks):
+                        alive = False
+                if alive and is_pgid_alive is not None:
+                    alive = bool(is_pgid_alive(int(existing["pgid"])))
+                if alive:
+                    return False
+                self._conn.execute(
+                    "DELETE FROM worktree_locks WHERE worktree_slug = ?",
+                    (worktree_slug,),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO worktree_locks (worktree_slug, item, run_id, pid, pgid, proc_start_ticks, acquired_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (worktree_slug, item, run_id, pid, pgid, proc_start_ticks, ts),
+            )
+        return True
+
+    def release_worktree_lock(self, worktree_slug: str, *, run_id: str | None = None) -> None:
+        with self._conn:
+            if run_id is None:
+                self._conn.execute(
+                    "DELETE FROM worktree_locks WHERE worktree_slug = ?",
+                    (worktree_slug,),
+                )
+            else:
+                self._conn.execute(
+                    "DELETE FROM worktree_locks WHERE worktree_slug = ? AND run_id = ?",
+                    (worktree_slug, run_id),
+                )
+
+    def record_run_start(
+        self,
+        *,
+        run_id: str,
+        item: str,
+        worktree_slug: str,
+        round_number: int,
+        arm_key: str,
+        pid: int,
+        pgid: int,
+        proc_start_ticks: int | None = None,
+        stage: str = "build",
+        task_class: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        pool: str | None = None,
+        base_sha: str | None = None,
+        log_path: str | None = None,
+        quota_before_pct: float | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        resolved_cls = task_class or (arm_key.split(":")[0] if ":" in arm_key else None)
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, item, worktree_slug, round_number, stage, task_class, arm_key,
+                    model, effort, pool, base_sha,
+                    pid, pgid, proc_start_ticks, status, current_phase,
+                    last_heartbeat_at, log_path, quota_before_pct, started_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'worker_exec', ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    item,
+                    worktree_slug,
+                    round_number,
+                    stage,
+                    resolved_cls,
+                    arm_key,
+                    model,
+                    effort,
+                    pool,
+                    base_sha,
+                    pid,
+                    pgid,
+                    proc_start_ticks,
+                    ts,
+                    log_path,
+                    quota_before_pct,
+                    ts,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET status = 'running', round_count = ?, diagnosis_note = NULL, updated_at = ?
+                WHERE item = ?
+                """,
+                (round_number, ts, item),
+            )
+
+    def update_run_heartbeat(
+        self,
+        run_id: str,
+        *,
+        current_phase: str | None = None,
+        pc_job_id: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET last_heartbeat_at = ?,
+                    current_phase = COALESCE(?, current_phase),
+                    pc_job_id = COALESCE(?, pc_job_id)
+                WHERE run_id = ?
+                """,
+                (ts, current_phase, pc_job_id, run_id),
+            )
+
+    def get_run(self, run_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_runs(self, *, item: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        if item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM runs WHERE item = ? ORDER BY started_at DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_active_runs(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM runs WHERE status = 'running' ORDER BY started_at ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def finish_run_record(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        exit_code: int,
+        head_sha: str | None = None,
+        quota_after_pct: float | None = None,
+        quota_delta_pct: float | None = None,
+        changed_files_count: int | None = None,
+        changed_crates_count: int | None = None,
+        failure_class: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE runs
+                SET status = ?,
+                    exit_code = ?,
+                    head_sha = COALESCE(?, head_sha),
+                    quota_after_pct = COALESCE(?, quota_after_pct),
+                    quota_delta_pct = COALESCE(?, quota_delta_pct),
+                    changed_files_count = COALESCE(?, changed_files_count),
+                    changed_crates_count = COALESCE(?, changed_crates_count),
+                    failure_class = COALESCE(?, failure_class),
+                    current_phase = 'done',
+                    last_heartbeat_at = ?,
+                    ended_at = ?
+                WHERE run_id = ?
+                """,
+                (
+                    status,
+                    exit_code,
+                    head_sha,
+                    quota_after_pct,
+                    quota_delta_pct,
+                    changed_files_count,
+                    changed_crates_count,
+                    failure_class,
+                    ts,
+                    ts,
+                    run_id,
+                ),
+            )
+
+    def record_phase_span(
+        self,
+        *,
+        run_id: str,
+        item: str,
+        phase: str,
+        started_at: float,
+        ended_at: float,
+        detail: str = "",
+    ) -> int:
+        duration_sec = max(0.0, float(ended_at) - float(started_at))
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO phase_spans (run_id, item, phase, started_at, ended_at, duration_sec, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (run_id, item, phase, float(started_at), float(ended_at), duration_sec, detail),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_phase_spans(
+        self,
+        *,
+        run_id: str | None = None,
+        item: str | None = None,
+        limit: int = 500,
+    ) -> list[dict[str, Any]]:
+        if run_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM phase_spans WHERE run_id = ? ORDER BY id ASC LIMIT ?",
+                (run_id, limit),
+            ).fetchall()
+        elif item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM phase_spans WHERE item = ? ORDER BY id DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM phase_spans ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def record_review(
+        self,
+        *,
+        run_id: str,
+        item: str,
+        reviewer_pool: str,
+        reviewer_model: str,
+        spec_sha256: str,
+        diff_sha256: str,
+        verdict: str,
+        rejection_reason: str,
+        notes: str,
+        duration_sec: float,
+        stage: str = "diff_review",
+        reviewer_effort: str = "high",
+        now: float | None = None,
+    ) -> int:
+        if verdict not in VALID_REVIEW_VERDICTS:
+            raise ValueError(f"invalid review verdict {verdict!r}; expected {sorted(VALID_REVIEW_VERDICTS)}")
+        if rejection_reason not in VALID_REJECTION_REASONS:
+            raise ValueError(
+                f"invalid rejection_reason {rejection_reason!r}; expected {sorted(VALID_REJECTION_REASONS)}"
+            )
+        if verdict == "approve" and rejection_reason != "none":
+            raise ValueError("approved review must have rejection_reason='none'")
+        if verdict == "reject" and rejection_reason == "none":
+            raise ValueError("rejected review must specify a non-'none' rejection_reason")
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO reviews (
+                    run_id, item, stage, reviewer_pool, reviewer_model, reviewer_effort,
+                    spec_sha256, diff_sha256, verdict, rejection_reason, notes, duration_sec, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    item,
+                    stage,
+                    reviewer_pool,
+                    reviewer_model,
+                    reviewer_effort,
+                    spec_sha256,
+                    diff_sha256,
+                    verdict,
+                    rejection_reason,
+                    notes,
+                    max(0.0, float(duration_sec)),
+                    ts,
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET review_verdict = ?, review_reason = ?, updated_at = ?
+                WHERE item = ?
+                """,
+                (verdict, rejection_reason, ts, item),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_reviews(self, *, item: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+        if item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM reviews WHERE item = ? ORDER BY id DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM reviews ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def latest_review_for_item(self, item: str) -> dict[str, Any] | None:
+        rows = self.list_reviews(item=item, limit=1)
+        return rows[0] if rows else None
+
+    def record_landing(
+        self,
+        *,
+        candidate_sha: str | None,
+        landed_sha: str | None,
+        items: list[str] | tuple[str, ...],
+        gate_exit_code: int,
+        duration_sec: float,
+        step_timings: dict[str, float] | None = None,
+        score_loc_delta: int = 0,
+        rust_loc_delta: int = 0,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO landings (
+                    candidate_sha, landed_sha, items_json, gate_exit_code,
+                    duration_sec, step_timings_json, score_loc_delta, rust_loc_delta, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    candidate_sha,
+                    landed_sha,
+                    json.dumps(list(items)),
+                    int(gate_exit_code),
+                    max(0.0, float(duration_sec)),
+                    json.dumps(step_timings or {}, sort_keys=True),
+                    int(score_loc_delta),
+                    int(rust_loc_delta),
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_landings(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM landings ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["items"] = json.loads(d["items_json"])
+            d["step_timings"] = json.loads(d["step_timings_json"])
+            out.append(d)
+        return out
+
+    def update_item_state(
+        self,
+        item: str,
+        *,
+        status: str,
+        round_count: int | None = None,
+        consecutive_failures: int | None = None,
+        last_failure_sig: Any = _UNSET,
+        diagnosis_note: Any = _UNSET,
+        park_reason: Any = _UNSET,
+        branch_ref: Any = _UNSET,
+        head_sha: Any = _UNSET,
+        review_verdict: Any = _UNSET,
+        review_reason: Any = _UNSET,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        current = self.get_item(item)
+        if current is None:
+            raise KeyError(f"unknown item {item!r}")
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET status = ?,
+                    round_count = ?,
+                    consecutive_failures = ?,
+                    last_failure_sig = ?,
+                    diagnosis_note = ?,
+                    park_reason = ?,
+                    branch_ref = ?,
+                    head_sha = ?,
+                    review_verdict = ?,
+                    review_reason = ?,
+                    updated_at = ?
+                WHERE item = ?
+                """,
+                (
+                    status,
+                    current.round_count if round_count is None else round_count,
+                    current.consecutive_failures
+                    if consecutive_failures is None
+                    else consecutive_failures,
+                    current.last_failure_sig if last_failure_sig is _UNSET else last_failure_sig,
+                    current.diagnosis_note if diagnosis_note is _UNSET else diagnosis_note,
+                    current.park_reason if park_reason is _UNSET else park_reason,
+                    current.branch_ref if branch_ref is _UNSET else branch_ref,
+                    current.head_sha if head_sha is _UNSET else head_sha,
+                    current.review_verdict if review_verdict is _UNSET else review_verdict,
+                    current.review_reason if review_reason is _UNSET else review_reason,
+                    ts,
+                    item,
+                ),
+            )
+
+    def lift_cap_once(self, item: str, *, extra_rounds: int = 2, now: float | None = None) -> None:
+        current = self.get_item(item)
+        if current is None:
+            raise KeyError(f"unknown item {item!r}")
+        if current.cap_lifted:
+            raise ValueError(f"cap was already lifted once for {item}")
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE work_items
+                SET cap_lifted = 1,
+                    max_rounds = max_rounds + ?,
+                    status = CASE WHEN status = 'parked' THEN 'queued' ELSE status END,
+                    park_reason = NULL,
+                    updated_at = ?
+                WHERE item = ?
+                """,
+                (extra_rounds, ts, item),
+            )
+
+    def record_score_gap(
+        self,
+        *,
+        app_item: str,
+        compiler_item: str,
+        construct: str,
+        why: str,
+        repro: str,
+        head_sha: str,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO score_gaps (app_item, compiler_item, construct, why, repro, head_sha, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (app_item, compiler_item, construct, why, repro, head_sha, ts),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO work_items (
+                    item, title, tier, task_class, requires_spec, on_milestone,
+                    status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, 1, 'compiler_k3_core', 1, 1, 'queued', 4, ?, ?)
+                ON CONFLICT(item) DO NOTHING
+                """,
+                (
+                    compiler_item,
+                    f"Score gap for {app_item}: {construct}",
+                    ts,
+                    ts,
+                ),
+            )
+
+    def _add_inbox_event_tx(
+        self,
+        *,
+        category: str,
+        item: str,
+        summary: str,
+        detail: str,
+        push_notify: bool,
+        now: float,
+    ) -> int:
+        cur = self._conn.execute(
+            """
+            INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (category, item, summary, detail, 1 if push_notify else 0, now),
+        )
+        return int(cur.lastrowid or 0)
+
+    def add_inbox_event(
+        self,
+        *,
+        category: str,
+        item: str,
+        summary: str,
+        detail: str,
+        push_notify: bool = False,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            return self._add_inbox_event_tx(
+                category=category,
+                item=item,
+                summary=summary,
+                detail=detail,
+                push_notify=push_notify,
+                now=ts,
+            )
+
+    def resolve_inbox_event(self, event_id: int, resolution: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE inbox_events
+                SET resolved = 1, resolution = ?, resolved_at = ?
+                WHERE id = ? AND resolved = 0
+                """,
+                (resolution, ts, event_id),
+            )
+
+    def resolve_budget_trips(self, item: str, resolution: str, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE inbox_events
+                SET resolved = 1, resolution = ?, resolved_at = ?
+                WHERE item = ? AND category = 'budget_trip' AND resolved = 0
+                """,
+                (resolution, ts, item),
+            )
+
+    def list_inbox_events(self, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
+        if unresolved_only:
+            rows = self._conn.execute(
+                "SELECT * FROM inbox_events WHERE resolved = 0 ORDER BY id ASC"
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM inbox_events ORDER BY id DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def register_canary_epoch(
+        self,
+        epoch_sha: str,
+        *,
+        runs: int = 10,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO canary_epochs (epoch_sha, remaining_runs, created_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(epoch_sha) DO UPDATE SET remaining_runs = excluded.remaining_runs
+                """,
+                (epoch_sha, runs, ts),
+            )
+
+    def _consume_active_canary_tx(self) -> str | None:
+        row = self._conn.execute(
+            """
+            SELECT epoch_sha, remaining_runs FROM canary_epochs
+            WHERE remaining_runs > 0
+            ORDER BY created_at DESC LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return None
+        epoch = str(row["epoch_sha"])
+        self._conn.execute(
+            "UPDATE canary_epochs SET remaining_runs = remaining_runs - 1 WHERE epoch_sha = ?",
+            (epoch,),
+        )
+        return epoch
+
+    def record_metric(
+        self,
+        record: RunMetricRecord,
+        *,
+        now: float | None = None,
+    ) -> RunMetricRecord:
+        ts = time.time() if now is None else now
+        with self._conn:
+            epoch = record.canary_epoch_sha or self._consume_active_canary_tx()
+            tagged = RunMetricRecord(
+                run_id=record.run_id,
+                item=record.item,
+                outcome=record.outcome,
+                first_pass=record.first_pass,
+                spec_to_land_min=record.spec_to_land_min,
+                gate_wait_min=record.gate_wait_min,
+                score_loc_delta=record.score_loc_delta,
+                rust_loc_delta=record.rust_loc_delta,
+                is_score_gap=record.is_score_gap,
+                canary_epoch_sha=epoch,
+            )
+            self._conn.execute(
+                """
+                INSERT INTO metrics_ledger (
+                    run_id, item, outcome, first_pass, spec_to_land_min, gate_wait_min,
+                    score_loc_delta, rust_loc_delta, is_score_gap, canary_epoch_sha, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    tagged.run_id,
+                    tagged.item,
+                    tagged.outcome,
+                    1 if tagged.first_pass else 0,
+                    tagged.spec_to_land_min,
+                    tagged.gate_wait_min,
+                    tagged.score_loc_delta,
+                    tagged.rust_loc_delta,
+                    1 if tagged.is_score_gap else 0,
+                    tagged.canary_epoch_sha,
+                    ts,
+                ),
+            )
+            return tagged
+
+    def list_metrics(self) -> list[RunMetricRecord]:
+        rows = self._conn.execute("SELECT * FROM metrics_ledger ORDER BY id ASC").fetchall()
+        return [
+            RunMetricRecord(
+                run_id=str(r["run_id"]),
+                item=str(r["item"]),
+                outcome=str(r["outcome"]),
+                first_pass=bool(r["first_pass"]),
+                spec_to_land_min=r["spec_to_land_min"],
+                gate_wait_min=r["gate_wait_min"],
+                score_loc_delta=int(r["score_loc_delta"]),
+                rust_loc_delta=int(r["rust_loc_delta"]),
+                is_score_gap=bool(r["is_score_gap"]),
+                canary_epoch_sha=r["canary_epoch_sha"],
+            )
+            for r in rows
+        ]
+
+    def export_mobile_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
+        """Export live state from SQLite for the mobile Tailscale web UI and status CLI."""
+        ts = time.time() if now is None else now
+        needs_you = [
+            e
+            for e in self.list_inbox_events(unresolved_only=True)
+            if e["category"] in {"needs_you", "budget_trip"}
+        ]
+        active_by_item = {str(r["item"]): r for r in self.list_active_runs()}
+        moving = []
+        for row in self.list_items():
+            if row.status in {"running", "ready_to_land"}:
+                run = active_by_item.get(row.item)
+                age_min = (
+                    round(max(0.0, ts - float(run["started_at"])) / 60.0, 1)
+                    if run and run.get("started_at")
+                    else 0.0
+                )
+                hb_sec = (
+                    round(max(0.0, ts - float(run["last_heartbeat_at"])), 0)
+                    if run and run.get("last_heartbeat_at")
+                    else None
+                )
+                moving.append(
+                    {
+                        "item": row.item,
+                        "run_id": run.get("run_id") if run else None,
+                        "title": row.title,
+                        "task_class": normalize_melody_class(row.task_class),
+                        "status": row.status,
+                        "round": row.round_count,
+                        "max_rounds": row.max_rounds,
+                        "model": run.get("model") if run else None,
+                        "effort": run.get("effort") if run else None,
+                        "pool": run.get("pool") if run else None,
+                        "phase": run.get("current_phase") if run else row.status,
+                        "pc_job_id": run.get("pc_job_id") if run else None,
+                        "age_min": age_min,
+                        "heartbeat_age_sec": hb_sec,
+                    }
+                )
+        queued_or_paused = [
+            {
+                "item": row.item,
+                "title": row.title,
+                "task_class": normalize_melody_class(row.task_class),
+                "status": row.status,
+                "round": row.round_count,
+                "max_rounds": row.max_rounds,
+                "last_failure_sig": row.last_failure_sig,
+            }
+            for row in self.list_items()
+            if row.status not in {"running", "ready_to_land", "landed"}
+        ]
+        landed = [
+            {
+                "item": row.item,
+                "title": row.title,
+                "head_sha": row.head_sha,
+                "review_verdict": row.review_verdict,
+            }
+            for row in self.list_items(status="landed")
+        ]
+        left_to_milestone = [
+            {
+                "item": row.item,
+                "title": row.title,
+                "status": row.status,
+                "tier": row.tier,
+                "estimated_hours": row.estimated_hours,
+            }
+            for row in self.list_items()
+            if row.on_milestone and row.status != "landed"
+        ]
+        return {
+            "needs_you": needs_you,
+            "moving": moving,
+            "queued_or_paused": queued_or_paused,
+            "landed": landed,
+            "left_to_milestone": left_to_milestone,
+            "push_required": bool(any(e["push_notify"] for e in needs_you)),
+        }
+
+    def enqueue_compiler_item_if_absent(
+        self,
+        compiler_item: str,
+        title: str,
+        *,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO work_items (
+                    item, title, tier, task_class, requires_spec, on_milestone,
+                    status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, 1, 'compiler_k3_core', 1, 1, 'queued', 4, ?, ?)
+                ON CONFLICT(item) DO NOTHING
+                """,
+                (compiler_item, title, ts, ts),
+            )
+
+    def save_bandit_posterior(self, post: ArmPosterior, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO bandit_posteriors (
+                    arm_key, task_class, model, effort, pool, tier,
+                    alpha, beta, observations, ewma_quota_pct, ewma_wall_min, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(arm_key) DO UPDATE SET
+                    alpha = excluded.alpha,
+                    beta = excluded.beta,
+                    observations = excluded.observations,
+                    ewma_quota_pct = excluded.ewma_quota_pct,
+                    ewma_wall_min = excluded.ewma_wall_min,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    post.arm.arm_key,
+                    post.arm.task_class,
+                    post.arm.model,
+                    post.arm.effort,
+                    post.arm.pool,
+                    post.arm.tier,
+                    post.alpha,
+                    post.beta,
+                    post.observations,
+                    post.ewma_quota_pct,
+                    post.ewma_wall_min,
+                    ts,
+                ),
+            )
+
+    def load_bandit_posteriors(self) -> list[tuple[ArmSpec, dict[str, Any]]]:
+        rows = self._conn.execute("SELECT * FROM bandit_posteriors ORDER BY arm_key ASC").fetchall()
+        out: list[tuple[ArmSpec, dict[str, Any]]] = []
+        for r in rows:
+            arm = ArmSpec(
+                task_class=str(r["task_class"]),
+                model=str(r["model"]),
+                effort=str(r["effort"]),
+                pool=str(r["pool"]),
+                tier=int(r["tier"]),
+            )
+            out.append(
+                (
+                    arm,
+                    {
+                        "alpha": float(r["alpha"]),
+                        "beta": float(r["beta"]),
+                        "observations": int(r["observations"]),
+                        "ewma_quota_pct": float(r["ewma_quota_pct"]),
+                        "ewma_wall_min": float(r["ewma_wall_min"]),
+                    },
+                )
+            )
+        return out
+
+    def query_live_arm_stats(self) -> list[dict[str, Any]]:
+        """Live `<1ms` SQLite aggregation over `runs` + `reviews` grouped by `(melody_class, pool, model, effort)`.
+
+        Excludes zero-penalty `SCORE_GAP` (`exit 42`) and host signal aborts (`137`, `-15`).
+        Because `build` runs join `work_items.task_class`, re-labeling items via `reclassify_items()`
+        immediately regroups historical stats without any posterior cache rebuild.
+        """
+        run_rows = self._conn.execute(
+            """
+            SELECT
+                CASE
+                    WHEN COALESCE(r.stage, 'build') = 'build'
+                        THEN COALESCE(NULLIF(w.task_class, ''), NULLIF(r.task_class, ''), 'single_module_rust')
+                    ELSE COALESCE(NULLIF(r.task_class, ''), r.stage, 'single_module_rust')
+                END AS melody_class,
+                r.pool AS pool,
+                r.model AS model,
+                NULLIF(r.effort, '') AS raw_effort,
+                SUM(CASE WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
+                SUM(CASE WHEN r.status = 'failed' THEN 1 ELSE 0 END) AS failures,
+                SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN r.quota_delta_pct ELSE 0.0 END) AS quota_sum,
+                SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
+                SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 60.0 ELSE 0.0 END) AS wall_sum,
+                SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 ELSE 0 END) AS wall_cnt
+            FROM runs r
+            LEFT JOIN work_items w ON w.item = r.item
+            WHERE r.status IN ('succeeded', 'plumbing_ready', 'failed')
+              AND COALESCE(r.exit_code, -1) NOT IN (42, 137, -15, -2)
+              AND r.pool IS NOT NULL AND r.model IS NOT NULL
+            GROUP BY melody_class, r.pool, r.model, raw_effort
+            """
+        ).fetchall()
+
+        rev_rows = self._conn.execute(
+            """
+            SELECT
+                COALESCE(NULLIF(stage, ''), 'diff_review') AS melody_class,
+                reviewer_pool AS pool,
+                reviewer_model AS model,
+                NULLIF(reviewer_effort, '') AS raw_effort,
+                COUNT(*) AS passes,
+                0 AS failures,
+                0.0 AS quota_sum,
+                0 AS quota_cnt,
+                SUM(CASE WHEN duration_sec > 0 THEN duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
+                SUM(CASE WHEN duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt
+            FROM reviews
+            WHERE reviewer_pool NOT IN ('mechanical', 'injected')
+            GROUP BY melody_class, reviewer_pool, reviewer_model, raw_effort
+            """
+        ).fetchall()
+
+        alias_models: dict[str, tuple[str, str | None]] = {
+            "gpt-6.2-astra": ("astra", None),
+            "gpt-6.2-sol": ("sol", None),
+            "gpt-6.1-terra": ("terra", None),
+            "gemini-4-hydrogen-high": ("hydrogen", "high"),
+            "gemini-4-neon-medium": ("neon", "medium"),
+            "gemini-4-neon-high": ("neon", "high"),
+            "gemini-4-neon-xhigh": ("neon", "xhigh"),
+            "gemini-4-carbon-medium": ("carbon", "medium"),
+            "gemini-4-carbon-high": ("carbon", "high"),
+        }
+        merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for raw in [*run_rows, *rev_rows]:
+            cls_name = normalize_melody_class(str(raw["melody_class"]))
+            pool = str(raw["pool"])
+            raw_m = str(raw["model"])
+            model, implied_effort = alias_models.get(raw_m, (raw_m, None))
+            effort = str(raw["raw_effort"] or implied_effort or "high")
+            key = (cls_name, pool, model, effort)
+            passes = int(raw["passes"] or 0)
+            failures = int(raw["failures"] or 0)
+            if passes + failures <= 0:
+                continue
+            q_sum = float(raw["quota_sum"] or 0.0)
+            q_cnt = int(raw["quota_cnt"] or 0)
+            w_sum = float(raw["wall_sum"] or 0.0)
+            w_cnt = int(raw["wall_cnt"] or 0)
+            cur = merged.get(key)
+            if cur is None:
+                merged[key] = {
+                    "melody_class": cls_name,
+                    "pool": pool,
+                    "model": model,
+                    "effort": effort,
+                    "passes": passes,
+                    "failures": failures,
+                    "q_sum": q_sum,
+                    "q_cnt": q_cnt,
+                    "w_sum": w_sum,
+                    "w_cnt": w_cnt,
+                }
+            else:
+                cur["passes"] += passes
+                cur["failures"] += failures
+                cur["q_sum"] += q_sum
+                cur["q_cnt"] += q_cnt
+                cur["w_sum"] += w_sum
+                cur["w_cnt"] += w_cnt
+
+        out: list[dict[str, Any]] = []
+        for entry in merged.values():
+            out.append(
+                {
+                    "melody_class": entry["melody_class"],
+                    "pool": entry["pool"],
+                    "model": entry["model"],
+                    "effort": entry["effort"],
+                    "passes": entry["passes"],
+                    "failures": entry["failures"],
+                    "avg_quota_pct": (entry["q_sum"] / entry["q_cnt"]) if entry["q_cnt"] > 0 else None,
+                    "avg_wall_min": (entry["w_sum"] / entry["w_cnt"]) if entry["w_cnt"] > 0 else None,
+                }
+            )
+        return out
+
+    def query_class_diff_calibration(self) -> list[dict[str, Any]]:
+        """Compare pre-run sealed `melody_class` against actual post-run diff files/crates."""
+        rows = self._conn.execute(
+            """
+            SELECT
+                COALESCE(NULLIF(w.task_class, ''), NULLIF(r.task_class, ''), 'single_module_rust') AS melody_class,
+                COUNT(*) AS runs_with_diff,
+                AVG(r.changed_files_count) AS avg_files,
+                AVG(r.changed_crates_count) AS avg_crates,
+                MAX(r.changed_crates_count) AS max_crates,
+                SUM(CASE WHEN r.changed_crates_count >= 2 THEN 1 ELSE 0 END) AS multi_crate_runs
+            FROM runs r
+            LEFT JOIN work_items w ON w.item = r.item
+            WHERE COALESCE(r.stage, 'build') = 'build'
+              AND r.changed_files_count IS NOT NULL
+            GROUP BY melody_class
+            ORDER BY melody_class ASC
+            """
+        ).fetchall()
+        grouped: dict[str, dict[str, float]] = {}
+        for r in rows:
+            cls_name = normalize_melody_class(str(r["melody_class"]))
+            total = int(r["runs_with_diff"] or 0)
+            if total <= 0:
+                continue
+            files_sum = float(r["avg_files"] or 0.0) * total
+            crates_sum = float(r["avg_crates"] or 0.0) * total
+            max_c = int(r["max_crates"] or 0)
+            multi = int(r["multi_crate_runs"] or 0)
+            cur = grouped.get(cls_name)
+            if cur is None:
+                grouped[cls_name] = {
+                    "total": float(total),
+                    "files_sum": files_sum,
+                    "crates_sum": crates_sum,
+                    "max_crates": float(max_c),
+                    "multi": float(multi),
+                }
+            else:
+                cur["total"] += total
+                cur["files_sum"] += files_sum
+                cur["crates_sum"] += crates_sum
+                cur["max_crates"] = max(cur["max_crates"], float(max_c))
+                cur["multi"] += multi
+        out: list[dict[str, Any]] = []
+        for cls_name in sorted(grouped):
+            g = grouped[cls_name]
+            tot = int(g["total"])
+            multi_cnt = int(g["multi"])
+            drift = cls_name in {"mechanical_sync", "single_module_rust"} and multi_cnt > 0
+            out.append(
+                {
+                    "melody_class": cls_name,
+                    "runs_with_diff": tot,
+                    "avg_files": round(g["files_sum"] / tot, 1),
+                    "avg_crates": round(g["crates_sum"] / tot, 1),
+                    "max_crates": int(g["max_crates"]),
+                    "multi_crate_runs": multi_cnt,
+                    "scope_drift_flagged": drift,
+                }
+            )
+        return out
+
+    def export_json(self) -> str:
+        return json.dumps(self.export_mobile_snapshot(), indent=2, sort_keys=True)

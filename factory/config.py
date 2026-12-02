@@ -1,0 +1,349 @@
+"""External configuration loader for the single-home Software Factory (#9, #11).
+
+Keeps repository code 100% Apache-2.0 clean with zero private hostnames, IPs,
+tokens, or account paths hardcoded in-tree. Private host/pool/worker/web settings
+and model-card routing tables load from MELODY_FACTORY_CONFIG (JSON or TOML).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+import os
+from pathlib import Path
+import tomllib
+from typing import Any
+
+from .bandit import (
+    DEFAULT_ARMS,
+    DEFAULT_CLASS_ROUTING,
+    DEFAULT_MODEL_CARDS,
+    FORBIDDEN_MODELS,
+    ArmSpec,
+    ModelCardSpec,
+    build_arms_from_model_cards,
+    validate_arms_against_model_cards,
+)
+
+BACKOFF_LADDER: tuple[int, ...] = (12, 8, 6)
+
+
+def _reject_forbidden_model(name: str, context: str) -> None:
+    low = name.strip().lower()
+    if low in FORBIDDEN_MODELS or "opus" in low:
+        raise ValueError(f"{context} references forbidden model {name!r}; use 'fable' instead")
+
+
+@dataclass(frozen=True)
+class PoolConfig:
+    pool_id: str
+    cancelling: bool = False
+    reset_window_hours: float = 5.0
+    max_slots: int = 6
+    weekly_reserve_pct: float = 0.0
+    session_dir: Path | None = None
+    usage_tsv_key: str | None = None
+    quota_command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class FactoryConfig:
+    state_db_path: Path
+    worktrees_root: Path
+    score_gaps_dir: Path
+    repo_root: Path = field(default_factory=Path.cwd)
+    runs_dir: Path | None = None
+    usage_history_tsv: Path | None = None
+    deferred_failed_file: Path | None = None
+    deferred_check_cmd: tuple[str, ...] = ()
+    backoff_ladder: tuple[int, ...] = BACKOFF_LADDER
+    max_rounds_off_milestone: int = 4
+    diagnosis_pause_failures: int = 2
+    first_pass_budget_min: float = 0.70
+    median_gate_wait_budget_max_min: float = 15.0
+    explore_rate: float = 0.125
+    web_bind_host: str = "127.0.0.1"
+    web_bind_port: int = 8780
+    fetch_origin_on_worktree_setup: bool = True
+    pools: dict[str, PoolConfig] = field(default_factory=dict)
+    model_cards: tuple[ModelCardSpec, ...] = DEFAULT_MODEL_CARDS
+    class_routing: dict[str, tuple[str, ...]] = field(
+        default_factory=lambda: dict(DEFAULT_CLASS_ROUTING)
+    )
+    arms: tuple[ArmSpec, ...] = ()
+    model_cli_ids: dict[str, str] = field(default_factory=dict)
+    worker_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reviewer_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    reviewer_models: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        for k, v in self.model_cli_ids.items():
+            _reject_forbidden_model(k.split(":")[0], "model_cli_ids")
+            _reject_forbidden_model(v, "model_cli_ids")
+        for pool_id, (rev_m, _rev_e) in self.reviewer_models.items():
+            _reject_forbidden_model(rev_m, f"reviewer_models.{pool_id}")
+        if not self.arms:
+            if self.pools:
+                compiled = build_arms_from_model_cards(
+                    self.model_cards,
+                    self.class_routing,
+                    allowed_pools=set(self.pools.keys()),
+                )
+                object.__setattr__(self, "arms", compiled)
+            else:
+                object.__setattr__(self, "arms", DEFAULT_ARMS)
+        else:
+            validate_arms_against_model_cards(self.arms, self.model_cards)
+
+    @property
+    def effective_runs_dir(self) -> Path:
+        return self.runs_dir if self.runs_dir is not None else (self.state_db_path.parent / "runs")
+
+    def resolve_cli_model(self, model_name: str, effort: str | None = None) -> str:
+        _reject_forbidden_model(model_name, "resolve_cli_model")
+        if effort:
+            combo = f"{model_name}:{effort}"
+            if combo in self.model_cli_ids:
+                resolved = self.model_cli_ids[combo]
+                _reject_forbidden_model(resolved, "model_cli_ids")
+                return resolved
+        resolved = self.model_cli_ids.get(model_name, model_name)
+        _reject_forbidden_model(resolved, "model_cli_ids")
+        return resolved
+
+    @classmethod
+    def default_for_root(cls, root: Path, *, repo_root: Path | None = None) -> "FactoryConfig":
+        pools = {
+            "codex": PoolConfig(pool_id="codex", cancelling=False, reset_window_hours=5.0, max_slots=6),
+            "agy": PoolConfig(pool_id="agy", cancelling=False, reset_window_hours=5.0, max_slots=6),
+        }
+        return cls(
+            state_db_path=root / "factory-state.sqlite3",
+            worktrees_root=root / "worktrees",
+            score_gaps_dir=root / "score-gaps",
+            repo_root=repo_root or root,
+            runs_dir=root / "runs",
+            fetch_origin_on_worktree_setup=False,
+            pools=pools,
+            arms=build_arms_from_model_cards(
+                DEFAULT_MODEL_CARDS,
+                DEFAULT_CLASS_ROUTING,
+                allowed_pools=set(pools.keys()),
+            ),
+        )
+
+
+def _parse_raw_config(path: Path) -> dict[str, Any]:
+    raw = path.read_bytes()
+    if path.suffix.lower() == ".toml":
+        return tomllib.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"factory config at {path} must be a JSON/TOML object")
+    return data
+
+
+def _parse_command_map(raw: Any, label: str) -> dict[str, tuple[str, ...]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"{label} must be a mapping of pool_id -> argv list")
+    out: dict[str, tuple[str, ...]] = {}
+    for pool_id, argv in raw.items():
+        if not isinstance(argv, list) or not argv or any(not isinstance(x, str) or not x for x in argv):
+            raise ValueError(f"{label}.{pool_id} must be a non-empty list of strings")
+        out[str(pool_id)] = tuple(argv)
+    return out
+
+
+def _parse_model_cards(raw: Any) -> tuple[ModelCardSpec, ...]:
+    if not raw:
+        return DEFAULT_MODEL_CARDS
+    if not isinstance(raw, list):
+        raise ValueError("model_cards must be an array of model card tables")
+    cards: list[ModelCardSpec] = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise ValueError("each [[model_cards]] entry must be a mapping")
+        efforts = tuple(str(e) for e in entry.get("supported_efforts", []))
+        priors_raw = entry.get("effort_quota_priors", {}) or {}
+        priors = {str(k): float(v) for k, v in priors_raw.items()}
+        cards.append(
+            ModelCardSpec(
+                pool=str(entry["pool"]),
+                model=str(entry["model"]),
+                supported_efforts=efforts,
+                ceiling_tier=int(entry["ceiling_tier"]),
+                effort_quota_priors=priors,
+                summary=str(entry.get("summary", "")),
+            )
+        )
+    return tuple(cards)
+
+
+def _parse_class_routing(raw: Any) -> dict[str, tuple[str, ...]]:
+    if not raw:
+        return dict(DEFAULT_CLASS_ROUTING)
+    if not isinstance(raw, dict):
+        raise ValueError("class_routing must be a mapping of melody_class -> list of 'pool:model:effort'")
+    out = dict(DEFAULT_CLASS_ROUTING)
+    for cls_name, entries in raw.items():
+        if not isinstance(entries, list) or not entries:
+            raise ValueError(f"class_routing.{cls_name} must be a non-empty list")
+        out[str(cls_name)] = tuple(str(x) for x in entries)
+    return out
+
+
+def _parse_arms(
+    raw_arms: Any,
+    model_cards: tuple[ModelCardSpec, ...],
+    class_routing: dict[str, tuple[str, ...]],
+    allowed_pools: set[str],
+) -> tuple[ArmSpec, ...]:
+    if not raw_arms:
+        return build_arms_from_model_cards(
+            model_cards,
+            class_routing,
+            allowed_pools=allowed_pools or None,
+        )
+    if not isinstance(raw_arms, list):
+        raise ValueError("arms must be an array of arm tables")
+    parsed: list[ArmSpec] = []
+    for entry in raw_arms:
+        if not isinstance(entry, dict):
+            raise ValueError("each [[arms]] entry must be a mapping")
+        parsed.append(
+            ArmSpec(
+                task_class=str(entry["task_class"]),
+                model=str(entry["model"]),
+                effort=str(entry["effort"]),
+                pool=str(entry["pool"]),
+                tier=int(entry["tier"]),
+                quota_prior_pct=float(entry.get("quota_prior_pct", 2.0)),
+            )
+        )
+    return tuple(parsed)
+
+
+def _parse_reviewer_models(raw: Any) -> dict[str, tuple[str, str]]:
+    if not raw:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("reviewer_models must be a mapping of pool_id -> {model, effort}")
+    out: dict[str, tuple[str, str]] = {}
+    for pool_id, val in raw.items():
+        if isinstance(val, dict):
+            model = str(val["model"])
+            effort = str(val.get("effort", "high"))
+        elif isinstance(val, list) and len(val) == 2:
+            model, effort = str(val[0]), str(val[1])
+        else:
+            raise ValueError(f"reviewer_models.{pool_id} must specify model and effort")
+        _reject_forbidden_model(model, f"reviewer_models.{pool_id}")
+        out[str(pool_id)] = (model, effort)
+    return out
+
+
+def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | None = None) -> FactoryConfig:
+    selected = config_path or os.environ.get("MELODY_FACTORY_CONFIG")
+    if not selected:
+        base = fallback_dir or Path(os.environ.get("MELODY_FACTORY_STATE_DIR", "/tmp/melody-factory"))
+        return FactoryConfig.default_for_root(base, repo_root=Path.cwd())
+
+    path = Path(selected).expanduser().resolve()
+    data = _parse_raw_config(path)
+    base_dir = path.parent
+
+    def resolve_path(key: str, default_rel: str) -> Path:
+        val = data.get(key)
+        if not val:
+            return (base_dir / default_rel).resolve()
+        p = Path(str(val)).expanduser()
+        return p if p.is_absolute() else (base_dir / p).resolve()
+
+    raw_ladder = data.get("backoff_ladder", list(BACKOFF_LADDER))
+    ladder = tuple(int(x) for x in raw_ladder)
+    if not ladder or any(x <= 0 for x in ladder) or list(ladder) != sorted(ladder, reverse=True):
+        raise ValueError(f"backoff_ladder must be positive and strictly descending, got {ladder!r}")
+
+    pools: dict[str, PoolConfig] = {}
+    raw_pools = data.get("pools", {})
+    if not isinstance(raw_pools, dict):
+        raise ValueError("pools must be a mapping of pool_id -> table")
+    for pool_id, entry in raw_pools.items():
+        if not isinstance(entry, dict):
+            raise ValueError(f"pool {pool_id!r} entry must be a mapping")
+        pools[str(pool_id)] = PoolConfig(
+            pool_id=str(pool_id),
+            cancelling=bool(entry.get("cancelling", False)),
+            reset_window_hours=float(entry.get("reset_window_hours", 5.0)),
+            max_slots=int(entry.get("max_slots", 6)),
+            weekly_reserve_pct=float(entry.get("weekly_reserve_pct", 0.0)),
+            session_dir=(
+                Path(str(entry["session_dir"])).expanduser().resolve()
+                if entry.get("session_dir")
+                else None
+            ),
+            usage_tsv_key=str(entry["usage_tsv_key"]) if entry.get("usage_tsv_key") else None,
+            quota_command=tuple(str(x) for x in entry.get("quota_command", [])),
+        )
+    if not pools:
+        pools = FactoryConfig.default_for_root(base_dir).pools
+
+    explore_rate = float(data.get("explore_rate", 0.125))
+    if not (0.0 <= explore_rate <= 0.50):
+        raise ValueError(f"explore_rate out of range [0.0, 0.5]: {explore_rate}")
+
+    raw_model_ids = data.get("model_cli_ids", {})
+    if not isinstance(raw_model_ids, dict):
+        raise ValueError("model_cli_ids must be a mapping")
+    model_cli_ids = {str(k): str(v) for k, v in raw_model_ids.items()}
+
+    repo_root = (
+        resolve_path("repo_root", ".")
+        if "repo_root" in data
+        else Path.cwd().resolve()
+    )
+
+    def resolve_optional_path(key: str) -> Path | None:
+        val = data.get(key)
+        if not val:
+            return None
+        p = Path(str(val)).expanduser()
+        return p if p.is_absolute() else (base_dir / p).resolve()
+
+    raw_def_cmd = data.get("deferred_check_cmd", [])
+    if not isinstance(raw_def_cmd, list) or any(not isinstance(x, str) or not x for x in raw_def_cmd):
+        raise ValueError("deferred_check_cmd must be a list of non-empty strings")
+
+    model_cards = _parse_model_cards(data.get("model_cards"))
+    class_routing = _parse_class_routing(data.get("class_routing"))
+    arms = _parse_arms(data.get("arms"), model_cards, class_routing, set(pools.keys()))
+
+    return FactoryConfig(
+        state_db_path=resolve_path("state_db_path", "state/factory.sqlite3"),
+        worktrees_root=resolve_path("worktrees_root", "worktrees"),
+        score_gaps_dir=resolve_path("score_gaps_dir", "score-gaps"),
+        repo_root=repo_root,
+        runs_dir=resolve_path("runs_dir", "runs"),
+        usage_history_tsv=resolve_optional_path("usage_history_tsv"),
+        deferred_failed_file=resolve_optional_path("deferred_failed_file"),
+        deferred_check_cmd=tuple(raw_def_cmd),
+        backoff_ladder=ladder,
+        max_rounds_off_milestone=int(data.get("max_rounds_off_milestone", 4)),
+        diagnosis_pause_failures=int(data.get("diagnosis_pause_failures", 2)),
+        first_pass_budget_min=float(data.get("first_pass_budget_min", 0.70)),
+        median_gate_wait_budget_max_min=float(data.get("median_gate_wait_budget_max_min", 15.0)),
+        explore_rate=explore_rate,
+        web_bind_host=str(data.get("web_bind_host", "127.0.0.1")),
+        web_bind_port=int(data.get("web_bind_port", 8780)),
+        fetch_origin_on_worktree_setup=bool(data.get("fetch_origin_on_worktree_setup", True)),
+        pools=pools,
+        model_cards=model_cards,
+        class_routing=class_routing,
+        arms=arms,
+        model_cli_ids=model_cli_ids,
+        worker_commands=_parse_command_map(data.get("worker_commands"), "worker_commands"),
+        reviewer_commands=_parse_command_map(data.get("reviewer_commands"), "reviewer_commands"),
+        reviewer_models=_parse_reviewer_models(data.get("reviewer_models")),
+    )

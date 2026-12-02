@@ -1,0 +1,1225 @@
+"""End-to-end tests for SQLite telemetry, anti-workaround gates, real git worker loop, and web UI."""
+
+from __future__ import annotations
+
+import http.client
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.parse import urlencode
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from factory.bandit import PoolQuotaSnapshot
+from factory.config import FactoryConfig, PoolConfig
+from factory.dispatcher import Dispatcher
+from factory.reviewer import review_completed_run, scan_diff_for_production_stubs
+from factory.spec import SpecValidationError, classify_repo_path_languages, validate_acceptance_spec
+from factory.state import FactoryStore
+from factory.web import create_web_server, validate_bind_host
+from factory.worker import _ensure_delivery_plan_citation, build_real_merge_and_gate_fn, review_stem_for_item
+
+
+def _python_spec_text(item: str = "factory-job-01") -> str:
+    return "\n".join(
+        [
+            f"item: {item}",
+            "allowed_languages: python, docs",
+            "## Outcome",
+            "Expose deterministic helper module greeting() with unit test coverage.",
+            "Record every run phase and cold review verdict in factory SQLite.",
+            "## Non-goals",
+            "- No Rust crate changes.",
+            "- No Score package changes.",
+            "- No external dependencies.",
+            "## Sketch",
+            "```python",
+            "def greeting(name: str) -> str:",
+            "    return f'hello {name}'",
+            "```",
+            "# Verified via python3 -m unittest",
+        ]
+    )
+
+
+def _init_git_repo_with_origin(root: Path) -> tuple[Path, Path, str]:
+    origin = root / "origin.git"
+    repo = root / "repo"
+    subprocess.run(["git", "init", "--bare", "-b", "master", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
+    for key, val in (("user.name", "Factory Test"), ("user.email", "factory@example.test")):
+        subprocess.run(["git", "-C", str(repo), "config", key, val], check=True, capture_output=True)
+    (repo / "CLAUDE.md").write_text("# Test repo invariants\n", encoding="utf-8")
+    (repo / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "CLAUDE.md", "app.py"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "initial"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "master"], check=True, capture_output=True)
+    sha = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    return repo, origin, sha
+
+
+class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
+    def test_spec_rejects_mixing_score_with_native_or_script_languages(self) -> None:
+        for forbidden in ("score, rust", "score, python", "score, shell", "score, web", "score, sql"):
+            mixed = _python_spec_text("R5-12.01").replace("allowed_languages: python, docs", f"allowed_languages: {forbidden}")
+            with self.assertRaises(SpecValidationError):
+                validate_acceptance_spec(mixed)
+
+        pure_score = _python_spec_text("R5-12.01").replace("allowed_languages: python, docs", "allowed_languages: score, docs")
+        spec = validate_acceptance_spec(pure_score, approved_by="Doug")
+        self.assertEqual(spec.allowed_languages, ("docs", "score"))
+
+    def test_dispatch_refuses_unconfigured_worker_without_bin_true_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig.default_for_root(root)
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                disp = Dispatcher(cfg, store)
+                store.upsert_item("factory-job-01", "No fallback check", tier=1, requires_spec=False)
+                quotas = {"codex": PoolQuotaSnapshot("codex", 90.0, 4.0), "agy": PoolQuotaSnapshot("agy", 90.0, 4.0)}
+                with self.assertRaises(RuntimeError):
+                    disp.dispatch_one("factory-job-01", base_sha="1" * 40, quotas=quotas)
+            finally:
+                store.close()
+
+    def test_sealed_language_tamper_and_static_stub_rejections_recorded_in_sqlite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _origin, base_sha = _init_git_repo_with_origin(root)
+            cfg = FactoryConfig.default_for_root(root / "state", repo_root=repo)
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("factory-job-02", "Language & stub gate", tier=2, requires_spec=True)
+                spec = validate_acceptance_spec(_python_spec_text("factory-job-02"), approved_by="Doug")
+                store.attach_spec(spec)
+
+                # Case A: Worker tries to tamper with docs/plan-reviews/ -> rejected as 'workaround'
+                subprocess.run(["git", "-C", str(repo), "checkout", "-b", "tamper-branch", base_sha], check=True, capture_output=True)
+                rev_dir = repo / "docs" / "plan-reviews"
+                rev_dir.mkdir(parents=True, exist_ok=True)
+                (rev_dir / "factory-job-02.md").write_text("allowed_languages: python, rust\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "forged review"], check=True, capture_output=True)
+                tamper_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+                row = store.get_item("factory-job-02")
+                assert row is not None
+                out_tamper = review_completed_run(
+                    config=cfg,
+                    store=store,
+                    run_id="run-tamper",
+                    item=row,
+                    base_sha=base_sha,
+                    head_sha=tamper_sha,
+                    worktree_path=repo,
+                    worker_pool="agy",
+                )
+                self.assertFalse(out_tamper.approved)
+                self.assertEqual(out_tamper.rejection_reason, "workaround")
+
+                # Case B: Worker edits unapproved .rs file -> rejected as 'language_violation'
+                subprocess.run(["git", "-C", str(repo), "checkout", "-B", "rust-sneak", base_sha], check=True, capture_output=True)
+                (repo / "sneak.rs").write_text("pub fn sneak() -> u32 { 1 }\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "sneak.rs"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "sneak rust"], check=True, capture_output=True)
+                sneak_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+                out_lang = review_completed_run(
+                    config=cfg,
+                    store=store,
+                    run_id="run-lang",
+                    item=row,
+                    base_sha=base_sha,
+                    head_sha=sneak_sha,
+                    worktree_path=repo,
+                    worker_pool="agy",
+                )
+                self.assertFalse(out_lang.approved)
+                self.assertEqual(out_lang.rejection_reason, "language_violation")
+
+                # Case C: Worker adds production /bin/true stub -> rejected as 'stub_or_mock'
+                subprocess.run(["git", "-C", str(repo), "checkout", "-B", "stub-branch", base_sha], check=True, capture_output=True)
+                stub_bin = "/bin/" + "true"
+                (repo / "app.py").write_text(f'CMD = ["{stub_bin}"]\n', encoding="utf-8")
+                subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(repo), "commit", "-m", "stub"], check=True, capture_output=True)
+                stub_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+                out_stub = review_completed_run(
+                    config=cfg,
+                    store=store,
+                    run_id="run-stub",
+                    item=row,
+                    base_sha=base_sha,
+                    head_sha=stub_sha,
+                    worktree_path=repo,
+                    worker_pool="agy",
+                )
+                self.assertFalse(out_stub.approved)
+                self.assertEqual(out_stub.rejection_reason, "stub_or_mock")
+
+                # Verify all 3 rejections are persisted & quantified in SQLite!
+                disp = Dispatcher(cfg, store)
+                telem = disp.telemetry_report()
+                self.assertEqual(telem.total_reviews, 3)
+                self.assertEqual(telem.rejected_reviews, 3)
+                self.assertEqual(telem.rejection_counts["workaround"], 1)
+                self.assertEqual(telem.rejection_counts["language_violation"], 1)
+                self.assertEqual(telem.rejection_counts["stub_or_mock"], 1)
+            finally:
+                store.close()
+
+        # Verify test files are exempt from production stub scan
+        test_diff = (
+            "diff --git a/factory/tests/foo_test.py b/factory/tests/foo_test.py\n"
+            "+++ b/factory/tests/foo_test.py\n"
+            "@@ -0,0 +1,1 @@\n"
+            '+CMD = ["/bin/' + 'true"]\n'
+        )
+        self.assertEqual(scan_diff_for_production_stubs(test_diff), [])
+
+    def test_end_to_end_web_approval_real_git_worker_cold_review_and_batch_land(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, origin, _base_sha = _init_git_repo_with_origin(root)
+
+            # Real Python worker script that reads brief from stdin, edits app.py in worktree, and commits
+            worker_script = root / "fake_worker.py"
+            worker_script.write_text(
+                "\n".join(
+                    [
+                        "import pathlib, subprocess, sys",
+                        "wt = pathlib.Path(sys.argv[1])",
+                        "brief = sys.stdin.read()",
+                        "assert 'BEGIN APPROVED ACCEPTANCE SPEC' in brief",
+                        "(wt / 'app.py').write_text('def greeting(name: str) -> str:\\n    return f\"hello {name}\"\\n', encoding='utf-8')",
+                        "subprocess.run(['git', '-C', str(wt), 'add', 'app.py'], check=True)",
+                        "subprocess.run(['git', '-C', str(wt), 'commit', '-m', 'implement greeting'], check=True)",
+                        "print('Finished `dev` profile in 1.25s job-11111111-2222-3333-4444-555555555555')",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # Cold cross-vendor reviewer script returning strict JSON verdict
+            reviewer_script = root / "fake_reviewer.py"
+            reviewer_script.write_text(
+                "\n".join(
+                    [
+                        "import json, sys",
+                        "prompt = sys.stdin.read()",
+                        "assert 'def greeting' in prompt",
+                        "print(json.dumps({'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'app.py matches spec cleanly.'}))",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            # Fast gate script emitting push-gate step timings
+            gate_script = root / "fake_gate.py"
+            gate_script.write_text(
+                "import sys\nprint('[push-gate] plan-reviews PASS (0.4s)')\nprint('[push-gate] unit-tests PASS (1.2s)')\nsys.exit(0)\n",
+                encoding="utf-8",
+            )
+
+            state_root = root / "state"
+            worker_cmd = (sys.executable, "-B", str(worker_script), "{worktree}")
+            reviewer_cmd = (sys.executable, "-B", str(reviewer_script), "{worktree}")
+            cfg = FactoryConfig(
+                state_db_path=state_root / "factory.sqlite3",
+                worktrees_root=state_root / "worktrees",
+                score_gaps_dir=state_root / "gaps",
+                repo_root=repo,
+                runs_dir=state_root / "runs",
+                fetch_origin_on_worktree_setup=True,
+                pools={
+                    "codex": PoolConfig("codex", cancelling=False, reset_window_hours=5.0, max_slots=6),
+                    "agy": PoolConfig("agy", cancelling=False, reset_window_hours=5.0, max_slots=6),
+                },
+                worker_commands={"codex": worker_cmd, "agy": worker_cmd},
+                reviewer_commands={"codex": reviewer_cmd, "agy": reviewer_cmd},
+                reviewer_models={"codex": ("rev-codex", "high"), "agy": ("rev-agy", "high")},
+            )
+
+            # Wildcard bind is mechanically refused
+            with self.assertRaises(ValueError):
+                validate_bind_host("0.0.0.0")
+
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item(
+                    "factory-job-01",
+                    "Add greeting helper",
+                    tier=2,
+                    on_milestone=True,
+                    estimated_hours=2.0,
+                )
+                draft = validate_acceptance_spec(_python_spec_text("factory-job-01"))
+                store.attach_spec(draft)
+            finally:
+                store.close()
+
+            server = create_web_server(cfg, host="127.0.0.1", port=0)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn.request("GET", "/")
+                resp = conn.getresponse()
+                home_html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("Approve Spec (factory-job-01)", home_html)
+
+                csrf_match = re.search(r'name="csrf_token" value="([^"]+)"', home_html)
+                self.assertIsNotNone(csrf_match)
+                csrf_token = csrf_match.group(1)
+
+                # Missing CSRF token -> 403 Forbidden
+                conn.request(
+                    "POST",
+                    "/action/approve",
+                    body=urlencode({"item": "factory-job-01"}),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r403 = conn.getresponse()
+                r403.read()
+                self.assertEqual(r403.status, 403)
+
+                # Valid mobile one-tap Approve Spec -> 303 redirect & marks SQLite spec approved!
+                conn.request(
+                    "POST",
+                    "/action/approve",
+                    body=urlencode({"csrf_token": csrf_token, "item": "factory-job-01"}),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r303 = conn.getresponse()
+                r303.read()
+                self.assertEqual(r303.status, 303)
+
+                # Tick 1: Dispatches real worker in linked git worktree!
+                store = FactoryStore(cfg.state_db_path)
+                try:
+                    disp = Dispatcher(cfg, store)
+                    t1 = disp.tick()
+                    self.assertEqual(len(t1.dispatched), 1)
+                finally:
+                    store.close()
+
+                # Wait for real setsid child to write exit.json
+                run_id = t1.dispatched[0]
+                exit_file = cfg.effective_runs_dir / run_id / "exit.json"
+                deadline = time.time() + 10.0
+                while time.time() < deadline and not exit_file.is_file():
+                    time.sleep(0.05)
+                self.assertTrue(exit_file.is_file())
+                time.sleep(0.1)
+
+                # Tick 2: Reaps finished worker, runs cold cross-vendor diff review, transitions to ready_to_land
+                store = FactoryStore(cfg.state_db_path)
+                try:
+                    disp = Dispatcher(cfg, store)
+                    gate_fn = build_real_merge_and_gate_fn(
+                        cfg,
+                        store,
+                        gate_cmd=(sys.executable, "-B", str(gate_script)),
+                    )
+                    t2 = disp.tick(merge_and_gate_fn=gate_fn)
+                    self.assertEqual(len(t2.reaped), 1)
+                    self.assertEqual(t2.reaped[0]["review_verdict"], "approve")
+                    self.assertIsNotNone(t2.land_outcome)
+                    self.assertTrue(t2.land_outcome.landed)
+                    self.assertEqual(store.get_item("factory-job-01").status, "landed")
+
+                    # Verify minted plan review & code landed on bare origin/master!
+                    origin_files = subprocess.run(
+                        ["git", "--git-dir", str(origin), "ls-tree", "-r", "--name-only", "master"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    ).stdout.splitlines()
+                    self.assertIn("docs/plan-reviews/factory-job-01.md", origin_files)
+                    self.assertIn("app.py", origin_files)
+                finally:
+                    store.close()
+
+                # Verify all 4 mobile UI tabs and /api/status reflect landed run + telemetry
+                for route in ("/", "/moving", "/telemetry", "/milestone", "/api/status", "/api/health"):
+                    conn.request("GET", route)
+                    r = conn.getresponse()
+                    body = r.read().decode("utf-8")
+                    self.assertEqual(r.status, 200, route)
+                    if route == "/moving":
+                        self.assertIn('/item/factory-job-01', body)
+                    if route == "/telemetry":
+                        self.assertIn(f'/run/{run_id}', body)
+                    if route == "/api/status":
+                        status_json = json.loads(body)
+                        self.assertEqual(status_json["telemetry"]["approved_reviews"], 1)
+                        self.assertEqual(status_json["telemetry"]["remaining_milestone_items"], 0)
+                        self.assertEqual(status_json["telemetry"]["scaled_milestone_eta_hours"], 0.0)
+                        self.assertGreaterEqual(len(status_json["telemetry"]["phase_breakdown"]), 3)
+                        self.assertEqual(len(status_json["recent_landings"]), 1)
+
+                # Verify clickable /item/<id>, /run/<id>, /api/item/<id>, /api/run/<id>, and security guards
+                for detail_route, marker in (
+                    ("/item/factory-job-01", "Sealed Acceptance Spec"),
+                    (f"/run/{run_id}", "Sealed Worker Brief"),
+                    ("/api/item/factory-job-01", '"melody_class"'),
+                    (f"/api/run/{run_id}", '"phase_spans"'),
+                ):
+                    conn.request("GET", detail_route)
+                    rd = conn.getresponse()
+                    dbody = rd.read().decode("utf-8")
+                    self.assertEqual(rd.status, 200, detail_route)
+                    self.assertIn(marker, dbody)
+
+                conn.request("GET", "/item/nonexistent-item")
+                r404 = conn.getresponse()
+                r404.read()
+                self.assertEqual(r404.status, 404)
+
+                # Verify open-redirect guard on return_to="//evil.example" and "/\evil.example", plus valid "/item/..."
+                for bad_ret in ("//evil.example", "/\\evil.example", "/unknown-route"):
+                    conn.request(
+                        "POST",
+                        "/action/comment",
+                        body=urlencode(
+                            {
+                                "csrf_token": csrf_token,
+                                "item": "factory-job-01",
+                                "feedback": "Looks clean",
+                                "return_to": bad_ret,
+                            }
+                        ),
+                        headers={"Content-Type": "application/x-www-form-urlencoded"},
+                    )
+                    r_safe_redir = conn.getresponse()
+                    r_safe_redir.read()
+                    self.assertEqual(r_safe_redir.status, 303)
+                    self.assertTrue((r_safe_redir.getheader("Location") or "").startswith("/?msg="), bad_ret)
+
+                conn.request(
+                    "POST",
+                    "/action/comment",
+                    body=urlencode(
+                        {
+                            "csrf_token": csrf_token,
+                            "item": "factory-job-01",
+                            "feedback": "Stay on item view",
+                            "return_to": "/item/factory-job-01",
+                        }
+                    ),
+                    headers={"Content-Type": "application/x-www-form-urlencoded"},
+                )
+                r_item_redir = conn.getresponse()
+                r_item_redir.read()
+                self.assertEqual(r_item_redir.status, 303)
+                self.assertTrue((r_item_redir.getheader("Location") or "").startswith("/item/factory-job-01?msg="))
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    def test_reviewer_regressions_cfg_test_hunk_reset_comment_transitions_dns_rebind_and_batch_isolation(self) -> None:
+        # 1. .rs.txt template classified as rust, not wildcard .txt
+        self.assertEqual(classify_repo_path_languages("open/melody-score-package/src/tpl.rs.txt"), {"rust"})
+
+        # 2. Inline #[cfg(test)] exempted in hunk 1, while hunk 2 resets and catches production todo!()
+        rust_diff = "\n".join(
+            [
+                "diff --git a/open/foo/src/lib.rs b/open/foo/src/lib.rs",
+                "+++ b/open/foo/src/lib.rs",
+                "@@ -10,0 +11,4 @@ pub fn helper() {}",
+                "+#[cfg(test)]",
+                "+mod tests {",
+                "+    fn t() { todo!() }",
+                "+}",
+                "@@ -50,0 +55,2 @@ pub fn real_prod() {",
+                "+    todo!()",
+                "+}",
+            ]
+        )
+        hits = scan_diff_for_production_stubs(rust_diff)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("todo!()", hits[0])
+
+        # 3. validate_bind_host allows loopback & Tailscale CGNAT, rejects IPv6 unspecified & public WAN IPs
+        self.assertEqual(validate_bind_host("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(validate_bind_host("100.100.1.2"), "100.100.1.2")
+        for bad_host in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0", "8.8.8.8", "example.com"):
+            with self.assertRaises(ValueError):
+                validate_bind_host(bad_host)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig.default_for_root(root)
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                # 4. Mobile comment_on_item state transitions (unapproved spec -> paused_spec_feedback; paused_escalated -> queued)
+                store.upsert_item("factory-spec-fb", "Spec feedback check", requires_spec=True)
+                store.attach_spec(validate_acceptance_spec(_python_spec_text("factory-spec-fb")))
+                store.comment_on_item("factory-spec-fb", "Doug", "Tighten non-goals")
+                self.assertEqual(store.get_item("factory-spec-fb").status, "paused_spec_feedback")
+
+                store.upsert_item("factory-esc-fb", "Escalated check", requires_spec=False)
+                store.update_item_state("factory-esc-fb", status="paused_escalated", consecutive_failures=2)
+                store.comment_on_item("factory-esc-fb", "Doug", "Use existing table")
+                resumed = store.get_item("factory-esc-fb")
+                self.assertEqual(resumed.status, "queued")
+                self.assertEqual(resumed.consecutive_failures, 0)
+
+                # 5. Batch-poisoning isolation: [clean_A, bad_B] lands clean_A and requeues only bad_B!
+                disp = Dispatcher(cfg, store)
+                for item_id in ("clean-a", "bad-b"):
+                    store.upsert_item(item_id, item_id, requires_spec=False)
+                    store.update_item_state(
+                        item_id,
+                        status="ready_to_land",
+                        branch_ref=f"refs/heads/{item_id}",
+                        head_sha="2" * 40,
+                    )
+
+                def _selective_gate(rows):
+                    names = [r.item for r in rows]
+                    if "bad-b" in names:
+                        return (1, None, [], 0, 0)
+                    return (0, "3" * 40, ["app.py"], 0, 5)
+
+                outcome = disp.land_ready_batch(merge_and_gate_fn=_selective_gate)
+                self.assertTrue(outcome.landed)
+                self.assertEqual(outcome.items, ("clean-a",))
+                self.assertEqual(store.get_item("clean-a").status, "landed")
+                self.assertEqual(store.get_item("bad-b").status, "queued")
+                self.assertEqual(store.get_item("bad-b").consecutive_failures, 1)
+
+                # 6. REVIEW_ALIASES + delivery plan cell citation update
+                cand = root / "cand"
+                (cand / "dev" / "scripts").mkdir(parents=True, exist_ok=True)
+                (cand / "dev" / "scripts" / "check-release-plan.py").write_text(
+                    "def review_identity(item):\n    return {'R47-01.03': 'R47-06.04'}.get(item, item)\n",
+                    encoding="utf-8",
+                )
+                self.assertEqual(review_stem_for_item("R47-01.03", cand), "R47-06.04")
+                (cand / "docs").mkdir(parents=True, exist_ok=True)
+                (cand / "docs" / "application-platform-delivery.md").write_text(
+                    "| R5-99.01 | Tag filter | R5 | 1h | — | queued | — | notes |\n",
+                    encoding="utf-8",
+                )
+                updated = _ensure_delivery_plan_citation(
+                    cand,
+                    item_id="R5-99.01",
+                    review_stem="R5-99.01",
+                    reviewer_label="codex-rev",
+                    review_date="2026-12-02",
+                )
+                self.assertTrue(updated)
+                self.assertIn(
+                    "[codex-rev 2026-12-02](plan-reviews/R5-99.01.md)",
+                    (cand / "docs" / "application-platform-delivery.md").read_text(encoding="utf-8"),
+                )
+            finally:
+                store.close()
+
+            # 7. DNS-rebinding Host header & cross-origin Origin rejection
+            server = create_web_server(cfg, host="127.0.0.1", port=0)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/", headers={"Host": "evil.rebind.attacker"})
+                r_rebind = conn.getresponse()
+                r_rebind.read()
+                self.assertEqual(r_rebind.status, 403)
+
+                conn.request(
+                    "POST",
+                    "/action/approve",
+                    body="item=x",
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "Origin": "https://evil.example",
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                r_origin = conn.getresponse()
+                r_origin.read()
+                self.assertEqual(r_origin.status, 403)
+                conn.close()
+            finally:
+                server.shutdown()
+                server.server_close()
+                t.join(timeout=5)
+
+    def test_live_quota_scraping_retry_commit_preservation_and_deferred_check_sync(self) -> None:
+        from factory.quota import collect_live_quotas
+        from factory.worker import prepare_git_worktree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _origin, base_sha = _init_git_repo_with_origin(root)
+
+            # 1. preserve_ahead_commits=True keeps round-1 committed HEAD and cleans untracked dirt!
+            wt = root / "wt-retry"
+            prepare_git_worktree(repo_root=repo, worktree_path=wt, branch_name="factory/retry", base_sha=base_sha)
+            (wt / "app.py").write_text("VALUE = 42\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "add", "app.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-m", "round 1 progress"], check=True, capture_output=True)
+            r1_head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            (wt / "untracked.tmp").write_text("dirt\n", encoding="utf-8")
+
+            prepare_git_worktree(
+                repo_root=repo,
+                worktree_path=wt,
+                branch_name="factory/retry",
+                base_sha=base_sha,
+                preserve_ahead_commits=True,
+            )
+            r2_head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(r2_head, r1_head)
+            self.assertFalse((wt / "untracked.tmp").exists())
+
+            # 1b. Even when origin/master advances on an unrelated file, preserve_ahead_commits rebases Round-1 work onto new base_sha!
+            (repo / "other.py").write_text("OTHER = 1\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "other.py"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-m", "sibling land"], check=True, capture_output=True)
+            advanced_base = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            prepare_git_worktree(
+                repo_root=repo,
+                worktree_path=wt,
+                branch_name="factory/retry",
+                base_sha=advanced_base,
+                preserve_ahead_commits=True,
+            )
+            self.assertEqual((wt / "app.py").read_text(encoding="utf-8"), "VALUE = 42\n")
+            self.assertEqual((wt / "other.py").read_text(encoding="utf-8"), "OTHER = 1\n")
+
+            # 2. Live quota scraping from usage_history.tsv + Codex session JSONL (with expired secondary reset + 50% reserve vs cancelling=True)
+            now_ts = 1_800_000_000.0
+            tsv = root / "usage-history.tsv"
+            tsv.write_text(
+                f"{int(now_ts - 60)}\tagy\t40\t20\n"
+                f"{int(now_ts - 60)}\tclaude\t80\t10\tDec 3, 3am\n",
+                encoding="utf-8",
+            )
+            codex_main_dir = root / "codex-main"
+            (codex_main_dir / "sessions").mkdir(parents=True)
+            (codex_main_dir / "sessions" / "s1.jsonl").write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-02T16:00:00Z",
+                        "payload": {
+                            "rate_limits": {
+                                "primary": {
+                                    "used_percent": 30.0,
+                                    "window_minutes": 10080,
+                                    "resets_at": int(now_ts + 7200),
+                                },
+                                "secondary": {
+                                    "used_percent": 99.5,
+                                    "window_minutes": 300,
+                                    "resets_at": int(now_ts - 10),
+                                },
+                            }
+                        },
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            deferred_fail = root / "post-landing.failed"
+            cfg = FactoryConfig(
+                state_db_path=root / "state.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=repo,
+                usage_history_tsv=tsv,
+                deferred_failed_file=deferred_fail,
+                fetch_origin_on_worktree_setup=False,
+                pools={
+                    "agy": PoolConfig("agy", usage_tsv_key="agy"),
+                    "claude": PoolConfig("claude", usage_tsv_key="claude"),
+                    "codex": PoolConfig("codex", session_dir=codex_main_dir, weekly_reserve_pct=50.0),
+                    "codex2": PoolConfig("codex2", session_dir=codex_main_dir, cancelling=True, weekly_reserve_pct=50.0),
+                },
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                quotas = collect_live_quotas(cfg, store, now=now_ts)
+                self.assertAlmostEqual(quotas["agy"].remaining_pct, 80.0)
+                self.assertAlmostEqual(quotas["agy"].weekly_remaining_pct, 60.0)
+                self.assertAlmostEqual(quotas["claude"].remaining_pct, 90.0)
+                self.assertAlmostEqual(quotas["claude"].weekly_remaining_pct, 20.0)
+                # Main codex: 30% used + 50% reserve => 20% effective weekly remaining
+                self.assertAlmostEqual(quotas["codex"].weekly_remaining_pct, 20.0)
+                # Cancelling codex2: ignores reserve => 70% remaining & scarcity_weight == 0.0!
+                self.assertAlmostEqual(quotas["codex2"].weekly_remaining_pct, 70.0)
+                self.assertEqual(quotas["codex2"].scarcity_weight(), 0.0)
+
+                # 3. Deferred post-landing failure marker auto-pauses non-Tier-1 slots on tick() without duplicating alerts
+                disp = Dispatcher(cfg, store)
+                deferred_fail.write_text("failed range\n", encoding="utf-8")
+                disp.tick(now=now_ts)
+                disp.tick(now=now_ts + 10)
+                self.assertFalse(disp.is_master_green())
+                trips = [e for e in store.list_inbox_events(unresolved_only=True) if e["category"] == "budget_trip"]
+                self.assertEqual(len(trips), 1)
+                deferred_fail.unlink()
+                disp.tick(now=now_ts + 20)
+                self.assertTrue(disp.is_master_green())
+                # Budget-trip inbox card automatically resolved once master recovers!
+                trips_after = [e for e in store.list_inbox_events(unresolved_only=True) if e["category"] == "budget_trip"]
+                self.assertEqual(len(trips_after), 0)
+            finally:
+                store.close()
+
+    def test_model_card_ceilings_design_demotion_live_sqlite_roi_and_reclassify(self) -> None:
+        from factory.bandit import (
+            DEFAULT_MODEL_CARDS,
+            ArmSpec,
+            ModelCardSpec,
+            build_arms_from_model_cards,
+        )
+        from factory.cli import main as cli_main
+        from factory.spec import classify_melody_task
+        from factory.web import build_status_payload, render_telemetry_tab
+
+        # 1. Mechanical enforcement: opus forbidden, upward model-card violations rejected,
+        #    unadvertised efforts rejected, while astra+low and fable+low compete on light classes!
+        with self.assertRaises(ValueError):
+            ModelCardSpec(pool="claude", model="opus", supported_efforts=("high",), ceiling_tier=3)
+        with self.assertRaises(ValueError):
+            ArmSpec("single_module_rust", "opus", "high", "claude", tier=3)
+        with self.assertRaises(ValueError):
+            build_arms_from_model_cards(
+                DEFAULT_MODEL_CARDS,
+                {"compiler_k3_core": ("codex:terra:low",)},
+            )
+        with self.assertRaises(ValueError):
+            build_arms_from_model_cards(
+                DEFAULT_MODEL_CARDS,
+                {"mechanical_sync": ("agy:hydrogen:low",)},
+            )
+
+        compiled_arms = build_arms_from_model_cards(DEFAULT_MODEL_CARDS)
+        mech_keys = {a.arm_key for a in compiled_arms if a.task_class == "mechanical_sync"}
+        self.assertIn("mechanical_sync:astra:low:codex", mech_keys)
+        self.assertIn("mechanical_sync:fable:low:claude", mech_keys)
+        k3_models = {a.model for a in compiled_arms if a.task_class == "compiler_k3_core"}
+        self.assertEqual(k3_models, {"astra", "fable", "carbon"})
+
+        # 2. Design routing & design-resolved build demotion
+        self.assertEqual(
+            classify_melody_task(title="Add tag badge to post header", stage="design"),
+            "scoped_spec_draft",
+        )
+        self.assertEqual(
+            classify_melody_task(
+                title="Gate-1 SCDE1 durable format and crash recovery boundary",
+                stage="design",
+            ),
+            "architectural_design",
+        )
+        score_view_spec = (
+            "item: R5-80.01\nallowed_languages: score\n## Outcome\nRender header.\n"
+            "## Non-goals\n- None.\n## Sketch\n```score\nview Header() { <web.Text value=\"hi\" /> }\n```\n"
+        )
+        self.assertEqual(
+            classify_melody_task(spec_text=score_view_spec, allowed_languages=("score",)),
+            "score_ui",
+        )
+        k3_spec = "\n".join(
+            [
+                "item: R47-99.01",
+                "allowed_languages: rust",
+                "## Outcome",
+                "Preserve canonical lowering invariant in open/melody-score/src/canonical/check.rs.",
+                "Add one focused regression test.",
+                "## Non-goals",
+                "- No CLI changes.",
+                "- No grammar changes.",
+                "- No format changes.",
+                "## Sketch",
+                "```rust",
+                "// check canonical diagnostic span",
+                "// verify error path",
+                "// assert clean exit",
+                "// focused unit test",
+                "```",
+            ]
+        )
+        self.assertEqual(classify_melody_task(spec_text=k3_spec, allowed_languages=("rust",)), "compiler_k3_core")
+        resolved_design = (
+            "Resolved design: edit `open/melody-score/src/canonical/check.rs` inside "
+            "`pub fn check_package_entry` to return the existing span."
+        )
+        self.assertEqual(
+            classify_melody_task(
+                spec_text=k3_spec,
+                design_text=resolved_design,
+                allowed_languages=("rust",),
+            ),
+            "single_module_rust",
+        )
+
+        # 3. Live SQLite GROUP BY ROI, CLI model+effort resolution, zero-rebuild reclassify, and diff calibration
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                fetch_origin_on_worktree_setup=False,
+                pools={
+                    "codex": PoolConfig("codex"),
+                    "claude": PoolConfig("claude"),
+                    "agy": PoolConfig("agy"),
+                },
+                model_cli_ids={
+                    "neon": "gemini-4-neon-high",
+                    "neon:medium": "gemini-4-neon-medium",
+                    "astra": "gpt-6.2-astra",
+                    "fable": "fable",
+                },
+            )
+            self.assertEqual(cfg.resolve_cli_model("neon", "medium"), "gemini-4-neon-medium")
+            self.assertEqual(cfg.resolve_cli_model("neon", "high"), "gemini-4-neon-high")
+
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                # Design-stage item dispatches without needing an already-approved spec
+                store.upsert_item(
+                    "R5-88.01",
+                    "Gate-1 crash recovery design",
+                    pipeline_stage="design",
+                    requires_spec=True,
+                )
+                self.assertEqual(store.get_item("R5-88.01").task_class, "architectural_design")
+                disp = Dispatcher(cfg, store)
+                quotas = {
+                    "codex": PoolQuotaSnapshot("codex", 85.0, 4.0),
+                    "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),
+                    "agy": PoolQuotaSnapshot("agy", 85.0, 4.0),
+                }
+                eligible_design = disp.select_dispatchable_items(quotas=quotas)
+                self.assertEqual([r.item for r in eligible_design], ["R5-88.01"])
+
+                # Build item starts as compiler_k3_core, records a live run + a SIGKILL(137) run,
+                # then attaches design + reclassifies -> live ROI immediately regroups to single_module_rust!
+                store.upsert_item("R47-99.01", "Canonical span check", requires_spec=True)
+                store.attach_spec(validate_acceptance_spec(k3_spec, approved_by="Doug"))
+                self.assertEqual(store.get_item("R47-99.01").task_class, "compiler_k3_core")
+
+                store.record_run_start(
+                    run_id="r-kill",
+                    item="R47-99.01",
+                    worktree_slug="r47-99-01",
+                    round_number=1,
+                    arm_key="compiler_k3_core:astra:high:codex",
+                    pid=9001,
+                    pgid=9001,
+                    model="astra",
+                    effort="high",
+                    pool="codex",
+                    now=100.0,
+                )
+                store.finish_run_record("r-kill", status="failed", exit_code=137, now=120.0)
+
+                store.record_run_start(
+                    run_id="r-pass",
+                    item="R47-99.01",
+                    worktree_slug="r47-99-01",
+                    round_number=1,
+                    arm_key="compiler_k3_core:fable:low:claude",
+                    pid=9002,
+                    pgid=9002,
+                    model="fable",
+                    effort="low",
+                    pool="claude",
+                    now=200.0,
+                )
+                store.finish_run_record(
+                    "r-pass",
+                    status="succeeded",
+                    exit_code=0,
+                    head_sha="a" * 40,
+                    quota_delta_pct=0.8,
+                    changed_files_count=3,
+                    changed_crates_count=2,
+                    now=380.0,
+                )
+
+                telem_before = Dispatcher(cfg, store).telemetry_report()
+                self.assertIn("compiler_k3_core", telem_before.roi_by_class)
+                # SIGKILL (137) was excluded from live stats -> only fable+low (100% pass) appears!
+                self.assertEqual(len(telem_before.roi_by_class["compiler_k3_core"]), 1)
+                self.assertEqual(telem_before.roi_by_class["compiler_k3_core"][0].model, "fable")
+                self.assertEqual(telem_before.roi_by_class["compiler_k3_core"][0].effort, "low")
+                self.assertEqual(telem_before.roi_by_class["compiler_k3_core"][0].measured_pass_rate, 1.0)
+
+                # Attach resolved design & run CLI reclassify -> historical run immediately regroups!
+                store.update_item_state("R47-99.01", status="queued", round_count=0)
+                design_file = root / "design.md"
+                design_file.write_text(resolved_design + "\n", encoding="utf-8")
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--state-db",
+                            str(cfg.state_db_path),
+                            "attach-design",
+                            "--item",
+                            "R47-99.01",
+                            "--design-file",
+                            str(design_file),
+                            "--approved-by",
+                            "Doug",
+                        ]
+                    ),
+                    0,
+                )
+                # Legacy item with 'standard' class gets re-labeled by CLI `reclassify` too
+                store.upsert_item("R5-77.01", "Legacy item", task_class="standard", requires_spec=False)
+                self.assertEqual(
+                    cli_main(["--state-db", str(cfg.state_db_path), "reclassify"]),
+                    0,
+                )
+                self.assertEqual(store.get_item("R5-77.01").task_class, "single_module_rust")
+
+                telem_after = Dispatcher(cfg, store).telemetry_report()
+                self.assertNotIn("compiler_k3_core", telem_after.roi_by_class)
+                self.assertIn("single_module_rust", telem_after.roi_by_class)
+                self.assertEqual(telem_after.roi_by_class["single_module_rust"][0].model, "fable")
+                # Changed 2 crates under single_module_rust -> calibration flags scope drift!
+                self.assertEqual(len(telem_after.class_calibration), 1)
+                self.assertTrue(telem_after.class_calibration[0]["scope_drift_flagged"])
+
+                html_tab = render_telemetry_tab(build_status_payload(cfg, store))
+                self.assertIn("Model + Strength ROI by Melody Class", html_tab)
+                self.assertIn("fable+low", html_tab)
+                self.assertIn("Classifier vs Landed Diff Calibration", html_tab)
+            finally:
+                store.close()
+
+    def test_design_stage_end_to_end_weighted_stats_non_goals_and_exhaustion_guards(self) -> None:
+        from factory.bandit import ArmSpec, BanditRouter
+        from factory.spec import classify_melody_task
+
+        # 1. `## Non-goals` negations never trigger false-positive upward escalation
+        ui_with_nongoals = "\n".join(
+            [
+                "item: R5-81.01",
+                "allowed_languages: score",
+                "## Outcome",
+                "Render tag chip badge on post list.",
+                "## Non-goals",
+                "- No backend workflow, model, or reaction changes.",
+                "- No WAL or recovery changes.",
+                "## Sketch",
+                "```score",
+                "view Badge(label: text) { <web.Text value={label} /> }",
+                "```",
+            ]
+        )
+        self.assertEqual(
+            classify_melody_task(spec_text=ui_with_nongoals, allowed_languages=("score",)),
+            "score_ui",
+        )
+        rust_with_nongoals = "\n".join(
+            [
+                "item: R47-81.01",
+                "allowed_languages: rust",
+                "## Outcome",
+                "Format error message in open/melody-local-io/src/lib.rs.",
+                "## Non-goals",
+                "- No relational_dataflow_k3, WAL, or crash recovery changes.",
+                "## Sketch",
+                "```rust",
+                "pub fn fmt_err() {}",
+                "```",
+            ]
+        )
+        self.assertEqual(
+            classify_melody_task(spec_text=rust_with_nongoals, allowed_languages=("rust",)),
+            "single_module_rust",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 2. Explicit `[[arms]]` still enforces model-card upward ceiling!
+            with self.assertRaises(ValueError):
+                FactoryConfig(
+                    state_db_path=root / "bad.sqlite3",
+                    worktrees_root=root / "wt",
+                    score_gaps_dir=root / "gaps",
+                    arms=(ArmSpec("compiler_k3_core", "terra", "low", "codex", tier=1),),
+                )
+
+            # 3. Full `pipeline_stage="design"` -> `design_review` -> `build` (gated on requires_spec!)
+            repo, origin, _base_sha = _init_git_repo_with_origin(root)
+            worker_script = root / "stage_worker.py"
+            worker_script.write_text(
+                "\n".join(
+                    [
+                        "import pathlib, subprocess, sys",
+                        "wt = pathlib.Path(sys.argv[1])",
+                        "brief = sys.stdin.read()",
+                        "if 'role: architect_design' in brief:",
+                        "    d = wt / 'docs' / 'designs'",
+                        "    d.mkdir(parents=True, exist_ok=True)",
+                        "    (d / 'r47-55-01.md').write_text('Target `app.py` with `def solved(): return 7`.\\n', encoding='utf-8')",
+                        "    subprocess.run(['git', '-C', str(wt), 'add', '.'], check=True)",
+                        "    subprocess.run(['git', '-C', str(wt), 'commit', '-m', 'design doc'], check=True)",
+                        "else:",
+                        "    assert 'BEGIN APPROVED DESIGN' in brief",
+                        "    (wt / 'app.py').write_text('def solved() -> int:\\n    return 7\\n', encoding='utf-8')",
+                        "    subprocess.run(['git', '-C', str(wt), 'add', 'app.py'], check=True)",
+                        "    subprocess.run(['git', '-C', str(wt), 'commit', '-m', 'build app'], check=True)",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            gate_script = root / "ok_gate.py"
+            gate_script.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+            worker_cmd = (sys.executable, "-B", str(worker_script), "{worktree}")
+
+            cfg = FactoryConfig(
+                state_db_path=root / "state" / "factory.sqlite3",
+                worktrees_root=root / "state" / "wts",
+                score_gaps_dir=root / "state" / "gaps",
+                repo_root=repo,
+                runs_dir=root / "state" / "runs",
+                fetch_origin_on_worktree_setup=True,
+                pools={
+                    "codex": PoolConfig("codex"),
+                    "agy": PoolConfig("agy"),
+                },
+                worker_commands={"codex": worker_cmd, "agy": worker_cmd},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item(
+                    "R47-55.01",
+                    "Gate-1 crash recovery design then python helper",
+                    pipeline_stage="design",
+                    requires_spec=True,
+                )
+                # Draft 1 spec (unapproved!)
+                store.attach_spec(validate_acceptance_spec(_python_spec_text("R47-55.01")))
+                self.assertEqual(store.get_item("R47-55.01").task_class, "architectural_design")
+
+                disp = Dispatcher(cfg, store)
+                # Exhausted pools -> select_dispatchable_items cleanly returns [] instead of crashing!
+                exhausted_q = {
+                    "codex": PoolQuotaSnapshot("codex", 0.0, 4.0),
+                    "agy": PoolQuotaSnapshot("agy", 0.0, 4.0),
+                }
+                self.assertEqual(disp.select_dispatchable_items(quotas=exhausted_q), [])
+
+                healthy_q = {
+                    "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
+                    "agy": PoolQuotaSnapshot("agy", 90.0, 4.0),
+                }
+                t_design = disp.tick(quotas=healthy_q)
+                self.assertEqual(len(t_design.dispatched), 1)
+                d_run_id = t_design.dispatched[0]
+                d_exit = cfg.effective_runs_dir / d_run_id / "exit.json"
+                deadline = time.time() + 10.0
+                while time.time() < deadline and not d_exit.is_file():
+                    time.sleep(0.05)
+                time.sleep(0.05)
+
+                # First test flaky reviewer raising RuntimeError -> run recovers cleanly without burning round_count!
+                def _flaky_rev(_p, _i, _u):
+                    raise RuntimeError("transient reviewer timeout")
+
+                t_flaky = disp.tick(quotas=healthy_q, reviewer_fn=_flaky_rev)
+                self.assertEqual(t_flaky.reaped[0]["state"], "queued")
+                # Restored to 0 on reap, then immediately re-dispatched in same tick as Round 1 (not Round 2!)
+                self.assertEqual(store.get_item("R47-55.01").round_count, 1)
+                self.assertEqual(store.get_item("R47-55.01").consecutive_failures, 0)
+                # Note: tick() immediately re-dispatched the recovered design item -> wait for it
+                d_run2 = t_flaky.dispatched[0]
+                d_exit2 = cfg.effective_runs_dir / d_run2 / "exit.json"
+                while time.time() < deadline and not d_exit2.is_file():
+                    time.sleep(0.05)
+                time.sleep(0.05)
+
+                # Now design review approves -> advances to pipeline_stage='build', demotes task_class
+                # to single_module_rust, and DOES NOT land or dispatch build until Doug approves spec!
+                t_design_done = disp.tick(
+                    quotas=healthy_q,
+                    reviewer_fn=lambda _p, _i, _u: '{"verdict":"approve","rejection_reason":"none","notes":"solid design"}',
+                )
+                self.assertIsNone(t_design_done.land_outcome)
+                self.assertEqual(t_design_done.dispatched, ())
+                after_design = store.get_item("R47-55.01")
+                self.assertEqual(after_design.pipeline_stage, "build")
+                self.assertEqual(after_design.status, "queued")
+                self.assertEqual(after_design.round_count, 0)
+                self.assertEqual(after_design.task_class, "single_module_rust")
+                self.assertIn("def solved()", after_design.design_text or "")
+
+                # Approve spec -> next tick dispatches build, then next tick reviews & lands!
+                store.approve_spec("R47-55.01", "Doug")
+                t_build = disp.tick(quotas=healthy_q)
+                self.assertEqual(len(t_build.dispatched), 1)
+                b_run = t_build.dispatched[0]
+                b_exit = cfg.effective_runs_dir / b_run / "exit.json"
+                deadline2 = time.time() + 10.0
+                while time.time() < deadline2 and not b_exit.is_file():
+                    time.sleep(0.05)
+                time.sleep(0.05)
+
+                gate_fn = build_real_merge_and_gate_fn(
+                    cfg,
+                    store,
+                    gate_cmd=(sys.executable, "-B", str(gate_script)),
+                )
+                t_land = disp.tick(
+                    quotas=healthy_q,
+                    reviewer_fn=lambda _p, _i, _u: '{"verdict":"approve","rejection_reason":"none","notes":"clean build"}',
+                    merge_and_gate_fn=gate_fn,
+                )
+                self.assertTrue(t_land.land_outcome.landed)
+                self.assertEqual(store.get_item("R47-55.01").status, "landed")
+
+                # 4. Weighted averages, neon-medium alias extraction, gate-failure run flip, and custom router preservation
+                store.upsert_item("W-1", "Weighted 1", task_class="standard", requires_spec=False)
+                store.upsert_item("W-2", "Weighted 2", task_class="single_module_rust", requires_spec=False)
+                store.record_run_start(
+                    run_id="w-r1", item="W-1", worktree_slug="w1", round_number=1,
+                    arm_key="standard:neon:medium:agy-iso", pid=81, pgid=81,
+                    model="gemini-4-neon-medium", effort="", pool="agy-iso", now=10.0,
+                )
+                store.finish_run_record("w-r1", status="succeeded", exit_code=0, quota_delta_pct=2.0, now=70.0)
+                store.record_run_start(
+                    run_id="w-r2", item="W-2", worktree_slug="w2", round_number=1,
+                    arm_key="single_module_rust:neon:medium:agy-iso", pid=82, pgid=82,
+                    model="neon", effort="medium", pool="agy-iso", now=10.0,
+                )
+                store.finish_run_record("w-r2", status="succeeded", exit_code=0, quota_delta_pct=6.0, now=190.0)
+                # Push-gate failure on W-2 flips w-r2 from succeeded -> failed!
+                store.update_item_state("W-2", status="ready_to_land", branch_ref="refs/heads/w2", head_sha="c" * 40)
+                disp.land_ready_batch(merge_and_gate_fn=lambda _rows: (1, None, [], 0, 0))
+                stats = {
+                    (s["melody_class"], s["pool"], s["model"], s["effort"]): s
+                    for s in store.query_live_arm_stats()
+                }
+                neon_med = stats[("single_module_rust", "agy-iso", "neon", "medium")]
+                self.assertEqual(neon_med["passes"], 1)
+                self.assertEqual(neon_med["failures"], 1)
+                self.assertAlmostEqual(neon_med["avg_quota_pct"], 4.0)  # weighted mean of 2.0 and 6.0!
+
+                custom_arm = ArmSpec("custom_cls", "sol", "low", "codex", tier=1)
+                custom_router = BanditRouter((custom_arm,))
+                custom_router.load_posterior(
+                    custom_arm, alpha=99.0, beta=1.0, observations=98, ewma_quota_pct=0.5, ewma_wall_min=2.0
+                )
+                disp_custom = Dispatcher(cfg, store, router=custom_router)
+                self.assertEqual(disp_custom.router.posteriors[custom_arm.arm_key].alpha, 99.0)
+
+                # 5. Path-traversal guard on log_path + _JOB_ID_RE filename exclusion + paused_diagnosis steer
+                from factory.web_detail import build_run_detail_payload
+                from factory.worker import inspect_worker_log
+
+                bad_log = root / "state" / "runs" / "jlog.txt"
+                bad_log.parent.mkdir(parents=True, exist_ok=True)
+                bad_log.write_text("reading docs/plan-reviews/factory-job-01.md\n", encoding="utf-8")
+                _ph, extracted_job, _cs = inspect_worker_log(bad_log)
+                self.assertIsNone(extracted_job)
+
+                store.record_run_start(
+                    run_id="r-outside", item="W-1", worktree_slug="w1", round_number=1,
+                    arm_key="single_module_rust:sol:low:codex", pid=99, pgid=99,
+                    log_path="/etc/hosts", now=10.0,
+                )
+                r_detail = build_run_detail_payload(cfg, store, "r-outside")
+                assert r_detail is not None
+                self.assertEqual(r_detail["log_tail"], "")
+
+                store.update_item_state("W-1", status="paused_diagnosis", consecutive_failures=2)
+                store.comment_on_item("W-1", "Doug", "Try keeping release manifest intact")
+                self.assertEqual(store.get_item("W-1").status, "queued")
+
+                # 6. Design-stage comment_on_item stays queued/steering, stop_run restores round, git flag guard & master link omission
+                from factory.web import render_needs_you_tab
+                from factory.web_detail import _worktree_diff_summary
+
+                store.upsert_item(
+                    "D-NOTE",
+                    "Design note steer",
+                    task_class="architectural_design",
+                    pipeline_stage="design",
+                    requires_spec=True,
+                )
+                store.update_item_state("D-NOTE", status="paused_escalated", consecutive_failures=2)
+                store.comment_on_item("D-NOTE", "Doug", "Split into two traits")
+                self.assertEqual(store.get_item("D-NOTE").status, "queued")
+
+                store.upsert_item("STOP-R4", "Stop final round", requires_spec=False, max_rounds=4)
+                store.update_item_state("STOP-R4", status="running", round_count=4)
+                store.acquire_worktree_lock(
+                    "stop-r4",
+                    item="STOP-R4",
+                    run_id="run-stop-r4",
+                    pid=999999,
+                    pgid=999999,
+                    proc_start_ticks=123456789,
+                )
+                store.record_run_start(
+                    run_id="run-stop-r4", item="STOP-R4", worktree_slug="stop-r4", round_number=4,
+                    arm_key="single_module_rust:sol:low:codex", pid=999999, pgid=999999,
+                    proc_start_ticks=123456789, now=10.0,
+                )
+                self.assertTrue(disp.stop_run_by_session_id("run-stop-r4", now=20.0))
+                stopped_row = store.get_item("STOP-R4")
+                assert stopped_row is not None
+                self.assertEqual(stopped_row.status, "queued")
+                self.assertEqual(stopped_row.round_count, 3)
+
+                pwn_out = root / "pwned_diff_out"
+                _worktree_diff_summary(cfg, "R47-55.01", f"--output={pwn_out}")
+                self.assertFalse(pwn_out.exists())
+                embedded_wt = cfg.worktrees_root / "embedded-repo"
+                (embedded_wt / ".git").mkdir(parents=True, exist_ok=True)
+                self.assertEqual(_worktree_diff_summary(cfg, "embedded-repo", "a" * 40), "")
+
+                needs_html = render_needs_you_tab(
+                    {
+                        "inbox": {
+                            "needs_you": [
+                                {
+                                    "id": 77,
+                                    "item": "master",
+                                    "category": "budget_trip",
+                                    "summary": "Master red",
+                                    "detail": "cargo test failed",
+                                }
+                            ]
+                        }
+                    },
+                    csrf_token="tok",
+                )
+                self.assertNotIn("/item/master", needs_html)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

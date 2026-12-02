@@ -1,0 +1,201 @@
+"""Command-line entrypoint for the single-home Software Factory (#6, #8, #9, #11)."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+import time
+
+from .config import load_config
+from .dispatcher import Dispatcher
+from .quota import collect_live_quotas
+from .spec import validate_acceptance_spec
+from .state import FactoryStore
+from .web import build_status_payload, create_web_server
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Melody single-home Software Factory")
+    parser.add_argument("--config", help="Path to external JSON/TOML factory config")
+    parser.add_argument("--state-db", help="Override SQLite state DB path")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="Print live factory status, telemetry, and mobile inbox JSON")
+    sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %, and ROI JSON")
+
+    add_p = sub.add_parser("enqueue", help="Enqueue a work item")
+    add_p.add_argument("--item", required=True)
+    add_p.add_argument("--title", required=True)
+    add_p.add_argument("--tier", type=int, default=2)
+    add_p.add_argument("--task-class", default="standard")
+    add_p.add_argument("--stage", default="build", choices=("design", "build"))
+    add_p.add_argument("--estimated-hours", type=float, default=1.0)
+    add_p.add_argument("--no-spec-required", action="store_true")
+    add_p.add_argument("--on-milestone", action="store_true")
+
+    spec_p = sub.add_parser("attach-spec", help="Validate and attach a 15-25 line Acceptance Spec")
+    spec_p.add_argument("--spec-file", required=True)
+    spec_p.add_argument("--approved-by", default=None)
+
+    des_p = sub.add_parser("attach-design", help="Attach an approved design/plan document to a work item")
+    des_p.add_argument("--item", required=True)
+    des_p.add_argument("--design-file", required=True)
+    des_p.add_argument("--approved-by", default=None)
+
+    sub.add_parser("reclassify", help="Re-label stored items using current Melody task classifier")
+
+    app_p = sub.add_parser("approve-spec", help="Mark a draft Acceptance Spec approved")
+    app_p.add_argument("--item", required=True)
+    app_p.add_argument("--approved-by", required=True)
+
+    route_p = sub.add_parser("route-model", help="Select a bandit arm for a task class and round")
+    route_p.add_argument("--task-class", default="standard")
+    route_p.add_argument("--round", type=int, default=1)
+
+    stop_p = sub.add_parser("stop-run", help="Stop a running lane strictly by recorded session run_id")
+    stop_p.add_argument("--run-id", required=True)
+
+    def_p = sub.add_parser("record-deferred-result", help="Record post-landing deferred suite pass/fail on master")
+    def_p.add_argument("--exit-code", type=int, required=True)
+
+    tick_p = sub.add_parser("tick", help="Run one deterministic reap/review + batch-land + dispatch cycle")
+    tick_p.add_argument("--base-sha", default=None)
+    tick_p.add_argument("--host-overloaded", action="store_true")
+
+    loop_p = sub.add_parser("daemon", help="Run continuous deterministic tick loop")
+    loop_p.add_argument("--interval-sec", type=float, default=15.0)
+    loop_p.add_argument("--max-ticks", type=int, default=0, help="0 = run indefinitely")
+
+    web_p = sub.add_parser("serve-web", help="Serve mobile-first Tailscale Factory Web UI over SQLite")
+    web_p.add_argument("--host", default=None, help="Bind address (127.0.0.1 or Tailscale IPv4)")
+    web_p.add_argument("--port", type=int, default=None, help="TCP port (default from config: 8780)")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    cfg = load_config(args.config)
+    if args.state_db:
+        from dataclasses import replace
+
+        cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
+
+    if args.command == "serve-web":
+        server = create_web_server(cfg, host=args.host, port=args.port)
+        addr = server.server_address
+        print(f"serving factory web UI on http://{addr[0]}:{addr[1]}/", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return 0
+
+    if args.command == "daemon":
+        ticks = 0
+        while args.max_ticks <= 0 or ticks < args.max_ticks:
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                disp = Dispatcher(cfg, store)
+                summary = disp.tick()
+                print(json.dumps(asdict(summary), sort_keys=True), flush=True)
+            finally:
+                store.close()
+            ticks += 1
+            if args.max_ticks > 0 and ticks >= args.max_ticks:
+                break
+            time.sleep(max(1.0, args.interval_sec))
+        return 0
+
+    store = FactoryStore(cfg.state_db_path)
+    try:
+        dispatcher = Dispatcher(cfg, store)
+        if args.command == "status":
+            payload = build_status_payload(cfg, store)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "telemetry":
+            print(json.dumps(asdict(dispatcher.telemetry_report()), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "enqueue":
+            store.upsert_item(
+                args.item,
+                args.title,
+                tier=args.tier,
+                task_class=args.task_class,
+                pipeline_stage=args.stage,
+                estimated_hours=args.estimated_hours,
+                requires_spec=not args.no_spec_required,
+                on_milestone=args.on_milestone,
+                max_rounds=cfg.max_rounds_off_milestone,
+            )
+            print(f"enqueued: {args.item}")
+            return 0
+
+        if args.command == "attach-spec":
+            raw = Path(args.spec_file).read_text(encoding="utf-8")
+            spec = validate_acceptance_spec(raw, approved_by=args.approved_by)
+            store.attach_spec(spec)
+            row = store.get_item(spec.item)
+            print(
+                f"attached spec: item={spec.item} class={row.task_class if row else spec.melody_class} "
+                f"sha256={spec.spec_sha256} approved={spec.is_approved}"
+            )
+            return 0
+
+        if args.command == "attach-design":
+            raw_design = Path(args.design_file).read_text(encoding="utf-8")
+            d_sha = store.attach_design(args.item, raw_design, approved_by=args.approved_by)
+            row = store.get_item(args.item)
+            print(
+                f"attached design: item={args.item} class={row.task_class if row else ''} "
+                f"stage={row.pipeline_stage if row else ''} sha256={d_sha}"
+            )
+            return 0
+
+        if args.command == "reclassify":
+            changes = store.reclassify_items()
+            print(json.dumps({"changed_count": len(changes), "changes": changes}, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "approve-spec":
+            spec = store.approve_spec(args.item, args.approved_by)
+            print(f"approved spec: item={spec.item} by={spec.approved_by} sha256={spec.spec_sha256}")
+            return 0
+
+        if args.command == "route-model":
+            quotas = collect_live_quotas(cfg, store)
+            choice = dispatcher.router.select_arm(args.task_class, quotas, round_number=args.round)
+            print(json.dumps(asdict(choice), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "stop-run":
+            stopped = dispatcher.stop_run_by_session_id(args.run_id)
+            print(f"stopped={stopped} run_id={args.run_id}")
+            return 0 if stopped else 1
+
+        if args.command == "record-deferred-result":
+            failed = int(args.exit_code) != 0
+            dispatcher.set_master_deferred_failed(failed)
+            print(f"master_green={not failed} exit_code={args.exit_code}")
+            return 0
+
+        if args.command == "tick":
+            summary = dispatcher.tick(base_sha=args.base_sha, host_overloaded=args.host_overloaded)
+            print(json.dumps(asdict(summary), indent=2, sort_keys=True))
+            return 0
+
+        return 2
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,741 @@
+"""Model-card-driven, quota-aware Thompson-sampling router over (melody_class, model, effort, pool) (#9).
+
+Key properties:
+  - Separates Melody task classes (`MELODY_CLASSES` across design, design_review, build,
+    diff_review, and diagnosis) from vendor model-card capability profiles (`ModelCardSpec`).
+  - Mechanically enforces upward model-card ceilings (never routes small/fast models above
+    what their vendor card advertises) and forbids `opus` (`fable` is the frontier Claude model),
+    while allowing strong models at `low`/`medium` effort (`astra+low`, `fable+low`) to compete
+    in lighter classes when minimal thinking tokens burn less quota.
+  - Derives live pass-rate and quota-burn posteriors directly from SQLite `runs` (`GROUP BY`
+    `melody_class, pool, model, effort`) with zero stale cache rebuilds.
+  - Explores cheaper (`tier == 1`) or under-sampled (`observations < 3`) eligible combinations
+    on ~10-15% (`explore_rate`) of Round-1 runs, and escalates to top eligible strength on
+    `round_number >= 2`.
+  - Zero penalty on `SCORE_GAP` (`exit 42`) or host signal aborts (`137`, `-15`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import random
+import re
+from typing import Any
+
+FORBIDDEN_MODELS: frozenset[str] = frozenset({"opus"})
+
+MELODY_CLASSES: tuple[str, ...] = (
+    # Design & pre-code verification stages
+    "scoped_spec_draft",
+    "architectural_design",
+    "design_review",
+    # Build stages (classified from approved design + spec)
+    "mechanical_sync",
+    "score_ui",
+    "score_workflow",
+    "single_module_rust",
+    "cross_crate_plumbing",
+    "compiler_k3_core",
+    # Post-code verification & exception stages
+    "diff_review",
+    "diagnosis",
+)
+
+MELODY_CLASS_SET: frozenset[str] = frozenset(MELODY_CLASSES)
+
+MELODY_CLASS_STAGE: dict[str, str] = {
+    "scoped_spec_draft": "design",
+    "architectural_design": "design",
+    "design_review": "design_review",
+    "mechanical_sync": "build",
+    "score_ui": "build",
+    "score_workflow": "build",
+    "single_module_rust": "build",
+    "cross_crate_plumbing": "build",
+    "compiler_k3_core": "build",
+    "diff_review": "diff_review",
+    "diagnosis": "diagnosis",
+}
+
+# Minimum model-card ceiling_tier required to be eligible for each Melody task class.
+# Enforces upward pruning: tier-1 mini/fast models (terra, haiku, hydrogen) can never
+# be configured onto tier-2/tier-3 multi-crate, compiler/K3, or adversarial review classes.
+MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
+    "scoped_spec_draft": 1,
+    "architectural_design": 3,
+    "design_review": 3,
+    "mechanical_sync": 1,
+    "score_ui": 1,
+    "score_workflow": 2,
+    "single_module_rust": 1,
+    "cross_crate_plumbing": 2,
+    "compiler_k3_core": 3,
+    "diff_review": 3,
+    "diagnosis": 1,
+}
+
+LEGACY_CLASS_ALIASES: dict[str, str] = {
+    "standard": "single_module_rust",
+    "compiler_rust": "compiler_k3_core",
+    "score_app": "score_workflow",
+    "review": "diff_review",
+}
+
+
+def normalize_melody_class(task_class: str) -> str:
+    cleaned = (task_class or "").strip()
+    if not cleaned:
+        return "single_module_rust"
+    return LEGACY_CLASS_ALIASES.get(cleaned, cleaned)
+
+
+@dataclass(frozen=True)
+class ModelCardSpec:
+    """Vendor model-card capability ceiling and supported reasoning-effort knobs."""
+
+    pool: str
+    model: str
+    supported_efforts: tuple[str, ...]
+    ceiling_tier: int  # 1 = focused/mini/flash, 2 = everyday/multi-component, 3 = frontier systems/review
+    effort_quota_priors: dict[str, float] = field(default_factory=dict)
+    summary: str = ""
+
+    def __post_init__(self) -> None:
+        if self.model.lower() in FORBIDDEN_MODELS or "opus" in self.model.lower():
+            raise ValueError(f"model {self.model!r} is forbidden; use 'fable' for frontier Claude work")
+        if self.ceiling_tier not in (1, 2, 3):
+            raise ValueError(f"ceiling_tier must be 1, 2, or 3 (got {self.ceiling_tier})")
+        if not self.supported_efforts:
+            raise ValueError(f"model card {self.pool}:{self.model} must list supported_efforts")
+
+    @property
+    def card_key(self) -> str:
+        return f"{self.pool}:{self.model}"
+
+    def quota_prior_for(self, effort: str) -> float:
+        return float(self.effort_quota_priors.get(effort, 2.0))
+
+
+DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
+    # OpenAI / Codex (`models_cache.json` + OpenAI Reasoning Guide)
+    ModelCardSpec(
+        pool="codex",
+        model="terra",
+        supported_efforts=("low", "medium", "high"),
+        ceiling_tier=1,
+        effort_quota_priors={"low": 0.4, "medium": 0.7, "high": 1.1},
+        summary="Mini model for focused, mechanical edits and formatting",
+    ),
+    ModelCardSpec(
+        pool="codex",
+        model="sol",
+        supported_efforts=("low", "medium", "high", "xhigh"),
+        ceiling_tier=2,
+        effort_quota_priors={"low": 0.6, "medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        summary="Everyday coding and multi-component engineering across effort tiers",
+    ),
+    ModelCardSpec(
+        pool="codex",
+        model="astra",
+        supported_efforts=("low", "medium", "high", "xhigh", "max"),
+        ceiling_tier=3,
+        effort_quota_priors={"low": 0.9, "medium": 1.6, "high": 2.8, "xhigh": 4.2, "max": 6.0},
+        summary="Frontier model for demanding systems reasoning, design, and cold review (default effort: low)",
+    ),
+    # Anthropic / Claude (Anthropic Model & Effort Docs; `fable` replaces `opus`)
+    ModelCardSpec(
+        pool="claude",
+        model="haiku",
+        supported_efforts=("low", "medium", "high"),
+        ceiling_tier=1,
+        effort_quota_priors={"low": 0.3, "medium": 0.5, "high": 0.9},
+        summary="Fastest tier for classification, extraction, and mechanical edits",
+    ),
+    ModelCardSpec(
+        pool="claude",
+        model="sonnet",
+        supported_efforts=("low", "medium", "high"),
+        ceiling_tier=2,
+        effort_quota_priors={"low": 0.8, "medium": 1.4, "high": 2.4},
+        summary="Balanced everyday software engineering and multi-module coding",
+    ),
+    ModelCardSpec(
+        pool="claude",
+        model="fable",
+        supported_efforts=("low", "medium", "high", "xhigh", "max"),
+        ceiling_tier=3,
+        effort_quota_priors={"low": 1.2, "medium": 2.2, "high": 3.8, "xhigh": 5.5, "max": 7.5},
+        summary="Frontier Claude model for architectural design, deep invariants, diagnosis, and cold review",
+    ),
+    # Google / Gemini (`agy` CLI + Gemini Thinking Guide)
+    ModelCardSpec(
+        pool="agy",
+        model="hydrogen",
+        supported_efforts=("high",),
+        ceiling_tier=1,
+        effort_quota_priors={"high": 0.6},
+        summary="Flash workhorse for scoped plan drafts, first-pass diagnosis, unit tests, and UI scaffolding",
+    ),
+    ModelCardSpec(
+        pool="agy",
+        model="neon",
+        supported_efforts=("medium", "high", "xhigh"),
+        ceiling_tier=2,
+        effort_quota_priors={"medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        summary="Standard multi-step feature and cross-module implementation",
+    ),
+    ModelCardSpec(
+        pool="agy",
+        model="carbon",
+        supported_efforts=("medium", "high"),
+        ceiling_tier=3,
+        effort_quota_priors={"medium": 1.8, "high": 3.0},
+        summary="Deep multi-file architectural analysis, invariants, and gating review",
+    ),
+)
+
+# Canonical Melody class -> eligible `pool:model:effort` candidates (with optional `:tier` override).
+# Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = retry escalation.
+DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
+    "scoped_spec_draft": (
+        "agy:hydrogen:high:1",
+        "codex:sol:low:1",
+        "codex:astra:low:1",
+        "claude:fable:low:1",
+        "codex:sol:medium:2",
+        "claude:sonnet:medium:2",
+        "agy:neon:medium:2",
+        "codex:astra:high:3",
+        "claude:fable:high:3",
+    ),
+    "architectural_design": (
+        "codex:astra:medium:1",
+        "claude:fable:medium:1",
+        "agy:carbon:medium:1",
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "design_review": (
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "mechanical_sync": (
+        "codex:terra:low:1",
+        "claude:haiku:medium:1",
+        "codex:sol:low:2",
+        "agy:hydrogen:high:2",
+        "codex:astra:low:2",
+        "claude:fable:low:2",
+        "codex:sol:medium:3",
+        "claude:sonnet:medium:3",
+    ),
+    "score_ui": (
+        "agy:hydrogen:high:1",
+        "codex:sol:low:1",
+        "codex:astra:low:1",
+        "claude:fable:low:1",
+        "codex:sol:medium:2",
+        "claude:sonnet:medium:2",
+        "agy:neon:high:2",
+        "claude:fable:high:3",
+        "codex:astra:high:3",
+    ),
+    "score_workflow": (
+        "codex:sol:medium:1",
+        "claude:sonnet:medium:1",
+        "codex:astra:low:1",
+        "claude:fable:low:1",
+        "agy:neon:high:2",
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "claude:fable:high:3",
+        "codex:astra:high:3",
+    ),
+    "single_module_rust": (
+        "agy:hydrogen:high:1",
+        "codex:sol:low:1",
+        "codex:astra:low:1",
+        "claude:fable:low:1",
+        "codex:sol:medium:2",
+        "claude:sonnet:medium:2",
+        "agy:neon:medium:2",
+        "codex:astra:medium:2",
+        "claude:fable:high:3",
+        "codex:astra:high:3",
+    ),
+    "cross_crate_plumbing": (
+        "codex:sol:medium:1",
+        "claude:sonnet:medium:1",
+        "codex:astra:medium:1",
+        "claude:fable:medium:1",
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "agy:neon:high:2",
+        "claude:fable:high:3",
+        "codex:astra:high:3",
+    ),
+    "compiler_k3_core": (
+        "codex:astra:medium:1",
+        "claude:fable:medium:1",
+        "agy:carbon:medium:1",
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "diff_review": (
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "diagnosis": (
+        "agy:hydrogen:high:1",
+        "codex:astra:low:1",
+        "claude:fable:low:1",
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:neon:xhigh:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class PoolQuotaSnapshot:
+    pool_id: str
+    remaining_pct: float  # 0.0 .. 100.0
+    hours_until_reset: float
+    cancelling: bool = False
+    weekly_remaining_pct: float = 100.0
+    weekly_hours_until_reset: float = 168.0
+
+    def scarcity_weight(self) -> float:
+        if self.cancelling:
+            return 0.0
+        if self.remaining_pct <= 0.0 or self.weekly_remaining_pct <= 0.0:
+            return float("inf")
+        short_term = max(0.0, self.hours_until_reset) / max(self.remaining_pct, 1.0)
+        weekly = max(0.0, self.weekly_hours_until_reset) / max(self.weekly_remaining_pct * 8.0, 1.0)
+        return max(short_term, weekly)
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining_pct <= 2.0 or self.weekly_remaining_pct <= 1.0
+
+
+_AGY_5H_RE = re.compile(
+    r"5h[^\n]*?([0-9]+(?:\.[0-9]+)?)%\s*(?:used|remaining)?[^\n]*?([0-9]+(?:\.[0-9]+)?)h",
+    re.IGNORECASE,
+)
+_AGY_WEEK_RE = re.compile(
+    r"weekly[^\n]*?([0-9]+(?:\.[0-9]+)?)%\s*(?:used|remaining)?[^\n]*?([0-9]+(?:\.[0-9]+)?)h",
+    re.IGNORECASE,
+)
+
+
+def parse_agy_usage_text(
+    pool_id: str,
+    text: str,
+    *,
+    cancelling: bool = False,
+) -> PoolQuotaSnapshot:
+    """Parse `agy /usage` output reporting 5h and weekly usage/remaining percentages."""
+    rem_5h = 100.0
+    hrs_5h = 5.0
+    m5 = _AGY_5H_RE.search(text)
+    if m5:
+        pct = float(m5.group(1))
+        rem_5h = pct if "remaining" in m5.group(0).lower() else max(0.0, 100.0 - pct)
+        hrs_5h = float(m5.group(2))
+
+    rem_wk = 100.0
+    hrs_wk = 168.0
+    mw = _AGY_WEEK_RE.search(text)
+    if mw:
+        pct = float(mw.group(1))
+        rem_wk = pct if "remaining" in mw.group(0).lower() else max(0.0, 100.0 - pct)
+        hrs_wk = float(mw.group(2))
+
+    return PoolQuotaSnapshot(
+        pool_id=pool_id,
+        remaining_pct=rem_5h,
+        hours_until_reset=hrs_5h,
+        cancelling=cancelling,
+        weekly_remaining_pct=rem_wk,
+        weekly_hours_until_reset=hrs_wk,
+    )
+
+
+def parse_codex_usage(
+    pool_id: str,
+    used_percent: float,
+    hours_until_reset: float,
+    *,
+    weekly_used_percent: float = 0.0,
+    weekly_hours_until_reset: float = 168.0,
+    cancelling: bool = False,
+) -> PoolQuotaSnapshot:
+    return PoolQuotaSnapshot(
+        pool_id=pool_id,
+        remaining_pct=max(0.0, 100.0 - float(used_percent)),
+        hours_until_reset=max(0.0, float(hours_until_reset)),
+        cancelling=cancelling,
+        weekly_remaining_pct=max(0.0, 100.0 - float(weekly_used_percent)),
+        weekly_hours_until_reset=max(0.0, float(weekly_hours_until_reset)),
+    )
+
+
+@dataclass(frozen=True)
+class ArmSpec:
+    task_class: str  # Melody task class (e.g. "score_ui", "single_module_rust", "compiler_k3_core", "diff_review")
+    model: str  # e.g. "hydrogen", "neon", "carbon", "terra", "sol", "astra", "haiku", "sonnet", "fable"
+    effort: str  # e.g. "low", "medium", "high", "xhigh", "max"
+    pool: str  # e.g. "codex", "claude", "agy"
+    tier: int  # within-class role: 1 = cheaper discovery, 2 = workhorse, 3 = escalated retry
+    quota_prior_pct: float = 2.0
+
+    def __post_init__(self) -> None:
+        if self.model.lower() in FORBIDDEN_MODELS or "opus" in self.model.lower():
+            raise ValueError(f"model {self.model!r} is forbidden; use 'fable'")
+
+    @property
+    def arm_key(self) -> str:
+        return f"{self.task_class}:{self.model}:{self.effort}:{self.pool}"
+
+
+def build_arms_from_model_cards(
+    model_cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
+    class_routing: dict[str, tuple[str, ...] | list[str]] | None = None,
+    *,
+    allowed_pools: set[str] | frozenset[str] | None = None,
+) -> tuple[ArmSpec, ...]:
+    """Compile `(melody_class, model, effort, pool)` arms from model cards + routing map.
+
+    Mechanically enforces:
+      1. Every referenced `pool:model` exists in `model_cards` (when `allowed_pools` includes `pool`).
+      2. Every `effort` is advertised in `card.supported_efforts`.
+      3. Upward pruning: `card.ceiling_tier >= MELODY_CLASS_MIN_MODEL_TIER[melody_class]`.
+    """
+    cards_by_key = {card.card_key: card for card in model_cards}
+    routing = DEFAULT_CLASS_ROUTING if class_routing is None else class_routing
+    built: list[ArmSpec] = []
+    for melody_class, specs in routing.items():
+        min_tier = MELODY_CLASS_MIN_MODEL_TIER.get(melody_class, 1)
+        for raw in specs:
+            parts = [p.strip() for p in str(raw).split(":")]
+            if len(parts) not in (3, 4):
+                raise ValueError(
+                    f"invalid routing spec {raw!r} in class {melody_class!r}; "
+                    "expected 'pool:model:effort' or 'pool:model:effort:tier'"
+                )
+            pool, model, effort = parts[0], parts[1], parts[2]
+            explicit_tier = int(parts[3]) if len(parts) == 4 else None
+            if allowed_pools is not None and pool not in allowed_pools:
+                continue
+            card = cards_by_key.get(f"{pool}:{model}")
+            if card is None:
+                raise ValueError(
+                    f"class {melody_class!r} references unadvertised model {pool}:{model} "
+                    f"(known cards: {sorted(cards_by_key)})"
+                )
+            if effort not in card.supported_efforts:
+                raise ValueError(
+                    f"model card {pool}:{model} does not advertise effort={effort!r} "
+                    f"(supported: {list(card.supported_efforts)})"
+                )
+            if card.ceiling_tier < min_tier:
+                raise ValueError(
+                    f"upward model-card violation: {pool}:{model} (ceiling_tier={card.ceiling_tier}) "
+                    f"cannot be routed to {melody_class!r} (requires ceiling_tier>={min_tier})"
+                )
+            if explicit_tier is not None:
+                arm_tier = explicit_tier
+            elif effort == "low" or card.ceiling_tier == 1:
+                arm_tier = 1
+            elif effort in {"xhigh", "max"} or card.ceiling_tier == 3:
+                arm_tier = 3
+            else:
+                arm_tier = 2
+            built.append(
+                ArmSpec(
+                    task_class=melody_class,
+                    model=model,
+                    effort=effort,
+                    pool=pool,
+                    tier=arm_tier,
+                    quota_prior_pct=card.quota_prior_for(effort),
+                )
+            )
+    return tuple(built)
+
+
+def validate_arms_against_model_cards(
+    arms: tuple[ArmSpec, ...] | list[ArmSpec],
+    model_cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
+) -> None:
+    """Enforce model-card supported_efforts and upward ceiling_tier on explicit arms."""
+    cards_by_key = {card.card_key: card for card in model_cards}
+    for arm in arms:
+        card = cards_by_key.get(f"{arm.pool}:{arm.model}")
+        if card is None:
+            continue
+        if arm.effort not in card.supported_efforts:
+            raise ValueError(
+                f"model card {arm.pool}:{arm.model} does not advertise effort={arm.effort!r} "
+                f"(supported: {list(card.supported_efforts)})"
+            )
+        norm_cls = normalize_melody_class(arm.task_class)
+        min_tier = MELODY_CLASS_MIN_MODEL_TIER.get(norm_cls, 1)
+        if card.ceiling_tier < min_tier:
+            raise ValueError(
+                f"upward model-card violation: {arm.pool}:{arm.model} (ceiling_tier={card.ceiling_tier}) "
+                f"cannot be routed to {arm.task_class!r} (requires ceiling_tier>={min_tier})"
+            )
+
+
+DEFAULT_ARMS: tuple[ArmSpec, ...] = build_arms_from_model_cards(
+    DEFAULT_MODEL_CARDS,
+    DEFAULT_CLASS_ROUTING,
+)
+
+
+@dataclass
+class ArmPosterior:
+    arm: ArmSpec
+    alpha: float = 2.0
+    beta: float = 1.0
+    observations: int = 0
+    ewma_quota_pct: float = 2.0
+    ewma_wall_min: float = 10.0
+
+
+@dataclass(frozen=True)
+class RoutingChoice:
+    arm: ArmSpec
+    mode: str  # "thompson", "explore", "escalate"
+    sampled_score: float
+    scarcity_penalty: float
+
+
+class BanditRouter:
+    """Thompson-sampling router balancing clean-landing probability against pool scarcity."""
+
+    def __init__(
+        self,
+        arms: list[ArmSpec] | tuple[ArmSpec, ...] = DEFAULT_ARMS,
+        *,
+        explore_rate: float = 0.125,
+        cost_scale: float = 0.04,
+        rng: random.Random | None = None,
+    ) -> None:
+        if not (0.0 <= explore_rate <= 0.50):
+            raise ValueError(f"explore_rate must be in [0.0, 0.5], got {explore_rate}")
+        self.explore_rate = explore_rate
+        self.cost_scale = cost_scale
+        self._rng = rng or random.Random()
+        self.posteriors: dict[str, ArmPosterior] = {
+            arm.arm_key: ArmPosterior(arm=arm, ewma_quota_pct=max(0.1, arm.quota_prior_pct))
+            for arm in arms
+        }
+
+    def register_arm(self, arm: ArmSpec) -> None:
+        self.posteriors.setdefault(
+            arm.arm_key,
+            ArmPosterior(arm=arm, ewma_quota_pct=max(0.1, arm.quota_prior_pct)),
+        )
+
+    def load_posterior(
+        self,
+        arm: ArmSpec,
+        *,
+        alpha: float,
+        beta: float,
+        observations: int,
+        ewma_quota_pct: float,
+        ewma_wall_min: float,
+    ) -> None:
+        self.posteriors[arm.arm_key] = ArmPosterior(
+            arm=arm,
+            alpha=max(0.5, alpha),
+            beta=max(0.5, beta),
+            observations=max(0, observations),
+            ewma_quota_pct=max(0.05, ewma_quota_pct),
+            ewma_wall_min=max(0.1, ewma_wall_min),
+        )
+
+    def hydrate_from_live_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Populate posteriors directly from a live SQLite `GROUP BY` over `runs`."""
+        for post in self.posteriors.values():
+            post.alpha = 2.0
+            post.beta = 1.0
+            post.observations = 0
+            post.ewma_quota_pct = max(0.1, post.arm.quota_prior_pct)
+            post.ewma_wall_min = 10.0
+
+        for row in rows:
+            raw_cls = str(row.get("melody_class") or "single_module_rust")
+            norm_cls = normalize_melody_class(raw_cls)
+            model = str(row["model"])
+            effort = str(row.get("effort") or "high")
+            pool = str(row["pool"])
+            passes = int(row.get("passes") or 0)
+            failures = int(row.get("failures") or 0)
+            obs = passes + failures
+            if obs <= 0:
+                continue
+
+            key = f"{norm_cls}:{model}:{effort}:{pool}"
+            exact_key = f"{raw_cls}:{model}:{effort}:{pool}"
+            target_key = exact_key if exact_key in self.posteriors else key
+            if target_key not in self.posteriors:
+                # Historical run from an older arm config: preserve visibility in telemetry
+                synth = ArmSpec(norm_cls, model, effort, pool, tier=2)
+                self.posteriors[synth.arm_key] = ArmPosterior(arm=synth)
+                target_key = synth.arm_key
+
+            post = self.posteriors[target_key]
+            post.alpha = 2.0 + float(passes)
+            post.beta = 1.0 + float(failures)
+            post.observations = obs
+            avg_q = row.get("avg_quota_pct")
+            if avg_q is not None and float(avg_q) > 0.0:
+                post.ewma_quota_pct = max(0.05, float(avg_q))
+            avg_m = row.get("avg_wall_min")
+            if avg_m is not None and float(avg_m) > 0.0:
+                post.ewma_wall_min = max(0.1, float(avg_m))
+
+    def has_available_arm(
+        self,
+        task_class: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+        *,
+        exclude_pools: set[str] | frozenset[str] | None = None,
+        allowed_pools: set[str] | frozenset[str] | None = None,
+    ) -> bool:
+        blocked = exclude_pools or frozenset()
+        has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
+        effective_class = task_class if has_exact else normalize_melody_class(task_class)
+        return any(
+            post.arm.task_class == effective_class
+            and post.arm.pool not in blocked
+            and (allowed_pools is None or post.arm.pool in allowed_pools)
+            and not quotas.get(
+                post.arm.pool,
+                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
+            ).exhausted
+            for post in self.posteriors.values()
+        )
+
+    def select_arm(
+        self,
+        task_class: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+        *,
+        round_number: int = 1,
+        exclude_pools: set[str] | frozenset[str] | None = None,
+        allowed_pools: set[str] | frozenset[str] | None = None,
+    ) -> RoutingChoice:
+        blocked = exclude_pools or frozenset()
+        has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
+        effective_class = task_class if has_exact else normalize_melody_class(task_class)
+
+        candidates = [
+            post
+            for post in self.posteriors.values()
+            if post.arm.task_class == effective_class
+            and post.arm.pool not in blocked
+            and (allowed_pools is None or post.arm.pool in allowed_pools)
+            and not quotas.get(
+                post.arm.pool,
+                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
+            ).exhausted
+        ]
+        if not candidates:
+            raise RuntimeError(
+                f"no non-exhausted bandit arms available for task_class={task_class!r} "
+                f"(resolved={effective_class!r})"
+            )
+
+        # Round >= 2 automatic strength escalation: prefer highest available tier in this class.
+        if round_number >= 2:
+            max_tier = max(c.arm.tier for c in candidates)
+            escalated = [c for c in candidates if c.arm.tier == max_tier]
+            return self._score_and_pick(escalated, quotas, mode="escalate")
+
+        # Round 1 discovery (~10-15%): try cheaper tier=1 or under-sampled (<3 runs) combinations.
+        exploratory = [c for c in candidates if c.arm.tier == 1 or c.observations < 3]
+        if exploratory and self._rng.random() < self.explore_rate:
+            return self._score_and_pick(exploratory, quotas, mode="explore")
+
+        # Normal Thompson sampling across proven/standard tiers (or all if only tier 1 exists).
+        workhorses = [c for c in candidates if c.arm.tier >= 2] or candidates
+        return self._score_and_pick(workhorses, quotas, mode="thompson")
+
+    def _score_and_pick(
+        self,
+        pool_candidates: list[ArmPosterior],
+        quotas: dict[str, PoolQuotaSnapshot],
+        *,
+        mode: str,
+    ) -> RoutingChoice:
+        best_choice: RoutingChoice | None = None
+        best_utility = float("-inf")
+        for post in pool_candidates:
+            snap = quotas.get(
+                post.arm.pool,
+                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
+            )
+            sampled_prob = self._rng.betavariate(post.alpha, post.beta)
+            scarcity = snap.scarcity_weight()
+            penalty = self.cost_scale * scarcity * post.ewma_quota_pct
+            speed_penalty = 0.002 * min(post.ewma_wall_min, 60.0)
+            utility = sampled_prob - penalty - speed_penalty
+            if utility > best_utility:
+                best_utility = utility
+                best_choice = RoutingChoice(
+                    arm=post.arm,
+                    mode=mode,
+                    sampled_score=sampled_prob,
+                    scarcity_penalty=penalty,
+                )
+        if best_choice is None:
+            raise RuntimeError("bandit candidate list unexpectedly empty")
+        return best_choice
+
+    def record_outcome(
+        self,
+        arm_key: str,
+        *,
+        clean_land: bool,
+        zero_penalty: bool = False,
+        quota_delta_pct: float = 0.0,
+        wall_minutes: float = 1.0,
+    ) -> ArmPosterior:
+        if arm_key not in self.posteriors:
+            parts = arm_key.split(":")
+            if len(parts) == 4:
+                synth = ArmSpec(parts[0], parts[1], parts[2], parts[3], tier=2)
+                self.posteriors[arm_key] = ArmPosterior(arm=synth)
+            else:
+                raise KeyError(f"unknown bandit arm: {arm_key}")
+        post = self.posteriors[arm_key]
+        weight = 0.25
+        post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * max(0.05, quota_delta_pct)
+        post.ewma_wall_min = (1.0 - weight) * post.ewma_wall_min + weight * max(0.1, wall_minutes)
+        if not zero_penalty:
+            post.observations += 1
+            if clean_land:
+                post.alpha += 1.0
+            else:
+                post.beta += 1.0
+        return post

@@ -1,0 +1,62 @@
+"""Deterministic `setsid` child wrapper that records exact exit code and timing to disk.
+
+Allows separate `tick` CLI invocations (which are not the parent process of a
+backgrounded `setsid` worker) to read the exact exit code (`0`, `42`, `1`, or signal)
+and wall-clock span once the session PGID terminates.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Software Factory session runner shim")
+    parser.add_argument("--exit-file", required=True, type=Path)
+    parser.add_argument("--stdin-file", type=Path, default=None)
+    parser.add_argument("cmd", nargs=argparse.REMAINDER)
+    args = parser.parse_args(argv)
+
+    cmd = list(args.cmd)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        print("runner_shim: missing command after --", file=sys.stderr)
+        return 2
+
+    started_at = time.time()
+    stdin_fh = None
+    try:
+        if args.stdin_file is not None:
+            stdin_fh = args.stdin_file.open("rb")
+        proc = subprocess.run(
+            cmd,
+            stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+            check=False,
+        )
+        rc = int(proc.returncode)
+    finally:
+        if stdin_fh is not None:
+            stdin_fh.close()
+
+    ended_at = time.time()
+    payload = {
+        "exit_code": rc,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "duration_sec": round(max(0.0, ended_at - started_at), 3),
+    }
+    args.exit_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = args.exit_file.with_name(f".{args.exit_file.name}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp_path.replace(args.exit_file)
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
