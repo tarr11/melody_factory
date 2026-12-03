@@ -343,7 +343,7 @@ def write_worker_brief(
             "\n## Factory Design Execution Context & First-Principles Physics Checks\n"
             f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
             f"{memory_bullet}"
-            f"- Deliverable: Author `docs/designs/{slug}.md` (concise: <= 200 non-empty lines and <= 24 KB; use "
+            f"- Deliverable: Author `docs/designs/{slug}.md` (concise: <= 230 non-empty lines and <= 28,000 bytes, plus any companion docs named in the Sealed Spec; use "
             "exact Score/Rust/wire signatures and compact tables instead of multi-hundred-word prose paragraphs so "
             "bugs cannot hide) and commit cleanly on `{branch_name}` without pushing (`docs/plan-reviews/` is minted from SQLite).\n"
             "- Include a `## Back-of-the-Envelope & Concurrency` table stating exact numbers for RTTs per read/write, "

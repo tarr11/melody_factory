@@ -681,6 +681,7 @@ class Dispatcher:
                     quota_delta_pct=quota_delta_pct,
                     now=ts,
                 )
+                is_docs_only_deliverable = tuple(row.allowed_languages) == ("docs",) and bool(branch_ref and head_sha)
                 self.store.attach_design(
                     item_id,
                     design_doc,
@@ -696,6 +697,18 @@ class Dispatcher:
                     wall_minutes=wall_minutes,
                 )
                 self.store.save_bandit_posterior(post, now=ts)
+                if is_docs_only_deliverable:
+                    self.store.update_item_state(
+                        item_id,
+                        status="ready_to_land",
+                        round_count=row.round_count,
+                        consecutive_failures=0,
+                        diagnosis_note=None,
+                        branch_ref=branch_ref,
+                        head_sha=head_sha,
+                        now=ts,
+                    )
+                    return "ready_to_land"
                 return "queued"
 
             if not branch_ref or not head_sha:

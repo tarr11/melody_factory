@@ -223,6 +223,30 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
                 )
                 self.assertIn("Subtractive fix rule:", rev_prompt)
                 self.assertIn("MUST recommend DELETING that mechanism", rev_prompt)
+
+                # Verify docs-only design item transitions directly to ready_to_land upon dual design_review pass
+                from factory.bandit import PoolQuotaSnapshot
+                from factory.dispatcher import Dispatcher
+                disp = Dispatcher(cfg, store)
+                r = disp.dispatch_one(
+                    "eng-sub",
+                    base_sha="a" * 40,
+                    quotas={"codex": PoolQuotaSnapshot("codex", 90.0, 4.0)},
+                    launcher=lambda *_: (9101, 9101),
+                )
+                next_st = disp.complete_run(
+                    r.run_id,
+                    exit_code=0,
+                    branch_ref="factory/eng-sub",
+                    head_sha="b" * 40,
+                    completed_design_text="# Clean Approved Design",
+                    design_approved_by="pre-screened:claude+codex:fable+astra",
+                )
+                self.assertEqual(next_st, "ready_to_land")
+                updated = store.get_item("eng-sub")
+                assert updated is not None
+                self.assertEqual(updated.status, "ready_to_land")
+                self.assertEqual(updated.head_sha, "b" * 40)
             finally:
                 store.close()
 
