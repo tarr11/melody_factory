@@ -145,6 +145,87 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
             pools = {d[0] for d in dual}
             self.assertEqual(pools, {"claude", "codex"})
 
+    def test_subtractive_retry_mandate_truth_probes_and_reviewer_deletion_bias(self) -> None:
+        from factory.config import PoolConfig
+        from factory.spec import validate_acceptance_spec
+        from factory.worker import filter_and_frame_prior_rejection, write_worker_brief
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "f.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("eng-sub", "Engine subtractive test", pipeline_stage="design")
+                spec = validate_acceptance_spec(
+                    "\n".join(
+                        [
+                            "item: eng-sub",
+                            "melody_class: architectural_design",
+                            "allowed_languages: docs",
+                            "## Outcome",
+                            "Single-channel operator submission over operator.sock.",
+                            "Embedded SQLite truth driver with WAL and backup.",
+                            "Score-owned static route and header lowering.",
+                            "## Non-goals",
+                            "- Never keep `controller.k3` or parallel spool queues.",
+                            "- Never add `.rs` files under `open/control/`.",
+                            "- Never invent pre-launch state migrations.",
+                            "## Sketch",
+                            "```score",
+                            "release Prod for App {",
+                            "  use { Sqlite, LocalServer }",
+                            "}",
+                            "```",
+                        ]
+                    )
+                )
+                store.attach_spec(spec)
+                row = store.get_item("eng-sub")
+                assert row is not None
+
+                prior_reject = {
+                    "verdict": "reject",
+                    "stage": "design_review",
+                    "spec_sha256": spec.spec_sha256,
+                    "rejection_reason": "bug",
+                    "notes": "Parallel spool/ file queue races with operator.sock on self-update.",
+                }
+                framed = filter_and_frame_prior_rejection(row, prior_reject)
+                assert framed is not None
+                self.assertIn("Subtractive-first repair rule:", framed)
+                self.assertIn("DELETING that redundant mechanism", framed)
+                self.assertIn("1-second local truth probe", framed)
+
+                brief = write_worker_brief(
+                    config=cfg,
+                    run_id="run-eng-sub-r2",
+                    row=row,
+                    worker_packet="role: architect_design\n",
+                    worktree_path=root / "wts" / "eng-sub",
+                    branch_name="factory/eng-sub",
+                    prior_review=prior_reject,
+                ).read_text(encoding="utf-8")
+                self.assertIn("Move 5 (1-second local truth probes & subtractive cut before commit)", brief)
+                self.assertIn("Subtractive-first repair rule:", brief)
+
+                rev_prompt = build_cold_review_prompt(
+                    item=row,
+                    claude_md_text="# CLAUDE",
+                    diff_stat="docs/designs/eng-sub.md | 80 +++",
+                    unified_diff="+## Design",
+                    review_stage="design_review",
+                )
+                self.assertIn("Subtractive fix rule:", rev_prompt)
+                self.assertIn("MUST recommend DELETING that mechanism", rev_prompt)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

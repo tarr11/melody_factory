@@ -606,6 +606,9 @@ def build_cold_review_prompt(
             "  4. Check Spec & Thesis invariants (`spec_or_thesis_conflicts` -> `workaround` or `language_violation`):\n"
             "     Read the actual `requires`/imports of any reused file against Spec Non-goals, verify MEMORY.md\n"
             "     decisions, and enforce CLAUDE.md `open/control/**/*.rs` downward ratchet and classified extensions.\n"
+            "  Subtractive fix rule: Whenever an auxiliary channel, queue, table, wire mode, or out-of-scope micro-spec\n"
+            "  creates a concurrency/crash/latency flaw and a single existing owner satisfies the Sealed Spec, your\n"
+            "  remediation guidance MUST recommend DELETING that mechanism rather than adding synchronization patches.\n"
         )
     else:
         header = (

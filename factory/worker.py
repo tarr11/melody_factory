@@ -284,6 +284,11 @@ def filter_and_frame_prior_rejection(
         "`## Prior Diagnosis / Feedback` strictly outrank reviewer notes. Fix valid code, link, or "
         "invariant defects below, NEVER violate a Spec Non-goal, re-introduce a dropped plan row, "
         "or invent legacy migration shims to satisfy a reviewer.\n"
+        "Subtractive-first repair rule: Do NOT patch a flawed auxiliary queue, table, channel, wire mode, "
+        "or out-of-scope micro-spec with extra locks, flags, or synchronization rules when DELETING that "
+        "redundant mechanism eliminates the failure class while still satisfying the Sealed Spec. "
+        "Before committing any concrete SQL, FFI symbol, syscall, or CLI flag fix, run a 1-second local "
+        "truth probe against the real host library/binary (`python3 -c 'import sqlite3...'`, `--help`, etc.).\n"
     )
     body_parts: list[str] = []
     if kept_sentences:
@@ -352,6 +357,10 @@ def write_worker_brief(
             "- Move 4 (Dominance check on stepping stones & reused owners): Never introduce a temporary stepping-stone "
             "with >= dependencies than the real target, never invent pre-launch state migrations, inspect `requires`/imports "
             "of any reused file against Spec Non-goals, and obey `CLAUDE.md` language/ratchet invariants.\n"
+            "- Move 5 (1-second local truth probes & subtractive cut before commit): Before committing, run a "
+            "quick local check against the real host library/binary (`python3 -c 'import sqlite3...'`, symbol/ABI check, "
+            "CLI `--help`, or compiler check) for every concrete SQL statement, transaction state, FFI symbol, or CLI flag "
+            "cited in the design, and cut any auxiliary queue/table/mode whose removal leaves the Sealed Spec satisfied.\n"
         )
     else:
         execution_contract = (
