@@ -25,6 +25,7 @@ from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from .prompts import render_prompt
 from .reviewer import _invoke_one_cli_reviewer
 from .state import FactoryStore, WorkItemRow
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
@@ -134,35 +135,15 @@ def build_proxy_prompt(
     product_context: str,
 ) -> str:
     spec_block = (item.spec_text or f"item: {item.item}\ntitle: {item.title}").strip()
-    return (
-        "You are **Doug's Proxy (`product_proxy`)** inside the Melody Software Factory.\n"
-        "Doug interacts with the Factory through `agy` at milestones and wants FEWER in-flight interrupts:\n"
-        "- DEFAULT (`decide_and_continue`): For design details, technical tradeoffs, small Score spellings, stdlib helpers,\n"
-        "  UX defaults, or ambiguous spec edges, DECIDE NOW using Doug's principles (`declare-once`, `melody-is-the-vehicle`,\n"
-        "  `workflows-are-the-app`, subtractive simplicity, zero fake/stubbed compilation). State your choice in plain English,\n"
-        "  why it matches Doug's principles, and what it would take to undo at milestone review. Never claim Doug approved it.\n"
-        "- RESERVED (`park_for_doug`): Park ONLY if this question crosses one of Doug's 5 hard red-lines:\n"
-        "    1. `product_scope_change` (changing what Melody is or adding/cutting user-facing release scope)\n"
-        "    2. `loosen_gate_or_security` (weakening `push-gate.sh`, `pre-push`, or security boundaries)\n"
-        "    3. `raise_test_time_limit` (raising the 15-minute test limit)\n"
-        "    4. `spend_money` (paid services or billing)\n"
-        "    5. `public_irreversible` (publishing externally or irreversible action outside git)\n\n"
-        "Respond with ONLY a single JSON object matching this exact schema:\n"
-        '{"action": "decide_and_continue" | "park_for_doug", '
-        '"decision_made": "<1-2 plain-English sentences stating the decision or the crisp question for Doug>", '
-        '"why": "<1 sentence grounding in Doug\'s principles>", '
-        '"undo_how": "<1 short phrase on how to change/undo this at milestone review>", '
-        '"reserved_reason": null | "product_scope_change" | "loosen_gate_or_security" | "raise_test_time_limit" | "spend_money" | "public_irreversible"}\n\n'
-        f"Item: {item.item} — {item.title}\n"
-        f"Escalated by: {source_role}\n"
-        f"Question: {question}\n"
-        f"Upstream recommendation: {recommendation}\n\n"
-        "--- BEGIN SEALED SPEC ---\n"
-        f"{spec_block}\n"
-        "--- END SEALED SPEC ---\n\n"
-        "--- BEGIN DOUG PRODUCT & MEMORY CONTEXT ---\n"
-        f"{product_context[:28_000]}\n"
-        "--- END DOUG PRODUCT & MEMORY CONTEXT ---\n"
+    return render_prompt(
+        "product_proxy",
+        item_id=item.item,
+        item_title=item.title,
+        source_role=source_role,
+        question=question,
+        recommendation=recommendation,
+        spec_block=spec_block,
+        product_context=product_context[:28_000],
     )
 
 

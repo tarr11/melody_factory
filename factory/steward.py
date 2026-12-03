@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from .prompts import render_prompt
 from .reviewer import _invoke_one_cli_reviewer
 from .state import FactoryStore, WorkItemRow
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
@@ -269,41 +270,24 @@ def build_steward_prompt(
         for cr in chairs
     )
 
-    return (
-        "You are the **Factory Steward (Duty Officer)** for the Melody Software Factory.\n"
-        "You wake ONLY when an item hits an operational exception or falls between deterministic stages.\n"
-        "Diagnose the root cause across the whole path and return ONLY a single JSON object choosing one typed action:\n"
-        "- `stop_and_requeue`: When `incident.kind == 'runaway_lane'` (wedged/looping worker). Stops that `run_id` cleanly\n"
-        "  by recorded PGID and re-queues the item with your `diagnosis` + `fix_scope` note.\n"
-        "- `rerun`: When `incident.kind == 'paused_diagnosis'` or `'reviewer_error_loop'` and the root cause is a fixable\n"
-        "  code/doc defect in the worktree. Supply a concise, subtractive `diagnosis` and `fix_scope`.\n"
-        "- `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature\n"
-        "  slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.\n"
-        "- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.\n"
-        "- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package.\n"
-        "  NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to Doug (`escalate` / `needs_you`)!\n"
-        "- `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only Doug can decide\n"
-        "  (plain product English, zero internal Factory/git jargon).\n"
-        "NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).\n\n"
-        "JSON schema:\n"
-        '{"action": "rerun" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", '
-        '"diagnosis": "...", "fix_scope": "...", '
-        '"atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], '
-        '"park_reason": "", "queue_compiler_item": null, '
-        '"question_for_doug": "", "recommendation": ""}\n\n'
-        f"Incident kind: {incident.kind}\n"
-        f"Incident summary: {incident.summary}\n"
-        f"Item: {row.item} (status={row.status}, stage={row.pipeline_stage}, round={row.round_count}/{row.max_rounds})\n"
-        f"Sibling items: {list(incident.sibling_items)}\n"
-        f"Worktree ({worktree_path}) git log:\n{wt_log or '(none)'}\n"
-        f"Worktree git status:\n{wt_status or '(clean)'}\n\n"
-        "--- BEGIN SEALED SPEC ---\n"
-        f"{(row.spec_text or '').strip()}\n"
-        "--- END SEALED SPEC ---\n\n"
-        f"Recent runs:\n{runs_summary or '(none)'}\n\n"
-        f"Recent reviews:\n{rev_summary or '(none)'}\n\n"
-        f"Recent Chair rulings:\n{chair_summary or '(none)'}\n\n"
-        f"Worker log tail:\n{wlog_tail or '(empty)'}\n"
+    return render_prompt(
+        "steward",
+        incident_kind=incident.kind,
+        incident_summary=incident.summary,
+        item_id=row.item,
+        status=row.status,
+        pipeline_stage=row.pipeline_stage,
+        round_count=row.round_count,
+        max_rounds=row.max_rounds,
+        sibling_items=list(incident.sibling_items),
+        worktree_path=worktree_path,
+        wt_log=wt_log or "(none)",
+        wt_status=wt_status or "(clean)",
+        spec_text=(row.spec_text or "").strip(),
+        runs_summary=runs_summary or "(none)",
+        rev_summary=rev_summary or "(none)",
+        chair_summary=chair_summary or "(none)",
+        wlog_tail=wlog_tail or "(empty)",
     )
 
 

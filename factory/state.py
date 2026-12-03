@@ -3167,6 +3167,35 @@ class FactoryStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def mark_plan_items_done(
+        self,
+        items: list[str] | tuple[str, ...],
+        *,
+        landed_sha: str | None = None,
+        now: float | None = None,
+    ) -> int:
+        if not items:
+            return 0
+        ts = time.time() if now is None else now
+        note = f"landed {landed_sha[:10]}" if landed_sha else "landed"
+        updated = 0
+        with self._conn:
+            for item_id in items:
+                cur = self._conn.execute(
+                    """
+                    UPDATE plan_items
+                    SET state = 'done',
+                        remaining_low = 0,
+                        remaining_high = 0,
+                        plan_review_cell = CASE WHEN plan_review_cell = '' THEN ? ELSE plan_review_cell END,
+                        updated_at = ?
+                    WHERE item_id = ?
+                    """,
+                    (note, ts, item_id),
+                )
+                updated += int(cur.rowcount or 0)
+        return updated
+
     def plan_registry_counts(self) -> dict[str, int]:
         p_tot = int(self._conn.execute("SELECT COUNT(*) FROM plan_items").fetchone()[0])
         p_open = int(self._conn.execute("SELECT COUNT(*) FROM plan_items WHERE state != 'done'").fetchone()[0])

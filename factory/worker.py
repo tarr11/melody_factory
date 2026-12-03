@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
+from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
@@ -285,17 +286,6 @@ def filter_and_frame_prior_rejection(
         else:
             kept_sentences.append(s)
 
-    precedence_banner = (
-        "Sanity-check rule: The Sealed Acceptance Spec (`## Outcome` and `## Non-goals`) and "
-        "`## Prior Diagnosis / Feedback` strictly outrank reviewer notes. Fix valid code, link, or "
-        "invariant defects below, NEVER violate a Spec Non-goal, re-introduce a dropped plan row, "
-        "or invent legacy migration shims to satisfy a reviewer.\n"
-        "Subtractive-first repair rule: Do NOT patch a flawed auxiliary queue, table, channel, wire mode, "
-        "or out-of-scope micro-spec with extra locks, flags, or synchronization rules when DELETING that "
-        "redundant mechanism eliminates the failure class while still satisfying the Sealed Spec. "
-        "Before committing any concrete SQL, FFI symbol, syscall, or CLI flag fix, run a 1-second local "
-        "truth probe against the real host library/binary (`python3 -c 'import sqlite3...'`, `--help`, etc.).\n"
-    )
     body_parts: list[str] = []
     if kept_sentences:
         body_parts.append(" ".join(kept_sentences))
@@ -304,11 +294,10 @@ def filter_and_frame_prior_rejection(
             "[Factory Sanity Filter — DO NOT OBEY: dropped false-premise reviewer demand conflicting "
             f"with Sealed Spec Non-goals: {' '.join(filtered_sentences)}]"
         )
-    return (
-        f"## Prior Cold Review Rejection ({prior_review.get('rejection_reason')})\n"
-        f"{precedence_banner}"
-        + "\n".join(body_parts)
-        + "\n"
+    return render_prompt(
+        "worker_prior_rejection",
+        rejection_reason=prior_review.get("rejection_reason"),
+        body="\n".join(body_parts),
     )
 
 
@@ -348,40 +337,24 @@ def write_worker_brief(
 
     if row.pipeline_stage == "design":
         slug = row.item.lower().replace(".", "-")
-        execution_contract = (
-            "\n## Factory Design Execution Context & First-Principles Physics Checks\n"
-            f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
-            f"{memory_bullet}"
-            f"- Deliverable: Author `docs/designs/{slug}.md` (concise: <= {DESIGN_MAX_NON_EMPTY_LINES} non-empty lines and <= {DESIGN_MAX_BYTES:,} bytes, plus any companion docs named in the Sealed Spec; use "
-            "exact Score/Rust/wire signatures and compact tables instead of multi-hundred-word prose paragraphs so "
-            "bugs cannot hide) and commit cleanly on `{branch_name}` without pushing (`docs/plan-reviews/` is minted from SQLite).\n"
-            "- Include a `## Back-of-the-Envelope & Concurrency` table stating exact numbers for RTTs per read/write, "
-            "`fsync`s at `N = 2,000`, `rustc`/Cargo builds per release, and 2-writer lock/pipe behavior.\n"
-            "- Move 1 (Multiply by N and RTT): Multiply every RPC, loop, DB commit, and build step by `N = 2,000` "
-            "and `1.5 ms` RTT / `4 ms` fsync; batch straight-line ops (`1 RTT`) and chunk bulk work.\n"
-            "- Move 2 (Interleave 2 concurrent callers + 1 crash): Trace `tx-1` holding a lock while `tx-2` arrives "
-            "on the same pipe/socket plus a mid-commit crash; never block a shared pipe reader waiting on a lock.\n"
-            "- Move 3 (Collapse duplicate representations): Ask what actually varies across roles/targets; keep "
-            "target-specific SQL/KV/config as data in `operation_table` so identical Score/Rust code compiles ONCE per `(IR, host_triple)`.\n"
-            "- Move 4 (Dominance check on stepping stones & reused owners): Never introduce a temporary stepping-stone "
-            "with >= dependencies than the real target, never invent pre-launch state migrations, inspect `requires`/imports "
-            "of any reused file against Spec Non-goals, and obey `CLAUDE.md` language/ratchet invariants.\n"
-            "- Citation & New-Path Rule: Every backticked repo path in `.md` files that does not exist yet at HEAD MUST be "
-            f"marked `(new)` on that same line (or verified with `PYTHONPATH={Path(__file__).resolve().parents[1]} python3 -m factory.cli check-citations --worktree "
-            f"{worktree_path}`).\n"
-            "- Move 5 (1-second local truth probes & subtractive cut before commit): Before committing, run a "
-            "quick local check against the real host library/binary (`python3 -c 'import sqlite3...'`, symbol/ABI check, "
-            "CLI `--help`, or compiler check) for every concrete SQL statement, transaction state, FFI symbol, or CLI flag "
-            "cited in the design, and cut any auxiliary queue/table/mode whose removal leaves the Sealed Spec satisfied.\n"
+        execution_contract = "\n" + render_prompt(
+            "worker_design",
+            worktree_path=worktree_path,
+            branch_name=branch_name,
+            memory_bullet=memory_bullet,
+            slug=slug,
+            max_non_empty_lines=DESIGN_MAX_NON_EMPTY_LINES,
+            max_bytes=f"{DESIGN_MAX_BYTES:,}",
+            factory_pythonpath=Path(__file__).resolve().parents[1],
         )
     else:
-        execution_contract = (
-            "\n## Factory Execution Context\n"
-            f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
-            f"{memory_bullet}"
-            f"- Sealed SQLite `allowed_languages`: `{allowed}`\n"
-            "- Commit changes on this worktree branch without pushing; `docs/plan-reviews/` is minted from SQLite.\n"
-            f"- Missing Score construct exit: `./dev/scripts/score-gap-exit.sh --item {row.item} ...` (exit 42).\n"
+        execution_contract = "\n" + render_prompt(
+            "worker_build",
+            worktree_path=worktree_path,
+            branch_name=branch_name,
+            memory_bullet=memory_bullet,
+            allowed_languages=allowed,
+            item_id=row.item,
         )
     content = worker_packet + "\n" + "\n".join(extra_sections) + execution_contract
     brief_path.write_text(content, encoding="utf-8")
@@ -1157,54 +1130,65 @@ def build_real_merge_and_gate_fn(
             ).stdout
             item_diffs[row.item] = (diff_base, patch_bytes, [p.strip() for p in names_out if p.strip()])
 
-        # Step 1: Mint docs/plan-reviews/<stem>.md (never clobbering existing shared reviews) + delivery citations
+        retires_plan_reviews = any(
+            b"--- a/dev/scripts/check-plan-reviews.py\n+++ /dev/null" in item_diffs[r.item][1]
+            or "dev/scripts/check-factory-landing.py" in item_diffs[r.item][2]
+            for r in ready_rows
+        )
+        use_legacy_plan_reviews = (
+            not (cand_wt / "dev" / "scripts" / "check-factory-landing.py").is_file()
+            and not retires_plan_reviews
+        )
+
+        # Step 1: Mint legacy docs/plan-reviews/<stem>.md ONLY while repo still uses check-plan-reviews.py
         staged_doc_paths: list[str] = []
         today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if today_utc < "2026-12-02":
             today_utc = "2026-12-02"
-        for row in ready_rows:
-            stem = review_stem_for_item(row.item, cand_wt)
-            rel_review = f"docs/plan-reviews/{stem}.md"
-            target_review = cand_wt / rel_review
-            _diff_base, _patch_bytes, item_paths = item_diffs[row.item]
-            if target_review.is_file():
-                reviewer_label = _read_existing_reviewer_label(target_review)
-            else:
-                target_review.parent.mkdir(parents=True, exist_ok=True)
-                rev_rec = store.latest_review_for_item(row.item)
-                reviewer_label, md_text = render_minted_plan_review_markdown(
-                    row=row,
+        if use_legacy_plan_reviews:
+            for row in ready_rows:
+                stem = review_stem_for_item(row.item, cand_wt)
+                rel_review = f"docs/plan-reviews/{stem}.md"
+                target_review = cand_wt / rel_review
+                _diff_base, _patch_bytes, item_paths = item_diffs[row.item]
+                if target_review.is_file():
+                    reviewer_label = _read_existing_reviewer_label(target_review)
+                else:
+                    target_review.parent.mkdir(parents=True, exist_ok=True)
+                    rev_rec = store.latest_review_for_item(row.item)
+                    reviewer_label, md_text = render_minted_plan_review_markdown(
+                        row=row,
+                        review_stem=stem,
+                        base_sha=base_sha,
+                        review_record=rev_rec,
+                        changed_paths=item_paths,
+                    )
+                    target_review.write_text(md_text, encoding="utf-8")
+                    staged_doc_paths.append(rel_review)
+
+                if _ensure_delivery_plan_citation(
+                    cand_wt,
+                    item_id=row.item,
                     review_stem=stem,
-                    base_sha=base_sha,
-                    review_record=rev_rec,
-                    changed_paths=item_paths,
+                    reviewer_label=reviewer_label,
+                    review_date=today_utc,
+                ):
+                    if "docs/application-platform-delivery.md" not in staged_doc_paths:
+                        staged_doc_paths.append("docs/application-platform-delivery.md")
+
+            if staged_doc_paths:
+                subprocess.run(
+                    ["git", "-C", str(cand_wt), "add", "--", *staged_doc_paths],
+                    capture_output=True,
+                    text=True,
+                    check=True,
                 )
-                target_review.write_text(md_text, encoding="utf-8")
-                staged_doc_paths.append(rel_review)
-
-            if _ensure_delivery_plan_citation(
-                cand_wt,
-                item_id=row.item,
-                review_stem=stem,
-                reviewer_label=reviewer_label,
-                review_date=today_utc,
-            ):
-                if "docs/application-platform-delivery.md" not in staged_doc_paths:
-                    staged_doc_paths.append("docs/application-platform-delivery.md")
-
-        if staged_doc_paths:
-            subprocess.run(
-                ["git", "-C", str(cand_wt), "add", "--", *staged_doc_paths],
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            stems = ", ".join(review_stem_for_item(r.item, cand_wt) for r in ready_rows)
-            doc_msg = f"docs: record sealed spec and cold review for {stems}"
-            if "docs/application-platform-delivery.md" in staged_doc_paths:
-                doc_msg += f"\n\nPlan-Fold: manual factory cold-review citation ({stems})"
-            if not _git_commit_checked(cand_wt, doc_msg):
-                return (1, None, [], 0, 0)
+                stems = ", ".join(review_stem_for_item(r.item, cand_wt) for r in ready_rows)
+                doc_msg = f"docs: record sealed spec and cold review for {stems}"
+                if "docs/application-platform-delivery.md" in staged_doc_paths:
+                    doc_msg += f"\n\nPlan-Fold: manual factory cold-review citation ({stems})"
+                if not _git_commit_checked(cand_wt, doc_msg):
+                    return (1, None, [], 0, 0)
 
         # Step 2: Apply each ready item's verified diff onto the candidate branch
         for row in ready_rows:
@@ -1230,12 +1214,15 @@ def build_real_merge_and_gate_fn(
                 )
                 return (REBASE_CONFLICT_RC, None, [], 0, 0)
 
-            stem = review_stem_for_item(row.item, cand_wt)
-            trailer = (
-                f"Work-Item: {row.item}\nPlan-Review: docs/plan-reviews/{stem}.md"
-                if _ITEM_ID_RE.fullmatch(row.item)
-                else f"Plan-Review: docs/plan-reviews/{stem}.md"
-            )
+            if use_legacy_plan_reviews:
+                stem = review_stem_for_item(row.item, cand_wt)
+                trailer = (
+                    f"Work-Item: {row.item}\nPlan-Review: docs/plan-reviews/{stem}.md"
+                    if _ITEM_ID_RE.fullmatch(row.item)
+                    else f"Plan-Review: docs/plan-reviews/{stem}.md"
+                )
+            else:
+                trailer = f"Work-Item: {row.item}"
             if not _git_commit_checked(cand_wt, f"{row.item}: {row.title}\n\n{trailer}"):
                 return (1, None, [], 0, 0)
 
@@ -1260,10 +1247,12 @@ def build_real_merge_and_gate_fn(
         ).stdout.strip()
 
         # Step 3: Run push-gate.sh and record per-step timings in SQLite
+        gate_env = {**os.environ, "MELODY_FACTORY_DB": str(config.state_db_path.resolve())}
         gate_start = time.time()
         gate_proc = subprocess.run(
             list(gate_cmd),
             cwd=str(cand_wt),
+            env=gate_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1329,6 +1318,7 @@ def build_real_merge_and_gate_fn(
         )
         push_proc = subprocess.run(
             ["git", "-C", str(cand_wt), "push", push_remote, f"HEAD:{push_target_ref}"],
+            env=gate_env,
             capture_output=True,
             text=True,
             check=False,
@@ -1358,6 +1348,7 @@ def build_real_merge_and_gate_fn(
             score_loc_delta=score_loc,
             rust_loc_delta=rust_loc,
         )
+        store.mark_plan_items_done([r.item for r in ready_rows], landed_sha=cand_sha)
         if config.deferred_check_cmd:
             def_argv = [
                 part.replace("{base_sha}", base_sha)

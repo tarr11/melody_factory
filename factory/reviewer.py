@@ -31,6 +31,7 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
+from .prompts import render_prompt
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
     DESIGN_MAX_BYTES,
@@ -621,74 +622,22 @@ def build_cold_review_prompt(
         '"language_violation" | "unverified_claim" | "bug"'
     )
 
-    if review_stage == "design_review":
-        header = (
-            "You are a hostile Principal Systems Pre-Screener (Jeff Dean lens) for the Melody Software Factory.\n"
-            "You did NOT author this design. Mechanical link, anchor, path, conciseness, and language checks\n"
-            "ALREADY ran in Python (<0.1s) — do NOT waste tool calls globbing links or recounting lines.\n"
-            "Do NOT evaluate prose inside its own framing. Simulate the machine using four first-principles moves:\n"
-            "  1. Multiply by N and RTT (`multiply_n_and_rtt_flaws` -> `bug` or `overengineering`):\n"
-            "     Multiply every RPC, loop, DB write, wire encoding, and compiler build by `N = 2,000..20,000`\n"
-            "     and `1.5 ms` network RTT / `4 ms` disk fsync. Reject chatty sequential round-trips where a\n"
-            "     batch fits, O(N) durable control-plane commits per item/page, or unbatched wire amplification.\n"
-            "  2. Interleave 2 concurrent callers + 1 crash (`concurrency_and_crash_bugs` -> `bug`):\n"
-            "     Step-trace `tx-1` holding a lock while `tx-2` arrives on the same pipe/socket/handle, plus\n"
-            "     process/power death mid-commit or mid-handoff. Reject any head-of-line pipe lock deadlock,\n"
-            "     split-brain epoch race, or ambiguous partial state.\n"
-            "  3. Collapse duplicate representations & check stepping-stone dominance\n"
-            "     (`redundant_layers_or_stepping_stones` -> `overengineering`):\n"
-            "     Ask 'What actually varies?' Reject recompiling identical code when only data/table bindings\n"
-            "     change, introducing a temporary stepping-stone with >= dependencies than the final target,\n"
-            "     inventing pre-launch state migrations, or adding target query parsers inside the core compiler.\n"
-            "  4. Check Spec & Thesis invariants (`spec_or_thesis_conflicts` -> `workaround` or `language_violation`):\n"
-            "     Read the actual `requires`/imports of any reused file against Spec Non-goals, verify MEMORY.md\n"
-            "     decisions, and enforce CLAUDE.md `open/control/**/*.rs` downward ratchet and classified extensions.\n"
-            "  Subtractive fix rule: Whenever an auxiliary channel, queue, table, wire mode, or out-of-scope micro-spec\n"
-            "  creates a concurrency/crash/latency flaw and a single existing owner satisfies the Sealed Spec, your\n"
-            "  remediation guidance MUST recommend DELETING that mechanism rather than adding synchronization patches.\n"
-        )
-    else:
-        header = (
-            "You are a hostile Principal Code Pre-Screener (Jeff Dean lens) for the Melody Software Factory.\n"
-            "You did NOT author this diff. Mechanical link, language, and static stub checks ALREADY ran in\n"
-            "Python. Simulate the code on hardware across four mandatory first-principles checks:\n"
-            "  1. `multiply_n_and_rtt_flaws`: O(N^2)/chatty I/O, unbatched round-trips, or allocation blowup.\n"
-            "  2. `concurrency_and_crash_bugs`: lock/pipe deadlocks, races, partial writes, or swallowed errors.\n"
-            "  3. `redundant_layers_or_stepping_stones`: dead abstractions, duplicate builds, or legacy shims.\n"
-            "  4. `spec_or_thesis_conflicts`: violations of Sealed Spec, Approved Design, MEMORY.md, or Score purity.\n"
-        )
-
-    return (
-        f"{header}"
-        "Note: Workers are mechanically forbidden from creating docs/plan-reviews/*.md; the factory\n"
-        "mints docs/plan-reviews/<item>.md from SQLite at landing AFTER pre-screen passes.\n\n"
-        "Populate all four first-principles arrays FIRST, then set `verdict` (if ANY array is non-empty,\n"
-        '`verdict` MUST be `"reject"`). Respond with ONLY a single JSON object matching this exact schema:\n'
-        '{"multiply_n_and_rtt_flaws": ["..."], "concurrency_and_crash_bugs": ["..."], '
-        '"redundant_layers_or_stepping_stones": ["..."], "spec_or_thesis_conflicts": ["..."], '
-        '"verdict": "approve" | "reject", '
-        f'"rejection_reason": {reason_enum}, '
-        '"notes": "<concise specific evidence citing file paths and line numbers>"}\n\n'
-        f"Review stage: {review_stage}\n"
-        f"Sealed SQLite allowed_languages: {allowed}\n"
-        f"Sealed spec_sha256: {item.spec_sha256 or 'none'}\n"
-        "--- BEGIN SEALED ACCEPTANCE SPEC ---\n"
-        f"{spec_block.strip()}\n"
-        "--- END SEALED ACCEPTANCE SPEC ---\n\n"
-        f"{format_atomic_group_context(item, atomic_siblings)}"
-        f"{format_out_of_bounds_ledger(settled_out_of_bounds or [])}"
-        f"{design_section}"
-        "--- BEGIN CLAUDE.MD ---\n"
-        f"{claude_md_text.strip()}\n"
-        "--- END CLAUDE.MD ---\n\n"
-        f"{memory_section}"
-        f"{wt_header}"
-        "--- BEGIN GIT DIFF STAT ---\n"
-        f"{diff_stat.strip()}\n"
-        "--- END GIT DIFF STAT ---\n\n"
-        "--- BEGIN GIT DIFF ---\n"
-        f"{clipped_diff.strip()}\n"
-        "--- END GIT DIFF ---\n"
+    template_name = "reviewer_design" if review_stage == "design_review" else "reviewer_diff"
+    return render_prompt(
+        template_name,
+        reason_enum=reason_enum,
+        review_stage=review_stage,
+        allowed_languages=allowed,
+        spec_sha256=item.spec_sha256 or "none",
+        spec_block=spec_block.strip(),
+        atomic_group_context=format_atomic_group_context(item, atomic_siblings),
+        out_of_bounds_ledger=format_out_of_bounds_ledger(settled_out_of_bounds or []),
+        design_section=design_section,
+        claude_md_text=claude_md_text.strip(),
+        memory_section=memory_section,
+        worktree_header=wt_header,
+        diff_stat=diff_stat.strip(),
+        clipped_diff=clipped_diff.strip(),
     )
 
 def review_completed_run(

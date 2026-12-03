@@ -245,5 +245,67 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
         self.assertEqual(leaks, [], f"Found private path/secret leak in tracked files: {leaks}")
 
 
+
+    def test_all_extracted_prompt_templates_render_cleanly(self) -> None:
+        from factory.prompts import list_prompt_files, render_prompt
+        files = list_prompt_files()
+        self.assertEqual(len(files), 9)
+        sample_vars = {
+            "worktree_path": "/tmp/wt",
+            "branch_name": "factory/sample",
+            "memory_bullet": "",
+            "slug": "r5-90-01",
+            "max_non_empty_lines": 450,
+            "max_bytes": "64,000",
+            "factory_pythonpath": "/tmp/factory",
+            "allowed_languages": "score, rust",
+            "item_id": "R5-90.01",
+            "item_title": "Sample item",
+            "rejection_reason": "bug",
+            "body": "Fix off-by-one.",
+            "reason_enum": '"none" | "bug"',
+            "review_stage": "diff_review",
+            "spec_sha256": "a" * 64,
+            "spec_block": "item: R5-90.01",
+            "atomic_group_context": "",
+            "out_of_bounds_ledger": "",
+            "design_section": "",
+            "claude_md_text": "# rules",
+            "memory_section": "",
+            "worktree_header": "",
+            "diff_stat": "1 file changed",
+            "clipped_diff": "+fn ok() {{}}",
+            "worktree_line": "",
+            "atomic_section": "",
+            "oob_section": "",
+            "memory_index_text": "",
+            "unified_diff": "+fn ok() {{}}",
+            "joined_reviews": "[Reviewer #1] bug",
+            "incident_kind": "paused_diagnosis",
+            "incident_summary": "2 rejections",
+            "status": "paused_diagnosis",
+            "pipeline_stage": "build",
+            "round_count": 2,
+            "max_rounds": 4,
+            "sibling_items": [],
+            "wt_log": "(none)",
+            "wt_status": "(clean)",
+            "spec_text": "item: R5-90.01",
+            "runs_summary": "(none)",
+            "rev_summary": "(none)",
+            "chair_summary": "(none)",
+            "wlog_tail": "(empty)",
+            "source_role": "chair",
+            "question": "Which default?",
+            "recommendation": "Option A",
+            "product_context": "Principles",
+        }
+        for p in files:
+            rendered = render_prompt(p.stem, **sample_vars)
+            self.assertTrue(len(rendered) > 80)
+        with self.assertRaises(KeyError):
+            render_prompt("worker_build", worktree_path="/tmp/wt")
+
+
 if __name__ == "__main__":
     unittest.main()

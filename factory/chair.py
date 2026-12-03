@@ -23,6 +23,7 @@ from typing import Any
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from .prompts import render_prompt
 from .spec import DESIGN_MAX_NON_EMPTY_LINES
 from .state import VALID_REJECTION_REASONS, WorkItemRow
 
@@ -150,78 +151,28 @@ def build_chair_prompt(
         )
     oob_section = format_out_of_bounds_ledger(settled_out_of_bounds)
     atomic_section = format_atomic_group_context(item, atomic_siblings)
-    if review_stage == "design_review":
-        altitude_rules = (
-            f"STAGE ALTITUDE = ARCHITECTURAL DESIGN (`docs/designs/*.md`, <= {DESIGN_MAX_NON_EMPTY_LINES} non-empty lines):\n"
-            "- UPHOLD ONLY flaws that break: (a) the Sealed Acceptance Spec (`Outcome` / `Non-goals`),\n"
-            "  (b) Melody thesis (`CLAUDE.md` / `MEMORY.md`: Score purity, `declare-once`, community-engine openness,\n"
-            "      `open/control/**/*.rs` downward ratchet, zero pre-launch migrations, zero stepping-stone crates),\n"
-            "  (c) the PUBLIC contract (`EngineSessionV0` method signatures, wire frame envelope, recovery/custody\n"
-            "      invariants, asymptotic O(N) round-trip shape, or Stage 1-5 file ownership boundaries).\n"
-            "- RULE `out_of_bounds` ANY reviewer finding that: (a) demands driver-internal micro-optimizations or\n"
-            "  OS/library PRAGMA/clock/syscall micro-tuning inside an architecture doc when those belong to Stage 2+\n"
-            "  implementation code and `melody engine test`, (b) nitpicks illustrative back-of-the-envelope constant\n"
-            "  assumptions that do not change the asymptotic design, (c) flip-flops against a valid simplification\n"
-            "  (ping-pong), (d) demands putting target-specific ASTs/SQL into the public interface, or (e) pulls\n"
-            "  deferred plan batches (`R5-91.04+`, `R6-82`) into v0.\n"
-        )
-    else:
-        altitude_rules = (
-            "STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):\n"
-            "- UPHOLD genuine correctness, concurrency/crash, security, test-coverage, language-gate, or stub/workaround\n"
-            "  defects within this item's Sealed Acceptance Spec.\n"
-            "- RULE `out_of_bounds` demands to implement later stages/items, refactor unrelated modules outside the\n"
-            "  Sealed Spec, or violate a Spec Non-goal.\n"
-        )
-
     rev_blocks = []
     for idx, (r_pool, r_model, r_reason, r_notes) in enumerate(reviewer_rejections, 1):
         rev_blocks.append(f"[Reviewer #{idx}: {r_pool}:{r_model} (reason={r_reason})]\n{r_notes.strip()}")
     joined_revs = "\n\n".join(rev_blocks)
     wt_line = f"Read-only worktree (inspect files only if needed to check a disputed claim): {worktree_path}\n" if worktree_path else ""
-
-    return (
-        "You are the **Review Chair (Scope & Altitude Arbiter)** for the Melody Software Factory.\n"
-        "Cold red-teamers are intentionally aggressive, which causes reviewer ping-pong and drags designs into\n"
-        "implementation weeds unless the Chair enforces scope and altitude boundaries.\n\n"
-        f"{altitude_rules}\n"
-        "Classify EVERY distinct finding raised by the reviewers below into `upheld`, `out_of_bounds`, or `escalate`:\n"
-        "- For `upheld`: merge overlapping points, resolve any contradiction between reviewers, and write ONE concise\n"
-        "  SUBTRACTIVE directive per real defect (prefer deleting redundant mechanisms over adding synchronization).\n"
-        "- For `out_of_bounds`: name a short `topic` slug and state clearly in 1 sentence why it is out of bounds for\n"
-        "  this item/stage so neither the worker nor future reviewers re-litigate it.\n"
-        "- If ALL reviewer findings are `out_of_bounds`, leave `upheld` as `[]` — the Factory will immediately APPROVE\n"
-        "  the run without wasting another round.\n"
-        "- Use `escalate` ONLY if a finding exposes an undecided product/scope tradeoff that genuinely requires Doug.\n\n"
-        "Respond with ONLY a single JSON object matching this exact schema:\n"
-        '{"upheld": [{"finding": "...", "directive": "..."}], '
-        '"out_of_bounds": [{"topic": "...", "finding": "...", "why_out_of_bounds": "..."}], '
-        '"escalate": null | {"question_for_doug": "...", "recommendation": "..."}, '
-        '"rejection_reason": "none" | "bug" | "overengineering" | "workaround" | "language_violation" | "unverified_claim", '
-        '"summary": "<1-2 sentence Chair ruling summary>"}\n\n'
-        f"Item: {item.item} (stage={review_stage})\n"
-        f"{wt_line}"
-        "--- BEGIN SEALED ACCEPTANCE SPEC ---\n"
-        f"{spec_block}\n"
-        "--- END SEALED ACCEPTANCE SPEC ---\n\n"
-        f"{atomic_section}"
-        f"{design_section}"
-        f"{oob_section}\n"
-        "--- BEGIN CLAUDE.MD ---\n"
-        f"{claude_md_text.strip()[:12_000]}\n"
-        "--- END CLAUDE.MD ---\n\n"
-        "--- BEGIN SHARED MEMORY INDEX ---\n"
-        f"{memory_index_text.strip()[:12_000]}\n"
-        "--- END SHARED MEMORY INDEX ---\n\n"
-        "--- BEGIN DIFF STAT ---\n"
-        f"{diff_stat.strip()}\n"
-        "--- END DIFF STAT ---\n\n"
-        "--- BEGIN UNIFIED DIFF ---\n"
-        f"{unified_diff[:40_000]}\n"
-        "--- END UNIFIED DIFF ---\n\n"
-        "--- BEGIN COLD REVIEWER FINDINGS TO ADJUDICATE ---\n"
-        f"{joined_revs}\n"
-        "--- END COLD REVIEWER FINDINGS TO ADJUDICATE ---\n"
+    template_name = "review_chair_design" if review_stage == "design_review" else "review_chair_diff"
+    extra = {"max_non_empty_lines": DESIGN_MAX_NON_EMPTY_LINES} if review_stage == "design_review" else {}
+    return render_prompt(
+        template_name,
+        item_id=item.item,
+        review_stage=review_stage,
+        worktree_line=wt_line,
+        spec_block=spec_block,
+        atomic_section=atomic_section,
+        design_section=design_section,
+        oob_section=oob_section,
+        claude_md_text=claude_md_text.strip()[:12_000],
+        memory_index_text=memory_index_text.strip()[:12_000],
+        diff_stat=diff_stat.strip(),
+        unified_diff=unified_diff[:40_000],
+        joined_reviews=joined_revs,
+        **extra,
     )
 
 
