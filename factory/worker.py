@@ -1318,8 +1318,13 @@ def build_real_merge_and_gate_fn(
             base_sha=base_sha,
             items=[r.item for r in ready_rows],
         )
+        cand_hooks_dir = cand_wt / "dev" / "hooks"
+        push_cmd = ["git", "-C", str(cand_wt)]
+        if (cand_hooks_dir / "pre-push").is_file():
+            push_cmd.extend(["-c", f"core.hooksPath={cand_hooks_dir}"])
+        push_cmd.extend(["push", push_remote, f"HEAD:{push_target_ref}"])
         push_proc = subprocess.run(
-            ["git", "-C", str(cand_wt), "push", push_remote, f"HEAD:{push_target_ref}"],
+            push_cmd,
             env=gate_env,
             capture_output=True,
             text=True,
@@ -1327,6 +1332,11 @@ def build_real_merge_and_gate_fn(
         )
         t_done = time.time()
         if push_proc.returncode != 0:
+            combined_push_out = (push_proc.stdout or "") + "\n" + (push_proc.stderr or "")
+            for row in ready_rows:
+                push_log_path = config.effective_runs_dir / f"land-{row.item}-{cand_sha[:8]}-push.log"
+                push_log_path.parent.mkdir(parents=True, exist_ok=True)
+                push_log_path.write_text(combined_push_out, encoding="utf-8")
             rc = 75 if "non-fast-forward" in (push_proc.stderr or "").lower() else 1
             store.record_landing(
                 candidate_sha=cand_sha,
