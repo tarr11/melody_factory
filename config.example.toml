@@ -1,0 +1,25 @@
+# Example external configuration for Melody Software Factory (Apache-2.0)
+repo_root = "/path/to/melody"
+state_db_path = "./state/factory.sqlite3"
+worktrees_root = "./worktrees"
+runs_dir = "./state/runs"
+backup_dir = "./state/backups"
+# Optional Cloudflare R2 S3 credentials file (chmod 600; never commit):
+# backup_env_file = "~/.config/melodydb/cloudflare-r2.env"
+web_bind_host = "127.0.0.1"
+web_bind_port = 8780
+
+[pools.codex]
+max_slots = 6
+reset_window_hours = 5.0
+reserve_pct = 1.0
+
+[pools.claude]
+max_slots = 4
+reset_window_hours = 5.0
+reserve_pct = 1.0
+
+[pools.agy]
+max_slots = 4
+reset_window_hours = 5.0
+reserve_pct = 1.0

@@ -302,10 +302,16 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         cards = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
         self.assertLess(cards["claude:opus"].cost_prior_usd_for("high"), cards["claude:fable"].cost_prior_usd_for("high"))
 
-        # Verify live factory.toml loads cleanly with opus and terra enabled
-        live_cfg = load_config(Path("/home/doug/melody-landing/factory.toml"))
-        self.assertEqual(live_cfg.resolve_cli_model("opus"), "opus")
-        self.assertEqual(live_cfg.resolve_cli_model("terra"), "gpt-6.1-terra")
+        # Verify external TOML model_cli_ids mapping resolves opus and terra cleanly on any host
+        with tempfile.TemporaryDirectory() as tmp_cfg_dir:
+            cfg_toml = Path(tmp_cfg_dir) / "factory.toml"
+            cfg_toml.write_text(
+                "[model_cli_ids]\nopus = \"opus\"\nterra = \"gpt-6.1-terra\"\n",
+                encoding="utf-8",
+            )
+            ext_cfg = load_config(cfg_toml)
+            self.assertEqual(ext_cfg.resolve_cli_model("opus"), "opus")
+            self.assertEqual(ext_cfg.resolve_cli_model("terra"), "gpt-6.1-terra")
 
         # Verify Round-1 Thompson sampling can directly pick terra and opus without blocking
         router = BanditRouter(arms, rng=random.Random(42))

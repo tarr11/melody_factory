@@ -367,7 +367,7 @@ def write_worker_brief(
             "with >= dependencies than the real target, never invent pre-launch state migrations, inspect `requires`/imports "
             "of any reused file against Spec Non-goals, and obey `CLAUDE.md` language/ratchet invariants.\n"
             "- Citation & New-Path Rule: Every backticked repo path in `.md` files that does not exist yet at HEAD MUST be "
-            "marked `(new)` on that same line (or verified with `PYTHONPATH=/home/doug/dev/factory python3 -m factory.cli check-citations --worktree "
+            f"marked `(new)` on that same line (or verified with `PYTHONPATH={Path(__file__).resolve().parents[1]} python3 -m factory.cli check-citations --worktree "
             f"{worktree_path}`).\n"
             "- Move 5 (1-second local truth probes & subtractive cut before commit): Before committing, run a "
             "quick local check against the real host library/binary (`python3 -c 'import sqlite3...'`, symbol/ABI check, "

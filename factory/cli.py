@@ -97,6 +97,19 @@ def build_parser() -> argparse.ArgumentParser:
     land_p = sub.add_parser("land-batch", help="Run serial batch merge + push-gate under SQLite _batch_land lock")
     land_p.add_argument("--lock-run-id", default=None)
 
+    imp_p = sub.add_parser("import-plan", help="Losslessly import delivery plan, debt register, obligations, and plan reviews into SQLite")
+    imp_p.add_argument("--repo-root", default=None, help="Path to Melody repo root (defaults to config.repo_root)")
+
+    sub.add_parser("verify-plan", help="Validate SQLite release plan DAG, release ranks, and debt owners")
+
+    bkp_p = sub.add_parser("backup-state", help="Create WAL-safe SQLite snapshot and upload to Cloudflare R2 if configured")
+    bkp_p.add_argument("--env-file", default=None, help="Path to R2 env file (defaults to ~/.config/melodydb/cloudflare-r2.env)")
+    bkp_p.add_argument("--require-r2", action="store_true", help="Fail if R2 credentials are not configured")
+    bkp_p.add_argument("--verify-r2", action="store_true", help="Download latest.sqlite3.gz back from R2 and verify PRAGMA integrity_check")
+
+    vbkp_p = sub.add_parser("verify-backup", help="Decompress and integrity-verify a .sqlite3.gz backup file")
+    vbkp_p.add_argument("--snapshot-file", default=None, help="Path to .sqlite3.gz (defaults to <backup_dir>/latest.sqlite3.gz)")
+
     loop_p = sub.add_parser("daemon", help="Run continuous deterministic tick loop")
     loop_p.add_argument("--interval-sec", type=float, default=15.0)
     loop_p.add_argument("--max-ticks", type=int, default=0, help="0 = run indefinitely")
@@ -309,11 +322,61 @@ def main(argv: list[str] | None = None) -> int:
                 outcome = dispatcher.land_ready_batch(
                     merge_and_gate_fn=build_real_merge_and_gate_fn(cfg, store)
                 )
+                if outcome.landed:
+                    try:
+                        from .backup import run_backup_cycle
+
+                        run_backup_cycle(
+                            state_db_path=cfg.state_db_path,
+                            backup_dir=cfg.effective_backup_dir,
+                            env_file=cfg.effective_backup_env_file,
+                            require_r2=False,
+                        )
+                    except Exception as b_exc:
+                        print(f"warning: post-land backup failed: {b_exc}", file=sys.stderr)
                 print(json.dumps(asdict(outcome), indent=2, sort_keys=True))
                 return 0
             finally:
                 if lock_id and (acquired_here or args.lock_run_id):
                     store.release_worktree_lock("_batch_land", run_id=lock_id)
+
+        if args.command == "import-plan":
+            from .plan_registry import import_repo_plan_and_debt, validate_plan_registry
+
+            target_repo = Path(args.repo_root).resolve() if args.repo_root else cfg.repo_root
+            summary = import_repo_plan_and_debt(store, target_repo)
+            check = validate_plan_registry(store)
+            print(json.dumps({"import": summary, "validation": check}, indent=2, sort_keys=True))
+            return 0 if check["ok"] else 1
+
+        if args.command == "verify-plan":
+            from .plan_registry import validate_plan_registry
+
+            check = validate_plan_registry(store)
+            print(json.dumps(check, indent=2, sort_keys=True))
+            return 0 if check["ok"] else 1
+
+        if args.command == "backup-state":
+            from .backup import run_backup_cycle
+
+            env_p = Path(args.env_file).expanduser().resolve() if args.env_file else cfg.effective_backup_env_file
+            res = run_backup_cycle(
+                state_db_path=cfg.state_db_path,
+                backup_dir=cfg.effective_backup_dir,
+                env_file=env_p,
+                require_r2=bool(args.require_r2),
+                verify_r2=bool(args.verify_r2),
+            )
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "verify-backup":
+            from .backup import verify_snapshot_gzip
+
+            snap_p = Path(args.snapshot_file).expanduser().resolve() if args.snapshot_file else (cfg.effective_backup_dir / "latest.sqlite3.gz")
+            res = verify_snapshot_gzip(snap_p)
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
 
         if args.command == "tick":
             summary = dispatcher.tick(

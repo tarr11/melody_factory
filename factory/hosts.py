@@ -103,9 +103,9 @@ def discover_build_hosts(
                 continue
             addr = str(rec.get("address") or "doug@127.0.0.1")
             port = int(rec.get("port") or 22022)
-            alias = str(rec.get("host_key_alias") or "melody-pc")
+            alias = str(rec.get("host_key_alias") or entry_name)
             kh = str(
-                Path(str(rec.get("known_hosts") or (Path.home() / ".ssh" / "known_hosts_melody_pc"))).expanduser()
+                Path(str(rec.get("known_hosts") or (Path.home() / ".ssh" / "known_hosts"))).expanduser()
             )
             disk_root = str(rec.get("root") or "/")
             key = (addr, port, alias)

@@ -280,7 +280,7 @@ def build_steward_prompt(
         "- `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature\n"
         "  slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.\n"
         "- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.\n"
-        "- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside `/home/doug/dev/factory`.\n"
+        "- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package.\n"
         "  NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to Doug (`escalate` / `needs_you`)!\n"
         "- `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only Doug can decide\n"
         "  (plain product English, zero internal Factory/git jargon).\n"

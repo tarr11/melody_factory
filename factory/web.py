@@ -26,7 +26,7 @@ import re
 import secrets
 import time
 from typing import Any
-from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 
 from .config import FactoryConfig
 from .dispatcher import Dispatcher
@@ -34,6 +34,7 @@ from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore
 from .web_builds import build_builds_payload, render_builds_tab
 from .markdown_render import render_markdown
+from .plan_registry import build_debt_view_payload, build_plan_view_payload
 from .state import derive_item_group
 from .web_detail import (
     build_item_detail_payload,
@@ -257,6 +258,17 @@ def validate_bind_host(host: str, *, allow_wildcard: bool = False) -> str:
             f"refusing public/non-Tailscale bind {cleaned!r}; allowed: loopback or Tailscale CGNAT/ULA"
         )
     return str(addr)
+
+
+def _read_latest_backup_manifest(config: FactoryConfig) -> dict[str, Any] | None:
+    mf = config.effective_backup_dir / "latest.manifest.json"
+    if not mf.is_file():
+        return None
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 def ensure_csrf_token(store: FactoryStore) -> str:
@@ -500,6 +512,8 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "recent_reviews": recent_reviews,
         "recent_landings": recent_landings,
         "proxy_decisions": proxy_decisions,
+        "plan_counts": store.plan_registry_counts(),
+        "latest_backup": _read_latest_backup_manifest(config),
         "specs": specs_list,
     }
 
@@ -517,9 +531,14 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
         else f"Budget Trip ({', '.join(budget['tripped_reasons'])})"
     )
     specs_cnt = len(payload.get("specs", []))
+    p_counts = payload.get("plan_counts") or {}
+    plan_lbl = f"Plan ({p_counts['plan_open']})" if p_counts.get("plan_total") else "Plan"
+    debt_lbl = f"Debt ({p_counts['debt_open']})" if p_counts.get("debt_total") else "Debt"
     tabs = [
         ("/", "moving", f"Moving ({moving_cnt})"),
         ("/specs", "specs", f"Specs ({specs_cnt})"),
+        ("/plan", "plan", plan_lbl),
+        ("/debt", "debt", debt_lbl),
         ("/decisions", "decisions", f"Proxy ({proxy_cnt})"),
         ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Telemetry"),
@@ -555,6 +574,147 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
 """
     return doc.encode("utf-8")
 
+
+
+def render_plan_tab(plan_data: dict[str, Any], latest_backup: dict[str, Any] | None = None) -> str:
+    """Read-only view of the SQLite Release Plan (`R1`..`R7`), batches, and items."""
+    bkp_note = ""
+    if latest_backup:
+        r2_tag = (
+            f"R2 bucket `{latest_backup['r2_bucket']}` verified"
+            if latest_backup.get("r2_uploaded_gzip_sha256")
+            else "Local WAL-safe snapshot verified · awaiting R2 credentials"
+        )
+        bkp_note = (
+            f"<div class='muted' style='margin-top:6px;font-size:12px;'>"
+            f"Latest SQLite backup: <code>{_esc(latest_backup.get('snapshot_name') or '')}</code> "
+            f"({_esc(r2_tag)}, sha256 <code>{_esc(str(latest_backup.get('sqlite_sha256') or '')[:12])}</code>)</div>"
+        )
+
+    if not plan_data.get("has_plan"):
+        return (
+            "<div class='card'><h2>Melody Release Plan (SQLite)</h2>"
+            "<p class='muted'>No release plan imported yet. Run <code>factory.cli import-plan</code>.</p>"
+            f"{bkp_note}</div>"
+        )
+
+    rel_cur = str(plan_data.get("release_filter") or "")
+    st_cur = str(plan_data.get("state_filter") or "open")
+
+    state_links = []
+    for key, lbl in (("open", "Open / Active"), ("factory", "In Factory Queue"), ("done", "Done"), ("all", "All")):
+        href = f"/plan?state={quote(key)}" + (f"&release={quote(rel_cur)}" if rel_cur else "")
+        cls = "badge badge-ok" if st_cur == key else "sib-pill"
+        state_links.append(f"<a class='{cls}' style='text-decoration:none;' href='{_esc(href)}'>{_esc(lbl)}</a>")
+    if rel_cur:
+        state_links.append(
+            f"<a class='sib-pill' style='text-decoration:none;' href='/plan?state={_esc(quote(st_cur))}'>Clear release filter ({_esc(rel_cur)})</a>"
+        )
+
+    rel_rows: list[str] = []
+    for r in plan_data.get("releases", []):
+        rid = str(r["release_id"])
+        tot = int(r["total"])
+        done = int(r["done"])
+        open_c = int(r["open"])
+        inf = int(r["in_factory"])
+        href = f"/plan?release={quote(rid)}&state={quote(st_cur)}"
+        active_mark = " &larr; viewing" if rid == rel_cur else ""
+        inf_badge = f" <span class='badge badge-warn'>{inf} in factory</span>" if inf > 0 else ""
+        rel_rows.append(
+            f"<tr class='clickable-row' onclick=\"window.location='{_esc(href)}'\">"
+            f"<td><a class='item-link' href='{_esc(href)}'><strong>{_esc(rid)}</strong> — {_esc(r['title'])}</a>{active_mark}{inf_badge}"
+            f"<br><span class='muted'>{_esc(str(r.get('what_someone_can_do') or '')[:160])}</span></td>"
+            f"<td class='num'>{done} / {tot}</td>"
+            f"<td class='num'>{open_c}</td>"
+            f"<td class='num'>{int(r['rem_low'])}–{int(r['rem_high'])}</td></tr>"
+        )
+
+    item_rows: list[str] = []
+    for it in plan_data.get("items", []):
+        iid = str(it["item_id"])
+        id_cell = (
+            f"<a class='item-link' href='{_esc(item_href(iid))}'>{_esc(iid)}</a>"
+            if it.get("in_factory")
+            else f"<code>{_esc(iid)}</code>"
+        )
+        f_st = it.get("factory_status")
+        st_cell = (
+            f"<span class='badge badge-ok'>factory:{_esc(f_st)}</span>"
+            if f_st
+            else f"<code>{_esc(it['effective_state'])}</code>"
+        )
+        deps_txt = ", ".join(it.get("depends_on") or []) or "—"
+        item_rows.append(
+            f"<tr><td>{id_cell}<br><span class='muted'>{_esc(it['batch_id'])} · {_esc(it.get('role') or '')}</span></td>"
+            f"<td>{_esc(str(it['change_summary'])[:220])}</td>"
+            f"<td>{st_cell}</td>"
+            f"<td class='muted'>{_esc(deps_txt)}</td>"
+            f"<td class='num'>{int(it['remaining_low'])}–{int(it['remaining_high'])}</td></tr>"
+        )
+
+    return (
+        f"<div class='card'><h2>Melody Release Plan (SQLite Authority)</h2>"
+        f"<p class='muted'><strong>{plan_data['done_items']}</strong> done / <strong>{plan_data['total_items']}</strong> total items "
+        f"(<strong>{plan_data['open_items']}</strong> open across R1–R7).</p>"
+        f"{bkp_note}"
+        f"<div style='display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;'>{''.join(state_links)}</div></div>"
+        f"<div class='card'><h2>Releases (Click to Filter)</h2>"
+        f"<table><tr><th>Release</th><th class='num'>Done</th><th class='num'>Open</th><th class='num'>Rem Changes</th></tr>"
+        f"{''.join(rel_rows)}</table></div>"
+        f"<div class='card'><h2>Plan Items ({plan_data['matching_items_count']} matching, showing up to 300)</h2>"
+        f"<table><tr><th>Item</th><th>Change</th><th>State</th><th>Depends On</th><th class='num'>Rem</th></tr>"
+        f"{''.join(item_rows) or '<tr><td colspan=5 class=muted>No items match current filter.</td></tr>'}</table></div>"
+    )
+
+
+def render_debt_tab(debt_data: dict[str, Any]) -> str:
+    """Read-only view of the SQLite `APD-*` / `APD-NEW-*` Debt Register."""
+    if not debt_data.get("has_debt"):
+        return (
+            "<div class='card'><h2>Delivery Debt Register (SQLite)</h2>"
+            "<p class='muted'>No debt register imported yet. Run <code>factory.cli import-plan</code>.</p></div>"
+        )
+
+    st_cur = str(debt_data.get("status_filter") or "open")
+    filter_links = []
+    for key, lbl in (
+        ("open", f"Open / Deferred ({debt_data['open_count']})"),
+        ("closed", f"Closed ({debt_data['closed_count']})"),
+        ("all", f"All ({debt_data['total_count']})"),
+    ):
+        cls = "badge badge-ok" if st_cur == key else "sib-pill"
+        filter_links.append(f"<a class='{cls}' style='text-decoration:none;' href='/debt?filter={_esc(quote(key))}'>{_esc(lbl)}</a>")
+
+    rows_html: list[str] = []
+    for d in debt_data.get("items", []):
+        f_links = set(d.get("factory_owner_links") or [])
+        owners_parts = [
+            f"<a class='item-link' href='{_esc(item_href(oid))}'>{_esc(oid)}</a>" if oid in f_links else f"<code>{_esc(oid)}</code>"
+            for oid in (d.get("owner_items") or [])
+        ]
+        owners_html = ", ".join(owners_parts) if owners_parts else "—"
+        st_badge = (
+            "<span class='badge badge-ok'>closed</span>"
+            if d.get("is_closed")
+            else "<span class='badge badge-warn'>open</span>"
+        )
+        rows_html.append(
+            f"<tr><td><code>{_esc(d['debt_id'])}</code><br>{st_badge}</td>"
+            f"<td><strong>{_esc(str(d.get('area') or '')[:120])}</strong>"
+            f"<br><span class='muted'>{_esc(str(d.get('impact') or d.get('evidence') or '')[:220])}</span></td>"
+            f"<td>{owners_html}</td>"
+            f"<td class='muted'>{_esc(str(d.get('status_cell') or '')[:180])}</td></tr>"
+        )
+
+    return (
+        f"<div class='card'><h2>Delivery Debt Register (SQLite)</h2>"
+        f"<p class='muted'>Losslessly tracks all <code>APD-*</code> and <code>APD-NEW-*</code> records outside git table churn.</p>"
+        f"<div style='display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;'>{''.join(filter_links)}</div></div>"
+        f"<div class='card'><h2>Debt Items ({debt_data['matching_count']} matching, showing up to 400)</h2>"
+        f"<table><tr><th>ID</th><th>Area &amp; Impact</th><th>Owners</th><th>Status</th></tr>"
+        f"{''.join(rows_html) or '<tr><td colspan=4 class=muted>No debt items match filter.</td></tr>'}</table></div>"
+    )
 
 def render_specs_tab(payload: dict[str, Any]) -> str:
     """Read-only view of all Sealed Acceptance Specs & Design Docs, rendered as clean Markdown."""
@@ -1076,6 +1236,16 @@ def create_web_server(
             flash = qs.get("msg", [""])[0]
             store = FactoryStore(db_path)
             try:
+                if parsed.path == "/api/plan":
+                    p_pay = build_plan_view_payload(store, release_filter=qs.get("release", [""])[0], state_filter=qs.get("state", ["open"])[0])
+                    body = json.dumps(p_pay, indent=2, sort_keys=True).encode("utf-8")
+                    self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
+                    return
+                if parsed.path == "/api/debt":
+                    d_pay = build_debt_view_payload(store, status_filter=qs.get("filter", ["open"])[0])
+                    body = json.dumps(d_pay, indent=2, sort_keys=True).encode("utf-8")
+                    self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
+                    return
                 if parsed.path == "/api/builds":
                     b_payload = build_builds_payload(config, store)
                     body = json.dumps(b_payload, indent=2, sort_keys=True).encode("utf-8")
@@ -1133,6 +1303,16 @@ def create_web_server(
                     return
                 if parsed.path == "/specs":
                     html_bytes = _layout("Specs", "specs", payload, render_specs_tab(payload), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == "/plan":
+                    p_pay = build_plan_view_payload(store, release_filter=qs.get("release", [""])[0], state_filter=qs.get("state", ["open"])[0])
+                    html_bytes = _layout("Plan", "plan", payload, render_plan_tab(p_pay, payload.get("latest_backup")), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == "/debt":
+                    d_pay = build_debt_view_payload(store, status_filter=qs.get("filter", ["open"])[0])
+                    html_bytes = _layout("Debt", "debt", payload, render_debt_tab(d_pay), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/decisions":

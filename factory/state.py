@@ -346,6 +346,7 @@ CREATE TABLE IF NOT EXISTS bandit_posteriors (
     observations INTEGER NOT NULL,
     ewma_quota_pct REAL NOT NULL,
     ewma_wall_min REAL NOT NULL,
+    ewma_cost_usd REAL NOT NULL DEFAULT 0.25,
     updated_at REAL NOT NULL
 );
 
@@ -367,6 +368,95 @@ CREATE TABLE IF NOT EXISTS host_samples (
     disk_pct REAL NOT NULL DEFAULT 0.0
 );
 CREATE INDEX IF NOT EXISTS idx_host_samples_host_ts ON host_samples (host_id, sampled_at);
+
+CREATE TABLE IF NOT EXISTS plan_releases (
+    release_id TEXT PRIMARY KEY,
+    rank_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    what_someone_can_do TEXT NOT NULL DEFAULT '',
+    status_summary TEXT NOT NULL DEFAULT '',
+    section_prose TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_batches (
+    batch_id TEXT PRIMARY KEY,
+    release_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL,
+    remaining_low INTEGER NOT NULL DEFAULT 0,
+    remaining_high INTEGER NOT NULL DEFAULT 0,
+    confidence TEXT NOT NULL DEFAULT '',
+    raw_row TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_items (
+    item_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    release_id TEXT NOT NULL,
+    change_summary TEXT NOT NULL,
+    owner_cell TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    done_when TEXT NOT NULL,
+    state TEXT NOT NULL,
+    remaining_low INTEGER NOT NULL DEFAULT 0,
+    remaining_high INTEGER NOT NULL DEFAULT 0,
+    confidence TEXT NOT NULL DEFAULT '',
+    difficulty TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    routing_reason TEXT NOT NULL DEFAULT '',
+    plan_review_cell TEXT NOT NULL DEFAULT '',
+    blocked_reason TEXT NOT NULL DEFAULT '',
+    raw_row TEXT NOT NULL DEFAULT '',
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_plan_items_rel_batch ON plan_items (release_id, batch_id);
+
+CREATE TABLE IF NOT EXISTS debt_items (
+    debt_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL DEFAULT 'table',
+    area TEXT NOT NULL DEFAULT '',
+    evidence TEXT NOT NULL DEFAULT '',
+    impact TEXT NOT NULL DEFAULT '',
+    status_cell TEXT NOT NULL DEFAULT '',
+    closure_note TEXT NOT NULL DEFAULT '',
+    is_closed INTEGER NOT NULL DEFAULT 0,
+    owner_items_json TEXT NOT NULL DEFAULT '[]',
+    raw_entry TEXT NOT NULL DEFAULT '',
+    line_no INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_debt_items_closed ON debt_items (is_closed, line_no);
+
+CREATE TABLE IF NOT EXISTS plan_obligations (
+    obligation_id TEXT PRIMARY KEY,
+    release_id TEXT NOT NULL DEFAULT '',
+    destination TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS imported_plan_reviews (
+    stem TEXT PRIMARY KEY,
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    reviewer TEXT NOT NULL DEFAULT '',
+    base_sha TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '',
+    allowed_languages TEXT NOT NULL DEFAULT '',
+    sha256 TEXT NOT NULL,
+    markdown_text TEXT NOT NULL,
+    imported_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS plan_source_snapshots (
+    doc_key TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    line_count INTEGER NOT NULL,
+    content_text TEXT NOT NULL,
+    imported_at REAL NOT NULL
+);
 """
 
 
@@ -501,6 +591,10 @@ class FactoryStore:
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols.add(col)
+        if "ewma_cost_usd" in existing_by_table.get("bandit_posteriors", set()):
+            self._conn.execute(
+                "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -2404,14 +2498,15 @@ class FactoryStore:
                 """
                 INSERT INTO bandit_posteriors (
                     arm_key, task_class, model, effort, pool, tier,
-                    alpha, beta, observations, ewma_quota_pct, ewma_wall_min, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    alpha, beta, observations, ewma_quota_pct, ewma_wall_min, ewma_cost_usd, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(arm_key) DO UPDATE SET
                     alpha = excluded.alpha,
                     beta = excluded.beta,
                     observations = excluded.observations,
                     ewma_quota_pct = excluded.ewma_quota_pct,
                     ewma_wall_min = excluded.ewma_wall_min,
+                    ewma_cost_usd = excluded.ewma_cost_usd,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -2426,6 +2521,7 @@ class FactoryStore:
                     post.observations,
                     post.ewma_quota_pct,
                     post.ewma_wall_min,
+                    max(0.005, float(post.ewma_cost_usd)),
                     ts,
                 ),
             )
@@ -2846,6 +2942,242 @@ class FactoryStore:
             d["reachable"] = bool(d.get("reachable"))
             out[str(d["host_id"])] = d
         return out
+
+
+    # --- Release Plan, Debt Register & Source Snapshots ---
+
+    def replace_plan_registry(
+        self,
+        *,
+        releases: list[dict[str, Any]],
+        batches: list[dict[str, Any]],
+        items: list[dict[str, Any]],
+        debts: list[dict[str, Any]],
+        obligations: list[dict[str, Any]],
+        reviews: list[dict[str, Any]],
+        snapshots: list[tuple[str, str, int, str]],
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute("DELETE FROM plan_releases")
+            self._conn.execute("DELETE FROM plan_batches")
+            self._conn.execute("DELETE FROM plan_items")
+            self._conn.execute("DELETE FROM debt_items")
+            self._conn.execute("DELETE FROM plan_obligations")
+            self._conn.execute("DELETE FROM imported_plan_reviews")
+            self._conn.execute("DELETE FROM plan_source_snapshots")
+
+            self._conn.executemany(
+                """
+                INSERT INTO plan_releases (
+                    release_id, rank_order, title, what_someone_can_do, status_summary, section_prose, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        r["release_id"],
+                        int(r["rank_order"]),
+                        r["title"],
+                        r.get("what_someone_can_do", ""),
+                        r.get("status_summary", ""),
+                        r.get("section_prose", ""),
+                        ts,
+                    )
+                    for r in releases
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO plan_batches (
+                    batch_id, release_id, outcome, depends_on_json, state,
+                    remaining_low, remaining_high, confidence, raw_row, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        b["batch_id"],
+                        b["release_id"],
+                        b["outcome"],
+                        json.dumps(list(b.get("depends_on", []))),
+                        b["state"],
+                        int(b.get("remaining_low", 0)),
+                        int(b.get("remaining_high", 0)),
+                        b.get("confidence", ""),
+                        b.get("raw_row", ""),
+                        ts,
+                    )
+                    for b in batches
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO plan_items (
+                    item_id, batch_id, release_id, change_summary, owner_cell, depends_on_json,
+                    done_when, state, remaining_low, remaining_high, confidence, difficulty,
+                    role, routing_reason, plan_review_cell, blocked_reason, raw_row, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        it["item_id"],
+                        it["batch_id"],
+                        it["release_id"],
+                        it["change_summary"],
+                        it["owner_cell"],
+                        json.dumps(list(it.get("depends_on", []))),
+                        it["done_when"],
+                        it["state"],
+                        int(it.get("remaining_low", 0)),
+                        int(it.get("remaining_high", 0)),
+                        it.get("confidence", ""),
+                        it.get("difficulty", ""),
+                        it.get("role", ""),
+                        it.get("routing_reason", ""),
+                        it.get("plan_review_cell", ""),
+                        it.get("blocked_reason", ""),
+                        it.get("raw_row", ""),
+                        ts,
+                    )
+                    for it in items
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO debt_items (
+                    debt_id, kind, area, evidence, impact, status_cell, closure_note,
+                    is_closed, owner_items_json, raw_entry, line_no, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        d["debt_id"],
+                        d.get("kind", "table"),
+                        d.get("area", ""),
+                        d.get("evidence", ""),
+                        d.get("impact", ""),
+                        d.get("status_cell", ""),
+                        d.get("closure_note", ""),
+                        1 if d.get("is_closed") else 0,
+                        json.dumps(list(d.get("owner_items", []))),
+                        d.get("raw_entry", ""),
+                        int(d.get("line_no", 0)),
+                        ts,
+                    )
+                    for d in debts
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO plan_obligations (obligation_id, release_id, destination, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        ob["obligation_id"],
+                        ob.get("release_id", ""),
+                        ob.get("destination", ""),
+                        ob["payload_json"],
+                        ts,
+                    )
+                    for ob in obligations
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO imported_plan_reviews (
+                    stem, item_ids_json, reviewer, base_sha, verdict, allowed_languages, sha256, markdown_text, imported_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        rv["stem"],
+                        json.dumps(list(rv.get("item_ids", []))),
+                        rv.get("reviewer", ""),
+                        rv.get("base_sha", ""),
+                        rv.get("verdict", ""),
+                        rv.get("allowed_languages", ""),
+                        rv["sha256"],
+                        rv["markdown_text"],
+                        ts,
+                    )
+                    for rv in reviews
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO plan_source_snapshots (doc_key, sha256, line_count, content_text, imported_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [(doc_key, sha, int(lc), txt, ts) for doc_key, sha, lc, txt in snapshots],
+            )
+
+    def list_plan_releases(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM plan_releases ORDER BY rank_order ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def list_plan_batches(self, *, release_id: str | None = None) -> list[dict[str, Any]]:
+        if release_id:
+            rows = self._conn.execute(
+                "SELECT * FROM plan_batches WHERE release_id = ? ORDER BY rowid ASC",
+                (release_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM plan_batches ORDER BY rowid ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["depends_on"] = json.loads(d.pop("depends_on_json", "[]") or "[]")
+            out.append(d)
+        return out
+
+    def list_plan_items(self, *, release_id: str | None = None, batch_id: str | None = None) -> list[dict[str, Any]]:
+        if batch_id:
+            rows = self._conn.execute(
+                "SELECT * FROM plan_items WHERE batch_id = ? ORDER BY rowid ASC",
+                (batch_id,),
+            ).fetchall()
+        elif release_id:
+            rows = self._conn.execute(
+                "SELECT * FROM plan_items WHERE release_id = ? ORDER BY rowid ASC",
+                (release_id,),
+            ).fetchall()
+        else:
+            rows = self._conn.execute("SELECT * FROM plan_items ORDER BY rowid ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["depends_on"] = json.loads(d.pop("depends_on_json", "[]") or "[]")
+            out.append(d)
+        return out
+
+    def list_debt_items(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM debt_items ORDER BY is_closed ASC, line_no ASC, debt_id ASC").fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["is_closed"] = bool(d.get("is_closed"))
+            d["owner_items"] = json.loads(d.pop("owner_items_json", "[]") or "[]")
+            out.append(d)
+        return out
+
+    def list_plan_source_snapshots(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT doc_key, sha256, line_count, imported_at FROM plan_source_snapshots ORDER BY doc_key ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def plan_registry_counts(self) -> dict[str, int]:
+        p_tot = int(self._conn.execute("SELECT COUNT(*) FROM plan_items").fetchone()[0])
+        p_open = int(self._conn.execute("SELECT COUNT(*) FROM plan_items WHERE state != 'done'").fetchone()[0])
+        d_open = int(self._conn.execute("SELECT COUNT(*) FROM debt_items WHERE is_closed = 0").fetchone()[0])
+        d_tot = int(self._conn.execute("SELECT COUNT(*) FROM debt_items").fetchone()[0])
+        return {
+            "plan_total": p_tot,
+            "plan_open": p_open,
+            "debt_open": d_open,
+            "debt_total": d_tot,
+        }
 
     def export_json(self) -> str:
         return json.dumps(self.export_mobile_snapshot(), indent=2, sort_keys=True)

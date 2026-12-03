@@ -54,6 +54,8 @@ class FactoryConfig:
     score_gaps_dir: Path
     repo_root: Path = field(default_factory=Path.cwd)
     runs_dir: Path | None = None
+    backup_dir: Path | None = None
+    backup_env_file: Path | None = None
     shared_memory_dir: Path | None = None
     cargo_offload_dir: Path | None = None
     usage_history_tsv: Path | None = None
@@ -101,6 +103,17 @@ class FactoryConfig:
     @property
     def effective_runs_dir(self) -> Path:
         return self.runs_dir if self.runs_dir is not None else (self.state_db_path.parent / "runs")
+
+    @property
+    def effective_backup_dir(self) -> Path:
+        return self.backup_dir if self.backup_dir is not None else (self.state_db_path.parent / "backups")
+
+    @property
+    def effective_backup_env_file(self) -> Path | None:
+        if self.backup_env_file is not None:
+            return self.backup_env_file
+        default_cand = Path.home() / ".config" / "melodydb" / "cloudflare-r2.env"
+        return default_cand if default_cand.is_file() else None
 
     def resolve_cli_model(self, model_name: str, effort: str | None = None) -> str:
         _reject_forbidden_model(model_name, "resolve_cli_model")
@@ -330,6 +343,8 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         score_gaps_dir=resolve_path("score_gaps_dir", "score-gaps"),
         repo_root=repo_root,
         runs_dir=resolve_path("runs_dir", "runs"),
+        backup_dir=resolve_optional_path("backup_dir"),
+        backup_env_file=resolve_optional_path("backup_env_file"),
         shared_memory_dir=resolve_optional_path("shared_memory_dir"),
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),

@@ -1193,7 +1193,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 (rj_dir / "request.json").write_text(
                     json.dumps({
                         "job": "job-1",
-                        "repo": "/home/doug/dev/db/.claude/worktrees/r47-55-01",
+                        "repo": "/work/repo/.claude/worktrees/r47-55-01",
                         "args": ["test", "-p", "melody-score-package", "--lib", "canonical_tests"],
                         "phase": "terminal",
                         "host": "pc",
