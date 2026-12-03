@@ -736,7 +736,7 @@ def poll_and_advance_runs(
                 )
                 md_chunks.append(diff_p.stdout.strip() or f"# Design for {item_id}")
             completed_design_text = "\n\n".join(md_chunks)
-            design_approver = f"{rev.reviewer_pool}:{rev.reviewer_model}"
+            design_approver = f"pre-screened:{rev.reviewer_pool}:{rev.reviewer_model}"
 
         new_state = dispatcher.complete_run(
             run_id,

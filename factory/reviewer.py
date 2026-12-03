@@ -98,6 +98,153 @@ def scan_diff_for_production_stubs(unified_diff: str) -> list[str]:
     return findings
 
 
+_MD_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
+_MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_MD_LINK_RE = re.compile(r'(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
+_LINE_ANCHOR_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
+_PROSE_REPO_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])((?:open|demos|dev|docs)/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)"
+)
+_NEW_OR_RETIRED_LINE_RE = re.compile(
+    r"\b(?:new|proposed|add|adding|adds|create|creating|author|planned|delete|deleting|deleted|"
+    r"declare|declares|implement|implements|retire|retired|remove|removing|removed|drop|dropped|formerly|replaces|superseded)\b",
+    re.IGNORECASE,
+)
+_EMPTY_FINDING_STRINGS: frozenset[str] = frozenset({"", "none", "n/a", "nil", "null", "[]"})
+
+
+def _github_heading_slugs(raw_heading: str) -> tuple[str, str]:
+    """Return `(exact_github_slug, collapsed_slug)` for a Markdown heading."""
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", raw_heading)
+    cleaned = cleaned.replace("`", "").replace("**", "").replace("*", "")
+    cleaned = re.sub(r"<[^>]+>", "", cleaned).strip().lower()
+    # Keep letters, digits, underscores, spaces, and hyphens
+    kept = re.sub(r"[^\w\s-]", "", cleaned)
+    exact = kept.replace(" ", "-")
+    collapsed = re.sub(r"[\s-]+", "-", kept).strip("-")
+    return exact, collapsed
+
+
+def _markdown_anchor_set(md_path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    if md_path in cache:
+        return cache[md_path]
+    anchors: set[str] = set()
+    counts: dict[str, int] = {}
+    in_fence = False
+    for line in md_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        if _MD_FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _MD_HEADING_RE.match(line)
+        if not m:
+            continue
+        exact, collapsed = _github_heading_slugs(m.group(1))
+        for slug in {exact, collapsed}:
+            if not slug:
+                continue
+            anchors.add(slug)
+            idx = counts.get(slug, 0)
+            if idx > 0:
+                anchors.add(f"{slug}-{idx}")
+            counts[slug] = idx + 1
+    cache[md_path] = anchors
+    return anchors
+
+
+def verify_changed_markdown_citations(
+    worktree_path: Path,
+    changed_paths: tuple[str, ...] | list[str],
+) -> list[str]:
+    """Deterministically verify Markdown relative links, `#L` line ranges, `#heading` anchors, and cited paths (<0.1s)."""
+    errors: list[str] = []
+    anchor_cache: dict[Path, set[str]] = {}
+    line_count_cache: dict[Path, int] = {}
+    root = worktree_path.resolve()
+
+    for rel_path in changed_paths:
+        if not rel_path.endswith((".md", ".mdx")):
+            continue
+        doc_file = (root / rel_path).resolve()
+        if not doc_file.is_file():
+            continue
+        lines = doc_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        in_fence = False
+        check_prose_paths = rel_path.startswith("docs/designs/")
+
+        for line_no, raw_line in enumerate(lines, 1):
+            if _MD_FENCE_RE.match(raw_line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+
+            # Strip inline code spans before parsing Markdown links so `[x](y)` inside backticks is ignored
+            line_no_code = re.sub(r"`[^`]*`", "", raw_line)
+            for match in _MD_LINK_RE.finditer(line_no_code):
+                raw_target = match.group(2).strip()
+                if not raw_target or raw_target.startswith(("http://", "https://", "mailto:", "conversation://", "file://")):
+                    continue
+                if any(ch in raw_target for ch in ("*", "{", "}", "<", ">")):
+                    continue
+                path_part, sep, frag = raw_target.partition("#")
+                target_file = doc_file if not path_part else (doc_file.parent / path_part).resolve()
+                try:
+                    target_file.relative_to(root)
+                except ValueError:
+                    errors.append(f"{rel_path}:{line_no}: link `{raw_target}` escapes repository root")
+                    continue
+                if not target_file.exists():
+                    errors.append(f"{rel_path}:{line_no}: broken relative link `{raw_target}` (missing file)")
+                    continue
+                if sep and frag and target_file.is_file():
+                    lm = _LINE_ANCHOR_RE.fullmatch(frag)
+                    if lm:
+                        total_lines = line_count_cache.get(target_file)
+                        if total_lines is None:
+                            total_lines = len(
+                                target_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                            )
+                            line_count_cache[target_file] = total_lines
+                        start_l = int(lm.group(1))
+                        end_l = int(lm.group(2) or start_l)
+                        if start_l < 1 or end_l < start_l or end_l > max(1, total_lines):
+                            errors.append(
+                                f"{rel_path}:{line_no}: out-of-range line anchor `{raw_target}` "
+                                f"(file has {total_lines} lines)"
+                            )
+                    elif target_file.suffix.lower() in {".md", ".mdx"}:
+                        valid_anchors = _markdown_anchor_set(target_file, anchor_cache)
+                        if frag.lower() not in valid_anchors:
+                            errors.append(
+                                f"{rel_path}:{line_no}: broken heading anchor `{raw_target}`"
+                            )
+
+            if check_prose_paths and not _NEW_OR_RETIRED_LINE_RE.search(raw_line):
+                for pm in _PROSE_REPO_PATH_RE.finditer(raw_line):
+                    cand_rel = pm.group(1)
+                    if cand_rel.startswith("docs/plan-reviews/"):
+                        continue
+                    if not (root / cand_rel).exists():
+                        errors.append(
+                            f"{rel_path}:{line_no}: cited existing path `{cand_rel}` does not exist "
+                            "(mark explicitly as `new` if proposed)"
+                        )
+    return errors
+
+
+def _clean_critique_items(raw_val: Any) -> list[str]:
+    if not isinstance(raw_val, list):
+        return []
+    out: list[str] = []
+    for entry in raw_val:
+        s = str(entry).strip()
+        if s and s.lower() not in _EMPTY_FINDING_STRINGS:
+            out.append(s)
+    return out
+
+
 _FALLBACK_VERDICT_RE = re.compile(
     r'\{\s*"verdict"\s*:\s*"(?P<verdict>approve|reject)"\s*,\s*'
     r'"rejection_reason"\s*:\s*"(?P<reason>[A-Za-z0-9_-]+)"\s*,\s*'
@@ -155,12 +302,30 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     notes = str(parsed.get("notes", "")).strip()
     if verdict not in VALID_REVIEW_VERDICTS:
         raise ValueError(f"invalid reviewer verdict {verdict!r}")
+
+    cuttable = _clean_critique_items(parsed.get("cuttable_machinery"))
+    traps = _clean_critique_items(parsed.get("runtime_or_latency_traps"))
+    conflicts = _clean_critique_items(parsed.get("thesis_or_spec_conflicts"))
+    subtractive_findings = [*cuttable, *traps, *conflicts]
+
+    # Mechanical anti-rubber-stamp rule: non-empty subtractive/runtime/thesis findings CANNOT pass as 'approve'!
+    if subtractive_findings and verdict == "approve":
+        verdict = "reject"
+        if cuttable:
+            reason = "overengineering"
+        elif conflicts:
+            reason = "workaround"
+        else:
+            reason = "bug"
+        joined = "; ".join(subtractive_findings)
+        notes = f"{joined} | {notes}".strip(" |") if notes else joined
+
     if verdict == "approve":
         reason = "none"
     elif reason == "none" or reason not in VALID_REJECTION_REASONS:
         reason = "bug"
     if not notes:
-        notes = "Approved by cold diff review." if verdict == "approve" else f"Rejected ({reason})."
+        notes = "Pre-screen passed (zero subtractive/runtime findings)." if verdict == "approve" else f"Rejected ({reason})."
     return verdict, reason, notes
 
 
@@ -272,44 +437,45 @@ def build_cold_review_prompt(
 
     if review_stage == "design_review":
         header = (
-            "You are a cold, skeptical Principal Architectural Reviewer for the Melody Software Factory.\n"
-            "You did NOT author this design. Evaluate it strictly against the Sealed Acceptance Spec and\n"
-            "CLAUDE.md invariants below using these architectural review laws:\n"
-            "  1. Sealed Acceptance Spec outranks superseded plan rows: When the Sealed Acceptance Spec\n"
-            "     replaces, supersedes, or deletes an older plan row or legacy subsystem, NEVER force the\n"
-            "     design to preserve that superseded row or keep legacy machinery alive; verify instead\n"
-            "     that the design cleanly names what it supersedes or deletes.\n"
-            "  2. Read cited 'reuse/adapt' files against Non-goals: Do not merely check that a linked path\n"
-            "     exists on disk. Read the actual declarations/imports of any existing file proposed as a\n"
-            "     reused root or owner and REJECT (`workaround` or `bug`) if reusing it smuggles in banned\n"
-            "     dependencies, hardcoded integrations, or violations of the Spec's Non-goals.\n"
-            "  3. Reject gold-plating & pre-launch legacy state migrations (`overengineering`): Unless the\n"
-            "     Sealed Acceptance Spec explicitly asks to migrate pre-existing live production data,\n"
-            "     assume zero legacy stores exist to migrate pre-launch. REJECT (`overengineering`) any\n"
-            "     invented legacy data-migration bridge, dual-stack compatibility shim, or throwaway work\n"
-            "     built for a subsystem slated for deletion.\n"
-            "  4. Verify mechanical repository & language invariants: Every cited path, anchor, and symbol\n"
-            "     must resolve (unless explicitly marked new), and every proposed implementation path must\n"
-            "     obey CLAUDE.md's `allowed_languages` and directory ratchets.\n"
+            "You are a hostile, subtractive Principal Architectural Pre-Screener for the Melody Software Factory.\n"
+            "You did NOT author this design. Mechanical link, anchor, path, stub, and language checks ALREADY\n"
+            "ran in Python (<0.1s) — do NOT waste tool calls globbing links or recounting lines to feel thorough.\n"
+            "Assume hidden bloat or runtime traps exist and hunt for them across three mandatory lenses:\n"
+            "  1. Subtractive / What-Should-Not-Exist Test (`cuttable_machinery` -> `overengineering`):\n"
+            "     Ask 'What in this design can be deleted while still delivering the immediate user Outcome?'\n"
+            "     Reject any invented in-compiler query parser, premature replication/caching tier, pre-launch\n"
+            "     legacy state migration, dual-stack compatibility shim, or scope bundled ahead of need.\n"
+            "  2. Runtime Physics & Failure-Mode Test (`runtime_or_latency_traps` -> `bug`):\n"
+            "     Trace one real request, transaction, deploy, and mid-commit crash end-to-end. Reject any\n"
+            "     per-transaction fork/exec latency cliff, unserialized lock race, unrecoverable partial state,\n"
+            "     or reused existing file (`requires`/imports) that smuggles in banned dependencies.\n"
+            "  3. Thesis & Spec Precedence Test (`thesis_or_spec_conflicts` -> `workaround` or `language_violation`):\n"
+            "     Check against Sealed Spec Outcome/Non-goals, MEMORY.md decisions (e.g. 'anyone's engine goes in',\n"
+            "     Score-first without native per-target/per-app code, pre-launch zero legacy stores), and CLAUDE.md\n"
+            "     ratchets (`open/control/**/*.rs` downward ratchet, classified file extensions). Never ask to keep\n"
+            "     a superseded plan row that the Spec drops.\n"
         )
     else:
         header = (
-            "You are a cold, skeptical independent code reviewer for the Melody Software Factory.\n"
-            "You did NOT author this artifact. Grade strictly against the sealed Acceptance Spec,\n"
-            "Approved Design (if present), and CLAUDE.md invariants below. Reject any workaround,\n"
-            "overengineered compatibility shim (`overengineering`), stub/mock (such as /bin/true),\n"
-            "unapproved language file, swallowed error, or unverified claim.\n"
+            "You are a hostile, subtractive Principal Code Pre-Screener for the Melody Software Factory.\n"
+            "You did NOT author this diff. Mechanical link, language, and static stub checks ALREADY ran in\n"
+            "Python. Spend 100% of your review hunting across three mandatory lenses:\n"
+            "  1. `cuttable_machinery` (`overengineering`): dead abstractions, legacy shims, or unrequested scope.\n"
+            "  2. `runtime_or_latency_traps` (`bug`): real execution/concurrency/latency/crash bugs or swallowed errors.\n"
+            "  3. `thesis_or_spec_conflicts` (`workaround` / `stub_or_mock`): violations of Sealed Spec, Approved\n"
+            "     Design, MEMORY.md decisions, or Score-first invariants.\n"
         )
 
     return (
         f"{header}"
         "Note: Workers are mechanically forbidden from creating docs/plan-reviews/*.md; the factory\n"
-        "mints docs/plan-reviews/<item>.md from SQLite at landing AFTER your review approves, so a\n"
-        "commit trailer citing docs/plan-reviews/<item>.md before landing is expected.\n\n"
-        "Respond with ONLY a single JSON object matching this exact schema:\n"
-        '{"verdict": "approve" | "reject", '
+        "mints docs/plan-reviews/<item>.md from SQLite at landing AFTER pre-screen passes.\n\n"
+        "Populate the three critique arrays FIRST, then set `verdict` (if ANY critique array is non-empty,\n"
+        '`verdict` MUST be `"reject"`). Respond with ONLY a single JSON object matching this exact schema:\n'
+        '{"cuttable_machinery": ["..."], "runtime_or_latency_traps": ["..."], '
+        '"thesis_or_spec_conflicts": ["..."], "verdict": "approve" | "reject", '
         f'"rejection_reason": {reason_enum}, '
-        '"notes": "<concise specific evidence citing file paths>"}\n\n'
+        '"notes": "<concise specific evidence citing file paths and line numbers>"}\n\n'
         f"Review stage: {review_stage}\n"
         f"Sealed SQLite allowed_languages: {allowed}\n"
         f"Sealed spec_sha256: {item.spec_sha256 or 'none'}\n"
@@ -533,7 +699,46 @@ def review_completed_run(
             duration_sec=t_check - t0,
         )
 
-    # Layer 3: Cold cross-vendor adversarial diff review
+    # Layer 2b: Deterministic Python Markdown link, anchor, line-range, and cited-path gate (<0.1s)
+    t_cit0 = time.time()
+    citation_errors = verify_changed_markdown_citations(worktree_path, changed_paths)
+    t_cit1 = time.time()
+    store.record_phase_span(
+        run_id=run_id,
+        item=item.item,
+        phase="citation_link_check",
+        started_at=t_cit0,
+        ended_at=t_cit1,
+        detail="rejected:unverified_claim" if citation_errors else "pass",
+    )
+    if citation_errors:
+        notes = "Deterministic citation/link gate refused diff: " + "; ".join(citation_errors[:8])
+        store.record_review(
+            run_id=run_id,
+            item=item.item,
+            stage=review_stage,
+            reviewer_pool="mechanical",
+            reviewer_model="citation-link-gate",
+            spec_sha256=spec_sha,
+            diff_sha256=diff_sha256,
+            verdict="reject",
+            rejection_reason="unverified_claim",
+            notes=notes,
+            duration_sec=t_cit1 - t0,
+            now=now,
+        )
+        return ReviewOutcome(
+            verdict="reject",
+            rejection_reason="unverified_claim",
+            notes=notes,
+            reviewer_pool="mechanical",
+            reviewer_model="citation-link-gate",
+            diff_sha256=diff_sha256,
+            changed_paths=changed_paths,
+            duration_sec=t_cit1 - t0,
+        )
+
+    # Layer 3: Cold cross-vendor subtractive & runtime pre-screen
     rev_start = time.time()
     stat_proc = subprocess.run(
         ["git", "-C", str(worktree_path), "diff", "--stat", "--no-renames", base_sha, head_sha],

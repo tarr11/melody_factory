@@ -33,12 +33,12 @@ class DesignReviewPromptTests(unittest.TestCase):
                 review_stage="diff_review",
             )
 
-            self.assertIn("Principal Architectural Reviewer", design_prompt)
-            self.assertIn("Sealed Acceptance Spec outranks superseded plan rows", design_prompt)
-            self.assertIn("Read cited 'reuse/adapt' files against Non-goals", design_prompt)
-            self.assertIn("pre-launch legacy state migrations (`overengineering`)", design_prompt)
-            self.assertNotIn("Principal Architectural Reviewer", diff_prompt)
-            self.assertIn("independent code reviewer", diff_prompt)
+            self.assertIn("Principal Architectural Pre-Screener", design_prompt)
+            self.assertIn("cuttable_machinery", design_prompt)
+            self.assertIn("runtime_or_latency_traps", design_prompt)
+            self.assertIn("legacy state migration", design_prompt)
+            self.assertNotIn("Principal Architectural Pre-Screener", diff_prompt)
+            self.assertIn("Principal Code Pre-Screener", diff_prompt)
             store.close()
 
     def test_parse_reviewer_json_accepts_overengineering_reason(self) -> None:

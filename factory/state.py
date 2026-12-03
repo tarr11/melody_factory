@@ -669,7 +669,7 @@ class FactoryStore:
         if row is None or not row.spec_text:
             raise KeyError(f"work item {item!r} has no draft Acceptance Spec")
         ts = time.time() if now is None else now
-        if row.design_text and not row.design_approved_by:
+        if row.design_text and (not row.design_approved_by or str(row.design_approved_by).startswith("pre-screened:")):
             self.approve_design(item, approved_by, now=ts)
             row = self.get_item(item)
             assert row is not None

@@ -141,7 +141,7 @@ def _human_phase_label(phase: str | None) -> str:
     mapping = {
         "worker_exec": "Editing & testing",
         "pc_cargo": "Running Cargo on PC",
-        "adversarial_review": "Cold code review",
+        "adversarial_review": "Subtractive pre-screen",
         "push_gate": "Running push-gate",
         "worktree_setup": "Preparing worktree",
     }
@@ -152,7 +152,7 @@ def _human_item_badge(status: str) -> str:
     labels = {
         "running": ("Running now", "badge-warn"),
         "queued": ("Queued", "badge-warn"),
-        "ready_to_land": ("Approved · Ready to land", "badge-ok"),
+        "ready_to_land": ("Pre-screened · Ready for gate", "badge-ok"),
         "landed": ("Landed on master", "badge-ok"),
         "paused_escalated": ("Paused · Needs guidance", "badge-bad"),
         "paused_diagnosis": ("Paused · Diagnosis ready", "badge-bad"),
@@ -181,7 +181,7 @@ def _describe_attempt_outcome(
     if fcls.startswith("gate_rc:") or (gate_span and str(gate_span.get("detail", "")).startswith("rc=") and gate_span.get("detail") != "rc=0"):
         rc = fcls.split(":", 1)[1] if ":" in fcls else str(gate_span.get("detail", "")).replace("rc=", "")
         hint = ": tool missing on PATH" if rc == "127" else ""
-        return (f"Code Approved · Push-Gate Failed (exit {rc}{hint})", "badge-bad")
+        return (f"Pre-screened · Push-Gate Failed (exit {rc}{hint})", "badge-bad")
     if review is not None and review.get("verdict") == "reject":
         reason = str(review.get("rejection_reason") or "rejected").replace("_", " ")
         return (f"Rejected in Review · {reason}", "badge-bad")
@@ -190,8 +190,8 @@ def _describe_attempt_outcome(
         return (f"Rejected in Review · {reason}", "badge-bad")
     if review is not None and review.get("verdict") == "approve":
         if item_status == "landed":
-            return ("Approved & Landed", "badge-ok")
-        return ("Approved in Review", "badge-ok")
+            return ("Landed on master", "badge-ok")
+        return ("Pre-screened", "badge-ok")
     if st == "succeeded":
         return ("Completed", "badge-ok")
     if exit_code is not None and int(exit_code) != 0:
@@ -430,13 +430,13 @@ def _build_human_card_bullets(
     if needs_des and not needs_spec:
         right_now = "Needs your approval on the design below before implementation starts."
     elif needs_spec and it.get("design_text"):
-        right_now = "Design is drafted and reviewed — ready for you to read below before any build starts."
+        right_now = "Design is pre-screened (not yet approved) — awaiting your review below before any build starts."
     elif needs_spec:
         right_now = "Needs your approval on the spec below before work starts."
     elif status == "landed":
         right_now = "Complete — nothing needed from you."
     elif status == "ready_to_land":
-        right_now = "Nothing needed from you — approved by code review and queued to merge onto master."
+        right_now = "Nothing needed from you — pre-screened and queued for push-gate."
     elif status == "running" and runs:
         latest = runs[0]
         ph = str(latest.get("current_phase") or "")
@@ -592,8 +592,8 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 if ph == "worker_exec":
                     step_pills.append(f"Coding: {sdur}")
                 elif ph == "adversarial_review":
-                    v_word = "Approved" if (rv and rv.get("verdict") == "approve") else "Rejected"
-                    step_pills.append(f"Code Review: {sdur} ({v_word})")
+                    v_word = "Passed" if (rv and rv.get("verdict") == "approve") else "Rejected"
+                    step_pills.append(f"Pre-screen: {sdur} ({v_word})")
                 else:
                     step_pills.append(f"{ph}: {sdur}")
             if gs is not None:
@@ -617,9 +617,9 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 box_cls = "review-ok" if is_ok else "review-bad"
                 rev_who = f"{rv['reviewer_pool']} · {rv['reviewer_model']}"
                 verdict_title = (
-                    f"Code Review Approved ({rev_who})"
+                    f"Pre-screen Passed ({rev_who})"
                     if is_ok
-                    else f"Code Review Rejected ({rev_who} — {str(rv.get('rejection_reason') or '').replace('_', ' ')})"
+                    else f"Pre-screen Rejected ({rev_who} — {str(rv.get('rejection_reason') or '').replace('_', ' ')})"
                 )
                 rev_box = (
                     f"<div class='review-box {box_cls}'>"
@@ -680,7 +680,12 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
         )
     if it.get("design_text"):
-        d_by = it.get("design_approved_by") or "awaiting approval"
+        raw_d_by = str(it.get("design_approved_by") or "")
+        d_by = (
+            f"{raw_d_by} · awaiting your approval"
+            if (not raw_d_by or raw_d_by.startswith("pre-screened:") or ":" in raw_d_by) and not it.get("spec_approved_by")
+            else (f"approved by {raw_d_by}" if raw_d_by else "awaiting approval")
+        )
         des_open = " open" if (needs_des_app or needs_spec_app or int(it.get("round_count") or 0) == 0) else ""
         ref_blocks += (
             f'<div class="card"><details class="fold"{des_open}>'
