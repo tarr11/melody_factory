@@ -295,6 +295,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "rev_summary": "(none)",
             "chair_summary": "(none)",
             "wlog_tail": "(empty)",
+            "fleet_telemetry": "(healthy)",
             "source_role": "chair",
             "question": "Which default?",
             "recommendation": "Option A",

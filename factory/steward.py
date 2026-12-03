@@ -182,6 +182,107 @@ def detect_steward_incidents(
                     )
                     seen_items.add(row.item)
 
+    # 5. Fleet & Build-Host Infrastructure Anomalies (`item="_fleet"`, 1h cooldown)
+    recently_handled_fleet = {
+        str(a["incident_kind"])
+        for a in recent_actions
+        if str(a.get("item")) == "_fleet" and (ts - float(a.get("created_at") or 0.0)) < 3600.0
+    }
+    host_samples = store.latest_host_samples()
+    if host_samples:
+        from .hosts import discover_build_hosts, is_any_build_host_overloaded
+
+        eff_offload = getattr(config, "cargo_offload_dir", None)
+        ssh_specs = [s for s in discover_build_hosts(config, offload_root=eff_offload) if s.mode == "ssh"]
+        active_runs = store.list_active_runs()
+
+        # 5a. Configured SSH build host unreachable while workers are running
+        if active_runs and "build_host_unreachable" not in recently_handled_fleet:
+            down_hosts = [
+                f"{s.host_id} ({s.hosts_file or s.ssh_port})"
+                for s in ssh_specs
+                if s.host_id in host_samples and not host_samples[s.host_id].get("reachable")
+            ]
+            if down_hosts:
+                incidents.append(
+                    StewardIncident(
+                        kind="build_host_unreachable",
+                        item="_fleet",
+                        run_id=None,
+                        summary=f"Configured SSH offload host(s) unreachable during active runs: {', '.join(down_hosts)}",
+                        severity_round=2,
+                    )
+                )
+
+        # 5b. Multi-host starvation (e.g. >= 6 jobs in 2h all hitting one host while another reachable 32-core host got 0)
+        reachable_ssh = [
+            s for s in ssh_specs
+            if s.hosts_file
+            and host_samples.get(s.host_id, {}).get("reachable")
+            and not is_any_build_host_overloaded([host_samples[s.host_id]])
+        ]
+        if len(reachable_ssh) >= 2 and "build_host_starvation" not in recently_handled_fleet:
+            off_dir = eff_offload or (Path.home() / ".cache" / "melody-cargo-offload")
+            req_root = off_dir / "requests"
+            counts_by_file = {s.hosts_file: 0 for s in reachable_ssh}
+            if req_root.is_dir():
+                default_hfile = str(off_dir / "hosts.json")
+                for rj in req_root.glob("*/*/request.json"):
+                    try:
+                        if (ts - rj.stat().st_mtime) > 7200.0:
+                            continue
+                        rec = json.loads(rj.read_text(encoding="utf-8", errors="replace"))
+                    except (OSError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    cap_at = float(rec.get("captured_at") or 0.0)
+                    if cap_at > 0 and (ts - cap_at) > 7200.0:
+                        continue
+                    hcfg = str(rec.get("hosts_config") or default_hfile)
+                    if hcfg in counts_by_file:
+                        counts_by_file[hcfg] += 1
+            total_jobs = sum(counts_by_file.values())
+            starved = [s for s in reachable_ssh if counts_by_file.get(s.hosts_file, 0) == 0]
+            if total_jobs >= 6 and starved:
+                dist_str = ", ".join(f"{Path(k).name}={v}" for k, v in sorted(counts_by_file.items()))
+                starved_names = ", ".join(f"{s.host_id} ({Path(s.hosts_file).name})" for s in starved)
+                incidents.append(
+                    StewardIncident(
+                        kind="build_host_starvation",
+                        item="_fleet",
+                        run_id=None,
+                        summary=f"Reachable SSH build host(s) {starved_names} received 0 of {total_jobs} Cargo jobs in last 2h ({dist_str})",
+                        severity_round=2,
+                    )
+                )
+
+        # 5c. Local coordinator VM overloaded while SSH offload hosts sit idle (workers bypassing cargo-on-pc.sh)
+        local_samp = host_samples.get("local")
+        if (
+            active_runs
+            and local_samp
+            and reachable_ssh
+            and "local_cargo_bleed" not in recently_handled_fleet
+        ):
+            l_cpus = max(1.0, float(local_samp.get("cpus") or 1.0))
+            l_load = float(local_samp.get("load_1m") or 0.0)
+            idle_ssh = [
+                s.host_id
+                for s in reachable_ssh
+                if float(host_samples[s.host_id].get("load_1m") or 0.0) < 2.0
+            ]
+            if l_load >= max(8.0, l_cpus * 0.75) and idle_ssh:
+                incidents.append(
+                    StewardIncident(
+                        kind="local_cargo_bleed",
+                        item="_fleet",
+                        run_id=None,
+                        summary=f"Local host load_1m={l_load:.1f} ({int(l_cpus)} CPUs) while SSH offload host(s) {idle_ssh} sit idle (<2.0 load)",
+                        severity_round=2,
+                    )
+                )
+
     return incidents
 
 
@@ -270,6 +371,14 @@ def build_steward_prompt(
         for cr in chairs
     )
 
+    fleet_lines: list[str] = []
+    for hid, hs in sorted(store.latest_host_samples().items()):
+        fleet_lines.append(
+            f"- {hid} ({hs.get('hostname')}): reachable={hs.get('reachable')} "
+            f"cpus={hs.get('cpus')} load_1m={hs.get('load_1m')} mem_pct={hs.get('mem_pct')}% "
+            f"disk_free_gib={hs.get('disk_free_gib')} sources={hs.get('config_sources')}"
+        )
+
     return render_prompt(
         "steward",
         incident_kind=incident.kind,
@@ -288,6 +397,7 @@ def build_steward_prompt(
         rev_summary=rev_summary or "(none)",
         chair_summary=chair_summary or "(none)",
         wlog_tail=wlog_tail or "(empty)",
+        fleet_telemetry="\n".join(fleet_lines) if fleet_lines else "(no host samples)",
     )
 
 
@@ -376,9 +486,35 @@ def run_steward_sweep(
     applied: list[dict[str, Any]] = []
 
     for inc in incidents:
-        row = store.get_item(inc.item)
-        if row is None:
-            continue
+        is_fleet_incident = inc.item == "_fleet"
+        if is_fleet_incident:
+            row = WorkItemRow(
+                item="_fleet",
+                title="Fleet & Build-Host Health",
+                tier=1,
+                task_class="diagnosis",
+                requires_spec=False,
+                on_milestone=False,
+                status="running",
+                spec_text="Fleet-level build-host reachability, load balancing, and Cargo offload health.",
+                spec_sha256=None,
+                allowed_languages=(),
+                spec_approved_by="system",
+                spec_approved_at=None,
+                round_count=1,
+                max_rounds=4,
+                cap_lifted=False,
+                consecutive_failures=1,
+                last_failure_sig=inc.kind,
+                diagnosis_note=None,
+                park_reason=None,
+                branch_ref=None,
+                head_sha=None,
+            )
+        else:
+            row = store.get_item(inc.item)
+            if row is None:
+                continue
         slug = row.item.lower().replace(".", "-")
         wt_path = cfg.worktrees_root / slug
         prompt = build_steward_prompt(
@@ -479,7 +615,16 @@ def run_steward_sweep(
         note_str = f"[Steward] {decision.diagnosis}" + (f" | fix: {decision.fix_scope}" if decision.fix_scope else "")
 
         # Apply validated typed action
-        if decision.action == "stop_and_requeue" and inc.run_id:
+        if is_fleet_incident:
+            store.add_inbox_event(
+                category="factory_plumbing",
+                item="_fleet",
+                summary=f"Fleet health ({inc.kind}): {decision.diagnosis}",
+                detail=f"Fix scope: {decision.fix_scope}",
+                push_notify=False,
+                now=now,
+            )
+        elif decision.action == "stop_and_requeue" and inc.run_id:
             dispatcher.stop_run_by_session_id(inc.run_id, now=now)
             store.update_item_state(
                 row.item,

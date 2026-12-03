@@ -248,5 +248,85 @@ class FactoryStewardAndDagTests(unittest.TestCase):
                 store.close()
 
 
+
+    def test_steward_catches_idle_pc_starvation_and_unreachable_build_hosts(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            offload = root / "offload"
+            offload.mkdir(parents=True, exist_ok=True)
+            h1 = offload / "hosts.json"
+            h2 = offload / "hosts-pc2.json"
+            h1.write_text(json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22022, "host_key_alias": "host-a"}}), encoding="utf-8")
+            h2.write_text(json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22023, "host_key_alias": "host-b"}}), encoding="utf-8")
+
+            # Simulate 6 recent Cargo jobs ALL hitting hosts.json while hosts-pc2.json got 0!
+            now = 5000.0
+            for idx in range(6):
+                rdir = offload / "requests" / "slug-a" / f"job-{idx}"
+                rdir.mkdir(parents=True, exist_ok=True)
+                (rdir / "request.json").write_text(
+                    json.dumps({"job": f"job-{idx}", "hosts_config": str(h1), "captured_at": now - 300.0, "phase": "terminal"}),
+                    encoding="utf-8",
+                )
+
+            cfg = replace(
+                FactoryConfig(
+                    state_db_path=root / "factory.sqlite3",
+                    worktrees_root=root / "wts",
+                    score_gaps_dir=root / "gaps",
+                    runs_dir=root / "runs",
+                    repo_root=root,
+                    pools={"codex": PoolConfig("codex")},
+                ),
+                cargo_offload_dir=offload,
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.record_host_samples(
+                    [
+                        {"host_id": "local", "label": "Local", "hostname": "coord", "sampled_at": now, "reachable": True, "cpus": 16, "cpu_pct": 10.0, "load_1m": 1.0, "mem_total_gib": 60.0, "mem_used_gib": 8.0, "mem_pct": 13.0, "disk_total_gib": 300.0, "disk_free_gib": 100.0, "disk_pct": 66.0},
+                        {"host_id": "ssh-22022", "label": "SSH (:22022)", "hostname": "box", "sampled_at": now, "reachable": True, "cpus": 32, "cpu_pct": 50.0, "load_1m": 12.0, "mem_total_gib": 120.0, "mem_used_gib": 40.0, "mem_pct": 33.0, "disk_total_gib": 500.0, "disk_free_gib": 250.0, "disk_pct": 50.0},
+                        {"host_id": "ssh-22023", "label": "SSH (:22023)", "hostname": "pc2", "sampled_at": now, "reachable": True, "cpus": 32, "cpu_pct": 0.3, "load_1m": 0.1, "mem_total_gib": 108.0, "mem_used_gib": 2.0, "mem_pct": 1.8, "disk_total_gib": 2000.0, "disk_free_gib": 340.0, "disk_pct": 83.0},
+                    ],
+                    now=now,
+                )
+                incs = detect_steward_incidents(cfg, store, now=now)
+                self.assertEqual([i.kind for i in incs], ["build_host_starvation"])
+                self.assertEqual(incs[0].item, "_fleet")
+
+                disp = Dispatcher(cfg, store)
+                captured_prompts: list[str] = []
+                actions = run_steward_sweep(
+                    disp,
+                    steward_fn=lambda _inc, prompt: (
+                        captured_prompts.append(prompt)
+                        or json.dumps(
+                            {
+                                "action": "flag_factory_bug",
+                                "diagnosis": "All 6 recent Cargo jobs routed to hosts.json (:22022) while reachable pc2 (:22023) received 0.",
+                                "fix_scope": "Export MELODY_CARGO_HOSTS per worker session via select_offload_hosts_file.",
+                            }
+                        )
+                    ),
+                    now=now,
+                )
+                self.assertEqual(len(actions), 1)
+                self.assertEqual(actions[0]["item"], "_fleet")
+                self.assertEqual(actions[0]["incident"], "build_host_starvation")
+                self.assertIn("pc2", captured_prompts[0])
+
+                # Cooldown suppresses duplicate _fleet sweep within 1h
+                self.assertEqual(detect_steward_incidents(cfg, store, now=now + 600.0), [])
+
+                # Open inbox event recorded under factory_plumbing
+                open_ev = [e for e in store.list_inbox_events(unresolved_only=True) if e["item"] == "_fleet"]
+                self.assertEqual(len(open_ev), 1)
+                self.assertIn("build_host_starvation", open_ev[0]["summary"])
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
