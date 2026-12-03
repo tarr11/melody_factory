@@ -30,7 +30,7 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 _FORBIDDEN_SHELL_RE = re.compile(r"\b(?:killall|pkill|pgrep|rm\s+-rf)\b")
 VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
-    {"rerun", "stop_and_requeue", "group_coupled_items", "park", "escalate"}
+    {"rerun", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
 )
 
 
@@ -280,11 +280,13 @@ def build_steward_prompt(
         "- `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature\n"
         "  slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.\n"
         "- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.\n"
-        "- `escalate`: When blocked on a genuine product decision for Doug OR a bug inside `/home/doug/dev/factory` itself\n"
-        "  that workers cannot edit (`question_for_doug` + `recommendation`).\n"
+        "- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside `/home/doug/dev/factory`.\n"
+        "  NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to Doug (`escalate` / `needs_you`)!\n"
+        "- `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only Doug can decide\n"
+        "  (plain product English, zero internal Factory/git jargon).\n"
         "NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).\n\n"
         "JSON schema:\n"
-        '{"action": "rerun" | "stop_and_requeue" | "group_coupled_items" | "park" | "escalate", '
+        '{"action": "rerun" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", '
         '"diagnosis": "...", "fix_scope": "...", '
         '"atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], '
         '"park_reason": "", "queue_compiler_item": null, '
@@ -536,6 +538,22 @@ def run_steward_sweep(
                 status="parked",
                 park_reason=decision.park_reason,
                 diagnosis_note=note_str,
+                now=now,
+            )
+        elif decision.action == "flag_factory_bug":
+            store.update_item_state(
+                row.item,
+                status="paused_diagnosis",
+                park_reason=f"[Factory Plumbing] {decision.diagnosis}",
+                diagnosis_note=note_str,
+                now=now,
+            )
+            store.add_inbox_event(
+                category="factory_plumbing",
+                item=row.item,
+                summary=f"Factory plumbing issue: {decision.diagnosis}",
+                detail=f"Fix scope: {decision.fix_scope}",
+                push_notify=False,
                 now=now,
             )
         elif decision.action == "escalate":

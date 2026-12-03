@@ -209,5 +209,42 @@ class FactoryStewardAndDagTests(unittest.TestCase):
                 store.close()
 
 
+    def test_flag_factory_bug_never_pollutes_doug_needs_you_inbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("s1d", "Shell slice", requires_spec=False)
+                store.update_item_state("s1d", status="paused_diagnosis", consecutive_failures=2, last_failure_sig="review_reject:bug")
+                disp = Dispatcher(cfg, store)
+                actions = run_steward_sweep(
+                    disp,
+                    steward_fn=lambda _inc, _p: json.dumps(
+                        {
+                            "action": "flag_factory_bug",
+                            "diagnosis": "Atomic group review deadlock in reviewer.py",
+                            "fix_scope": "Inject atomic_group sibling context into reviewer prompt",
+                        }
+                    ),
+                    now=5000.0,
+                )
+                self.assertEqual(actions[0]["action"], "flag_factory_bug")
+                # Must NEVER appear in `needs_you` for Doug!
+                needs_you = [
+                    e for e in store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"
+                ]
+                self.assertEqual(needs_you, [])
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
