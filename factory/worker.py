@@ -324,19 +324,41 @@ def write_worker_brief(
     if framed_rejection:
         extra_sections.append(framed_rejection)
 
+    memory_bullet = ""
+    if config.shared_memory_dir is not None and (config.shared_memory_dir / "MEMORY.md").is_file():
+        memory_bullet = (
+            f"- Recorded project decisions & stage context: Read `{config.shared_memory_dir}/README.md` and "
+            f"`{config.shared_memory_dir}/MEMORY.md` first and load ONLY the notes relevant to this task "
+            "(never copy notes into the repository).\n"
+        )
+
     if row.pipeline_stage == "design":
         slug = row.item.lower().replace(".", "-")
         execution_contract = (
-            "\n## Factory Design Execution Context\n"
+            "\n## Factory Design Execution Context & Architectural Laws\n"
             f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
-            f"- Author the concrete implementation design at `docs/designs/{slug}.md` naming exact target files, "
-            "reused owners, symbols, and invariants, then commit cleanly on this branch without pushing.\n"
-            "- Never author or touch `docs/plan-reviews/` (minted strictly from SQLite).\n"
+            f"{memory_bullet}"
+            f"- Deliverable: Author `docs/designs/{slug}.md` and commit cleanly on `{branch_name}` without pushing "
+            "(never author or touch `docs/plan-reviews/`, which is minted from SQLite).\n"
+            "- Law 1 (Sealed Spec outranks legacy rows): When the Spec replaces, supersedes, or deletes an older "
+            "plan row or legacy subsystem, NEVER keep that superseded row or legacy machinery alive; name cleanly "
+            "what the design supersedes or deletes.\n"
+            "- Law 2 (Inspect reused owners against Non-goals): Before proposing to reuse or adapt any existing "
+            "`.score` or `.rs` owner, read its actual `requires`, imports, and `Cargo.toml` dependencies; NEVER "
+            "reuse an owner slated for deletion or one that smuggles in banned dependencies (author a clean minimal "
+            "owner instead).\n"
+            "- Law 3 (Zero pre-launch state migration / gold-plating): Unless the Spec explicitly asks to migrate "
+            "live production data, assume pre-launch (zero live legacy stores exist to migrate — delete superseded "
+            "stores/crates cold, with zero dual-stack compatibility shims).\n"
+            "- Law 4 (Mechanical repository invariants): Every cited existing path, anchor, and symbol must resolve "
+            f"in `{worktree_path}`, and proposed new paths must obey `CLAUDE.md` `allowed_languages` and the "
+            "`open/control/**/*.rs` downward ratchet.\n"
         )
     else:
         execution_contract = (
             "\n## Factory Execution Context\n"
             f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
+            f"{memory_bullet}"
             f"- Sealed SQLite `allowed_languages`: `{allowed}`\n"
             "- Commit changes on this worktree branch without pushing; `docs/plan-reviews/` is minted from SQLite.\n"
             f"- Missing Score construct exit: `./dev/scripts/score-gap-exit.sh --item {row.item} ...` (exit 42).\n"

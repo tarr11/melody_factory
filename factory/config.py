@@ -53,6 +53,7 @@ class FactoryConfig:
     score_gaps_dir: Path
     repo_root: Path = field(default_factory=Path.cwd)
     runs_dir: Path | None = None
+    shared_memory_dir: Path | None = None
     cargo_offload_dir: Path | None = None
     usage_history_tsv: Path | None = None
     deferred_failed_file: Path | None = None
@@ -327,6 +328,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         score_gaps_dir=resolve_path("score_gaps_dir", "score-gaps"),
         repo_root=repo_root,
         runs_dir=resolve_path("runs_dir", "runs"),
+        shared_memory_dir=resolve_optional_path("shared_memory_dir"),
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),
         deferred_check_cmd=tuple(raw_def_cmd),

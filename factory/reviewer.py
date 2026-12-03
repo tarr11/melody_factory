@@ -207,6 +207,13 @@ def select_cross_vendor_reviewer(
     return chosen_pool, canonical_model, cli_model, effort, template
 
 
+def should_pipe_prompt_on_stdin(argv_template: tuple[str, ...] | list[str]) -> bool:
+    """Return False when CLI argv already reads `{prompt_path}` directly (avoids 2x prompt injection)."""
+    has_prompt_path = any("{prompt_path}" in part for part in argv_template)
+    reads_stdin_dash = any(part == "-" for part in argv_template)
+    return reads_stdin_dash or not has_prompt_path
+
+
 def build_cold_review_prompt(
     *,
     item: WorkItemRow,
@@ -214,7 +221,11 @@ def build_cold_review_prompt(
     diff_stat: str,
     unified_diff: str,
     review_stage: str = "diff_review",
-    max_diff_chars: int = 90_000,
+    max_diff_chars: int = 180_000,
+    shared_memory_dir: Path | None = None,
+    memory_index_text: str = "",
+    worktree_path: Path | None = None,
+    changed_paths: tuple[str, ...] = (),
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -224,11 +235,35 @@ def build_cold_review_prompt(
             f"{item.design_text.strip()}\n"
             "--- END APPROVED DESIGN ---\n\n"
         )
-    clipped_diff = (
-        unified_diff
-        if len(unified_diff) <= max_diff_chars
-        else (unified_diff[:max_diff_chars] + "\n... [diff truncated at 90k chars] ...\n")
-    )
+    memory_section = ""
+    if memory_index_text.strip():
+        dir_hint = (
+            f"Read relevant note files under `{shared_memory_dir}/` when checking recorded project decisions.\n"
+            if shared_memory_dir is not None
+            else ""
+        )
+        memory_section = (
+            "--- BEGIN SHARED MEMORY INDEX (MEMORY.MD) ---\n"
+            f"{dir_hint}"
+            f"{memory_index_text.strip()[:16_000]}\n"
+            "--- END SHARED MEMORY INDEX ---\n\n"
+        )
+    wt_header = ""
+    if worktree_path is not None:
+        paths_str = ", ".join(changed_paths[:30]) if changed_paths else "(see diff stat)"
+        wt_header = f"Worktree path (read-only): {worktree_path}\nChanged files: {paths_str}\n"
+    if len(unified_diff) <= max_diff_chars:
+        clipped_diff = unified_diff
+    else:
+        wt_notice = (
+            f" — YOU MUST READ THE FULL CHANGED FILES DIRECTLY IN {worktree_path} BEFORE ISSUING A VERDICT"
+            if worktree_path is not None
+            else ""
+        )
+        clipped_diff = (
+            unified_diff[:max_diff_chars]
+            + f"\n... [diff truncated at {max_diff_chars} chars{wt_notice}] ...\n"
+        )
     allowed = ", ".join(item.allowed_languages) if item.allowed_languages else "unrestricted"
     reason_enum = (
         '"none" | "workaround" | "overengineering" | "stub_or_mock" | '
@@ -285,6 +320,8 @@ def build_cold_review_prompt(
         "--- BEGIN CLAUDE.MD ---\n"
         f"{claude_md_text.strip()}\n"
         "--- END CLAUDE.MD ---\n\n"
+        f"{memory_section}"
+        f"{wt_header}"
         "--- BEGIN GIT DIFF STAT ---\n"
         f"{diff_stat.strip()}\n"
         "--- END GIT DIFF STAT ---\n\n"
@@ -506,12 +543,21 @@ def review_completed_run(
     )
     claude_path = worktree_path / "CLAUDE.md"
     claude_text = claude_path.read_text(encoding="utf-8") if claude_path.is_file() else ""
+    mem_index_text = ""
+    if config.shared_memory_dir is not None:
+        mem_idx = config.shared_memory_dir / "MEMORY.md"
+        if mem_idx.is_file():
+            mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
         diff_stat=stat_proc.stdout,
         unified_diff=unified_diff,
         review_stage=review_stage,
+        shared_memory_dir=config.shared_memory_dir,
+        memory_index_text=mem_index_text,
+        worktree_path=worktree_path,
+        changed_paths=changed_paths,
     )
 
     reviewer_effort = "high"
@@ -555,11 +601,21 @@ def review_completed_run(
             "item": item.item,
         }
         argv = [part.format(**substitutions) for part in argv_template]
-        with prompt_path.open("rb") as stdin_fh:
+        if should_pipe_prompt_on_stdin(argv_template):
+            with prompt_path.open("rb") as stdin_fh:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(run_dir),
+                    stdin=stdin_fh,
+                    capture_output=True,
+                    timeout=900,
+                    check=False,
+                )
+        else:
             proc = subprocess.run(
                 argv,
                 cwd=str(run_dir),
-                stdin=stdin_fh,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=900,
                 check=False,

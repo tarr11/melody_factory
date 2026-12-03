@@ -240,6 +240,62 @@ class ReviewPipelineFixesTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_shared_memory_design_worker_laws_and_deduplicated_reviewer_stdin(self) -> None:
+        from dataclasses import replace
+        from factory.reviewer import build_cold_review_prompt, should_pipe_prompt_on_stdin
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_dir = root / "memory"
+            mem_dir.mkdir()
+            (mem_dir / "README.md").write_text("# Shared notes\n", encoding="utf-8")
+            (mem_dir / "MEMORY.md").write_text("- [Pre-launch](pre-launch.md) — launching fresh\n", encoding="utf-8")
+
+            cfg, store = self._make_cfg_and_store(root)
+            cfg = replace(cfg, shared_memory_dir=mem_dir)
+            try:
+                store.upsert_item("d-mem", "Clean operator design", pipeline_stage="design", requires_spec=False)
+                row = store.get_item("d-mem")
+                assert row is not None
+
+                brief = write_worker_brief(
+                    config=cfg,
+                    run_id="run-d-mem",
+                    row=row,
+                    worker_packet="role: architect_design\n",
+                    worktree_path=root / "wts" / "d-mem",
+                    branch_name="factory/d-mem",
+                ).read_text(encoding="utf-8")
+                self.assertIn(str(mem_dir / "MEMORY.md"), brief)
+                self.assertIn("Law 1 (Sealed Spec outranks legacy rows)", brief)
+                self.assertIn("Law 2 (Inspect reused owners against Non-goals)", brief)
+                self.assertIn("Law 3 (Zero pre-launch state migration / gold-plating)", brief)
+
+                rev_prompt = build_cold_review_prompt(
+                    item=row,
+                    claude_md_text="# CLAUDE",
+                    diff_stat="docs/designs/d-mem.md | 120 +++",
+                    unified_diff="+" + ("x" * 190_000),
+                    review_stage="design_review",
+                    shared_memory_dir=mem_dir,
+                    memory_index_text=(mem_dir / "MEMORY.md").read_text(encoding="utf-8"),
+                    worktree_path=root / "wts" / "d-mem",
+                    changed_paths=("docs/designs/d-mem.md",),
+                )
+                self.assertIn("BEGIN SHARED MEMORY INDEX (MEMORY.MD)", rev_prompt)
+                self.assertIn("Pre-launch", rev_prompt)
+                self.assertIn("YOU MUST READ THE FULL CHANGED FILES DIRECTLY IN", rev_prompt)
+
+                # Verify claude/agy (-p ... {prompt_path}) use DEVNULL stdin, while codex (-) uses stdin!
+                self.assertFalse(
+                    should_pipe_prompt_on_stdin(("claude", "-p", "Read {prompt_path} and output JSON"))
+                )
+                self.assertTrue(
+                    should_pipe_prompt_on_stdin(("codex", "exec", "-C", "{worktree}", "-"))
+                )
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
