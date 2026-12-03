@@ -402,10 +402,28 @@ def select_offload_hosts_file(
     if len(ssh_specs) == 1:
         return ssh_specs[0].hosts_file
 
+    eff_offload = offload_root or getattr(config, "cargo_offload_dir", None) or (Path.home() / ".cache" / "melody-cargo-offload")
+    active_by_file: dict[str, int] = {}
+    req_root = eff_offload / "requests"
+    if req_root.is_dir():
+        now_ts = time.time()
+        for req_json in req_root.glob("*/*/request.json"):
+            try:
+                if (now_ts - req_json.stat().st_mtime) > 3600.0:
+                    continue
+                rec = json.loads(req_json.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(rec, dict) or rec.get("phase") == "terminal" or rec.get("cancel_requested"):
+                continue
+            hcfg = str(rec.get("hosts_config") or (eff_offload / "hosts.json"))
+            active_by_file[hcfg] = active_by_file.get(hcfg, 0) + 1
+
     samples = store.latest_host_samples()
     scored: list[tuple[float, BuildHostSpec]] = []
     for spec in ssh_specs:
         samp = samples.get(spec.host_id)
+        in_flight_penalty = 0.20 * float(active_by_file.get(spec.hosts_file, 0))
         if samp is not None:
             if not samp.get("reachable"):
                 continue
@@ -414,9 +432,9 @@ def select_offload_hosts_file(
             cpus = max(1.0, float(samp.get("cpus") or 1.0))
             load_norm = float(samp.get("load_1m") or 0.0) / cpus
             mem_norm = float(samp.get("mem_pct") or 0.0) / 200.0
-            score = load_norm + mem_norm
+            score = load_norm + mem_norm + in_flight_penalty
         else:
-            score = 0.0
+            score = in_flight_penalty
         scored.append((score, spec))
 
     if not scored:
@@ -424,10 +442,10 @@ def select_offload_hosts_file(
     if len(scored) == 1:
         return scored[0][1].hosts_file
 
-    # Sticky per worktree_slug for warm Cargo target affinity unless another host is >= 0.35 less loaded
+    # Sticky per worktree_slug when evenly loaded, spilling immediately (>= 0.04 delta) to an idle host
     home_idx = zlib.crc32(worktree_slug.encode("utf-8")) % len(scored)
     home_score, home_spec = scored[home_idx]
     best_score, best_spec = min(scored, key=lambda pair: (pair[0], pair[1].ssh_port))
-    if (home_score - best_score) >= 0.35:
+    if (home_score - best_score) >= 0.04:
         return best_spec.hosts_file
     return home_spec.hosts_file
