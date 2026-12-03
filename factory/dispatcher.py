@@ -36,6 +36,7 @@ from .metrics import (
     compute_quantified_telemetry,
     touches_process_surface,
 )
+from .hosts import ensure_fresh_host_samples
 from .quota import collect_live_quotas
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
@@ -478,6 +479,8 @@ class Dispatcher:
             self.set_master_deferred_failed(is_red, sync_marker_file=False)
 
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
+        if quotas is None and self.config.worker_commands:
+            ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)
         reaped = poll_and_advance_runs(
             self,
             quotas=effective_quotas,

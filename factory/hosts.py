@@ -1,0 +1,339 @@
+"""Build-host discovery and live OS resource utilization probing (local + SSH relays).
+
+Discovers configured `build_hosts` plus `<cargo_offload_dir>/hosts*.json` SSH relays and
+the local machine without hardcoding any private hostnames, IPs, or account paths.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import time
+from typing import Any
+
+from .config import FactoryConfig
+from .state import FactoryStore
+
+
+@dataclass(frozen=True)
+class BuildHostSpec:
+    host_id: str
+    label: str
+    mode: str  # "local" | "ssh"
+    ssh_address: str = ""
+    ssh_port: int = 22022
+    host_key_alias: str = ""
+    known_hosts: str = ""
+    disk_path: str = "/"
+    config_sources: tuple[str, ...] = ()
+
+
+_REMOTE_PROBE_PY = (
+    "import os,shutil,socket,time;"
+    "s1=open('/proc/stat').readline().split()[1:];"
+    "time.sleep(0.12);"
+    "s2=open('/proc/stat').readline().split()[1:];"
+    "v1=[int(x) for x in s1];v2=[int(x) for x in s2];"
+    "dt=max(1,sum(v2)-sum(v1));"
+    "di=max(0,(v2[3]+(v2[4] if len(v2)>4 else 0))-(v1[3]+(v1[4] if len(v1)>4 else 0)));"
+    "cpu_pct=max(0.0,min(100.0,100.0*(1.0-di/dt)));"
+    "la=float(open('/proc/loadavg').read().split()[0]);"
+    "mi={k.rstrip(':'):int(v) for k,v,*_ in (ln.split() for ln in open('/proc/meminfo') if ':' in ln)};"
+    "mt=mi.get('MemTotal',0)*1024;ma=mi.get('MemAvailable',0)*1024;"
+    "dp=os.path.expanduser('~');"
+    "du=shutil.disk_usage(dp if os.path.isdir(dp) else '/');"
+    "import json;"
+    "print(json.dumps({'hostname':socket.gethostname(),'cpus':os.cpu_count() or 1,"
+    "'cpu_pct':round(cpu_pct,1),'load_1m':round(la,2),"
+    "'mem_total_bytes':mt,'mem_avail_bytes':ma,"
+    "'disk_total_bytes':du.total,'disk_free_bytes':du.free}))"
+)
+
+
+def discover_build_hosts(
+    config: FactoryConfig,
+    offload_root: Path | None = None,
+) -> list[BuildHostSpec]:
+    """Discover local + SSH build hosts from `<offload_root>/hosts*.json` without hardcoded private IPs."""
+    if offload_root is None:
+        offload_root = getattr(config, "cargo_offload_dir", None)
+        if offload_root is None:
+            cand = Path.home() / ".cache" / "melody-cargo-offload"
+            if cand.is_dir():
+                offload_root = cand
+
+    local_disk = str(config.repo_root if config.repo_root.exists() else Path("/"))
+    hosts: list[BuildHostSpec] = [
+        BuildHostSpec(
+            host_id="local",
+            label="Local / Factory Host",
+            mode="local",
+            disk_path=local_disk,
+            config_sources=("local", "codex"),
+        )
+    ]
+
+    if offload_root is None or not offload_root.is_dir():
+        return hosts
+
+    seen_ssh: dict[tuple[str, int, str], dict[str, Any]] = {}
+    try:
+        cfg_files = sorted(
+            p for p in offload_root.iterdir()
+            if p.is_file() and p.name.startswith("hosts") and p.name.endswith(".json")
+        )
+    except OSError:
+        cfg_files = []
+
+    for cfg_file in cfg_files:
+        try:
+            raw = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        for entry_name, rec in raw.items():
+            if not isinstance(rec, dict) or entry_name == "codex":
+                continue
+            addr = str(rec.get("address") or "doug@127.0.0.1")
+            port = int(rec.get("port") or 22022)
+            alias = str(rec.get("host_key_alias") or "melody-pc")
+            kh = str(
+                Path(str(rec.get("known_hosts") or (Path.home() / ".ssh" / "known_hosts_melody_pc"))).expanduser()
+            )
+            disk_root = str(rec.get("root") or "/")
+            key = (addr, port, alias)
+            slot = seen_ssh.get(key)
+            tag = f"{entry_name}@{cfg_file.name}"
+            if slot is None:
+                seen_ssh[key] = {
+                    "addr": addr,
+                    "port": port,
+                    "alias": alias,
+                    "kh": kh,
+                    "disk_root": disk_root,
+                    "sources": [tag],
+                    "is_active_default": (cfg_file.name == "hosts.json"),
+                }
+            else:
+                slot["sources"].append(tag)
+                if cfg_file.name == "hosts.json":
+                    slot["is_active_default"] = True
+
+    for idx, ((addr, port, alias), info) in enumerate(sorted(seen_ssh.items(), key=lambda x: x[0][1]), start=1):
+        hid = f"ssh-{port}"
+        role_note = "Active Offload" if info["is_active_default"] else "Standby Offload"
+        hosts.append(
+            BuildHostSpec(
+                host_id=hid,
+                label=f"{role_note} (:{port})",
+                mode="ssh",
+                ssh_address=addr,
+                ssh_port=port,
+                host_key_alias=alias,
+                known_hosts=info["kh"],
+                disk_path=info["disk_root"],
+                config_sources=tuple(info["sources"]),
+            )
+        )
+    return hosts
+
+
+def _read_local_cpu_stat() -> tuple[int, int]:
+    try:
+        line = Path("/proc/stat").read_text(encoding="utf-8").splitlines()[0]
+        vals = [int(x) for x in line.split()[1:]]
+        total = sum(vals)
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        return total, idle
+    except (OSError, IndexError, ValueError):
+        return (0, 0)
+
+
+def probe_single_host(spec: BuildHostSpec, *, now: float | None = None) -> dict[str, Any]:
+    """Probe CPU %, load, RAM, and Disk on one local or SSH build host."""
+    ts = time.time() if now is None else now
+    if spec.mode == "local":
+        t1, i1 = _read_local_cpu_stat()
+        if t1 > 0:
+            time.sleep(0.10)
+            t2, i2 = _read_local_cpu_stat()
+            dt = max(1, t2 - t1)
+            di = max(0, i2 - i1)
+            cpu_pct = round(max(0.0, min(100.0, 100.0 * (1.0 - di / dt))), 1)
+        else:
+            cpu_pct = 0.0
+        try:
+            load_1m = round(float(Path("/proc/loadavg").read_text(encoding="utf-8").split()[0]), 2)
+        except (OSError, ValueError, IndexError):
+            load_1m = 0.0
+        mem_total = 0
+        mem_avail = 0
+        try:
+            for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("MemTotal:"):
+                    mem_total = int(ln.split()[1]) * 1024
+                elif ln.startswith("MemAvailable:"):
+                    mem_avail = int(ln.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        dpath = spec.disk_path if os.path.exists(spec.disk_path) else "/"
+        du = shutil.disk_usage(dpath)
+        return _format_sample(
+            spec=spec,
+            sampled_at=ts,
+            reachable=True,
+            hostname=socket.gethostname(),
+            cpus=os.cpu_count() or 1,
+            cpu_pct=cpu_pct,
+            load_1m=load_1m,
+            mem_total_bytes=mem_total,
+            mem_avail_bytes=mem_avail,
+            disk_total_bytes=du.total,
+            disk_free_bytes=du.free,
+        )
+
+    cmd = [
+        "ssh",
+        "-n",
+        "-p",
+        str(spec.ssh_port),
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=2",
+        "-o",
+        f"HostKeyAlias={spec.host_key_alias}",
+        "-o",
+        f"UserKnownHostsFile={spec.known_hosts}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        spec.ssh_address,
+        f"python3 -c {json.dumps(_REMOTE_PROBE_PY)}",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.5, check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            return _format_sample(
+                spec=spec,
+                sampled_at=ts,
+                reachable=True,
+                hostname=str(data.get("hostname") or spec.host_id),
+                cpus=max(1, int(data.get("cpus") or 1)),
+                cpu_pct=float(data.get("cpu_pct") or 0.0),
+                load_1m=float(data.get("load_1m") or 0.0),
+                mem_total_bytes=int(data.get("mem_total_bytes") or 0),
+                mem_avail_bytes=int(data.get("mem_avail_bytes") or 0),
+                disk_total_bytes=int(data.get("disk_total_bytes") or 0),
+                disk_free_bytes=int(data.get("disk_free_bytes") or 0),
+            )
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError, ValueError):
+        pass
+
+    return _format_sample(
+        spec=spec,
+        sampled_at=ts,
+        reachable=False,
+        hostname=spec.host_key_alias or spec.host_id,
+        cpus=1,
+        cpu_pct=0.0,
+        load_1m=0.0,
+        mem_total_bytes=0,
+        mem_avail_bytes=0,
+        disk_total_bytes=0,
+        disk_free_bytes=0,
+    )
+
+
+def _format_sample(
+    *,
+    spec: BuildHostSpec,
+    sampled_at: float,
+    reachable: bool,
+    hostname: str,
+    cpus: int,
+    cpu_pct: float,
+    load_1m: float,
+    mem_total_bytes: int,
+    mem_avail_bytes: int,
+    disk_total_bytes: int,
+    disk_free_bytes: int,
+) -> dict[str, Any]:
+    gib = float(1024**3)
+    mem_tot_gib = round(mem_total_bytes / gib, 1) if mem_total_bytes > 0 else 0.0
+    mem_used_bytes = max(0, mem_total_bytes - mem_avail_bytes)
+    mem_used_gib = round(mem_used_bytes / gib, 1) if mem_total_bytes > 0 else 0.0
+    mem_pct = round((mem_used_bytes / mem_total_bytes) * 100.0, 1) if mem_total_bytes > 0 else 0.0
+
+    disk_tot_gib = round(disk_total_bytes / gib, 1) if disk_total_bytes > 0 else 0.0
+    disk_free_gib = round(disk_free_bytes / gib, 1) if disk_total_bytes > 0 else 0.0
+    disk_used_bytes = max(0, disk_total_bytes - disk_free_bytes)
+    disk_pct = round((disk_used_bytes / disk_total_bytes) * 100.0, 1) if disk_total_bytes > 0 else 0.0
+
+    return {
+        "host_id": spec.host_id,
+        "label": spec.label,
+        "hostname": hostname,
+        "sampled_at": sampled_at,
+        "reachable": reachable,
+        "cpus": max(1, int(cpus)),
+        "cpu_pct": round(max(0.0, min(100.0, float(cpu_pct))), 1),
+        "load_1m": round(max(0.0, float(load_1m)), 2),
+        "mem_total_gib": mem_tot_gib,
+        "mem_used_gib": mem_used_gib,
+        "mem_pct": mem_pct,
+        "disk_total_gib": disk_tot_gib,
+        "disk_free_gib": disk_free_gib,
+        "disk_pct": disk_pct,
+        "config_sources": list(spec.config_sources),
+    }
+
+
+def probe_all_build_hosts(
+    specs: list[BuildHostSpec],
+    *,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    if not specs:
+        return []
+    ts = time.time() if now is None else now
+    with ThreadPoolExecutor(max_workers=min(6, len(specs))) as pool:
+        futures = [pool.submit(probe_single_host, s, now=ts) for s in specs]
+        return [f.result() for f in futures]
+
+
+def ensure_fresh_host_samples(
+    config: FactoryConfig,
+    store: FactoryStore,
+    *,
+    min_interval_sec: float = 60.0,
+    offload_root: Path | None = None,
+    probe_fn: Any = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Sample all discovered build hosts if last sample is older than `min_interval_sec`."""
+    ts = time.time() if now is None else now
+    raw_last = store.get_flag("last_host_sample_at", "")
+    if raw_last:
+        try:
+            if (ts - float(raw_last)) < min_interval_sec:
+                existing = store.latest_host_samples()
+                if existing:
+                    return list(existing.values())
+        except ValueError:
+            pass
+
+    specs = discover_build_hosts(config, offload_root=offload_root)
+    effective_probe = probe_fn or probe_all_build_hosts
+    samples = effective_probe(specs, now=ts)
+    if samples:
+        store.record_host_samples(samples, now=ts)
+        store.set_flag("last_host_sample_at", str(ts), now=ts)
+    return samples

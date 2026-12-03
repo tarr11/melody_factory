@@ -253,6 +253,25 @@ CREATE TABLE IF NOT EXISTS bandit_posteriors (
     ewma_wall_min REAL NOT NULL,
     updated_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS host_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    host_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL,
+    sampled_at REAL NOT NULL,
+    reachable INTEGER NOT NULL DEFAULT 1,
+    cpus INTEGER NOT NULL DEFAULT 1,
+    cpu_pct REAL NOT NULL DEFAULT 0.0,
+    load_1m REAL NOT NULL DEFAULT 0.0,
+    mem_total_gib REAL NOT NULL DEFAULT 0.0,
+    mem_used_gib REAL NOT NULL DEFAULT 0.0,
+    mem_pct REAL NOT NULL DEFAULT 0.0,
+    disk_total_gib REAL NOT NULL DEFAULT 0.0,
+    disk_free_gib REAL NOT NULL DEFAULT 0.0,
+    disk_pct REAL NOT NULL DEFAULT 0.0
+);
+CREATE INDEX IF NOT EXISTS idx_host_samples_host_ts ON host_samples (host_id, sampled_at);
 """
 
 
@@ -1863,6 +1882,88 @@ class FactoryStore:
                     "scope_drift_flagged": drift,
                 }
             )
+        return out
+
+    def record_host_samples(
+        self,
+        samples: list[dict[str, Any]],
+        *,
+        retention_days: float = 7.0,
+        now: float | None = None,
+    ) -> None:
+        if not samples:
+            return
+        ts = time.time() if now is None else now
+        cutoff = ts - (retention_days * 86400.0)
+        with self._conn:
+            for s in samples:
+                self._conn.execute(
+                    """
+                    INSERT INTO host_samples (
+                        host_id, label, hostname, sampled_at, reachable, cpus,
+                        cpu_pct, load_1m, mem_total_gib, mem_used_gib, mem_pct,
+                        disk_total_gib, disk_free_gib, disk_pct
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(s.get("host_id") or "local"),
+                        str(s.get("label") or ""),
+                        str(s.get("hostname") or "unknown"),
+                        float(s.get("sampled_at") or ts),
+                        1 if s.get("reachable", True) else 0,
+                        max(1, int(s.get("cpus") or 1)),
+                        float(s.get("cpu_pct") or 0.0),
+                        float(s.get("load_1m") or 0.0),
+                        float(s.get("mem_total_gib") or 0.0),
+                        float(s.get("mem_used_gib") or 0.0),
+                        float(s.get("mem_pct") or 0.0),
+                        float(s.get("disk_total_gib") or 0.0),
+                        float(s.get("disk_free_gib") or 0.0),
+                        float(s.get("disk_pct") or 0.0),
+                    ),
+                )
+            self._conn.execute("DELETE FROM host_samples WHERE sampled_at < ?", (cutoff,))
+
+    def list_host_samples(
+        self,
+        *,
+        since_ts: float,
+        host_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if host_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM host_samples WHERE host_id = ? AND sampled_at >= ? ORDER BY sampled_at ASC",
+                (host_id, float(since_ts)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM host_samples WHERE sampled_at >= ? ORDER BY sampled_at ASC",
+                (float(since_ts),),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["reachable"] = bool(d.get("reachable"))
+            out.append(d)
+        return out
+
+    def latest_host_samples(self) -> dict[str, dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT hs.*
+            FROM host_samples hs
+            INNER JOIN (
+                SELECT host_id, MAX(sampled_at) AS max_ts
+                FROM host_samples
+                GROUP BY host_id
+            ) latest ON hs.host_id = latest.host_id AND hs.sampled_at = latest.max_ts
+            """
+        ).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            d["reachable"] = bool(d.get("reachable"))
+            out[str(d["host_id"])] = d
         return out
 
     def export_json(self) -> str:
