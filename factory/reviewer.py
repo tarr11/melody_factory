@@ -1026,6 +1026,7 @@ def review_completed_run(
         g_common: str,
         role_cls: str,
         suffix: str = "",
+        in_worker_thread: bool = False,
     ) -> tuple[str, str, str, str, UsageMetrics, float]:
         t_arm0 = time.time()
         try:
@@ -1050,7 +1051,8 @@ def review_completed_run(
             )
             return p_i, m_i, eff_i, unwrapped_i, usage_i, dur_s
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-            _record_role_error(role_cls, sel, max(0.01, time.time() - t_arm0), exc)
+            if not in_worker_thread:
+                _record_role_error(role_cls, sel, max(0.01, time.time() - t_arm0), exc)
             raise
 
     reviewer_effort = "high"
@@ -1091,6 +1093,7 @@ def review_completed_run(
             check=True,
         ).stdout.strip()
 
+        t_dual0 = time.time()
         with ThreadPoolExecutor(max_workers=len(dual)) as ex:
             futs = [
                 ex.submit(
@@ -1100,10 +1103,17 @@ def review_completed_run(
                     p_path=prompt_path,
                     g_common=git_common,
                     role_cls=review_stage,
+                    in_worker_thread=True,
                 )
                 for sel in dual
             ]
-            results = [f.result() for f in futs]
+            results = []
+            for sel_i, f_i in zip(dual, futs):
+                try:
+                    results.append(f_i.result())
+                except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
+                    _record_role_error(review_stage, sel_i, max(0.01, time.time() - t_dual0), exc)
+                    raise
 
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
