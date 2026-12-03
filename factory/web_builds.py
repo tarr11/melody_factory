@@ -171,6 +171,9 @@ def scan_cargo_offload_jobs(
         cmd_end = float(exec_info["command-finished"]) if exec_info.get("command-finished") else None
 
         active_start = prep_start or cmd_start or captured_at
+        stale_unterminated = (phase != "terminal") and ((ts_now - mtime) > 3600.0)
+        if stale_unterminated:
+            continue
         if phase != "terminal":
             is_running = True
             active_end = ts_now
