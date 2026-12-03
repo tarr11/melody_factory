@@ -1067,13 +1067,14 @@ def _ensure_delivery_plan_citation(
             continue
         if target_link in line:
             return False
-        parts = line.split("|")
-        # Markdown table row: ['', ' item ', ..., ' plan_review ', ' notes ', '\n']
-        if len(parts) >= 5:
-            parts[-3] = cell_value
-            lines[idx] = "|".join(parts)
-            changed = True
-            break
+        raw_nl = "\n" if line.endswith("\n") else ""
+        stripped = line.rstrip("\r\n")
+        if stripped.endswith("|"):
+            head_part, sep, _last_cell = stripped[:-1].rpartition("|")
+            if sep:
+                lines[idx] = f"{head_part}|{cell_value}|{raw_nl}"
+                changed = True
+                break
     if changed:
         plan_file.write_text("".join(lines), encoding="utf-8")
     return changed
@@ -1199,7 +1200,10 @@ def build_real_merge_and_gate_fn(
                 check=True,
             )
             stems = ", ".join(review_stem_for_item(r.item, cand_wt) for r in ready_rows)
-            if not _git_commit_checked(cand_wt, f"docs: record sealed spec and cold review for {stems}"):
+            doc_msg = f"docs: record sealed spec and cold review for {stems}"
+            if "docs/application-platform-delivery.md" in staged_doc_paths:
+                doc_msg += f"\n\nPlan-Fold: manual factory cold-review citation ({stems})"
+            if not _git_commit_checked(cand_wt, doc_msg):
                 return (1, None, [], 0, 0)
 
         # Step 2: Apply each ready item's verified diff onto the candidate branch
@@ -1233,6 +1237,19 @@ def build_real_merge_and_gate_fn(
                 else f"Plan-Review: docs/plan-reviews/{stem}.md"
             )
             if not _git_commit_checked(cand_wt, f"{row.item}: {row.title}\n\n{trailer}"):
+                return (1, None, [], 0, 0)
+
+        plan_updates_dir = cand_wt / "docs" / "plan-updates"
+        fold_script = cand_wt / "dev" / "scripts" / "fold-plan-updates.py"
+        if plan_updates_dir.is_dir() and any(plan_updates_dir.glob("*.md")) and fold_script.is_file():
+            fold_proc = subprocess.run(
+                [sys.executable, "-B", "dev/scripts/fold-plan-updates.py", "--commit"],
+                cwd=str(cand_wt),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if fold_proc.returncode != 0:
                 return (1, None, [], 0, 0)
 
         cand_sha = subprocess.run(

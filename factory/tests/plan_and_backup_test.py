@@ -18,6 +18,7 @@ from factory.config import FactoryConfig
 from factory.plan_registry import import_repo_plan_and_debt, validate_plan_registry
 from factory.state import FactoryStore
 from factory.web import create_web_server
+from factory.worker import _ensure_delivery_plan_citation
 
 
 class PlanRegistryAndR2BackupTests(unittest.TestCase):
@@ -96,6 +97,20 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
 
                 chk = validate_plan_registry(store)
                 self.assertTrue(chk["ok"], chk["errors"])
+
+                # Verify _ensure_delivery_plan_citation updates ONLY the final Plan review cell
+                cited = _ensure_delivery_plan_citation(
+                    repo,
+                    item_id="R1-01.01",
+                    review_stem="R1-01.01",
+                    reviewer_label="codex-astra",
+                    review_date="2026-12-03",
+                )
+                self.assertTrue(cited)
+                updated_plan = (repo / "docs" / "application-platform-delivery.md").read_text(encoding="utf-8")
+                r1_line = next(ln for ln in updated_plan.splitlines() if ln.startswith("| R1-01.01 |"))
+                self.assertTrue(r1_line.endswith("| [codex-astra 2026-12-03](plan-reviews/R1-01.01.md) |"))
+                self.assertIn("| clear | [codex-astra 2026-12-03]", r1_line)
             finally:
                 store.close()
 
