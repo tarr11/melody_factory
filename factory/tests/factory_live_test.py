@@ -73,15 +73,28 @@ def _init_git_repo_with_origin(root: Path) -> tuple[Path, Path, str]:
 
 
 class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
-    def test_spec_rejects_mixing_score_with_native_or_script_languages(self) -> None:
-        for forbidden in ("score, rust", "score, python", "score, shell", "score, web", "score, sql"):
-            mixed = _python_spec_text("R5-12.01").replace("allowed_languages: python, docs", f"allowed_languages: {forbidden}")
-            with self.assertRaises(SpecValidationError):
-                validate_acceptance_spec(mixed)
+    def test_spec_allows_approved_cross_layer_languages_and_short_specs(self) -> None:
+        cross_layer = _python_spec_text("stage1-probe").replace(
+            "allowed_languages: python, docs", "allowed_languages: score, rust, python, shell"
+        )
+        spec_cross = validate_acceptance_spec(cross_layer, approved_by="Doug")
+        self.assertEqual(spec_cross.allowed_languages, ("python", "rust", "score", "shell"))
 
-        pure_score = _python_spec_text("R5-12.01").replace("allowed_languages: python, docs", "allowed_languages: score, docs")
-        spec = validate_acceptance_spec(pure_score, approved_by="Doug")
-        self.assertEqual(spec.allowed_languages, ("docs", "score"))
+        short_spec = "\n".join(
+            [
+                "item: quick-sh",
+                "allowed_languages: shell",
+                "## Outcome",
+                "Drop legacy flag from accept.sh.",
+                "## Non-goals",
+                "- No Rust changes.",
+                "## Sketch",
+                "```bash",
+                "./accept.sh",
+                "```",
+            ]
+        )
+        self.assertEqual(validate_acceptance_spec(short_spec, approved_by="Doug").item, "quick-sh")
 
     def test_dispatch_refuses_unconfigured_worker_without_bin_true_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

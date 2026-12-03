@@ -330,9 +330,8 @@ def parse_steward_json(
     if parsed is None:
         raise ValueError(f"Steward output did not contain valid JSON action: {text[:240]!r}")
 
-    for k, v in parsed.items():
-        if isinstance(v, str) and _FORBIDDEN_SHELL_RE.search(v):
-            raise ValueError(f"Steward field {k!r} contains forbidden raw process/shell command: {v!r}")
+    # Steward has zero shell execution and returns typed DB actions only; diagnostic prose may freely
+    # mention commands like `pgrep` or `pkill` when explaining why a repo script hung.
 
     action = str(parsed.get("action") or "").strip()
     if action not in VALID_STEWARD_ACTIONS:

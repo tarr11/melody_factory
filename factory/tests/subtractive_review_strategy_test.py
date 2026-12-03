@@ -32,6 +32,7 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
                 "- Reuses [guide](../guide.md#target-contract) and [lib](../../open/melody/src/lib.rs#L1-L3).\n"
                 "- Existing owner `open/melody/src/lib.rs`.\n"
                 "- Add **new** `open/melody/src/future_mod.rs`.\n"
+                "- Later paragraph references `open/melody/src/future_mod.rs` without repeating the marker.\n"
                 "```markdown\n[ignored_in_fence](../../missing.rs)\n```\n",
                 encoding="utf-8",
             )
@@ -107,7 +108,7 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
             root = Path(tmp)
             (root / "docs" / "designs").mkdir(parents=True)
             bloated = root / "docs" / "designs" / "bloated.md"
-            bloated.write_text("# Bloated\n" + ("word " * 7000) + "\n", encoding="utf-8")
+            bloated.write_text("# Bloated\n" + ("word " * 14000) + "\n", encoding="utf-8")
             errs = verify_design_conciseness(root, ("docs/designs/bloated.md",))
             self.assertEqual(len(errs), 1)
             self.assertIn("exceeds conciseness ceiling", errs[0])

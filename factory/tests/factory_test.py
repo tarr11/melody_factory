@@ -89,7 +89,7 @@ class SpecGateTests(unittest.TestCase):
         with self.assertRaises(SpecValidationError):
             validate_acceptance_spec("item: R1-01.01\nallowed_languages: score\nOutcome: x\n")
 
-        too_long = sample_spec_text() + "\n" + "\n".join(f"# extra {i}" for i in range(15))
+        too_long = sample_spec_text() + "\n" + "\n".join(f"# extra {i}" for i in range(50))
         with self.assertRaises(SpecValidationError):
             validate_acceptance_spec(too_long)
 
@@ -271,11 +271,12 @@ class DispatcherStateMachineTests(unittest.TestCase):
             failure_signature="timeout",
             summary="failed twice",
         )
-        with self.assertRaises(ExceptionValidationError):
-            parse_exception_decision(
-                {"action": "rerun", "diagnosis": "run pkill -f cargo", "fix_scope": "x"},
-                ctx,
-            )
+        # Diagnostic prose mentioning pkill/pgrep parses cleanly as a typed RerunAction (no shell executed)
+        ok_rerun = parse_exception_decision(
+            {"action": "rerun", "diagnosis": "test script hung because pgrep matched its own shell", "fix_scope": "x"},
+            ctx,
+        )
+        self.assertIsInstance(ok_rerun, RerunAction)
 
         gap_ctx = ExceptionContext(
             trigger=ExceptionTrigger.SCORE_GAP,

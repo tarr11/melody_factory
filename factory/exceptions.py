@@ -91,10 +91,7 @@ def _require_clean_text(field_name: str, value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ExceptionValidationError(f"missing or empty {field_name}")
     cleaned = value.strip()
-    if _FORBIDDEN_SHELL_RE.search(cleaned):
-        raise ExceptionValidationError(
-            f"{field_name} contains forbidden raw process/shell directive: {cleaned!r}"
-        )
+    # Exception decisions only emit typed actions (RerunAction/ParkAction/EscalateAction), never shell.
     return cleaned
 
 

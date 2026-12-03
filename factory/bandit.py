@@ -68,16 +68,16 @@ MELODY_CLASS_STAGE: dict[str, str] = {
 MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "scoped_spec_draft": 1,
     "architectural_design": 3,
-    "design_review": 3,
-    "review_chair": 3,
-    "product_proxy": 3,
+    "design_review": 2,
+    "review_chair": 2,
+    "product_proxy": 2,
     "mechanical_sync": 1,
     "score_ui": 1,
     "score_workflow": 2,
     "single_module_rust": 1,
     "cross_crate_plumbing": 2,
     "compiler_k3_core": 3,
-    "diff_review": 3,
+    "diff_review": 2,
     "diagnosis": 1,
 }
 
@@ -303,6 +303,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "design_review": (
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "agy:neon:high:2",
         "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
@@ -312,6 +315,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "review_chair": (
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "agy:neon:high:2",
         "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
@@ -321,6 +327,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "product_proxy": (
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "agy:neon:high:2",
         "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
@@ -418,6 +427,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "diff_review": (
+        "codex:sol:high:2",
+        "claude:sonnet:high:2",
+        "agy:neon:high:2",
         "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",

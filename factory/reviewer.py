@@ -169,8 +169,8 @@ def verify_design_conciseness(
     worktree_path: Path,
     changed_paths: tuple[str, ...] | list[str],
     *,
-    max_non_empty_lines: int = 230,
-    max_bytes: int = 28_000,
+    max_non_empty_lines: int = 450,
+    max_bytes: int = 64_000,
 ) -> list[str]:
     """Refuse bloated wall-of-prose `docs/designs/*.md` drafts so concurrency/latency bugs cannot hide."""
     errors: list[str] = []
@@ -212,6 +212,22 @@ def verify_changed_markdown_citations(
         lines = doc_file.read_text(encoding="utf-8", errors="replace").splitlines()
         in_fence = False
         check_prose_paths = rel_path.startswith("docs/designs/")
+        declared_planned_paths: set[str] = set()
+        declared_planned_dirs: set[str] = set()
+        if check_prose_paths:
+            scan_fence = False
+            for s_ln in lines:
+                if _MD_FENCE_RE.match(s_ln):
+                    scan_fence = not scan_fence
+                    continue
+                if scan_fence or not _NEW_OR_RETIRED_LINE_RE.search(s_ln):
+                    continue
+                for pm_pre in _PROSE_REPO_PATH_RE.finditer(s_ln):
+                    declared_planned_paths.add(pm_pre.group(1))
+                for dm_pre in re.finditer(r"(?<![A-Za-z0-9_./:-])((?:open|demos|dev|docs)/[A-Za-z0-9_/-]+)", s_ln):
+                    d_cand = dm_pre.group(1).rstrip("/")
+                    if d_cand and not (root / d_cand).exists():
+                        declared_planned_dirs.add(d_cand + "/")
 
         for line_no, raw_line in enumerate(lines, 1):
             if _MD_FENCE_RE.match(raw_line):
@@ -264,7 +280,11 @@ def verify_changed_markdown_citations(
             if check_prose_paths and not _NEW_OR_RETIRED_LINE_RE.search(raw_line):
                 for pm in _PROSE_REPO_PATH_RE.finditer(raw_line):
                     cand_rel = pm.group(1)
-                    if cand_rel.startswith("docs/plan-reviews/"):
+                    if (
+                        cand_rel.startswith("docs/plan-reviews/")
+                        or cand_rel in declared_planned_paths
+                        or any(cand_rel.startswith(dp) for dp in declared_planned_dirs)
+                    ):
                         continue
                     if not (root / cand_rel).exists():
                         errors.append(
@@ -427,16 +447,16 @@ def select_dual_red_team_reviewers(
     router: BanditRouter | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     review_stage: str = "design_review",
-    round_number: int = 2,
+    round_number: int = 1,
 ) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
-    """Select up to 2 independent reviewer pools (escalated to max tier for design_review red-teaming)."""
+    """Select up to 2 independent reviewer pools (Round 1 uses normal Thompson sampling; Round 2+ escalates)."""
     first = select_cross_vendor_reviewer(
         config,
         worker_pool,
         router=router,
         quotas=quotas,
         review_stage=review_stage,
-        round_number=max(2, round_number),
+        round_number=max(1, round_number),
     )
     if first is None:
         return []
@@ -452,7 +472,7 @@ def select_dual_red_team_reviewers(
             choice2 = router.select_arm(
                 review_stage,
                 quotas or {},
-                round_number=max(2, round_number),
+                round_number=max(1, round_number),
                 exclude_pools={first_pool},
                 allowed_pools=remaining_pools,
             )

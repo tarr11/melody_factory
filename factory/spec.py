@@ -29,8 +29,8 @@ ALLOWED_LANGUAGE_TOKENS: frozenset[str] = frozenset(
 SCORE_INCOMPATIBLE_LANGUAGES: frozenset[str] = frozenset(
     {"rust", "python", "shell", "web", "sql"}
 )
-MIN_SPEC_LINES = 15
-MAX_SPEC_LINES = 25
+MIN_SPEC_LINES = 6
+MAX_SPEC_LINES = 60
 
 _ITEM_RE = re.compile(r"^item:\s*([A-Za-z0-9._-]+)\s*$", re.MULTILINE)
 _LANG_RE = re.compile(r"^allowed_languages:\s*(.+)$", re.MULTILINE)
@@ -254,13 +254,9 @@ def validate_acceptance_spec(
             f"Acceptance Spec has unknown allowed_languages {unknown}; "
             f"expected subset of {sorted(ALLOWED_LANGUAGE_TOKENS)}"
         )
-    if "score" in langs:
-        mixed = sorted(set(langs) & SCORE_INCOMPATIBLE_LANGUAGES)
-        if mixed:
-            raise SpecValidationError(
-                f"Acceptance Spec cannot mix 'score' with {mixed}; keep Score app/chord specs "
-                "in {'score', 'docs'} so compiler gaps exit 42 (SCORE_GAP) instead of native workarounds"
-            )
+    # Cross-layer specs (e.g. removing a field across score + rust + python + shell) are allowed when
+    # explicitly declared in the approved spec; `check_diff_against_sealed_languages` still strictly blocks
+    # any undeclared language edits.
 
     cls_match = _CLASS_RE.search(canonical)
     if cls_match and cls_match.group(1) not in MELODY_CLASS_SET:

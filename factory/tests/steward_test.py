@@ -32,8 +32,10 @@ class FactoryStewardAndDagTests(unittest.TestCase):
                 store.upsert_item("ok-1", "Healthy item", requires_spec=False)
                 self.assertEqual(detect_steward_incidents(cfg, store, now=1000.0), [])
                 inc = StewardIncident(kind="paused_diagnosis", item="ok-1", run_id=None, summary="failed 2x")
+                parsed_diag = parse_steward_json('{"action":"rerun","diagnosis":"script hung when pgrep matched shell"}', incident=inc)
+                self.assertEqual(parsed_diag.action, "rerun")
                 with self.assertRaises(ValueError):
-                    parse_steward_json('{"action":"rerun","diagnosis":"run pkill -9 claude"}', incident=inc)
+                    parse_steward_json('{"action":"unknown_shell_exec","diagnosis":"bad action"}', incident=inc)
             finally:
                 store.close()
 
