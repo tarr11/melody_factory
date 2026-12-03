@@ -62,6 +62,16 @@ flowchart LR
 
 ---
 
+## Agent Prompts (`prompts/`)
+
+Every prompt used by the Factory lives as a standalone Markdown template in [`prompts/`](prompts/README.md) (rendered fail-closed via `factory/prompts.py`):
+- [`prompts/worker_design.md`](prompts/worker_design.md) & [`prompts/worker_build.md`](prompts/worker_build.md) — Worker execution & physics contracts
+- [`prompts/worker_prior_rejection.md`](prompts/worker_prior_rejection.md) — Sanity-filtered subtractive repair preamble
+- [`prompts/reviewer_design.md`](prompts/reviewer_design.md) & [`prompts/reviewer_diff.md`](prompts/reviewer_diff.md) — Cold cross-vendor red-teamers
+- [`prompts/review_chair_design.md`](prompts/review_chair_design.md) & [`prompts/review_chair_diff.md`](prompts/review_chair_diff.md) — Scope & altitude arbiters
+- [`prompts/steward.md`](prompts/steward.md) — Exception-only Duty Officer
+- [`prompts/product_proxy.md`](prompts/product_proxy.md) — Decide-by-default Product Proxy
+
 ## Repository Layout
 
 | Path | Responsibility |
