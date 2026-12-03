@@ -248,5 +248,30 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             self.assertEqual(ch.arm.pool, "codex")
 
 
+    def test_telemetry_roi_table_renders_api_equivalent_usd_and_passes_per_dollar(self) -> None:
+        from dataclasses import asdict
+        from factory.metrics import MetricsSnapshot, compute_quantified_telemetry
+        from factory.web import render_telemetry_tab
+
+        router = BanditRouter(explore_rate=0.0)
+        router.record_outcome("design_review:astra:xhigh:codex", clean_land=True, cost_usd=1.40, wall_minutes=5.6)
+        router.record_outcome("design_review:fable:xhigh:claude", clean_land=True, cost_usd=6.36, wall_minutes=11.0)
+        snap = MetricsSnapshot(20, 2, 1.0, 10.0, 2.0, 0, 0, 0, True)
+        telem = compute_quantified_telemetry(
+            snapshot=snap,
+            milestone_items=[],
+            reviews=[],
+            phase_spans=[],
+            posteriors=list(router.posteriors.values()),
+        )
+        rows = telem.roi_by_class["design_review"]
+        self.assertEqual(rows[0].model, "astra")
+        self.assertGreater(rows[0].clean_passes_per_usd, rows[1].clean_passes_per_usd)
+        html_out = render_telemetry_tab({"telemetry": asdict(telem), "recent_reviews": [], "pool_quotas": {}})
+        self.assertIn("<th>API $ / Min</th>", html_out)
+        self.assertIn("<th>Passes / $1</th>", html_out)
+        self.assertNotIn("<th>Quota / Min</th>", html_out)
+
+
 if __name__ == "__main__":
     unittest.main()

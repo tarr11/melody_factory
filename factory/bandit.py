@@ -606,6 +606,7 @@ class ArmPosterior:
     ewma_quota_pct: float = 2.0
     ewma_wall_min: float = 10.0
     ewma_cost_usd: float = 0.25
+    has_measured_cost: bool = False
 
 
 @dataclass(frozen=True)
@@ -683,7 +684,9 @@ class BanditRouter:
             post.ewma_quota_pct = max(0.1, post.arm.quota_prior_pct)
             post.ewma_wall_min = 10.0
             post.ewma_cost_usd = max(0.005, post.arm.cost_prior_usd)
+            post.has_measured_cost = False
 
+        cards_by_key = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
         for row in rows:
             raw_cls = str(row.get("melody_class") or "single_module_rust")
             norm_cls = normalize_melody_class(raw_cls)
@@ -700,9 +703,11 @@ class BanditRouter:
             exact_key = f"{raw_cls}:{model}:{effort}:{pool}"
             target_key = exact_key if exact_key in self.posteriors else key
             if target_key not in self.posteriors:
-                # Historical run from an older arm config: preserve visibility in telemetry
-                synth = ArmSpec(norm_cls, model, effort, pool, tier=2)
-                self.posteriors[synth.arm_key] = ArmPosterior(arm=synth)
+                # Historical run from an older arm config: preserve visibility in telemetry with model-card cost prior
+                card = cards_by_key.get(f"{pool}:{model}")
+                c_prior = card.cost_prior_usd_for(effort) if card is not None else 0.25
+                synth = ArmSpec(norm_cls, model, effort, pool, tier=2, cost_prior_usd=c_prior)
+                self.posteriors[synth.arm_key] = ArmPosterior(arm=synth, ewma_cost_usd=max(0.005, c_prior))
                 target_key = synth.arm_key
 
             post = self.posteriors[target_key]
@@ -718,6 +723,7 @@ class BanditRouter:
             avg_c = row.get("avg_cost_usd")
             if avg_c is not None and float(avg_c) > 0.0:
                 post.ewma_cost_usd = max(0.005, float(avg_c))
+                post.has_measured_cost = True
 
     def has_available_arm(
         self,
@@ -847,6 +853,7 @@ class BanditRouter:
             post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * est_pct
         if cost_usd is not None and cost_usd > 0.0:
             post.ewma_cost_usd = (1.0 - weight) * post.ewma_cost_usd + weight * max(0.005, cost_usd)
+            post.has_measured_cost = True
         post.ewma_wall_min = (1.0 - weight) * post.ewma_wall_min + weight * max(0.1, wall_minutes)
         if not zero_penalty:
             post.observations += 1

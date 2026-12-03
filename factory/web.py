@@ -857,14 +857,15 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
             tr_html = "".join(
                 f"<tr><td>{_esc(r['pool'])}:<strong>{_esc(r['model'])}+{_esc(r['effort'])}</strong></td>"
                 f"<td>{r['observations']}</td><td>{r['measured_pass_rate']*100:.0f}%</td>"
-                f"<td>{r['ewma_quota_pct']:.1f}% / {r['ewma_wall_min']:.1f}m</td>"
-                f"<td><strong>{r['clean_landings_per_1pct_quota']:.2f}</strong></td></tr>"
+                f"<td>{'$' if r.get('has_measured_cost') else '~$'}{float(r.get('ewma_cost_usd', 0.25)):.2f}"
+                f"{'' if r.get('has_measured_cost') else ' (prior)'} / {r['ewma_wall_min']:.1f}m</td>"
+                f"<td><strong>{float(r.get('clean_passes_per_usd', 0.0)):.2f}</strong></td></tr>"
                 for r in crows
             )
             cls_blocks.append(
                 f"<h3 style='margin-top:10px;'><code>{_esc(cls_name)}</code>"
                 f"<span class='muted'>{_esc(sub_note)}</span></h3>"
-                f"<table><tr><th>Model + Strength</th><th>Runs</th><th>Pass</th><th>Quota / Min</th><th>ROI</th></tr>{tr_html}</table>"
+                f"<table><tr><th>Model + Strength</th><th>Runs</th><th>Pass</th><th>API $ / Min</th><th>Passes / $1</th></tr>{tr_html}</table>"
             )
         other_untested = [f"{k} ({v})" for k, v in sorted(untested.items()) if k not in roi_by_class]
         footer = (

@@ -130,6 +130,9 @@ class ArmRoiRow:
     ewma_quota_pct: float
     ewma_wall_min: float
     clean_landings_per_1pct_quota: float
+    ewma_cost_usd: float = 0.25
+    has_measured_cost: bool = False
+    clean_passes_per_usd: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -362,6 +365,9 @@ def compute_quantified_telemetry(
         mean_pass = (post.alpha / denom) if denom > 0 else 0.5
         empirical_pass = max(0.0, min(1.0, (post.alpha - 2.0) / float(post.observations)))
         roi = empirical_pass / max(post.ewma_quota_pct, 0.1)
+        cost_usd = float(getattr(post, "ewma_cost_usd", 0.25))
+        has_meas = bool(getattr(post, "has_measured_cost", False))
+        passes_per_usd = empirical_pass / max(cost_usd, 0.02)
         row_obj = ArmRoiRow(
             arm_key=post.arm.arm_key,
             task_class=cls_name,
@@ -375,13 +381,16 @@ def compute_quantified_telemetry(
             ewma_quota_pct=round(post.ewma_quota_pct, 2),
             ewma_wall_min=round(post.ewma_wall_min, 1),
             clean_landings_per_1pct_quota=round(roi, 3),
+            ewma_cost_usd=round(cost_usd, 2),
+            has_measured_cost=has_meas,
+            clean_passes_per_usd=round(passes_per_usd, 2),
         )
         roi_rows.append(row_obj)
         by_class_lists.setdefault(cls_name, []).append(row_obj)
 
-    roi_rows.sort(key=lambda r: (r.task_class, -r.clean_landings_per_1pct_quota, r.arm_key))
+    roi_rows.sort(key=lambda r: (r.task_class, -r.clean_passes_per_usd, -r.measured_pass_rate, r.arm_key))
     roi_by_class = {
-        cls_name: tuple(sorted(rows, key=lambda r: (-r.clean_landings_per_1pct_quota, r.arm_key)))
+        cls_name: tuple(sorted(rows, key=lambda r: (-r.clean_passes_per_usd, -r.measured_pass_rate, r.arm_key)))
         for cls_name, rows in sorted(by_class_lists.items())
     }
 
