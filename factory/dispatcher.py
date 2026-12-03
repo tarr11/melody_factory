@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 from typing import Any, Callable
 import uuid
@@ -36,11 +37,12 @@ from .metrics import (
     compute_quantified_telemetry,
     touches_process_surface,
 )
-from .hosts import ensure_fresh_host_samples
+from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded
 from .quota import collect_live_quotas
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
+    REBASE_CONFLICT_RC,
     build_configured_worker_command,
     build_real_merge_and_gate_fn,
     poll_and_advance_runs,
@@ -81,6 +83,7 @@ def launch_in_session(
             stdout=log_fh,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            close_fds=True,
         )
     finally:
         log_fh.close()
@@ -228,6 +231,84 @@ class Dispatcher:
 
     # --- Eligible Selection & Dispatch ---
 
+    def _active_pool_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for r in self.store.list_active_runs():
+            p = str(r.get("pool") or "")
+            if p:
+                counts[p] = counts.get(p, 0) + 1
+        return counts
+
+    def _saturated_pools(self, active_by_pool: dict[str, int]) -> set[str]:
+        return {
+            pid
+            for pid, pcfg in self.config.pools.items()
+            if active_by_pool.get(pid, 0) >= pcfg.max_slots
+        }
+
+    def _open_pools_for_class(
+        self,
+        task_class: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+        saturated_pools: set[str],
+    ) -> list[str]:
+        candidates = sorted(
+            {
+                post.arm.pool
+                for post in self.router.posteriors.values()
+                if post.arm.pool not in saturated_pools
+                and self.router.has_available_arm(
+                    task_class,
+                    quotas,
+                    exclude_pools=saturated_pools,
+                    allowed_pools={post.arm.pool},
+                )
+            }
+        )
+        return candidates
+
+    @staticmethod
+    def _is_dep_satisfied_for_start(dep_row: WorkItemRow | None) -> bool:
+        if dep_row is None:
+            return False
+        if dep_row.status == "landed":
+            return True
+        # Start-on-unlanded-predecessor: allow coding once predecessor passed cold review (`ready_to_land` + `head_sha`).
+        return dep_row.status == "ready_to_land" and bool(dep_row.head_sha)
+
+    def resolve_item_base_sha(
+        self,
+        row: WorkItemRow,
+        all_by_id: dict[str, WorkItemRow],
+        default_base_sha: str,
+    ) -> str | None:
+        """Return `base_sha` for `row`, or `None` if `>= 2` unlanded predecessors sit on divergent branches."""
+        unlanded_shas: list[str] = []
+        for dep in row.depends_on:
+            pred = all_by_id.get(dep)
+            if pred is not None and pred.status == "ready_to_land" and pred.head_sha:
+                if pred.head_sha not in unlanded_shas:
+                    unlanded_shas.append(pred.head_sha)
+        if not unlanded_shas:
+            return default_base_sha
+        if len(unlanded_shas) == 1:
+            return unlanded_shas[0]
+        # Multiple unlanded predecessors: allow only if one tip is a descendant of all others (linear chain).
+        if (self.config.repo_root / ".git").exists():
+            for cand in unlanded_shas:
+                if all(
+                    other == cand
+                    or subprocess.run(
+                        ["git", "-C", str(self.config.repo_root), "merge-base", "--is-ancestor", other, cand],
+                        capture_output=True,
+                        check=False,
+                    ).returncode
+                    == 0
+                    for other in unlanded_shas
+                ):
+                    return cand
+        return None
+
     def select_dispatchable_items(
         self,
         *,
@@ -238,11 +319,13 @@ class Dispatcher:
             return []
 
         budget = self.current_budget(host_overloaded=host_overloaded)
-        active = len(self.store.list_active_runs())
+        active_runs = self.store.list_active_runs()
+        active = len(active_runs)
         available_slots = max(0, budget.total_slots - active)
         if available_slots == 0:
             return []
 
+        sim_pool_counts = self._active_pool_counts()
         all_by_id = {it.item: it for it in self.store.list_items()}
         queued = [it for it in all_by_id.values() if it.status == "queued"]
         selected: list[WorkItemRow] = []
@@ -253,9 +336,11 @@ class Dispatcher:
             if len(selected) >= available_slots:
                 break
             if row.depends_on:
-                if any(all_by_id.get(dep) is None or all_by_id[dep].status != "landed" for dep in row.depends_on):
+                if any(not self._is_dep_satisfied_for_start(all_by_id.get(dep)) for dep in row.depends_on):
                     continue
-                # Automatically inherit approved design_text from landed design predecessor if unset
+                if self.resolve_item_base_sha(row, all_by_id, "HEAD") is None:
+                    continue
+                # Automatically inherit approved design_text from landed or ready_to_land predecessor if unset
                 if not row.design_text:
                     for dep in row.depends_on:
                         pred = all_by_id.get(dep)
@@ -267,6 +352,7 @@ class Dispatcher:
                                 reset_for_build=False,
                             )
                             row = self.store.get_item(row.item) or row
+                            all_by_id[row.item] = row
                             break
             if not row.on_milestone and row.round_count >= row.max_rounds:
                 continue
@@ -277,21 +363,42 @@ class Dispatcher:
                 continue
             if row.pipeline_stage != "design" and row.requires_spec and not row.spec_approved_by:
                 continue
-            if not self.router.has_available_arm(row.task_class, quotas):
+
+            saturated = self._saturated_pools(sim_pool_counts)
+            open_pools = self._open_pools_for_class(row.task_class, quotas, saturated)
+            if not open_pools:
                 continue
+            if self.config.pools:
+                class_pool_headroom = sum(
+                    max(0, self.config.pools[p].max_slots - sim_pool_counts.get(p, 0))
+                    for p in open_pools
+                    if p in self.config.pools
+                )
+                if any(p not in self.config.pools for p in open_pools):
+                    class_pool_headroom += available_slots
+                if class_pool_headroom <= 0:
+                    continue
 
             is_repair = row.tier == 1
             if not self.is_master_green() and not is_repair:
                 continue
+            admitted = False
             if is_repair and repair_used < budget.factory_repair_slots:
                 selected.append(row)
                 repair_used += 1
+                admitted = True
             elif product_used < budget.product_slots:
                 selected.append(row)
                 product_used += 1
+                admitted = True
             elif is_repair and (repair_used + product_used) < available_slots:
                 selected.append(row)
                 repair_used += 1
+                admitted = True
+
+            if admitted and len(open_pools) == 1:
+                sole = open_pools[0]
+                sim_pool_counts[sole] = sim_pool_counts.get(sole, 0) + 1
 
         return selected
 
@@ -358,7 +465,13 @@ class Dispatcher:
                     "--- END APPROVED DESIGN ---\n"
                 )
 
-        routing = self.router.select_arm(row.task_class, quotas, round_number=next_round)
+        saturated = self._saturated_pools(self._active_pool_counts())
+        routing = self.router.select_arm(
+            row.task_class,
+            quotas,
+            round_number=next_round,
+            exclude_pools=saturated,
+        )
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
@@ -484,17 +597,136 @@ class Dispatcher:
             pgid=pgid,
         )
 
+    def _dispatch_eligible_batch(
+        self,
+        *,
+        quotas: dict[str, PoolQuotaSnapshot],
+        host_overloaded: bool,
+        explicit_base_sha: str | None,
+        cached_default_base: list[str],
+        now: float | None,
+    ) -> list[str]:
+        eligible = self.select_dispatchable_items(
+            quotas=quotas,
+            host_overloaded=host_overloaded,
+        )
+        if not eligible:
+            return []
+        if not cached_default_base:
+            cached_default_base.append(
+                explicit_base_sha
+                or resolve_base_sha(
+                    self.config.repo_root,
+                    fetch_origin=self.config.fetch_origin_on_worktree_setup,
+                )
+            )
+        default_base = cached_default_base[0]
+        all_by_id = {it.item: it for it in self.store.list_items()}
+        dispatched_ids: list[str] = []
+        for row in eligible:
+            item_base = self.resolve_item_base_sha(row, all_by_id, default_base)
+            if item_base is None:
+                continue
+            saturated = self._saturated_pools(self._active_pool_counts())
+            if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=saturated):
+                continue
+            run = self.dispatch_one(
+                row.item,
+                base_sha=item_base,
+                quotas=quotas,
+                now=now,
+            )
+            dispatched_ids.append(run.run_id)
+            updated = self.store.get_item(row.item)
+            if updated is not None:
+                all_by_id[row.item] = updated
+        return dispatched_ids
+
+    def _spawn_async_land_batch(
+        self,
+        ready: list[WorkItemRow],
+        *,
+        config_path: Path | None,
+        now: float | None,
+    ) -> BatchLandOutcome:
+        names = tuple(r.item for r in ready)
+        if self.store.is_worktree_locked(
+            "_batch_land",
+            is_pgid_alive=self._is_pgid_alive,
+            read_proc_ticks=self._read_proc_ticks,
+        ):
+            return BatchLandOutcome(
+                landed=False,
+                items=names,
+                candidate_sha=None,
+                gate_exit_code=0,
+                reason="async_land_already_running",
+            )
+        land_run_id = f"land-batch-{uuid.uuid4().hex[:8]}"
+        cmd = [sys.executable, "-B", "-m", "factory.cli"]
+        if config_path is not None:
+            cmd.extend(["--config", str(config_path)])
+        else:
+            cmd.extend(["--state-db", str(self.config.state_db_path)])
+        cmd.extend(["land-batch", "--lock-run-id", land_run_id])
+
+        pkg_parent = str(Path(__file__).resolve().parents[1])
+        env = dict(os.environ)
+        cur_py = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_parent}:{cur_py}" if cur_py else pkg_parent
+        log_path = self.config.effective_runs_dir / "land-batch.log"
+        proc = launch_in_session(
+            cmd,
+            cwd=self.config.repo_root if self.config.repo_root.is_dir() else Path.cwd(),
+            env=env,
+            log_path=log_path,
+        )
+        pid = proc.pid
+        proc_ticks = self._read_proc_ticks(pid)
+        if not self.store.acquire_worktree_lock(
+            "_batch_land",
+            item="_batch_land",
+            run_id=land_run_id,
+            pid=pid,
+            pgid=pid,
+            proc_start_ticks=proc_ticks,
+            is_pgid_alive=self._is_pgid_alive,
+            read_proc_ticks=self._read_proc_ticks,
+            now=now,
+        ):
+            if pid > 1 and pid != os.getpgrp():
+                try:
+                    self._killpg(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            return BatchLandOutcome(
+                landed=False,
+                items=names,
+                candidate_sha=None,
+                gate_exit_code=0,
+                reason="async_land_already_running",
+            )
+        return BatchLandOutcome(
+            landed=False,
+            items=names,
+            candidate_sha=None,
+            gate_exit_code=0,
+            reason=f"async_land_spawned:{land_run_id}",
+        )
+
     def tick(
         self,
         *,
         quotas: dict[str, PoolQuotaSnapshot] | None = None,
         base_sha: str | None = None,
-        host_overloaded: bool = False,
+        host_overloaded: bool | None = None,
         reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
         merge_and_gate_fn: Callable[[list[WorkItemRow]], tuple[int, str | None, list[str], int, int]] | None = None,
+        async_land: bool = False,
+        config_path: Path | None = None,
         now: float | None = None,
     ) -> TickSummary:
-        """Execute one deterministic factory cycle: deferred sync -> live quotas -> reap/review -> batch land -> dispatch."""
+        """Execute one non-blocking factory cycle: fast dispatch -> reap/review -> steward -> dispatch -> land."""
         if self.config.deferred_failed_file is not None:
             failed_marker = self.config.deferred_failed_file
             is_red = failed_marker.is_file() and failed_marker.stat().st_size > 0
@@ -503,17 +735,37 @@ class Dispatcher:
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         if quotas is None and self.config.worker_commands:
             ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)
+
+        if host_overloaded is None:
+            effective_overloaded = (
+                is_any_build_host_overloaded(self.store.latest_host_samples())
+                if self.config.worker_commands
+                else False
+            )
+        else:
+            effective_overloaded = bool(host_overloaded)
+
+        cached_base: list[str] = []
+        dispatched_ids: list[str] = []
+
+        # Pass 1: Immediately fill any already-open worker slots (<1s) so queued items never wait behind slow reviews.
+        dispatched_ids.extend(
+            self._dispatch_eligible_batch(
+                quotas=effective_quotas,
+                host_overloaded=effective_overloaded,
+                explicit_base_sha=base_sha,
+                cached_default_base=cached_base,
+                now=now,
+            )
+        )
+
+        # Pass 2: Reap exited runs and run cold reviews (concurrently when >= 2 runs finished together).
         reaped = poll_and_advance_runs(
             self,
             quotas=effective_quotas,
             reviewer_fn=reviewer_fn,
             now=now,
         )
-
-        land_outcome: BatchLandOutcome | None = None
-        if [r for r in self.store.list_items(status="ready_to_land") if not r.hold_landing]:
-            gate_fn = merge_and_gate_fn or build_real_merge_and_gate_fn(self.config, self.store)
-            land_outcome = self.land_ready_batch(merge_and_gate_fn=gate_fn, now=now)
 
         from .steward import run_steward_sweep
 
@@ -523,24 +775,41 @@ class Dispatcher:
             now=now,
         )
 
-        eligible = self.select_dispatchable_items(
-            quotas=effective_quotas,
-            host_overloaded=host_overloaded,
-        )
-        dispatched_ids: list[str] = []
-        if eligible:
-            resolved_base = base_sha or resolve_base_sha(
-                self.config.repo_root,
-                fetch_origin=self.config.fetch_origin_on_worktree_setup,
+        # Pass 3: Dispatch into newly freed slots & pipeline `depends_on` successors onto newly `ready_to_land` items.
+        dispatched_ids.extend(
+            self._dispatch_eligible_batch(
+                quotas=effective_quotas,
+                host_overloaded=effective_overloaded,
+                explicit_base_sha=base_sha,
+                cached_default_base=cached_base,
+                now=now,
             )
-            for row in eligible:
-                run = self.dispatch_one(
-                    row.item,
-                    base_sha=resolved_base,
-                    quotas=effective_quotas,
+        )
+
+        # Pass 4: Batch land (`async_land=True` spawns detached `land-batch` session so push-gate never blocks ticks).
+        land_outcome: BatchLandOutcome | None = None
+        ready_batch = self._select_ready_to_land_batch()
+        if ready_batch:
+            if async_land and merge_and_gate_fn is None:
+                land_outcome = self._spawn_async_land_batch(
+                    ready_batch,
+                    config_path=config_path,
                     now=now,
                 )
-                dispatched_ids.append(run.run_id)
+            else:
+                gate_fn = merge_and_gate_fn or build_real_merge_and_gate_fn(self.config, self.store)
+                land_outcome = self.land_ready_batch(merge_and_gate_fn=gate_fn, now=now)
+                if land_outcome.landed or land_outcome.gate_exit_code == REBASE_CONFLICT_RC:
+                    cached_base.clear()
+                    dispatched_ids.extend(
+                        self._dispatch_eligible_batch(
+                            quotas=effective_quotas,
+                            host_overloaded=effective_overloaded,
+                            explicit_base_sha=base_sha,
+                            cached_default_base=cached_base,
+                            now=now,
+                        )
+                    )
 
         return TickSummary(
             reaped=tuple(reaped),
@@ -935,20 +1204,38 @@ class Dispatcher:
             )
             return "parked"
         if isinstance(decision, EscalateAction):
-            self.store.update_item_state(
-                item_id,
-                status="paused_escalated",
-                consecutive_failures=new_failures,
-                last_failure_sig=sig,
-                park_reason=decision.question_for_doug,
+            from .proxy import adjudicate_escalation_via_proxy
+
+            p_dec = adjudicate_escalation_via_proxy(
+                config=self.config,
+                store=self.store,
+                router=self.router,
+                quotas=None,
+                item=row,
+                run_id=run_id,
+                source_role="exception_handler",
+                question=decision.question_for_doug,
+                recommendation=decision.recommendation,
                 now=ts,
             )
-            self.store.add_inbox_event(
-                category="needs_you",
-                item=item_id,
-                summary=decision.question_for_doug,
-                detail=f"Recommendation: {decision.recommendation}",
-                push_notify=True,
+            if p_dec.action == "decide_and_continue":
+                self.store.update_item_state(
+                    item_id,
+                    status="queued",
+                    consecutive_failures=0,
+                    last_failure_sig=sig,
+                    park_reason=None,
+                    diagnosis_note=f"[Doug's Proxy — unreviewed guess]: {p_dec.decision_made} (Why: {p_dec.why})",
+                    now=ts,
+                )
+                return "queued"
+            self.store.update_item_state(
+                item_id,
+                status="parked_for_doug",
+                consecutive_failures=new_failures,
+                last_failure_sig=sig,
+                park_reason=p_dec.decision_made,
+                diagnosis_note=f"[Parked for Doug via agy ({p_dec.reserved_reason})]: {p_dec.decision_made}",
                 now=ts,
             )
             self.store.record_metric(
@@ -965,7 +1252,7 @@ class Dispatcher:
                 ),
                 now=ts,
             )
-            return "paused_escalated"
+            return "parked_for_doug"
         raise AssertionError("unreachable decision type")
 
     def _load_score_gap_receipt(
@@ -987,6 +1274,88 @@ class Dispatcher:
 
     # --- Serial Batch Landing (#1, #8) ---
 
+    @staticmethod
+    def _toposort_ready_items(items: list[WorkItemRow]) -> list[WorkItemRow]:
+        by_id = {r.item: r for r in items}
+        visited: set[str] = set()
+        visiting: set[str] = set()
+        ordered: list[WorkItemRow] = []
+
+        def _visit(item_id: str) -> None:
+            if item_id in visited or item_id in visiting or item_id not in by_id:
+                return
+            visiting.add(item_id)
+            row = by_id[item_id]
+            for dep in row.depends_on:
+                if dep in by_id:
+                    _visit(dep)
+            visiting.remove(item_id)
+            visited.add(item_id)
+            ordered.append(row)
+
+        for r in items:
+            _visit(r.item)
+        return ordered
+
+    def _select_ready_to_land_batch(self) -> list[WorkItemRow]:
+        all_items = self.store.list_items()
+        by_id = {m.item: m for m in all_items}
+        ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
+        if not self.is_master_green():
+            ready_candidates = [r for r in ready_candidates if r.tier == 1]
+
+        eligible = list(ready_candidates)
+        # Fixed-point prune so transitive depends_on / atomic_group constraints hold cleanly.
+        while True:
+            ready_ids = {r.item for r in eligible}
+            filtered: list[WorkItemRow] = []
+            for r in eligible:
+                if r.depends_on and any(
+                    by_id.get(dep) is None or (by_id[dep].status != "landed" and dep not in ready_ids)
+                    for dep in r.depends_on
+                ):
+                    continue
+                if r.atomic_group:
+                    grp_members = [
+                        m for m in all_items if m.atomic_group == r.atomic_group and m.status != "landed"
+                    ]
+                    if any(m.item not in ready_ids for m in grp_members):
+                        continue
+                filtered.append(r)
+            if len(filtered) == len(eligible):
+                break
+            eligible = filtered
+        return self._toposort_ready_items(eligible)
+
+    def _requeue_after_gate_failure(self, item: WorkItemRow, rc: int, *, ts: float) -> None:
+        if rc == REBASE_CONFLICT_RC:
+            # Zero-penalty 3-way merge overlap: origin/master moved underneath a clean run.
+            self.store.update_item_state(
+                item.item,
+                status="queued",
+                round_count=max(0, item.round_count - 1),
+                consecutive_failures=item.consecutive_failures,
+                last_failure_sig="rebase_conflict",
+                diagnosis_note=(
+                    "origin/master advanced with overlapping edits while this run was in flight; "
+                    "rebase cleanly onto current origin/master and re-verify."
+                ),
+                now=ts,
+            )
+            return
+        self.store.mark_latest_succeeded_run_failed(
+            item.item,
+            f"gate_rc:{rc}",
+            now=ts,
+        )
+        self.store.update_item_state(
+            item.item,
+            status="queued",
+            consecutive_failures=item.consecutive_failures + 1,
+            last_failure_sig=f"gate_rc:{rc}",
+            now=ts,
+        )
+
     def land_ready_batch(
         self,
         *,
@@ -995,27 +1364,7 @@ class Dispatcher:
     ) -> BatchLandOutcome:
         """Batch-merge ready items onto one candidate, run push-gate once, and record metrics."""
         ts = time.time() if now is None else now
-        all_items = self.store.list_items()
-        by_id = {m.item: m for m in all_items}
-        ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
-        if not self.is_master_green():
-            ready_candidates = [r for r in ready_candidates if r.tier == 1]
-        ready_ids = {r.item for r in ready_candidates}
-        ready: list[WorkItemRow] = []
-        for r in ready_candidates:
-            if r.depends_on:
-                if any(
-                    by_id.get(dep) is None or (by_id[dep].status != "landed" and dep not in ready_ids)
-                    for dep in r.depends_on
-                ):
-                    continue
-            if r.atomic_group:
-                grp_members = [
-                    m for m in all_items if m.atomic_group == r.atomic_group and m.status != "landed"
-                ]
-                if any(m.item not in ready_ids for m in grp_members):
-                    continue
-            ready.append(r)
+        ready = self._select_ready_to_land_batch()
         if not ready:
             return BatchLandOutcome(
                 landed=False,
@@ -1055,7 +1404,14 @@ class Dispatcher:
                 landed_items: list[str] = []
                 last_sha: str | None = None
                 last_rc = gate_rc
+                batch_ids = {r.item for r in ready}
                 for unit in units:
+                    if any(
+                        dep in batch_ids and dep not in landed_items
+                        for u_item in unit
+                        for dep in u_item.depends_on
+                    ):
+                        continue
                     s_t0 = time.monotonic()
                     s_rc, s_sha, s_paths, s_score, s_rust = merge_and_gate_fn(unit)
                     s_wait = max(0.01, (time.monotonic() - s_t0) / 60.0)
@@ -1079,18 +1435,7 @@ class Dispatcher:
                     else:
                         last_rc = s_rc
                         for u_item in unit:
-                            self.store.mark_latest_succeeded_run_failed(
-                                u_item.item,
-                                f"gate_rc:{s_rc}",
-                                now=ts,
-                            )
-                            self.store.update_item_state(
-                                u_item.item,
-                                status="queued",
-                                consecutive_failures=u_item.consecutive_failures + 1,
-                                last_failure_sig=f"gate_rc:{s_rc}",
-                                now=ts,
-                            )
+                            self._requeue_after_gate_failure(u_item, s_rc, ts=ts)
                 if landed_items:
                     return BatchLandOutcome(
                         landed=True,
@@ -1108,18 +1453,7 @@ class Dispatcher:
                 )
 
             for r in ready:
-                self.store.mark_latest_succeeded_run_failed(
-                    r.item,
-                    f"gate_rc:{gate_rc}",
-                    now=ts,
-                )
-                self.store.update_item_state(
-                    r.item,
-                    status="queued",
-                    consecutive_failures=r.consecutive_failures + 1,
-                    last_failure_sig=f"gate_rc:{gate_rc}",
-                    now=ts,
-                )
+                self._requeue_after_gate_failure(r, gate_rc, ts=ts)
             return BatchLandOutcome(
                 landed=False,
                 items=names,

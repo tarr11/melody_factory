@@ -11,12 +11,14 @@ Replaces Phase B's stub placeholder with:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -26,9 +28,11 @@ from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
-from .spec import summarize_diff_footprint
+from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, is_proc_zombie
+
+REBASE_CONFLICT_RC = 74
 
 _JOB_ID_RE = re.compile(
     r"(?<![A-Za-z0-9._-])(job-[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![A-Za-z0-9._-])"
@@ -348,7 +352,7 @@ def write_worker_brief(
             "\n## Factory Design Execution Context & First-Principles Physics Checks\n"
             f"- Worktree: `{worktree_path}` (branch `{branch_name}`)\n"
             f"{memory_bullet}"
-            f"- Deliverable: Author `docs/designs/{slug}.md` (concise: <= 230 non-empty lines and <= 28,000 bytes, plus any companion docs named in the Sealed Spec; use "
+            f"- Deliverable: Author `docs/designs/{slug}.md` (concise: <= {DESIGN_MAX_NON_EMPTY_LINES} non-empty lines and <= {DESIGN_MAX_BYTES:,} bytes, plus any companion docs named in the Sealed Spec; use "
             "exact Score/Rust/wire signatures and compact tables instead of multi-hundred-word prose paragraphs so "
             "bugs cannot hide) and commit cleanly on `{branch_name}` without pushing (`docs/plan-reviews/` is minted from SQLite).\n"
             "- Include a `## Back-of-the-Envelope & Concurrency` table stating exact numbers for RTTs per read/write, "
@@ -510,7 +514,22 @@ def compute_diff_loc_deltas(repo_or_wt: Path, base_sha: str, head_sha: str) -> t
     return score_delta, rust_delta
 
 
-def _is_run_still_alive(dispatcher: Any, run: dict[str, Any]) -> bool:
+def _is_session_leader_alive(dispatcher: Any, pid: int, rec_ticks: Any) -> bool:
+    if pid <= 0 or is_proc_zombie(pid):
+        return False
+    if rec_ticks is not None:
+        cur_ticks = dispatcher._read_proc_ticks(pid)
+        return cur_ticks == int(rec_ticks)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _is_run_still_alive(dispatcher: Any, run: dict[str, Any], *, exit_file: Path | None = None) -> bool:
     pid = int(run["pid"])
     pgid = int(run["pgid"])
     rec_ticks = run.get("proc_start_ticks")
@@ -520,6 +539,18 @@ def _is_run_still_alive(dispatcher: Any, run: dict[str, Any]) -> bool:
             return False
     if is_proc_zombie(pid):
         return False
+    if exit_file is not None:
+        try:
+            has_exit_json = exit_file.is_file() and exit_file.stat().st_size > 0
+        except OSError:
+            has_exit_json = False
+        if has_exit_json and not _is_session_leader_alive(dispatcher, pid, rec_ticks):
+            if pgid > 1 and pgid != os.getpgrp():
+                try:
+                    dispatcher._killpg(pgid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            return False
     return bool(dispatcher._is_pgid_alive(pgid))
 
 
@@ -536,6 +567,7 @@ def poll_and_advance_runs(
     store = dispatcher.store
     outcomes: list[dict[str, Any]] = []
 
+    pending_reviews: list[dict[str, Any]] = []
     for run in store.list_active_runs():
         run_id = str(run["run_id"])
         item_id = str(run["item"])
@@ -543,13 +575,12 @@ def poll_and_advance_runs(
         started_at = float(run["started_at"])
         log_path = Path(run["log_path"]) if run.get("log_path") else (cfg.worktrees_root / f"{run_id}.log")
         wt_path = cfg.worktrees_root / slug
+        exit_file = cfg.effective_runs_dir / run_id / "exit.json"
 
         phase, pc_job_id, cargo_secs = inspect_worker_log(log_path)
-        if _is_run_still_alive(dispatcher, run):
+        if _is_run_still_alive(dispatcher, run, exit_file=exit_file):
             store.update_run_heartbeat(run_id, current_phase=phase, pc_job_id=pc_job_id, now=now)
             continue
-
-        exit_file = cfg.effective_runs_dir / run_id / "exit.json"
         ended_at = time.time() if now is None else now
         exit_code = 137
         if exit_file.is_file():
@@ -673,26 +704,82 @@ def poll_and_advance_runs(
         is_design_run = (str(run.get("stage") or row.pipeline_stage) == "design")
         rev_stage = "design_review" if is_design_run else "diff_review"
         store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
+        pending_reviews.append(
+            {
+                "run": run,
+                "run_id": run_id,
+                "item_id": item_id,
+                "slug": slug,
+                "wt_path": wt_path,
+                "head_sha": head_sha,
+                "branch_ref": branch_ref,
+                "base_sha": base_sha,
+                "wall_minutes": wall_minutes,
+                "pool_id": pool_id,
+                "w_usage": w_usage,
+                "quota_delta": quota_delta,
+                "score_loc": score_loc,
+                "rust_loc": rust_loc,
+                "row": row,
+                "is_design_run": is_design_run,
+                "rev_stage": rev_stage,
+            }
+        )
+
+    def _exec_review_job(job: dict[str, Any], use_thread_store: bool) -> tuple[ReviewOutcome | None, Exception | None, float, float]:
         rev_t0 = time.time()
+        local_store = FactoryStore(cfg.state_db_path) if use_thread_store else store
         try:
-            rev: ReviewOutcome = review_completed_run(
+            res_rev = review_completed_run(
                 config=cfg,
-                store=store,
-                run_id=run_id,
-                item=row,
-                base_sha=base_sha,
-                head_sha=head_sha,
-                worktree_path=wt_path,
-                worker_pool=pool_id or None,
+                store=local_store,
+                run_id=job["run_id"],
+                item=job["row"],
+                base_sha=job["base_sha"],
+                head_sha=job["head_sha"],
+                worktree_path=job["wt_path"],
+                worker_pool=job["pool_id"] or None,
                 router=dispatcher.router,
                 quotas=quotas,
-                review_stage=rev_stage,
-                round_number=int(run.get("round_number") or row.round_count or 1),
+                review_stage=job["rev_stage"],
+                round_number=int(job["run"].get("round_number") or job["row"].round_count or 1),
                 reviewer_fn=reviewer_fn,
                 now=now,
             )
+            return (res_rev, None, rev_t0, time.time())
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-            rev_t1 = time.time()
+            return (None, exc, rev_t0, time.time())
+        finally:
+            if use_thread_store:
+                local_store.close()
+
+    use_parallel_reviews = len(pending_reviews) >= 2 and reviewer_fn is None
+    if use_parallel_reviews:
+        with ThreadPoolExecutor(max_workers=min(4, len(pending_reviews))) as ex:
+            futs = [ex.submit(_exec_review_job, j, True) for j in pending_reviews]
+            review_results = [f.result() for f in futs]
+    else:
+        review_results = [_exec_review_job(j, False) for j in pending_reviews]
+
+    for job, (rev_opt, rev_exc, rev_t0, rev_t1) in zip(pending_reviews, review_results):
+        run = job["run"]
+        run_id = job["run_id"]
+        item_id = job["item_id"]
+        slug = job["slug"]
+        wt_path = job["wt_path"]
+        head_sha = job["head_sha"]
+        branch_ref = job["branch_ref"]
+        base_sha = job["base_sha"]
+        wall_minutes = job["wall_minutes"]
+        w_usage = job["w_usage"]
+        quota_delta = job["quota_delta"]
+        score_loc = job["score_loc"]
+        rust_loc = job["rust_loc"]
+        row = store.get_item(item_id) or job["row"]
+        is_design_run = job["is_design_run"]
+
+        if rev_exc is not None or rev_opt is None:
+            exc = rev_exc or RuntimeError("missing review result")
             store.record_phase_span(
                 run_id=run_id,
                 item=item_id,
@@ -726,6 +813,7 @@ def poll_and_advance_runs(
                 }
             )
             continue
+        rev = rev_opt
 
         files_cnt, crates_cnt = summarize_diff_footprint(rev.changed_paths)
         if not rev.approved and rev.escalated_question:
@@ -1035,6 +1123,26 @@ def build_real_merge_and_gate_fn(
                 check=False,
             )
             diff_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base_sha
+            # If this item started on an unlanded ready_to_land predecessor (`run_base` above `diff_base`),
+            # extract ONLY this item's own commit delta (`run_base..row.head_sha`) so predecessor changes
+            # (already squashed onto master or applied earlier in this batch) are never applied twice.
+            for r_rec in store.list_runs(item=row.item, limit=5):
+                if r_rec.get("status") in {"succeeded", "plumbing_ready"} and r_rec.get("base_sha"):
+                    run_base = str(r_rec["base_sha"]).strip()
+                    if run_base and run_base != row.head_sha and run_base != diff_base:
+                        anc1 = subprocess.run(
+                            ["git", "-C", str(src_git_dir), "merge-base", "--is-ancestor", run_base, row.head_sha],
+                            capture_output=True,
+                            check=False,
+                        )
+                        anc2 = subprocess.run(
+                            ["git", "-C", str(src_git_dir), "merge-base", "--is-ancestor", diff_base, run_base],
+                            capture_output=True,
+                            check=False,
+                        )
+                        if anc1.returncode == 0 and anc2.returncode == 0:
+                            diff_base = run_base
+                    break
             names_out = subprocess.run(
                 ["git", "-C", str(src_git_dir), "diff", "--name-only", "--no-renames", diff_base, row.head_sha],
                 capture_output=True,
@@ -1106,7 +1214,17 @@ def build_real_merge_and_gate_fn(
                 check=False,
             )
             if apply_proc.returncode != 0:
-                return (1, None, [], 0, 0)
+                store.record_landing(
+                    candidate_sha=None,
+                    landed_sha=None,
+                    items=[r.item for r in ready_rows],
+                    gate_exit_code=REBASE_CONFLICT_RC,
+                    duration_sec=max(0.0, time.time() - t0),
+                    step_timings={},
+                    score_loc_delta=0,
+                    rust_loc_delta=0,
+                )
+                return (REBASE_CONFLICT_RC, None, [], 0, 0)
 
             stem = review_stem_for_item(row.item, cand_wt)
             trailer = (

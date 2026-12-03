@@ -32,7 +32,12 @@ from .chair import (
 )
 from .config import FactoryConfig
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
-from .spec import check_diff_against_sealed_languages, validate_acceptance_spec
+from .spec import (
+    DESIGN_MAX_BYTES,
+    DESIGN_MAX_NON_EMPTY_LINES,
+    check_diff_against_sealed_languages,
+    validate_acceptance_spec,
+)
 from .state import VALID_REJECTION_REASONS, VALID_REVIEW_VERDICTS, FactoryStore, WorkItemRow
 
 _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -169,8 +174,8 @@ def verify_design_conciseness(
     worktree_path: Path,
     changed_paths: tuple[str, ...] | list[str],
     *,
-    max_non_empty_lines: int = 450,
-    max_bytes: int = 64_000,
+    max_non_empty_lines: int = DESIGN_MAX_NON_EMPTY_LINES,
+    max_bytes: int = DESIGN_MAX_BYTES,
 ) -> list[str]:
     """Refuse bloated wall-of-prose `docs/designs/*.md` drafts so concurrency/latency bugs cannot hide."""
     errors: list[str] = []

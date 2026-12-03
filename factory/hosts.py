@@ -337,3 +337,25 @@ def ensure_fresh_host_samples(
         store.record_host_samples(samples, now=ts)
         store.set_flag("last_host_sample_at", str(ts), now=ts)
     return samples
+
+
+def is_any_build_host_overloaded(
+    samples: dict[str, dict[str, Any]] | list[dict[str, Any]],
+) -> bool:
+    """Return True if any reachable sampled build host exceeds RAM, disk, or load safety thresholds."""
+    iterable = samples.values() if isinstance(samples, dict) else samples
+    for s in iterable:
+        if not isinstance(s, dict) or not s.get("reachable"):
+            continue
+        if float(s.get("mem_pct") or 0.0) >= 90.0:
+            return True
+        disk_tot = float(s.get("disk_total_gib") or 0.0)
+        disk_free = float(s.get("disk_free_gib") or 0.0)
+        disk_pct = float(s.get("disk_pct") or 0.0)
+        if disk_tot > 0.0 and (disk_free < 12.0 or disk_pct >= 95.0):
+            return True
+        cpus = max(1, int(s.get("cpus") or 1))
+        load_1m = float(s.get("load_1m") or 0.0)
+        if load_1m > max(8.0, float(cpus) * 2.0):
+            return True
+    return False

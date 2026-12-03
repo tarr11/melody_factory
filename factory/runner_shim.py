@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import time
@@ -55,6 +57,22 @@ def main(argv: list[str] | None = None) -> int:
     tmp_path = args.exit_file.with_name(f".{args.exit_file.name}.tmp")
     tmp_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp_path.replace(args.exit_file)
+    # Clean up any stray background helpers left inside this setsid PGID so killpg(pgid, 0)
+    # never blocks exit.json reaping for 60 minutes after the worker CLI already finished.
+    my_pid = os.getpid()
+    if my_pid > 1 and os.getpgrp() == my_pid:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.killpg(my_pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        while True:
+            try:
+                wpid, _ = os.waitpid(-1, os.WNOHANG)
+                if wpid == 0:
+                    break
+            except ChildProcessError:
+                break
     return rc
 
 

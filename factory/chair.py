@@ -23,6 +23,7 @@ from typing import Any
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from .spec import DESIGN_MAX_NON_EMPTY_LINES
 from .state import VALID_REJECTION_REASONS, WorkItemRow
 
 
@@ -151,7 +152,7 @@ def build_chair_prompt(
     atomic_section = format_atomic_group_context(item, atomic_siblings)
     if review_stage == "design_review":
         altitude_rules = (
-            "STAGE ALTITUDE = ARCHITECTURAL DESIGN (`docs/designs/*.md`, <= 230 non-empty lines):\n"
+            f"STAGE ALTITUDE = ARCHITECTURAL DESIGN (`docs/designs/*.md`, <= {DESIGN_MAX_NON_EMPTY_LINES} non-empty lines):\n"
             "- UPHOLD ONLY flaws that break: (a) the Sealed Acceptance Spec (`Outcome` / `Non-goals`),\n"
             "  (b) Melody thesis (`CLAUDE.md` / `MEMORY.md`: Score purity, `declare-once`, community-engine openness,\n"
             "      `open/control/**/*.rs` downward ratchet, zero pre-launch migrations, zero stepping-stone crates),\n"

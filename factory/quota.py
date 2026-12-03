@@ -160,11 +160,32 @@ def read_usage_history_tsv_quota(
             five_hr_used = float(parts[3])
         except ValueError:
             continue
-        if (ts_now - row_ts) > max_age_sec:
-            return None
         reserve = 0.0 if pool.cancelling else max(0.0, pool.weekly_reserve_pct)
         eff_weekly_rem = max(0.0, (100.0 - weekly_used) - reserve)
         eff_five_rem = max(0.0, 100.0 - five_hr_used)
+        age_sec = max(0.0, ts_now - row_ts)
+        if age_sec > max_age_sec:
+            age_hours = age_sec / 3600.0
+            guard_floor = max(5.0, pool.reserve_pct * 2.0)
+            five_still_low = (age_hours < pool.reset_window_hours) and (eff_five_rem <= guard_floor)
+            weekly_still_low = (age_hours < 168.0) and (eff_weekly_rem <= guard_floor)
+            if not (five_still_low or weekly_still_low):
+                return None
+            if age_hours >= pool.reset_window_hours:
+                eff_five_rem = max(0.0, 100.0 - reserve)
+                rem_five_hrs = pool.reset_window_hours
+            else:
+                rem_five_hrs = max(0.1, pool.reset_window_hours - age_hours)
+            rem_week_hrs = max(0.1, 168.0 - age_hours)
+            return PoolQuotaSnapshot(
+                pool_id=pool.pool_id,
+                remaining_pct=eff_five_rem,
+                hours_until_reset=rem_five_hrs,
+                cancelling=pool.cancelling,
+                weekly_remaining_pct=eff_weekly_rem,
+                weekly_hours_until_reset=rem_week_hrs,
+                reserve_pct=pool.reserve_pct,
+            )
         return PoolQuotaSnapshot(
             pool_id=pool.pool_id,
             remaining_pct=eff_five_rem,

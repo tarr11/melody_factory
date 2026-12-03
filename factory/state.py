@@ -1009,6 +1009,36 @@ class FactoryStore:
             )
         return True
 
+    def is_worktree_locked(
+        self,
+        worktree_slug: str,
+        *,
+        is_pgid_alive: Any = None,
+        read_proc_ticks: Any = read_proc_start_ticks,
+    ) -> bool:
+        with self._conn:
+            existing = self._conn.execute(
+                "SELECT * FROM worktree_locks WHERE worktree_slug = ?",
+                (worktree_slug,),
+            ).fetchone()
+            if existing is None:
+                return False
+            alive = True
+            rec_ticks = existing["proc_start_ticks"]
+            if rec_ticks is not None and read_proc_ticks is not None:
+                cur_ticks = read_proc_ticks(int(existing["pid"]))
+                if cur_ticks != int(rec_ticks):
+                    alive = False
+            if alive and is_pgid_alive is not None:
+                alive = bool(is_pgid_alive(int(existing["pgid"])))
+            if alive:
+                return True
+            self._conn.execute(
+                "DELETE FROM worktree_locks WHERE worktree_slug = ?",
+                (worktree_slug,),
+            )
+            return False
+
     def release_worktree_lock(self, worktree_slug: str, *, run_id: str | None = None) -> None:
         with self._conn:
             if run_id is None:
@@ -2281,10 +2311,19 @@ class FactoryStore:
                         **est_by_item.get(row.item, {}),
                     }
                 )
+        by_item_map = {it.item: it for it in all_items}
         queued_or_paused = []
         for row in all_items:
             if row.status not in {"running", "ready_to_land", "landed"}:
                 gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+                waiting_on = [
+                    dep for dep in row.depends_on
+                    if by_item_map.get(dep) is None
+                    or (
+                        by_item_map[dep].status != "landed"
+                        and not (by_item_map[dep].status == "ready_to_land" and bool(by_item_map[dep].head_sha))
+                    )
+                ] if row.status == "queued" and row.depends_on else []
                 queued_or_paused.append(
                     {
                         "item": row.item,
@@ -2296,6 +2335,7 @@ class FactoryStore:
                         "round": row.round_count,
                         "max_rounds": row.max_rounds,
                         "last_failure_sig": row.last_failure_sig,
+                        "waiting_on": waiting_on,
                         **est_by_item.get(row.item, {}),
                     }
                 )

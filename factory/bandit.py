@@ -20,6 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
+import threading
 import re
 from typing import Any
 
@@ -701,6 +702,7 @@ class BanditRouter:
         self.cost_scale = cost_scale
         self.token_cost_scale = token_cost_scale
         self._rng = rng or random.Random()
+        self._lock = threading.RLock()
         self.posteriors: dict[str, ArmPosterior] = {
             arm.arm_key: ArmPosterior(
                 arm=arm,
@@ -799,6 +801,19 @@ class BanditRouter:
         exclude_pools: set[str] | frozenset[str] | None = None,
         allowed_pools: set[str] | frozenset[str] | None = None,
     ) -> bool:
+        with self._lock:
+            return self._has_available_arm_unlocked(
+                task_class, quotas, exclude_pools=exclude_pools, allowed_pools=allowed_pools
+            )
+
+    def _has_available_arm_unlocked(
+        self,
+        task_class: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+        *,
+        exclude_pools: set[str] | frozenset[str] | None = None,
+        allowed_pools: set[str] | frozenset[str] | None = None,
+    ) -> bool:
         blocked = exclude_pools or frozenset()
         has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
         effective_class = task_class if has_exact else normalize_melody_class(task_class)
@@ -814,6 +829,24 @@ class BanditRouter:
         )
 
     def select_arm(
+        self,
+        task_class: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+        *,
+        round_number: int = 1,
+        exclude_pools: set[str] | frozenset[str] | None = None,
+        allowed_pools: set[str] | frozenset[str] | None = None,
+    ) -> RoutingChoice:
+        with self._lock:
+            return self._select_arm_unlocked(
+                task_class,
+                quotas,
+                round_number=round_number,
+                exclude_pools=exclude_pools,
+                allowed_pools=allowed_pools,
+            )
+
+    def _select_arm_unlocked(
         self,
         task_class: str,
         quotas: dict[str, PoolQuotaSnapshot],
@@ -893,6 +926,26 @@ class BanditRouter:
         return best_choice
 
     def record_outcome(
+        self,
+        arm_key: str,
+        *,
+        clean_land: bool,
+        zero_penalty: bool = False,
+        quota_delta_pct: float = 0.0,
+        wall_minutes: float = 1.0,
+        cost_usd: float | None = None,
+    ) -> ArmPosterior:
+        with self._lock:
+            return self._record_outcome_unlocked(
+                arm_key,
+                clean_land=clean_land,
+                zero_penalty=zero_penalty,
+                quota_delta_pct=quota_delta_pct,
+                wall_minutes=wall_minutes,
+                cost_usd=cost_usd,
+            )
+
+    def _record_outcome_unlocked(
         self,
         arm_key: str,
         *,

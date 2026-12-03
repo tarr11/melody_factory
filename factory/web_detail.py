@@ -273,9 +273,26 @@ def build_item_detail_payload(
     gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
     item_dict["resolved_group_id"] = gid
     item_dict["resolved_group_title"] = gtitle
+    all_items = store.list_items()
+    all_by_id = {x.item: x for x in all_items}
+    active_by_item = {str(r['item']): r for r in store.list_active_runs()}
+    dependencies: list[dict[str, Any]] = []
+    for dep_id in row.depends_on:
+        d_row = all_by_id.get(dep_id)
+        d_run = active_by_item.get(dep_id)
+        d_status = d_row.status if d_row else 'missing'
+        d_ready = bool(d_row and (d_row.status == 'landed' or (d_row.status == 'ready_to_land' and d_row.head_sha)))
+        dependencies.append(
+            {
+                "item": dep_id,
+                "status": d_status,
+                "phase": _human_phase_label(d_run.get("current_phase")) if d_run else d_status.replace("_", " "),
+                "satisfied_for_start": d_ready,
+            }
+        )
     siblings: list[dict[str, Any]] = []
     if gid != "standalone":
-        for other in store.list_items():
+        for other in all_items:
             o_gid, _ = derive_item_group(other.item, other.group_id, other.group_title)
             if o_gid == gid:
                 siblings.append(
@@ -288,6 +305,7 @@ def build_item_detail_payload(
     return {
         "now": now,
         "item": item_dict,
+        "dependencies": dependencies,
         "siblings": siblings,
         "runs": runs,
         "reviews": reviews,
@@ -482,7 +500,12 @@ def _build_human_card_bullets(
     elif status == "parked_score_gap":
         right_now = "Parked waiting on a Score compiler capability before resuming."
     elif status == "queued":
-        right_now = "Nothing needed from you — queued to start on the next 60-second check."
+        blockers = [d for d in (detail.get("dependencies") or []) if not d.get("satisfied_for_start")]
+        if blockers:
+            b_desc = ", ".join(f"{b['item']} ({b['phase']})" for b in blockers)
+            right_now = f"Nothing needed from you — waiting on prerequisite {b_desc}; starts automatically as soon as it passes review."
+        else:
+            right_now = "Nothing needed from you — ready to start on the next factory tick."
     else:
         right_now = f"Status: {status.replace('_', ' ')}."
 

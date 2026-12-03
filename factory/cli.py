@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
 from .config import load_config
-from .dispatcher import Dispatcher
+from .dispatcher import Dispatcher, _default_is_pgid_alive
 from .quota import collect_live_quotas
 from .spec import validate_acceptance_spec
-from .state import FactoryStore
+from .state import FactoryStore, read_proc_start_ticks
 from .web import build_status_payload, create_web_server
 
 
@@ -89,7 +91,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     tick_p = sub.add_parser("tick", help="Run one deterministic reap/review + batch-land + dispatch cycle")
     tick_p.add_argument("--base-sha", default=None)
-    tick_p.add_argument("--host-overloaded", action="store_true")
+    tick_p.add_argument("--host-overloaded", action=argparse.BooleanOptionalAction, default=None)
+    tick_p.add_argument("--sync-land", action="store_true", help="Run batch landing inline instead of backgrounding")
+
+    land_p = sub.add_parser("land-batch", help="Run serial batch merge + push-gate under SQLite _batch_land lock")
+    land_p.add_argument("--lock-run-id", default=None)
 
     loop_p = sub.add_parser("daemon", help="Run continuous deterministic tick loop")
     loop_p.add_argument("--interval-sec", type=float, default=15.0)
@@ -151,13 +157,14 @@ def main(argv: list[str] | None = None) -> int:
             server.server_close()
         return 0
 
+    resolved_cfg_path = Path(args.config).resolve() if args.config else None
     if args.command == "daemon":
         ticks = 0
         while args.max_ticks <= 0 or ticks < args.max_ticks:
             store = FactoryStore(cfg.state_db_path)
             try:
                 disp = Dispatcher(cfg, store)
-                summary = disp.tick()
+                summary = disp.tick(async_land=True, config_path=resolved_cfg_path)
                 print(json.dumps(asdict(summary), sort_keys=True), flush=True)
             finally:
                 store.close()
@@ -278,8 +285,43 @@ def main(argv: list[str] | None = None) -> int:
             print(f"master_green={not failed} exit_code={args.exit_code}")
             return 0
 
+        if args.command == "land-batch":
+            from .worker import build_real_merge_and_gate_fn
+
+            lock_id = args.lock_run_id
+            acquired_here = False
+            if not lock_id:
+                lock_id = f"land-batch-cli-{os.getpid()}"
+                if not store.acquire_worktree_lock(
+                    "_batch_land",
+                    item="_batch_land",
+                    run_id=lock_id,
+                    pid=os.getpid(),
+                    pgid=os.getpgrp(),
+                    proc_start_ticks=read_proc_start_ticks(os.getpid()),
+                    is_pgid_alive=_default_is_pgid_alive,
+                    read_proc_ticks=read_proc_start_ticks,
+                ):
+                    print(json.dumps({"landed": False, "reason": "async_land_already_running"}))
+                    return 0
+                acquired_here = True
+            try:
+                outcome = dispatcher.land_ready_batch(
+                    merge_and_gate_fn=build_real_merge_and_gate_fn(cfg, store)
+                )
+                print(json.dumps(asdict(outcome), indent=2, sort_keys=True))
+                return 0
+            finally:
+                if lock_id and (acquired_here or args.lock_run_id):
+                    store.release_worktree_lock("_batch_land", run_id=lock_id)
+
         if args.command == "tick":
-            summary = dispatcher.tick(base_sha=args.base_sha, host_overloaded=args.host_overloaded)
+            summary = dispatcher.tick(
+                base_sha=args.base_sha,
+                host_overloaded=args.host_overloaded,
+                async_land=not args.sync_land,
+                config_path=resolved_cfg_path,
+            )
             print(json.dumps(asdict(summary), indent=2, sort_keys=True))
             return 0
 

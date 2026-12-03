@@ -793,7 +793,7 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                     f"<td><code>{_esc(q['status'])}</code></td>"
                     f"<td class='num'>{q_fp:.1f}h / <strong>{q_sc:.1f}h</strong></td>"
                     f"<td class='num'>#{q['round']}</td>"
-                    f"<td class='muted'>{_esc(q.get('last_failure_sig') or '-')}</td></tr>"
+                    f"<td class='muted'>{_esc(('waiting on ' + ', '.join(q['waiting_on'])) if q.get('waiting_on') else (q.get('last_failure_sig') or '-'))}</td></tr>"
                 )
         qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th class="num">Est (1st / Scaled)</th><th class="num">Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
 
