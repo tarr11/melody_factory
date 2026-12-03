@@ -667,12 +667,12 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         from factory.spec import classify_melody_task
         from factory.web import build_status_payload, render_telemetry_tab
 
-        # 1. Mechanical enforcement: opus forbidden, upward model-card violations rejected,
-        #    unadvertised efforts rejected, while astra+low and fable+low compete on light classes!
-        with self.assertRaises(ValueError):
-            ModelCardSpec(pool="claude", model="opus", supported_efforts=("high",), ceiling_tier=3)
-        with self.assertRaises(ValueError):
-            ArmSpec("single_module_rust", "opus", "high", "claude", tier=3)
+        # 1. Mechanical enforcement: no models blocked (opus allowed!), upward model-card violations rejected,
+        #    unadvertised efforts rejected, while terra, haiku, opus, astra+low, and fable+low compete cleanly!
+        opus_card = ModelCardSpec(pool="claude", model="opus", supported_efforts=("high",), ceiling_tier=3)
+        self.assertEqual(opus_card.card_key, "claude:opus")
+        opus_arm = ArmSpec("single_module_rust", "opus", "high", "claude", tier=3)
+        self.assertEqual(opus_arm.model, "opus")
         with self.assertRaises(ValueError):
             build_arms_from_model_cards(
                 DEFAULT_MODEL_CARDS,
@@ -689,7 +689,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         self.assertIn("mechanical_sync:astra:low:codex", mech_keys)
         self.assertIn("mechanical_sync:fable:low:claude", mech_keys)
         k3_models = {a.model for a in compiled_arms if a.task_class == "compiler_k3_core"}
-        self.assertEqual(k3_models, {"astra", "fable", "carbon"})
+        self.assertEqual(k3_models, {"astra", "opus", "fable", "carbon"})
 
         # 2. Design routing & design-resolved build demotion
         self.assertEqual(

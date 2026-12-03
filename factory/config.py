@@ -30,8 +30,8 @@ BACKOFF_LADDER: tuple[int, ...] = (12, 8, 6)
 
 def _reject_forbidden_model(name: str, context: str) -> None:
     low = name.strip().lower()
-    if low in FORBIDDEN_MODELS or "opus" in low:
-        raise ValueError(f"{context} references forbidden model {name!r}; use 'fable' instead")
+    if low in FORBIDDEN_MODELS:
+        raise ValueError(f"{context} references forbidden model {name!r}")
 
 
 @dataclass(frozen=True)

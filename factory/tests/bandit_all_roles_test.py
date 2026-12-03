@@ -208,10 +208,10 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 )
                 self.assertTrue(out.approved)
                 live = store.query_live_arm_stats()
-                fable_stats = [r for r in live if r["melody_class"] == "design_review" and r["model"] == "fable"]
-                self.assertEqual(len(fable_stats), 1)
-                self.assertEqual(fable_stats[0]["failures"], 1)
-                self.assertAlmostEqual(fable_stats[0]["avg_cost_usd"], 0.22, places=3)
+                claude_stats = [r for r in live if r["melody_class"] == "design_review" and r["model"] in {"opus", "fable"}]
+                self.assertEqual(len(claude_stats), 1)
+                self.assertEqual(claude_stats[0]["failures"], 1)
+                self.assertAlmostEqual(claude_stats[0]["avg_cost_usd"], 0.22, places=3)
             finally:
                 store.close()
 
@@ -285,6 +285,38 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 self.assertGreater(est_map["m-1"]["scaled_hours"], est_map["m-1"]["first_pass_hours"])
             finally:
                 s_est.close()
+
+
+    def test_opus_and_terra_are_active_and_sampled_on_round_one(self) -> None:
+        from factory.config import load_config
+
+        arms = build_arms_from_model_cards()
+        opus_classes = {a.task_class for a in arms if a.pool == "claude" and a.model == "opus"}
+        terra_classes = {a.task_class for a in arms if a.pool == "codex" and a.model == "terra"}
+        self.assertGreaterEqual(len(opus_classes), 12)
+        self.assertEqual(
+            terra_classes,
+            {"scoped_spec_draft", "mechanical_sync", "score_ui", "single_module_rust", "diagnosis"},
+        )
+        # Verify opus is 3x cheaper than fable per MTok on card priors
+        cards = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
+        self.assertLess(cards["claude:opus"].cost_prior_usd_for("high"), cards["claude:fable"].cost_prior_usd_for("high"))
+
+        # Verify live factory.toml loads cleanly with opus and terra enabled
+        live_cfg = load_config(Path("/home/doug/melody-landing/factory.toml"))
+        self.assertEqual(live_cfg.resolve_cli_model("opus"), "opus")
+        self.assertEqual(live_cfg.resolve_cli_model("terra"), "gpt-6.1-terra")
+
+        # Verify Round-1 Thompson sampling can directly pick terra and opus without blocking
+        router = BanditRouter(arms, rng=random.Random(42))
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
+            "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),
+            "agy": PoolQuotaSnapshot("agy", 90.0, 4.0),
+        }
+        seen_models = {router.select_arm("single_module_rust", quotas, round_number=1).arm.model for _ in range(120)}
+        self.assertIn("terra", seen_models)
+        self.assertIn("opus", seen_models)
 
 
 if __name__ == "__main__":

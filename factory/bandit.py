@@ -23,7 +23,7 @@ import random
 import re
 from typing import Any
 
-FORBIDDEN_MODELS: frozenset[str] = frozenset({"opus"})
+FORBIDDEN_MODELS: frozenset[str] = frozenset()
 
 MELODY_CLASSES: tuple[str, ...] = (
     # Design & pre-code verification stages
@@ -111,8 +111,8 @@ class ModelCardSpec:
     summary: str = ""
 
     def __post_init__(self) -> None:
-        if self.model.lower() in FORBIDDEN_MODELS or "opus" in self.model.lower():
-            raise ValueError(f"model {self.model!r} is forbidden; use 'fable' for frontier Claude work")
+        if self.model.lower() in FORBIDDEN_MODELS:
+            raise ValueError(f"model {self.model!r} is forbidden")
         if self.ceiling_tier not in (1, 2, 3):
             raise ValueError(f"ceiling_tier must be 1, 2, or 3 (got {self.ceiling_tier})")
         if not self.supported_efforts:
@@ -215,6 +215,17 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ),
     ModelCardSpec(
         pool="claude",
+        model="opus",
+        supported_efforts=("low", "medium", "high", "xhigh", "max"),
+        ceiling_tier=3,
+        effort_quota_priors={"low": 0.9, "medium": 1.6, "high": 2.6, "xhigh": 3.8, "max": 5.2},
+        input_usd_per_mtok=5.00,
+        cached_input_usd_per_mtok=0.50,
+        output_usd_per_mtok=25.00,
+        summary="Cost-efficient high-capability Claude model ($5/$25 MTok) across engineering, design, and review",
+    ),
+    ModelCardSpec(
+        pool="claude",
         model="fable",
         supported_efforts=("low", "medium", "high", "xhigh", "max"),
         ceiling_tier=3,
@@ -264,126 +275,169 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
 # Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = retry escalation.
 DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
     "scoped_spec_draft": (
+        "codex:terra:low:1",
+        "claude:haiku:medium:1",
         "agy:hydrogen:high:1",
         "codex:sol:low:1",
         "codex:astra:low:1",
-        "claude:fable:low:1",
+        "claude:opus:low:1",
         "codex:sol:medium:2",
         "claude:sonnet:medium:2",
+        "claude:opus:medium:2",
         "agy:neon:medium:2",
         "codex:astra:high:3",
+        "claude:opus:high:3",
         "claude:fable:high:3",
     ),
     "architectural_design": (
         "codex:astra:medium:1",
+        "claude:opus:medium:1",
         "claude:fable:medium:1",
         "agy:carbon:medium:1",
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "design_review": (
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "review_chair": (
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "product_proxy": (
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "mechanical_sync": (
         "codex:terra:low:1",
+        "codex:terra:medium:1",
         "claude:haiku:medium:1",
+        "agy:hydrogen:high:1",
         "codex:sol:low:2",
-        "agy:hydrogen:high:2",
         "codex:astra:low:2",
+        "claude:opus:low:2",
         "claude:fable:low:2",
         "codex:sol:medium:3",
         "claude:sonnet:medium:3",
+        "claude:opus:medium:3",
     ),
     "score_ui": (
+        "codex:terra:low:1",
+        "claude:haiku:medium:1",
         "agy:hydrogen:high:1",
         "codex:sol:low:1",
         "codex:astra:low:1",
+        "claude:opus:low:1",
         "claude:fable:low:1",
         "codex:sol:medium:2",
         "claude:sonnet:medium:2",
+        "claude:opus:medium:2",
         "agy:neon:high:2",
+        "claude:opus:high:3",
         "claude:fable:high:3",
         "codex:astra:high:3",
     ),
     "score_workflow": (
         "codex:sol:medium:1",
         "claude:sonnet:medium:1",
+        "claude:opus:low:1",
         "codex:astra:low:1",
         "claude:fable:low:1",
         "agy:neon:high:2",
         "codex:sol:high:2",
         "claude:sonnet:high:2",
+        "claude:opus:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:high:3",
         "codex:astra:high:3",
     ),
     "single_module_rust": (
+        "codex:terra:low:1",
+        "codex:terra:medium:1",
+        "claude:haiku:medium:1",
         "agy:hydrogen:high:1",
         "codex:sol:low:1",
         "codex:astra:low:1",
+        "claude:opus:low:1",
         "claude:fable:low:1",
         "codex:sol:medium:2",
         "claude:sonnet:medium:2",
+        "claude:opus:medium:2",
         "agy:neon:medium:2",
         "codex:astra:medium:2",
+        "claude:opus:high:3",
         "claude:fable:high:3",
         "codex:astra:high:3",
     ),
     "cross_crate_plumbing": (
         "codex:sol:medium:1",
         "claude:sonnet:medium:1",
+        "claude:opus:medium:1",
         "codex:astra:medium:1",
         "claude:fable:medium:1",
         "codex:sol:high:2",
         "claude:sonnet:high:2",
+        "claude:opus:high:2",
         "agy:neon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:high:3",
         "codex:astra:high:3",
     ),
     "compiler_k3_core": (
         "codex:astra:medium:1",
+        "claude:opus:medium:1",
         "claude:fable:medium:1",
         "agy:carbon:medium:1",
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "diff_review": (
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
     "diagnosis": (
+        "codex:terra:medium:1",
+        "claude:haiku:high:1",
         "agy:hydrogen:high:1",
         "codex:astra:low:1",
+        "claude:opus:low:1",
         "claude:fable:low:1",
+        "claude:opus:high:2",
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:neon:xhigh:2",
+        "claude:opus:xhigh:3",
         "claude:fable:xhigh:3",
         "codex:astra:xhigh:3",
     ),
@@ -492,8 +546,8 @@ class ArmSpec:
     cost_prior_usd: float = 0.25
 
     def __post_init__(self) -> None:
-        if self.model.lower() in FORBIDDEN_MODELS or "opus" in self.model.lower():
-            raise ValueError(f"model {self.model!r} is forbidden; use 'fable'")
+        if self.model.lower() in FORBIDDEN_MODELS:
+            raise ValueError(f"model {self.model!r} is forbidden")
 
     @property
     def arm_key(self) -> str:
@@ -783,14 +837,14 @@ class BanditRouter:
             escalated = [c for c in candidates if c.arm.tier == max_tier]
             return self._score_and_pick(escalated, quotas, mode="escalate")
 
-        # Round 1 discovery (~10-15%): try cheaper tier=1 or under-sampled (<3 runs) combinations.
-        exploratory = [c for c in candidates if c.arm.tier == 1 or c.observations < 3]
+        # Round 1 discovery (~10-15%): prioritize under-sampled (<3 runs) or tier=1 combinations.
+        exploratory = [c for c in candidates if c.observations < 3 or c.arm.tier == 1]
         if exploratory and self._rng.random() < self.explore_rate:
             return self._score_and_pick(exploratory, quotas, mode="explore")
 
-        # Normal Thompson sampling across proven/standard tiers (or all if only tier 1 exists).
-        workhorses = [c for c in candidates if c.arm.tier >= 2] or candidates
-        return self._score_and_pick(workhorses, quotas, mode="thompson")
+        # Normal Round-1 Thompson sampling across all model-card-eligible arms (tier >= 1);
+        # upward pruning already excludes under-powered models from high-tier classes.
+        return self._score_and_pick(candidates, quotas, mode="thompson")
 
     def _score_and_pick(
         self,

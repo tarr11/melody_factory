@@ -108,7 +108,8 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                 )
                 assert picked is not None
                 pool, model, _cli, effort, _argv = picked
-                self.assertEqual((pool, model, effort), ("claude", "fable", "xhigh"))
+                self.assertEqual((pool, effort), ("claude", "xhigh"))
+                self.assertIn(model, {"opus", "fable"})
             finally:
                 store.close()
 
