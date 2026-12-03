@@ -101,6 +101,11 @@ def load_r2_config(env_file: Path | None = None, environ: dict[str, str] | None 
     endpoint = merged.get("R2_ENDPOINT", "").strip().rstrip("/")
     if not endpoint:
         acct = (merged.get("CLOUDFLARE_ACCOUNT_ID") or merged.get("CF_ACCOUNT_ID") or "").strip()
+        if not acct:
+            cf_fallback = Path.home() / ".config" / "melodydb" / "cloudflare.env"
+            if cf_fallback.is_file():
+                fb = parse_env_file(cf_fallback)
+                acct = (fb.get("CLOUDFLARE_ACCOUNT_ID") or fb.get("CF_ACCOUNT_ID") or "").strip()
         if acct:
             endpoint = f"https://{acct}.r2.cloudflarestorage.com"
 
