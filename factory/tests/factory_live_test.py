@@ -349,7 +349,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                     store.close()
 
                 # Verify all 4 mobile UI tabs and /api/status reflect landed run + telemetry
-                for route in ("/", "/moving", "/decisions", "/builds", "/telemetry", "/milestone", "/api/status", "/api/builds", "/api/health"):
+                for route in ("/", "/moving", "/specs", "/decisions", "/builds", "/telemetry", "/milestone", "/api/status", "/api/builds", "/api/health"):
                     conn.request("GET", route)
                     r = conn.getresponse()
                     body = r.read().decode("utf-8")

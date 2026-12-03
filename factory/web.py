@@ -33,6 +33,8 @@ from .dispatcher import Dispatcher
 from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore
 from .web_builds import build_builds_payload, render_builds_tab
+from .markdown_render import render_markdown
+from .state import derive_item_group
 from .web_detail import (
     build_item_detail_payload,
     build_run_detail_payload,
@@ -62,7 +64,7 @@ header {
 .badge-ok { background: rgba(34,197,94,0.18); color: #86efac; }
 .badge-warn { background: rgba(245,158,11,0.2); color: #fcd34d; }
 .badge-bad { background: rgba(239,68,68,0.22); color: #fca5a5; }
-nav { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(96px, 1fr)); gap: 6px; }
 nav a {
   text-align: center; text-decoration: none; color: var(--muted); font-size: 13px; font-weight: 600;
   padding: 9px 4px; border-radius: 8px; background: var(--card); border: 1px solid var(--border);
@@ -185,6 +187,40 @@ details.fold > summary:hover { color: var(--accent); }
   color: #cbd5e1; background: #0b1120; border: 1px solid var(--border); border-radius: 6px;
   padding: 5px 8px; margin-top: 7px; width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.md-body { font-size: 13.5px; line-height: 1.6; color: #e2e8f0; margin-top: 8px; }
+.md-body h1 { font-size: 17px; margin: 12px 0 6px 0; padding-bottom: 4px; border-bottom: 1px solid var(--border); color: #f8fafc; }
+.md-body h2 { font-size: 14.5px; margin: 12px 0 6px 0; padding-bottom: 3px; border-bottom: 1px solid rgba(51,65,85,0.65); color: var(--accent); }
+.md-body h3 { font-size: 13.5px; margin: 10px 0 4px 0; color: #f1f5f9; }
+.md-body h4, .md-body h5, .md-body h6 { font-size: 13px; margin: 8px 0 4px 0; color: #cbd5e1; }
+.md-body p { margin: 6px 0; }
+.md-body ul, .md-body ol { margin: 6px 0 8px 20px; padding: 0; }
+.md-body li { margin: 3px 0; }
+.md-inline-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+  background: #0b1120; border: 1px solid var(--border); border-radius: 4px;
+  padding: 1px 5px; color: #7dd3fc;
+}
+.md-code-wrap { margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #0b1120; }
+.md-code-lang {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px;
+  color: var(--muted); background: rgba(255,255,255,0.03); padding: 4px 10px; border-bottom: 1px solid var(--border);
+}
+pre.md-code {
+  margin: 0; border: none; border-radius: 0; padding: 10px 12px; font-size: 12px;
+  line-height: 1.5; background: #0b1120; color: #e2e8f0; overflow-x: auto; white-space: pre; word-break: normal;
+}
+.md-table-wrap { overflow-x: auto; margin: 8px 0; border: 1px solid var(--border); border-radius: 8px; background: #0b1120; }
+.md-table-wrap table th { background: rgba(255,255,255,0.04); color: #cbd5e1; padding: 7px 10px; }
+.md-table-wrap table td { padding: 6px 10px; vertical-align: top; }
+.md-table-wrap table tr:last-child td { border-bottom: none; }
+.md-meta-bar { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px 0; }
+.md-meta-pill { font-size: 11.5px; background: #0b1120; border: 1px solid var(--border); border-radius: 6px; padding: 3px 8px; }
+.md-meta-key { color: var(--muted); margin-right: 4px; }
+.md-meta-val { color: #f8fafc; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.md-quote { border-left: 3px solid var(--accent); background: #0b1120; border-radius: 0 8px 8px 0; padding: 8px 12px; margin: 8px 0; color: #cbd5e1; }
+.md-alert-title { font-size: 11px; font-weight: 700; letter-spacing: 0.4px; color: var(--accent); margin-bottom: 2px; }
+.md-alert-warning, .md-alert-caution { border-left-color: var(--warn); }
+.md-hr { border: none; border-top: 1px solid var(--border); margin: 10px 0; }
 """
 
 
@@ -409,6 +445,26 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
     recent_reviews = store.list_reviews(limit=20)
     recent_landings = store.list_landings(limit=20)
     proxy_decisions = store.list_proxy_decisions(limit=50)
+    specs_list = []
+    for row in store.list_items():
+        if row.spec_text or row.design_text:
+            gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+            specs_list.append(
+                {
+                    "item": row.item,
+                    "title": row.title,
+                    "human_summary": row.human_summary,
+                    "status": row.status,
+                    "pipeline_stage": row.pipeline_stage,
+                    "group_id": gid,
+                    "group_title": gtitle,
+                    "spec_text": row.spec_text,
+                    "spec_sha256": row.spec_sha256,
+                    "spec_approved_by": row.spec_approved_by,
+                    "design_text": row.design_text,
+                    "design_approved_by": row.design_approved_by,
+                }
+            )
     raw_last_tick = store.get_flag("last_tick_at", "")
     candidate_stamps: list[float] = []
     if raw_last_tick:
@@ -440,6 +496,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "recent_reviews": recent_reviews,
         "recent_landings": recent_landings,
         "proxy_decisions": proxy_decisions,
+        "specs": specs_list,
     }
 
 
@@ -455,8 +512,10 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
         if budget["within_budget"]
         else f"Budget Trip ({', '.join(budget['tripped_reasons'])})"
     )
+    specs_cnt = len(payload.get("specs", []))
     tabs = [
         ("/", "moving", f"Moving ({moving_cnt})"),
+        ("/specs", "specs", f"Specs ({specs_cnt})"),
         ("/decisions", "decisions", f"Proxy ({proxy_cnt})"),
         ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Telemetry"),
@@ -491,6 +550,63 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
 </html>
 """
     return doc.encode("utf-8")
+
+
+def render_specs_tab(payload: dict[str, Any]) -> str:
+    """Read-only view of all Sealed Acceptance Specs & Design Docs, rendered as clean Markdown."""
+    specs = payload.get("specs", [])
+    group_rollups = payload.get("inbox", {}).get("groups", {})
+    intro = (
+        '<div class="card"><h2>Sealed Acceptance Specs &amp; Agreed Contracts</h2>'
+        '<p class="muted">Exact specs approved before implementation, sealed by SHA-256 in SQLite and passed untouched to workers, cold reviewers, and Review Chair.</p></div>'
+    )
+    if not specs:
+        return intro + '<div class="card"><p class="muted">No Acceptance Specs recorded yet.</p></div>'
+
+    grouped = _group_items_for_table(specs, group_rollups)
+    out: list[str] = [intro]
+    for gid, gtitle, rollup, gitems in grouped:
+        if gid != "standalone" or len(grouped) > 1:
+            stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
+            out.append(
+                f"<div class='epic-bar'><span class='group-title'>{_esc(gtitle)}</span>"
+                f"<span class='muted' style='font-size:12px;'>{_esc(stat_txt)}</span></div>"
+            )
+        for s in gitems:
+            raw_item = str(s["item"])
+            st = str(s.get("status") or "queued")
+            is_landed = st == "landed"
+            b_cls = "badge-ok" if st in {"landed", "ready_to_land"} else ("badge-warn" if st == "running" else "badge-ok")
+            app_by = f"approved by {s['spec_approved_by']}" if s.get("spec_approved_by") else "draft"
+            sha_txt = f" · sha256 {str(s['spec_sha256'])[:10]}" if s.get("spec_sha256") else ""
+            open_attr = "" if is_landed else " open"
+            summary_sub = (
+                f"<div class='muted' style='margin:4px 0 6px 0;'>{_esc(s['human_summary'])}</div>"
+                if s.get("human_summary")
+                else ""
+            )
+            spec_md = render_markdown(str(s.get("spec_text") or ""), parse_leading_meta=True) if s.get("spec_text") else ""
+            des_md = (
+                f"<details class='fold' style='margin-top:8px;'><summary><strong>Design Document</strong> "
+                f"<span class='muted'>({_esc(s.get('design_approved_by') or 'draft')})</span></summary>"
+                f"{render_markdown(str(s['design_text']), parse_leading_meta=False)}</details>"
+                if s.get("design_text")
+                else ""
+            )
+            out.append(
+                f"<div class='card' style='margin-top:8px;'>"
+                f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>"
+                f"<div><a class='item-link' href='{_esc(item_href(raw_item))}'>{_esc(raw_item)}</a> "
+                f"&middot; <span style='font-weight:600;'>{_esc(s.get('title') or '')}</span></div>"
+                f"<span class='badge {b_cls}'>{_esc(st.replace('_', ' '))}</span></div>"
+                f"{summary_sub}"
+                f"<details class='fold'{open_attr} style='margin-top:4px;'>"
+                f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by + sha_txt)})</span></summary>"
+                f"{spec_md}</details>"
+                f"{des_md}"
+                f"</div>"
+            )
+    return "".join(out)
 
 
 def render_decisions_tab(payload: dict[str, Any]) -> str:
@@ -973,6 +1089,10 @@ def create_web_server(
                     return
                 if parsed.path in {"/", "/moving"}:
                     html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == "/specs":
+                    html_bytes = _layout("Specs", "specs", payload, render_specs_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/decisions":

@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from .bandit import normalize_melody_class
 from .config import FactoryConfig
+from .markdown_render import render_markdown
 from .state import FactoryStore, derive_item_group
 
 _NOISY_LOG_SUBSTRINGS: tuple[str, ...] = (
@@ -548,7 +549,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             f"<div style='font-size:12px;font-weight:700;color:#fbbf24;margin-bottom:4px;'>"
             f"Factory Steward ({_esc(sa0.get('steward_pool'))}:{_esc(sa0.get('steward_model'))}) &middot; "
             f"{_esc(sa0.get('incident_kind'))} &rarr; {_esc(sa0.get('action'))}</div>"
-            f"<div style='font-size:13px;'>{_esc(sa0.get('diagnosis') or '')}</div>"
+            f"<div>{render_markdown(str(sa0.get('diagnosis') or ''), parse_leading_meta=False)}</div>"
             f"</div>"
         )
 
@@ -663,13 +664,13 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                     )
                     cr_card = (
                         f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12);font-size:12px;'>"
-                        f"<strong>Chair ({_esc(cr_rec.get('chair_pool'))} &middot; {_esc(cr_rec.get('chair_model'))}):</strong> "
-                        f"{_esc(cr_rec.get('chair_summary') or '')}{oob_html}</div>"
+                        f"<strong>Chair ({_esc(cr_rec.get('chair_pool'))} &middot; {_esc(cr_rec.get('chair_model'))}):</strong>"
+                        f"{render_markdown(str(cr_rec.get('chair_summary') or ''), parse_leading_meta=False)}{oob_html}</div>"
                     )
                 rev_box = (
                     f"<div class='review-box {box_cls}'>"
                     f"<div style='font-weight:700;font-size:12px;margin-bottom:4px;'>{_esc(verdict_title)}</div>"
-                    f"<div style='font-size:13px;'>{_esc(rv.get('notes') or '')}</div>"
+                    f"{render_markdown(str(rv.get('notes') or ''), parse_leading_meta=False)}"
                     f"{cr_card}"
                     f"</div>"
                 )
@@ -704,26 +705,15 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     else:
         attempts_section = '<div class="card"><h2>Attempt History</h2><p class="muted">No worker attempts have started yet.</p></div>'
 
-    # 3. Clean Collapsible Reference Cards (Current Branch Diff, Live Terminal Output, Spec, Design)
-    ref_blocks = ""
-    if detail["worktree_diff_summary"]:
-        ref_blocks += (
+    # 2b. Agreed Contract Near Top: Sealed Acceptance Spec (open by default!) & Design Document rendered as Markdown
+    contract_blocks = ""
+    if it.get("spec_text"):
+        app_by = f"approved by {it['spec_approved_by']}" if it.get("spec_approved_by") else "awaiting approval"
+        sha_short = f" · sha256 {str(it['spec_sha256'])[:10]}" if it.get("spec_sha256") else ""
+        contract_blocks += (
             '<div class="card"><details class="fold" open>'
-            "<summary><strong>Current Branch Commits &amp; Diffstat</strong></summary>"
-            f"<pre>{_esc(detail['worktree_diff_summary'])}</pre></details></div>"
-        )
-    if detail["latest_result_text"]:
-        ref_blocks += (
-            '<div class="card"><details class="fold" open>'
-            "<summary><strong>Latest Worker Summary</strong></summary>"
-            f"<pre>{_esc(detail['latest_result_text'])}</pre></details></div>"
-        )
-    if detail["latest_log_tail"]:
-        log_open = " open" if active_run is not None else ""
-        ref_blocks += (
-            f'<div class="card"><details class="fold"{log_open}>'
-            "<summary><strong>Live Worker Terminal Output (recent lines)</strong></summary>"
-            f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
+            f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by + sha_short)})</span></summary>"
+            f"{render_markdown(str(it['spec_text']), parse_leading_meta=True)}</details></div>"
         )
     if it.get("design_text"):
         raw_d_by = str(it.get("design_approved_by") or "")
@@ -732,22 +722,36 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             if (not raw_d_by or raw_d_by.startswith("pre-screened:") or ":" in raw_d_by) and not it.get("spec_approved_by")
             else (f"approved by {raw_d_by}" if raw_d_by else "awaiting approval")
         )
-        des_open = " open" if (needs_des_app or needs_spec_app or int(it.get("round_count") or 0) == 0) else ""
-        ref_blocks += (
+        des_open = " open" if (it.get("pipeline_stage") == "design" or needs_des_app or needs_spec_app or int(it.get("round_count") or 0) == 0) else ""
+        contract_blocks += (
             f'<div class="card"><details class="fold"{des_open}>'
             f"<summary><strong>Design Document</strong> <span class='muted'>({_esc(d_by)})</span></summary>"
-            f"<pre>{_esc(it['design_text'])}</pre></details></div>"
-        )
-    if it.get("spec_text"):
-        app_by = f"approved by {it['spec_approved_by']}" if it.get("spec_approved_by") else "awaiting approval"
-        spec_open = " open" if needs_spec_app else ""
-        ref_blocks += (
-            f'<div class="card"><details class="fold"{spec_open}>'
-            f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by)})</span></summary>"
-            f"<pre>{_esc(it['spec_text'])}</pre></details></div>"
+            f"{render_markdown(str(it['design_text']), parse_leading_meta=False)}</details></div>"
         )
 
-    return header_card + attempts_section + ref_blocks
+    # 3. Clean Collapsible Reference Cards (Worker Summary in Markdown; Diffstat & Terminal Output in monospace <pre>)
+    ref_blocks = ""
+    if detail["latest_result_text"]:
+        ref_blocks += (
+            '<div class="card"><details class="fold" open>'
+            "<summary><strong>Latest Worker Summary</strong></summary>"
+            f"{render_markdown(str(detail['latest_result_text']), parse_leading_meta=False)}</details></div>"
+        )
+    if detail["worktree_diff_summary"]:
+        ref_blocks += (
+            '<div class="card"><details class="fold" open>'
+            "<summary><strong>Current Branch Commits &amp; Diffstat</strong></summary>"
+            f"<pre>{_esc(detail['worktree_diff_summary'])}</pre></details></div>"
+        )
+    if detail["latest_log_tail"]:
+        log_open = " open" if active_run is not None else ""
+        ref_blocks += (
+            f'<div class="card"><details class="fold"{log_open}>'
+            "<summary><strong>Live Worker Terminal Output (recent lines)</strong></summary>"
+            f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
+        )
+
+    return header_card + contract_blocks + attempts_section + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
@@ -790,11 +794,11 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         rev_html += (
             f'<div class="card"><h2>Cold Code Review <span class="badge {b_cls}">{_esc(rev["verdict"])}</span> '
             f'<span class="muted">({_esc(rev["reviewer_pool"])} · {_esc(rev["reviewer_model"])})</span></h2>'
-            f"<p style='font-size:13px;margin:6px 0 0 0;'>{_esc(rev['notes'])}</p></div>"
+            f"{render_markdown(str(rev.get('notes') or ''), parse_leading_meta=False)}</div>"
         )
 
     res_html = (
-        f'<div class="card"><h2>Worker Result Summary</h2><pre>{_esc(detail["result_text"])}</pre></div>'
+        f'<div class="card"><h2>Worker Result Summary</h2>{render_markdown(str(detail["result_text"]), parse_leading_meta=False)}</div>'
         if detail["result_text"]
         else ""
     )
@@ -804,7 +808,8 @@ def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         else '<div class="card"><h2>Worker Terminal Log</h2><p class="muted">No log lines written yet.</p></div>'
     )
     brief_html = (
-        f'<div class="card"><details class="fold"><summary><strong>Sealed Worker Brief</strong></summary><pre>{_esc(detail["brief_text"])}</pre></details></div>'
+        f'<div class="card"><details class="fold"><summary><strong>Sealed Worker Brief</strong></summary>'
+        f'{render_markdown(str(detail["brief_text"]), parse_leading_meta=False)}</details></div>'
         if detail["brief_text"]
         else ""
     )
