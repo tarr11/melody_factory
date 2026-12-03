@@ -11,6 +11,7 @@ Enforces three independent layers before any worker branch can reach `ready_to_l
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -151,6 +152,34 @@ def _markdown_anchor_set(md_path: Path, cache: dict[Path, set[str]]) -> set[str]
             counts[slug] = idx + 1
     cache[md_path] = anchors
     return anchors
+
+
+def verify_design_conciseness(
+    worktree_path: Path,
+    changed_paths: tuple[str, ...] | list[str],
+    *,
+    max_non_empty_lines: int = 230,
+    max_bytes: int = 28_000,
+) -> list[str]:
+    """Refuse bloated wall-of-prose `docs/designs/*.md` drafts so concurrency/latency bugs cannot hide."""
+    errors: list[str] = []
+    root = worktree_path.resolve()
+    for rel_path in changed_paths:
+        if not (rel_path.startswith("docs/designs/") and rel_path.endswith(".md")):
+            continue
+        doc_file = (root / rel_path).resolve()
+        if not doc_file.is_file():
+            continue
+        raw = doc_file.read_bytes()
+        text = raw.decode("utf-8", errors="replace")
+        non_empty = sum(1 for ln in text.splitlines() if ln.strip())
+        if len(raw) > max_bytes or non_empty > max_non_empty_lines:
+            errors.append(
+                f"{rel_path}: {non_empty} non-empty lines / {len(raw)} bytes exceeds conciseness ceiling "
+                f"({max_non_empty_lines} non-empty lines / {max_bytes} bytes); replace lawyerly prose paragraphs "
+                "with compact tables, exact signatures, and explicit numbers"
+            )
+    return errors
 
 
 def verify_changed_markdown_citations(
@@ -303,16 +332,24 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     if verdict not in VALID_REVIEW_VERDICTS:
         raise ValueError(f"invalid reviewer verdict {verdict!r}")
 
-    cuttable = _clean_critique_items(parsed.get("cuttable_machinery"))
-    traps = _clean_critique_items(parsed.get("runtime_or_latency_traps"))
-    conflicts = _clean_critique_items(parsed.get("thesis_or_spec_conflicts"))
-    subtractive_findings = [*cuttable, *traps, *conflicts]
+    math_flaws = _clean_critique_items(parsed.get("multiply_n_and_rtt_flaws"))
+    conc_bugs = _clean_critique_items(parsed.get("concurrency_and_crash_bugs"))
+    redundant = [
+        *_clean_critique_items(parsed.get("redundant_layers_or_stepping_stones")),
+        *_clean_critique_items(parsed.get("cuttable_machinery")),
+    ]
+    traps = [*conc_bugs, *_clean_critique_items(parsed.get("runtime_or_latency_traps"))]
+    conflicts = [
+        *_clean_critique_items(parsed.get("spec_or_thesis_conflicts")),
+        *_clean_critique_items(parsed.get("thesis_or_spec_conflicts")),
+    ]
+    subtractive_findings = [*math_flaws, *traps, *redundant, *conflicts]
 
-    # Mechanical anti-rubber-stamp rule: non-empty subtractive/runtime/thesis findings CANNOT pass as 'approve'!
+    # Mechanical anti-rubber-stamp rule: non-empty first-principles findings CANNOT pass as 'approve'!
     if subtractive_findings and verdict == "approve":
         verdict = "reject"
-        if cuttable:
-            reason = "overengineering"
+        if redundant or math_flaws:
+            reason = "overengineering" if redundant else "bug"
         elif conflicts:
             reason = "workaround"
         else:
@@ -370,6 +407,118 @@ def select_cross_vendor_reviewer(
         canonical_model, effort = ("default-reviewer", "high")
     cli_model = config.resolve_cli_model(canonical_model, effort)
     return chosen_pool, canonical_model, cli_model, effort, template
+
+
+def select_dual_red_team_reviewers(
+    config: FactoryConfig,
+    worker_pool: str | None,
+    *,
+    router: BanditRouter | None = None,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    review_stage: str = "design_review",
+    round_number: int = 2,
+) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
+    """Select up to 2 independent reviewer pools (escalated to max tier for design_review red-teaming)."""
+    first = select_cross_vendor_reviewer(
+        config,
+        worker_pool,
+        router=router,
+        quotas=quotas,
+        review_stage=review_stage,
+        round_number=max(2, round_number),
+    )
+    if first is None:
+        return []
+    chosen = [first]
+    first_pool = first[0]
+    remaining_pools = set(config.reviewer_commands.keys()) - {first_pool}
+    if worker_pool and len(remaining_pools - {worker_pool}) > 0:
+        remaining_pools = remaining_pools - {worker_pool}
+    if not remaining_pools:
+        return chosen
+
+    if router is not None:
+        try:
+            choice2 = router.select_arm(
+                review_stage,
+                quotas or {},
+                round_number=max(2, round_number),
+                exclude_pools={first_pool, *(({worker_pool} if worker_pool in ( set(config.reviewer_commands.keys()) - remaining_pools ) else set()))},
+                allowed_pools=remaining_pools,
+            )
+            p2 = choice2.arm.pool
+            m2 = choice2.arm.model
+            e2 = choice2.arm.effort
+            cli2 = config.resolve_cli_model(m2, e2)
+            chosen.append((p2, m2, cli2, e2, config.reviewer_commands[p2]))
+            return chosen
+        except RuntimeError:
+            pass
+
+    p2 = sorted(remaining_pools)[0]
+    m2, e2 = config.reviewer_models.get(p2, ("default-reviewer", "high"))
+    chosen.append((p2, m2, config.resolve_cli_model(m2, e2), e2, config.reviewer_commands[p2]))
+    return chosen
+
+
+def _invoke_one_cli_reviewer(
+    *,
+    selected: tuple[str, str, str, str, tuple[str, ...]],
+    run_dir: Path,
+    prompt_path: Path,
+    worktree_path: Path,
+    git_common: str,
+    run_id: str,
+    item_id: str,
+    suffix: str = "",
+) -> tuple[str, str, str, str]:
+    reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+    tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
+    result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
+    substitutions = {
+        "worktree": str(worktree_path),
+        "prompt_path": str(prompt_path),
+        "result_path": str(result_path),
+        "model": cli_model,
+        "effort": reviewer_effort,
+        "repo_git_dir": git_common,
+        "run_id": run_id,
+        "item": item_id,
+    }
+    argv = [part.format(**substitutions) for part in argv_template]
+    if should_pipe_prompt_on_stdin(argv_template):
+        with prompt_path.open("rb") as stdin_fh:
+            proc = subprocess.run(
+                argv,
+                cwd=str(run_dir),
+                stdin=stdin_fh,
+                capture_output=True,
+                timeout=900,
+                check=False,
+            )
+    else:
+        proc = subprocess.run(
+            argv,
+            cwd=str(run_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=900,
+            check=False,
+        )
+    if result_path.is_file() and result_path.stat().st_size > 0:
+        raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
+    else:
+        raw_reply = proc.stdout.decode("utf-8", errors="replace")
+        if raw_reply:
+            result_path.write_text(raw_reply, encoding="utf-8")
+    if proc.stderr:
+        (run_dir / f"review_stderr{tag}.txt").write_bytes(proc.stderr)
+    if proc.returncode != 0 and not raw_reply.strip():
+        stderr_tail = proc.stderr.decode("utf-8", errors="replace")[-300:]
+        raise RuntimeError(
+            f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) failed rc={proc.returncode}: {stderr_tail}"
+        )
+    return reviewer_pool, reviewer_model, reviewer_effort, raw_reply
 
 
 def should_pipe_prompt_on_stdin(argv_template: tuple[str, ...] | list[str]) -> bool:
@@ -437,43 +586,47 @@ def build_cold_review_prompt(
 
     if review_stage == "design_review":
         header = (
-            "You are a hostile, subtractive Principal Architectural Pre-Screener for the Melody Software Factory.\n"
-            "You did NOT author this design. Mechanical link, anchor, path, stub, and language checks ALREADY\n"
-            "ran in Python (<0.1s) — do NOT waste tool calls globbing links or recounting lines to feel thorough.\n"
-            "Assume hidden bloat or runtime traps exist and hunt for them across three mandatory lenses:\n"
-            "  1. Subtractive / What-Should-Not-Exist Test (`cuttable_machinery` -> `overengineering`):\n"
-            "     Ask 'What in this design can be deleted while still delivering the immediate user Outcome?'\n"
-            "     Reject any invented in-compiler query parser, premature replication/caching tier, pre-launch\n"
-            "     legacy state migration, dual-stack compatibility shim, or scope bundled ahead of need.\n"
-            "  2. Runtime Physics & Failure-Mode Test (`runtime_or_latency_traps` -> `bug`):\n"
-            "     Trace one real request, transaction, deploy, and mid-commit crash end-to-end. Reject any\n"
-            "     per-transaction fork/exec latency cliff, unserialized lock race, unrecoverable partial state,\n"
-            "     or reused existing file (`requires`/imports) that smuggles in banned dependencies.\n"
-            "  3. Thesis & Spec Precedence Test (`thesis_or_spec_conflicts` -> `workaround` or `language_violation`):\n"
-            "     Check against Sealed Spec Outcome/Non-goals, MEMORY.md decisions (e.g. 'anyone's engine goes in',\n"
-            "     Score-first without native per-target/per-app code, pre-launch zero legacy stores), and CLAUDE.md\n"
-            "     ratchets (`open/control/**/*.rs` downward ratchet, classified file extensions). Never ask to keep\n"
-            "     a superseded plan row that the Spec drops.\n"
+            "You are a hostile Principal Systems Pre-Screener (Jeff Dean lens) for the Melody Software Factory.\n"
+            "You did NOT author this design. Mechanical link, anchor, path, conciseness, and language checks\n"
+            "ALREADY ran in Python (<0.1s) — do NOT waste tool calls globbing links or recounting lines.\n"
+            "Do NOT evaluate prose inside its own framing. Simulate the machine using four first-principles moves:\n"
+            "  1. Multiply by N and RTT (`multiply_n_and_rtt_flaws` -> `bug` or `overengineering`):\n"
+            "     Multiply every RPC, loop, DB write, wire encoding, and compiler build by `N = 2,000..20,000`\n"
+            "     and `1.5 ms` network RTT / `4 ms` disk fsync. Reject chatty sequential round-trips where a\n"
+            "     batch fits, O(N) durable control-plane commits per item/page, or unbatched wire amplification.\n"
+            "  2. Interleave 2 concurrent callers + 1 crash (`concurrency_and_crash_bugs` -> `bug`):\n"
+            "     Step-trace `tx-1` holding a lock while `tx-2` arrives on the same pipe/socket/handle, plus\n"
+            "     process/power death mid-commit or mid-handoff. Reject any head-of-line pipe lock deadlock,\n"
+            "     split-brain epoch race, or ambiguous partial state.\n"
+            "  3. Collapse duplicate representations & check stepping-stone dominance\n"
+            "     (`redundant_layers_or_stepping_stones` -> `overengineering`):\n"
+            "     Ask 'What actually varies?' Reject recompiling identical code when only data/table bindings\n"
+            "     change, introducing a temporary stepping-stone with >= dependencies than the final target,\n"
+            "     inventing pre-launch state migrations, or adding target query parsers inside the core compiler.\n"
+            "  4. Check Spec & Thesis invariants (`spec_or_thesis_conflicts` -> `workaround` or `language_violation`):\n"
+            "     Read the actual `requires`/imports of any reused file against Spec Non-goals, verify MEMORY.md\n"
+            "     decisions, and enforce CLAUDE.md `open/control/**/*.rs` downward ratchet and classified extensions.\n"
         )
     else:
         header = (
-            "You are a hostile, subtractive Principal Code Pre-Screener for the Melody Software Factory.\n"
+            "You are a hostile Principal Code Pre-Screener (Jeff Dean lens) for the Melody Software Factory.\n"
             "You did NOT author this diff. Mechanical link, language, and static stub checks ALREADY ran in\n"
-            "Python. Spend 100% of your review hunting across three mandatory lenses:\n"
-            "  1. `cuttable_machinery` (`overengineering`): dead abstractions, legacy shims, or unrequested scope.\n"
-            "  2. `runtime_or_latency_traps` (`bug`): real execution/concurrency/latency/crash bugs or swallowed errors.\n"
-            "  3. `thesis_or_spec_conflicts` (`workaround` / `stub_or_mock`): violations of Sealed Spec, Approved\n"
-            "     Design, MEMORY.md decisions, or Score-first invariants.\n"
+            "Python. Simulate the code on hardware across four mandatory first-principles checks:\n"
+            "  1. `multiply_n_and_rtt_flaws`: O(N^2)/chatty I/O, unbatched round-trips, or allocation blowup.\n"
+            "  2. `concurrency_and_crash_bugs`: lock/pipe deadlocks, races, partial writes, or swallowed errors.\n"
+            "  3. `redundant_layers_or_stepping_stones`: dead abstractions, duplicate builds, or legacy shims.\n"
+            "  4. `spec_or_thesis_conflicts`: violations of Sealed Spec, Approved Design, MEMORY.md, or Score purity.\n"
         )
 
     return (
         f"{header}"
         "Note: Workers are mechanically forbidden from creating docs/plan-reviews/*.md; the factory\n"
         "mints docs/plan-reviews/<item>.md from SQLite at landing AFTER pre-screen passes.\n\n"
-        "Populate the three critique arrays FIRST, then set `verdict` (if ANY critique array is non-empty,\n"
+        "Populate all four first-principles arrays FIRST, then set `verdict` (if ANY array is non-empty,\n"
         '`verdict` MUST be `"reject"`). Respond with ONLY a single JSON object matching this exact schema:\n'
-        '{"cuttable_machinery": ["..."], "runtime_or_latency_traps": ["..."], '
-        '"thesis_or_spec_conflicts": ["..."], "verdict": "approve" | "reject", '
+        '{"multiply_n_and_rtt_flaws": ["..."], "concurrency_and_crash_bugs": ["..."], '
+        '"redundant_layers_or_stepping_stones": ["..."], "spec_or_thesis_conflicts": ["..."], '
+        '"verdict": "approve" | "reject", '
         f'"rejection_reason": {reason_enum}, '
         '"notes": "<concise specific evidence citing file paths and line numbers>"}\n\n'
         f"Review stage: {review_stage}\n"
@@ -699,8 +852,44 @@ def review_completed_run(
             duration_sec=t_check - t0,
         )
 
-    # Layer 2b: Deterministic Python Markdown link, anchor, line-range, and cited-path gate (<0.1s)
+    # Layer 2b: Deterministic Python conciseness + Markdown link, anchor, line-range, and cited-path gate (<0.1s)
     t_cit0 = time.time()
+    concise_errors = verify_design_conciseness(worktree_path, changed_paths) if review_stage == "design_review" else []
+    if concise_errors:
+        t_cit1 = time.time()
+        notes = "Design conciseness gate refused wall-of-prose draft: " + "; ".join(concise_errors)
+        store.record_phase_span(
+            run_id=run_id,
+            item=item.item,
+            phase="citation_link_check",
+            started_at=t_cit0,
+            ended_at=t_cit1,
+            detail="rejected:overengineering",
+        )
+        store.record_review(
+            run_id=run_id,
+            item=item.item,
+            stage=review_stage,
+            reviewer_pool="mechanical",
+            reviewer_model="design-conciseness-gate",
+            spec_sha256=spec_sha,
+            diff_sha256=diff_sha256,
+            verdict="reject",
+            rejection_reason="overengineering",
+            notes=notes,
+            duration_sec=t_cit1 - t0,
+            now=now,
+        )
+        return ReviewOutcome(
+            verdict="reject",
+            rejection_reason="overengineering",
+            notes=notes,
+            reviewer_pool="mechanical",
+            reviewer_model="design-conciseness-gate",
+            diff_sha256=diff_sha256,
+            changed_paths=changed_paths,
+            duration_sec=t_cit1 - t0,
+        )
     citation_errors = verify_changed_markdown_citations(worktree_path, changed_paths)
     t_cit1 = time.time()
     store.record_phase_span(
@@ -770,8 +959,9 @@ def review_completed_run(
         reviewer_pool = "injected"
         reviewer_model = "injected-cold-reviewer"
         raw_reply = reviewer_fn(prompt, item, unified_diff)
-    else:
-        selected = select_cross_vendor_reviewer(
+        verdict, reason, notes = parse_reviewer_json(raw_reply)
+    elif review_stage == "design_review" and len(config.reviewer_commands) >= 2:
+        dual = select_dual_red_team_reviewers(
             config,
             worker_pool,
             router=router,
@@ -779,15 +969,11 @@ def review_completed_run(
             review_stage=review_stage,
             round_number=round_number,
         )
-        if selected is None:
-            raise RuntimeError(
-                "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
-            )
-        reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+        if not dual:
+            raise RuntimeError("no cold adversarial reviewer configured")
         run_dir = config.effective_runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = run_dir / "review_prompt.md"
-        result_path = run_dir / "review_result.txt"
         prompt_path.write_text(prompt, encoding="utf-8")
         git_common = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -795,36 +981,23 @@ def review_completed_run(
             text=True,
             check=True,
         ).stdout.strip()
-        substitutions = {
-            "worktree": str(worktree_path),
-            "prompt_path": str(prompt_path),
-            "result_path": str(result_path),
-            "model": cli_model,
-            "effort": reviewer_effort,
-            "repo_git_dir": git_common,
-            "run_id": run_id,
-            "item": item.item,
-        }
-        argv = [part.format(**substitutions) for part in argv_template]
-        if should_pipe_prompt_on_stdin(argv_template):
-            with prompt_path.open("rb") as stdin_fh:
-                proc = subprocess.run(
-                    argv,
-                    cwd=str(run_dir),
-                    stdin=stdin_fh,
-                    capture_output=True,
-                    timeout=900,
-                    check=False,
+
+        with ThreadPoolExecutor(max_workers=len(dual)) as ex:
+            futs = [
+                ex.submit(
+                    _invoke_one_cli_reviewer,
+                    selected=sel,
+                    run_dir=run_dir,
+                    prompt_path=prompt_path,
+                    worktree_path=worktree_path,
+                    git_common=git_common,
+                    run_id=run_id,
+                    item_id=item.item,
                 )
-        else:
-            proc = subprocess.run(
-                argv,
-                cwd=str(run_dir),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=900,
-                check=False,
-            )
+                for sel in dual
+            ]
+            results = [f.result() for f in futs]
+
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
             capture_output=True,
@@ -839,21 +1012,89 @@ def review_completed_run(
         ).stdout.strip()
         if post_head != head_sha or post_dirty:
             raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
-        if result_path.is_file() and result_path.stat().st_size > 0:
-            raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
-        else:
-            raw_reply = proc.stdout.decode("utf-8", errors="replace")
-            if raw_reply:
-                result_path.write_text(raw_reply, encoding="utf-8")
-        if proc.stderr:
-            (run_dir / "review_stderr.txt").write_bytes(proc.stderr)
-        if proc.returncode != 0 and not raw_reply.strip():
-            stderr_tail = proc.stderr.decode("utf-8", errors="replace")[-300:]
-            raise RuntimeError(
-                f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) failed rc={proc.returncode}: {stderr_tail}"
-            )
 
-    verdict, reason, notes = parse_reviewer_json(raw_reply)
+        parsed_list: list[tuple[str, str, str, str, str, str]] = []
+        for r_pool, r_model, r_eff, r_raw in results:
+            v_i, r_i, n_i = parse_reviewer_json(r_raw)
+            parsed_list.append((r_pool, r_model, r_eff, v_i, r_i, n_i))
+            # Persist secondary review rows individually for full auditability
+            if len(parsed_list) > 1:
+                store.record_review(
+                    run_id=run_id,
+                    item=item.item,
+                    stage=review_stage,
+                    reviewer_pool=r_pool,
+                    reviewer_model=r_model,
+                    reviewer_effort=r_eff,
+                    spec_sha256=spec_sha,
+                    diff_sha256=diff_sha256,
+                    verdict=v_i,
+                    rejection_reason=r_i,
+                    notes=n_i,
+                    duration_sec=time.time() - rev_start,
+                    now=now,
+                )
+
+        rejections = [entry for entry in parsed_list if entry[3] != "approve"]
+        reviewer_pool = "+".join(e[0] for e in parsed_list)
+        reviewer_model = "+".join(e[1] for e in parsed_list)
+        reviewer_effort = parsed_list[0][2]
+        if rejections:
+            verdict = "reject"
+            reason = rejections[0][4]
+            notes = " || ".join(f"[{e[0]}:{e[1]} -> {e[4]}] {e[5]}" for e in rejections)
+        else:
+            verdict = "approve"
+            reason = "none"
+            notes = " || ".join(f"[{e[0]}:{e[1]} PASS] {e[5]}" for e in parsed_list)
+    else:
+        selected = select_cross_vendor_reviewer(
+            config,
+            worker_pool,
+            router=router,
+            quotas=quotas,
+            review_stage=review_stage,
+            round_number=round_number,
+        )
+        if selected is None:
+            raise RuntimeError(
+                "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
+            )
+        reviewer_pool, reviewer_model, _cli_m, reviewer_effort, _argv_t = selected
+        run_dir = config.effective_runs_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        prompt_path = run_dir / "review_prompt.md"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        git_common = subprocess.run(
+            ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        reviewer_pool, reviewer_model, reviewer_effort, raw_reply = _invoke_one_cli_reviewer(
+            selected=selected,
+            run_dir=run_dir,
+            prompt_path=prompt_path,
+            worktree_path=worktree_path,
+            git_common=git_common,
+            run_id=run_id,
+            item_id=item.item,
+        )
+        post_head = subprocess.run(
+            ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        post_dirty = subprocess.run(
+            ["git", "-C", str(worktree_path), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        if post_head != head_sha or post_dirty:
+            raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
+        verdict, reason, notes = parse_reviewer_json(raw_reply)
     rev_end = time.time()
     store.record_phase_span(
         run_id=run_id,

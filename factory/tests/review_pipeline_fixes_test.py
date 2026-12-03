@@ -267,9 +267,9 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                     branch_name="factory/d-mem",
                 ).read_text(encoding="utf-8")
                 self.assertIn(str(mem_dir / "MEMORY.md"), brief)
-                self.assertIn("Law 1 (Sealed Spec outranks legacy rows)", brief)
-                self.assertIn("Law 2 (Inspect reused owners against Non-goals)", brief)
-                self.assertIn("Law 3 (Zero pre-launch state migration / gold-plating)", brief)
+                self.assertIn("Move 1 (Multiply by N and RTT)", brief)
+                self.assertIn("Move 2 (Interleave 2 concurrent callers + 1 crash)", brief)
+                self.assertIn("Move 3 (Collapse duplicate representations)", brief)
 
                 rev_prompt = build_cold_review_prompt(
                     item=row,

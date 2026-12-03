@@ -98,6 +98,53 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
         )
         self.assertEqual(lbl_landed, "Landed on master")
 
+    def test_conciseness_gate_and_dual_red_team_selection(self) -> None:
+        from factory.bandit import BanditRouter, PoolQuotaSnapshot
+        from factory.config import PoolConfig
+        from factory.reviewer import select_dual_red_team_reviewers, verify_design_conciseness
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "designs").mkdir(parents=True)
+            bloated = root / "docs" / "designs" / "bloated.md"
+            bloated.write_text("# Bloated\n" + ("word " * 7000) + "\n", encoding="utf-8")
+            errs = verify_design_conciseness(root, ("docs/designs/bloated.md",))
+            self.assertEqual(len(errs), 1)
+            self.assertIn("exceeds conciseness ceiling", errs[0])
+
+            cfg = FactoryConfig(
+                state_db_path=root / "f.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                pools={
+                    "codex": PoolConfig("codex"),
+                    "claude": PoolConfig("claude"),
+                    "agy": PoolConfig("agy"),
+                },
+                reviewer_commands={
+                    "codex": ("rev-codex",),
+                    "claude": ("rev-claude",),
+                    "agy": ("rev-agy",),
+                },
+            )
+            router = BanditRouter(cfg.arms, explore_rate=0.0)
+            quotas = {
+                "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
+                "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),
+                "agy": PoolQuotaSnapshot("agy", 90.0, 4.0),
+            }
+            dual = select_dual_red_team_reviewers(
+                cfg,
+                worker_pool="agy",
+                router=router,
+                quotas=quotas,
+                review_stage="design_review",
+                round_number=2,
+            )
+            self.assertEqual(len(dual), 2)
+            pools = {d[0] for d in dual}
+            self.assertEqual(pools, {"claude", "codex"})
+
 
 if __name__ == "__main__":
     unittest.main()

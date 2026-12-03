@@ -33,11 +33,11 @@ class DesignReviewPromptTests(unittest.TestCase):
                 review_stage="diff_review",
             )
 
-            self.assertIn("Principal Architectural Pre-Screener", design_prompt)
-            self.assertIn("cuttable_machinery", design_prompt)
-            self.assertIn("runtime_or_latency_traps", design_prompt)
-            self.assertIn("legacy state migration", design_prompt)
-            self.assertNotIn("Principal Architectural Pre-Screener", diff_prompt)
+            self.assertIn("Principal Systems Pre-Screener", design_prompt)
+            self.assertIn("multiply_n_and_rtt_flaws", design_prompt)
+            self.assertIn("concurrency_and_crash_bugs", design_prompt)
+            self.assertIn("pre-launch state migrations", design_prompt)
+            self.assertNotIn("Principal Systems Pre-Screener", diff_prompt)
             self.assertIn("Principal Code Pre-Screener", diff_prompt)
             store.close()
 
