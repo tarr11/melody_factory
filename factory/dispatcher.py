@@ -661,6 +661,7 @@ class Dispatcher:
                 status="ready_to_land",
                 round_count=restored_round,
                 consecutive_failures=0,
+                diagnosis_note=None,
                 branch_ref=branch_ref,
                 head_sha=head_sha,
                 now=ts,

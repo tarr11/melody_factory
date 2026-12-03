@@ -957,7 +957,7 @@ class FactoryStore:
             self._conn.execute(
                 """
                 UPDATE work_items
-                SET status = 'running', round_count = ?, diagnosis_note = NULL, updated_at = ?
+                SET status = 'running', round_count = ?, updated_at = ?
                 WHERE item = ?
                 """,
                 (round_number, ts, item),
@@ -1740,19 +1740,69 @@ class FactoryStore:
         rev_rows = self._conn.execute(
             """
             SELECT
-                COALESCE(NULLIF(stage, ''), 'diff_review') AS melody_class,
-                reviewer_pool AS pool,
-                reviewer_model AS model,
-                NULLIF(reviewer_effort, '') AS raw_effort,
-                COUNT(*) AS passes,
-                0 AS failures,
+                COALESCE(NULLIF(rv.stage, ''), 'diff_review') AS melody_class,
+                rv.reviewer_pool AS pool,
+                rv.reviewer_model AS model,
+                NULLIF(rv.reviewer_effort, '') AS raw_effort,
+                SUM(
+                    CASE
+                        WHEN rv.verdict = 'approve'
+                             AND COALESCE(NULLIF(rv.stage, ''), 'diff_review') = 'diff_review'
+                             AND rn.status IN ('succeeded', 'plumbing_ready')
+                             AND w.status = 'landed'
+                        THEN 1
+                        WHEN rv.verdict = 'approve'
+                             AND rv.stage = 'design_review'
+                             AND EXISTS (
+                                 SELECT 1 FROM inbox_events ie
+                                 WHERE ie.item = rv.item
+                                   AND ie.category = 'needs_you'
+                                   AND ie.created_at >= rv.created_at - 5.0
+                                   AND ie.created_at <= rv.created_at + 60.0
+                                   AND ie.resolution LIKE 'approved:%'
+                             )
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS passes,
+                SUM(
+                    CASE
+                        WHEN rv.verdict = 'approve'
+                             AND COALESCE(NULLIF(rv.stage, ''), 'diff_review') = 'diff_review'
+                             AND (
+                                 rn.status = 'failed'
+                                 OR COALESCE(rn.failure_class, '') LIKE 'gate_%'
+                                 OR EXISTS (
+                                     SELECT 1 FROM inbox_events ie
+                                     WHERE ie.item = rv.item
+                                       AND ie.created_at >= rv.created_at - 5.0
+                                       AND (ie.resolution LIKE 'superseded%' OR ie.resolution LIKE 'feedback(%')
+                                 )
+                             )
+                        THEN 1
+                        WHEN rv.verdict = 'approve'
+                             AND rv.stage = 'design_review'
+                             AND EXISTS (
+                                 SELECT 1 FROM inbox_events ie
+                                 WHERE ie.item = rv.item
+                                   AND ie.category = 'needs_you'
+                                   AND ie.created_at >= rv.created_at - 5.0
+                                   AND ie.created_at <= rv.created_at + 60.0
+                                   AND (ie.resolution LIKE 'superseded%' OR ie.resolution LIKE 'feedback(%')
+                             )
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS failures,
                 0.0 AS quota_sum,
                 0 AS quota_cnt,
-                SUM(CASE WHEN duration_sec > 0 THEN duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
-                SUM(CASE WHEN duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt
-            FROM reviews
-            WHERE reviewer_pool NOT IN ('mechanical', 'injected')
-            GROUP BY melody_class, reviewer_pool, reviewer_model, raw_effort
+                SUM(CASE WHEN rv.duration_sec > 0 THEN rv.duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
+                SUM(CASE WHEN rv.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt
+            FROM reviews rv
+            LEFT JOIN runs rn ON rn.run_id = rv.run_id
+            LEFT JOIN work_items w ON w.item = rv.item
+            WHERE rv.reviewer_pool NOT IN ('mechanical', 'injected')
+            GROUP BY melody_class, rv.reviewer_pool, rv.reviewer_model, raw_effort
             """
         ).fetchall()
 

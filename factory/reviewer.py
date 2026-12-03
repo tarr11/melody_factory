@@ -98,6 +98,14 @@ def scan_diff_for_production_stubs(unified_diff: str) -> list[str]:
     return findings
 
 
+_FALLBACK_VERDICT_RE = re.compile(
+    r'\{\s*"verdict"\s*:\s*"(?P<verdict>approve|reject)"\s*,\s*'
+    r'"rejection_reason"\s*:\s*"(?P<reason>[A-Za-z0-9_-]+)"\s*,\s*'
+    r'"notes"\s*:\s*"(?P<notes>[\s\S]*)"\s*\}\s*$',
+    re.IGNORECASE,
+)
+
+
 def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     """Extract and validate `(verdict, rejection_reason, notes)` from reviewer output."""
     text = raw_output.strip()
@@ -108,15 +116,36 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     if m:
         candidates.append(m.group(0))
 
+    decoder = json.JSONDecoder(strict=False)
     parsed = None
     for cand in candidates:
         try:
-            obj = json.loads(cand)
+            obj = json.loads(cand, strict=False)
             if isinstance(obj, dict) and "verdict" in obj:
                 parsed = obj
                 break
         except json.JSONDecodeError:
             continue
+
+    if parsed is None:
+        brace_positions = [idx for idx, ch in enumerate(text) if ch == "{"]
+        for idx in reversed(brace_positions):
+            try:
+                obj, _end = decoder.raw_decode(text, idx)
+                if isinstance(obj, dict) and "verdict" in obj:
+                    parsed = obj
+                    break
+            except json.JSONDecodeError:
+                continue
+
+    if parsed is None:
+        fb = _FALLBACK_VERDICT_RE.search(text)
+        if fb:
+            parsed = {
+                "verdict": fb.group("verdict"),
+                "rejection_reason": fb.group("reason"),
+                "notes": fb.group("notes").replace('\"', '"').strip(),
+            }
 
     if parsed is None:
         raise ValueError(f"reviewer output did not contain valid verdict JSON: {text[:240]!r}")
@@ -142,6 +171,7 @@ def select_cross_vendor_reviewer(
     router: BanditRouter | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     review_stage: str = "diff_review",
+    round_number: int = 1,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     """Pick `(reviewer_pool, canonical_model, cli_model, effort, argv_template)` cross-vendor from worker."""
     if not config.reviewer_commands:
@@ -154,7 +184,7 @@ def select_cross_vendor_reviewer(
             choice = router.select_arm(
                 review_stage,
                 quotas or {},
-                round_number=1,
+                round_number=max(1, int(round_number)),
                 exclude_pools=blocked,
                 allowed_pools=avail_pools,
             )
@@ -276,6 +306,7 @@ def review_completed_run(
     router: BanditRouter | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     review_stage: str = "diff_review",
+    round_number: int = 1,
     reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
     now: float | None = None,
 ) -> ReviewOutcome:
@@ -495,6 +526,7 @@ def review_completed_run(
             router=router,
             quotas=quotas,
             review_stage=review_stage,
+            round_number=round_number,
         )
         if selected is None:
             raise RuntimeError(
@@ -550,6 +582,10 @@ def review_completed_run(
             raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
         else:
             raw_reply = proc.stdout.decode("utf-8", errors="replace")
+            if raw_reply:
+                result_path.write_text(raw_reply, encoding="utf-8")
+        if proc.stderr:
+            (run_dir / "review_stderr.txt").write_bytes(proc.stderr)
         if proc.returncode != 0 and not raw_reply.strip():
             stderr_tail = proc.stderr.decode("utf-8", errors="replace")[-300:]
             raise RuntimeError(

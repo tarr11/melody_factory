@@ -50,6 +50,27 @@ class DesignReviewPromptTests(unittest.TestCase):
         self.assertEqual(reason, "overengineering")
         self.assertIn("controller.k3", notes)
 
+    def test_parse_reviewer_json_tolerates_literal_newlines_prefix_braces_and_unescaped_quotes(self) -> None:
+        # 1. Literal newline inside JSON string (strict=False)
+        v1, r1, n1 = parse_reviewer_json(
+            '{"verdict":"approve","rejection_reason":"none","notes":"Line 1\nLine 2"}'
+        )
+        self.assertEqual((v1, r1), ("approve", "none"))
+        self.assertIn("Line 2", n1)
+
+        # 2. Earlier {foo} log output before final JSON object (raw_decode right-to-left)
+        v2, r2, n2 = parse_reviewer_json(
+            'Checking syntax {ok}...\n{"verdict":"approve","rejection_reason":"none","notes":"Verified all paths."}'
+        )
+        self.assertEqual((v2, r2, n2), ("approve", "none", "Verified all paths."))
+
+        # 3. Unescaped inner double quotes inside notes fallback
+        v3, r3, n3 = parse_reviewer_json(
+            '{"verdict":"approve","rejection_reason":"none","notes":"Diff drops "needs you" email cleanly."}'
+        )
+        self.assertEqual((v3, r3), ("approve", "none"))
+        self.assertIn("needs you", n3)
+
 
 if __name__ == "__main__":
     unittest.main()
