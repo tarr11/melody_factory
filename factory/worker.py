@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
+from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
 from .spec import summarize_diff_footprint
 from .state import FactoryStore, WorkItemRow, is_proc_zombie
@@ -315,6 +316,7 @@ def write_worker_brief(
     worktree_path: Path,
     branch_name: str,
     prior_review: dict[str, Any] | None = None,
+    settled_out_of_bounds: list[dict[str, str]] | None = None,
 ) -> Path:
     """Write sealed brief outside the repo under `<runs_dir>/<run_id>/brief.md`."""
     run_dir = config.effective_runs_dir / run_id
@@ -328,6 +330,8 @@ def write_worker_brief(
     framed_rejection = filter_and_frame_prior_rejection(row, prior_review)
     if framed_rejection:
         extra_sections.append(framed_rejection)
+    if settled_out_of_bounds:
+        extra_sections.append(format_out_of_bounds_ledger(settled_out_of_bounds))
 
     memory_bullet = ""
     if config.shared_memory_dir is not None and (config.shared_memory_dir / "MEMORY.md").is_file():
@@ -697,6 +701,43 @@ def poll_and_advance_runs(
             continue
 
         files_cnt, crates_cnt = summarize_diff_footprint(rev.changed_paths)
+        if not rev.approved and rev.escalated_question:
+            store.finish_run_record(
+                run_id,
+                status="failed",
+                exit_code=1,
+                head_sha=head_sha,
+                quota_delta_pct=quota_delta,
+                changed_files_count=files_cnt,
+                changed_crates_count=crates_cnt,
+                failure_class="chair_escalated",
+                now=now,
+            )
+            store.update_item_state(
+                item_id,
+                status="paused_escalated",
+                park_reason=rev.escalated_question,
+                now=now,
+            )
+            store.add_inbox_event(
+                category="needs_you",
+                item=item_id,
+                summary=rev.escalated_question,
+                detail=f"Recommendation: {rev.escalated_recommendation or ''}",
+                push_notify=True,
+                now=now,
+            )
+            outcomes.append(
+                {
+                    "run_id": run_id,
+                    "item": item_id,
+                    "state": "paused_escalated",
+                    "review_verdict": "escalate",
+                    "rejection_reason": rev.rejection_reason,
+                }
+            )
+            continue
+
         if not rev.approved:
             new_state = dispatcher.complete_run(
                 run_id,

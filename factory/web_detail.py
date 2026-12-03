@@ -142,6 +142,7 @@ def _human_phase_label(phase: str | None) -> str:
         "worker_exec": "Editing & testing",
         "pc_cargo": "Running Cargo on PC",
         "adversarial_review": "Subtractive pre-screen",
+        "review_chair": "Review Chair ruling",
         "push_gate": "Running push-gate",
         "worktree_setup": "Preparing worktree",
     }
@@ -230,6 +231,7 @@ def build_item_detail_payload(
     now = time.time()
     runs = store.list_runs(item=item_id, limit=30)
     reviews = store.list_reviews(item=item_id, limit=30)
+    chair_rulings = store.list_chair_rulings(item=item_id, limit=30)
     spans = store.list_phase_spans(item=item_id, limit=80)
     allowed_roots = (config.effective_runs_dir, config.worktrees_root)
 
@@ -283,6 +285,7 @@ def build_item_detail_payload(
         "siblings": siblings,
         "runs": runs,
         "reviews": reviews,
+        "chair_rulings": chair_rulings,
         "phase_spans": spans,
         "gate_logs": gate_logs,
         "latest_worker_exited": latest_worker_exited,
@@ -478,6 +481,12 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         if rid and rid not in reviews_by_run:
             reviews_by_run[rid] = rv
 
+    chair_by_run: dict[str, dict[str, Any]] = {}
+    for cr in detail.get("chair_rulings") or []:
+        rid = str(cr.get("run_id") or "")
+        if rid and rid not in chair_by_run:
+            chair_by_run[rid] = cr
+
     spans_by_run: dict[str, list[dict[str, Any]]] = {}
     for sp in spans:
         rid = str(sp.get("run_id") or "")
@@ -592,8 +601,16 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 if ph == "worker_exec":
                     step_pills.append(f"Coding: {sdur}")
                 elif ph == "adversarial_review":
-                    v_word = "Passed" if (rv and rv.get("verdict") == "approve") else "Rejected"
+                    v_word = "Passed" if (rv and rv.get("verdict") == "approve" and rid not in chair_by_run) else "Flagged" if rid in chair_by_run else "Rejected"
                     step_pills.append(f"Pre-screen: {sdur} ({v_word})")
+                elif ph == "review_chair":
+                    cr_i = chair_by_run.get(rid)
+                    if cr_i:
+                        u_cnt = len(cr_i.get("upheld") or [])
+                        o_cnt = len(cr_i.get("out_of_bounds") or [])
+                        step_pills.append(f"Chair: {sdur} ({u_cnt} upheld, {o_cnt} out-of-bounds)")
+                    else:
+                        step_pills.append(f"Chair: {sdur}")
                 else:
                     step_pills.append(f"{ph}: {sdur}")
             if gs is not None:
@@ -621,10 +638,28 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                     if is_ok
                     else f"Pre-screen Rejected ({rev_who} — {str(rv.get('rejection_reason') or '').replace('_', ' ')})"
                 )
+                cr_card = ""
+                cr_rec = chair_by_run.get(rid)
+                if cr_rec is not None:
+                    oob_items = "".join(
+                        f"<li><code>{_esc(o.get('topic', ''))}</code>: {_esc(o.get('why_out_of_bounds', ''))}</li>"
+                        for o in (cr_rec.get("out_of_bounds") or [])
+                    )
+                    oob_html = (
+                        f"<div style='margin-top:6px;font-size:12px;'><strong>Chair ruled out of bounds:</strong><ul style='margin:4px 0 0 18px;'>{oob_items}</ul></div>"
+                        if oob_items
+                        else ""
+                    )
+                    cr_card = (
+                        f"<div style='margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.12);font-size:12px;'>"
+                        f"<strong>Chair ({_esc(cr_rec.get('chair_pool'))} &middot; {_esc(cr_rec.get('chair_model'))}):</strong> "
+                        f"{_esc(cr_rec.get('chair_summary') or '')}{oob_html}</div>"
+                    )
                 rev_box = (
                     f"<div class='review-box {box_cls}'>"
                     f"<div style='font-weight:700;font-size:12px;margin-bottom:4px;'>{_esc(verdict_title)}</div>"
                     f"<div style='font-size:13px;'>{_esc(rv.get('notes') or '')}</div>"
+                    f"{cr_card}"
                     f"</div>"
                 )
 

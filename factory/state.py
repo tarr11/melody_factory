@@ -202,6 +202,25 @@ CREATE TABLE IF NOT EXISTS factory_landing_receipts (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chair_rulings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    spec_sha256 TEXT NOT NULL DEFAULT '',
+    chair_pool TEXT NOT NULL,
+    chair_model TEXT NOT NULL,
+    final_verdict TEXT NOT NULL,
+    rejection_reason TEXT NOT NULL,
+    upheld_json TEXT NOT NULL,
+    out_of_bounds_json TEXT NOT NULL,
+    escalate_question TEXT,
+    escalate_recommendation TEXT,
+    chair_summary TEXT NOT NULL,
+    duration_sec REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS score_gaps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     app_item TEXT NOT NULL,
@@ -1196,6 +1215,110 @@ class FactoryStore:
     def latest_review_for_item(self, item: str) -> dict[str, Any] | None:
         rows = self.list_reviews(item=item, limit=1)
         return rows[0] if rows else None
+
+    def record_chair_ruling(
+        self,
+        *,
+        run_id: str,
+        item: str,
+        stage: str,
+        spec_sha256: str,
+        chair_pool: str,
+        chair_model: str,
+        final_verdict: str,
+        rejection_reason: str,
+        upheld: list[dict[str, str]],
+        out_of_bounds: list[dict[str, str]],
+        escalate_question: str | None,
+        escalate_recommendation: str | None,
+        chair_summary: str,
+        duration_sec: float,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO chair_rulings (
+                    run_id, item, stage, spec_sha256, chair_pool, chair_model,
+                    final_verdict, rejection_reason, upheld_json, out_of_bounds_json,
+                    escalate_question, escalate_recommendation, chair_summary, duration_sec, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    item,
+                    stage,
+                    spec_sha256,
+                    chair_pool,
+                    chair_model,
+                    final_verdict,
+                    rejection_reason,
+                    json.dumps(upheld),
+                    json.dumps(out_of_bounds),
+                    escalate_question,
+                    escalate_recommendation,
+                    chair_summary,
+                    max(0.0, float(duration_sec)),
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_chair_rulings(
+        self,
+        *,
+        item: str | None = None,
+        run_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        if run_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM chair_rulings WHERE run_id = ? ORDER BY id DESC LIMIT ?",
+                (run_id, limit),
+            ).fetchall()
+        elif item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM chair_rulings WHERE item = ? ORDER BY id DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM chair_rulings ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["upheld"] = json.loads(d["upheld_json"])
+            d["out_of_bounds"] = json.loads(d["out_of_bounds_json"])
+            out.append(d)
+        return out
+
+    def settled_out_of_bounds_topics(
+        self,
+        item: str,
+        *,
+        spec_sha256: str | None = None,
+    ) -> list[dict[str, str]]:
+        """Return deduplicated out-of-bounds rulings for `item` matching current `spec_sha256`."""
+        rows = self.list_chair_rulings(item=item, limit=30)
+        seen: set[str] = set()
+        topics: list[dict[str, str]] = []
+        for r in reversed(rows):
+            if spec_sha256 and r.get("spec_sha256") and str(r["spec_sha256"]) != spec_sha256:
+                continue
+            for oob in r.get("out_of_bounds") or []:
+                key = str(oob.get("topic") or "").strip().lower()
+                if key and key not in seen:
+                    seen.add(key)
+                    topics.append(
+                        {
+                            "topic": str(oob.get("topic") or "").strip(),
+                            "why_out_of_bounds": str(oob.get("why_out_of_bounds") or "").strip(),
+                        }
+                    )
+        return topics
 
     def record_landing(
         self,

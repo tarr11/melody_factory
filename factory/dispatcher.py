@@ -386,6 +386,10 @@ class Dispatcher:
                 worktree_path=worktree_path,
                 branch_name=branch_name,
                 prior_review=self.store.latest_review_for_item(item_id),
+                settled_out_of_bounds=self.store.settled_out_of_bounds_topics(
+                    item_id,
+                    spec_sha256=row.spec_sha256,
+                ),
             )
             cmd = build_configured_worker_command(
                 config=self.config,

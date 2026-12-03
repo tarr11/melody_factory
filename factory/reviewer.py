@@ -22,6 +22,13 @@ import time
 from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
+from .chair import (
+    ChairDecision,
+    build_chair_prompt,
+    format_out_of_bounds_ledger,
+    parse_chair_json,
+    select_chair_reviewer,
+)
 from .config import FactoryConfig
 from .spec import check_diff_against_sealed_languages, validate_acceptance_spec
 from .state import VALID_REJECTION_REASONS, VALID_REVIEW_VERDICTS, FactoryStore, WorkItemRow
@@ -45,6 +52,8 @@ class ReviewOutcome:
     diff_sha256: str
     changed_paths: tuple[str, ...]
     duration_sec: float
+    escalated_question: str | None = None
+    escalated_recommendation: str | None = None
 
     @property
     def approved(self) -> bool:
@@ -432,7 +441,12 @@ def select_dual_red_team_reviewers(
     chosen = [first]
     first_pool = first[0]
     remaining_pools = set(config.reviewer_commands.keys()) - {first_pool}
-    if worker_pool and len(remaining_pools - {worker_pool}) > 0:
+    # First reviewer is already strictly cross-vendor from `worker_pool`; for the second parallel
+    # red-teamer in design_review, prefer claude/codex Tier-3 arms over slower Tier-2 fallbacks.
+    tier3_pools = ({p for p in remaining_pools if p in {"claude", "codex"}} if review_stage == "design_review" else set())
+    if tier3_pools:
+        remaining_pools = tier3_pools
+    elif worker_pool and len(remaining_pools - {worker_pool}) > 0:
         remaining_pools = remaining_pools - {worker_pool}
     if not remaining_pools:
         return chosen
@@ -540,6 +554,7 @@ def build_cold_review_prompt(
     memory_index_text: str = "",
     worktree_path: Path | None = None,
     changed_paths: tuple[str, ...] = (),
+    settled_out_of_bounds: list[dict[str, str]] | None = None,
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -638,6 +653,7 @@ def build_cold_review_prompt(
         "--- BEGIN SEALED ACCEPTANCE SPEC ---\n"
         f"{spec_block.strip()}\n"
         "--- END SEALED ACCEPTANCE SPEC ---\n\n"
+        f"{format_out_of_bounds_ledger(settled_out_of_bounds or [])}"
         f"{design_section}"
         "--- BEGIN CLAUDE.MD ---\n"
         f"{claude_md_text.strip()}\n"
@@ -667,6 +683,7 @@ def review_completed_run(
     review_stage: str = "diff_review",
     round_number: int = 1,
     reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
+    chair_fn: Callable[[str, WorkItemRow], str] | None = None,
     now: float | None = None,
 ) -> ReviewOutcome:
     """Run mechanical diff checks + cold adversarial diff review and persist to SQLite."""
@@ -955,6 +972,7 @@ def review_completed_run(
         mem_idx = config.shared_memory_dir / "MEMORY.md"
         if mem_idx.is_file():
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
+    settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
@@ -965,6 +983,7 @@ def review_completed_run(
         memory_index_text=mem_index_text,
         worktree_path=worktree_path,
         changed_paths=changed_paths,
+        settled_out_of_bounds=settled_oob,
     )
 
     reviewer_effort = "high"
@@ -1117,6 +1136,119 @@ def review_completed_run(
         ended_at=rev_end,
         detail=f"{reviewer_pool}:{reviewer_model}:{verdict}:{reason}",
     )
+    escalated_q: str | None = None
+    escalated_rec: str | None = None
+
+    # Layer 4: Review Chair (Scope & Altitude Arbiter) — runs ONLY when >= 1 cold reviewer rejected
+    should_run_chair = verdict == "reject" and (chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands)))
+    if should_run_chair:
+        chair_t0 = time.time()
+        rej_tuples: list[tuple[str, str, str, str]] = []
+        if "rejections" in locals() and rejections:
+            for r_pool_i, r_model_i, _r_eff_i, _v_i, r_reas_i, n_i in rejections:
+                rej_tuples.append((r_pool_i, r_model_i, r_reas_i, n_i))
+        else:
+            rej_tuples.append((reviewer_pool, reviewer_model, reason, notes))
+
+        chair_prompt = build_chair_prompt(
+            item=item,
+            review_stage=review_stage,
+            claude_md_text=claude_text,
+            memory_index_text=mem_index_text,
+            diff_stat=stat_proc.stdout,
+            unified_diff=unified_diff,
+            worktree_path=worktree_path,
+            settled_out_of_bounds=settled_oob,
+            reviewer_rejections=rej_tuples,
+        )
+        chair_decision: ChairDecision | None = None
+        if chair_fn is not None:
+            raw_chair = chair_fn(chair_prompt, item)
+            chair_decision = parse_chair_json(
+                raw_chair,
+                chair_pool="injected-chair",
+                chair_model="chair",
+                fallback_reason=reason,
+            )
+        else:
+            chair_sel = select_chair_reviewer(config, router=router, quotas=quotas)
+            if chair_sel is not None:
+                run_dir = config.effective_runs_dir / run_id
+                run_dir.mkdir(parents=True, exist_ok=True)
+                chair_prompt_path = run_dir / "chair_prompt.md"
+                chair_prompt_path.write_text(chair_prompt, encoding="utf-8")
+                git_common = subprocess.run(
+                    ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                c_pool, c_model, _c_eff, raw_chair = _invoke_one_cli_reviewer(
+                    selected=chair_sel,
+                    run_dir=run_dir,
+                    prompt_path=chair_prompt_path,
+                    worktree_path=worktree_path,
+                    git_common=git_common,
+                    run_id=run_id,
+                    item_id=item.item,
+                    suffix="_chair",
+                )
+                chair_decision = parse_chair_json(
+                    raw_chair,
+                    chair_pool=c_pool,
+                    chair_model=c_model,
+                    fallback_reason=reason,
+                )
+
+        if chair_decision is not None:
+            chair_t1 = time.time()
+            store.record_phase_span(
+                run_id=run_id,
+                item=item.item,
+                phase="review_chair",
+                started_at=chair_t0,
+                ended_at=chair_t1,
+                detail=f"{chair_decision.chair_pool}:{chair_decision.chair_model}:{chair_decision.final_verdict}"
+                f"(+{len(chair_decision.upheld)}/-{len(chair_decision.out_of_bounds)})",
+            )
+            store.record_chair_ruling(
+                run_id=run_id,
+                item=item.item,
+                stage=review_stage,
+                spec_sha256=spec_sha,
+                chair_pool=chair_decision.chair_pool,
+                chair_model=chair_decision.chair_model,
+                final_verdict=chair_decision.final_verdict,
+                rejection_reason=chair_decision.rejection_reason,
+                upheld=[{"finding": u.finding, "directive": u.directive} for u in chair_decision.upheld],
+                out_of_bounds=[
+                    {"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
+                    for o in chair_decision.out_of_bounds
+                ],
+                escalate_question=chair_decision.escalation.question_for_doug if chair_decision.escalation else None,
+                escalate_recommendation=chair_decision.escalation.recommendation if chair_decision.escalation else None,
+                chair_summary=chair_decision.summary,
+                duration_sec=chair_t1 - chair_t0,
+                now=now,
+            )
+            if chair_decision.final_verdict == "approve":
+                verdict = "approve"
+                reason = "none"
+                oob_topics = ", ".join(o.topic for o in chair_decision.out_of_bounds[:6])
+                notes = f"[Chair {chair_decision.chair_pool}:{chair_decision.chair_model} APPROVED — ruled {len(chair_decision.out_of_bounds)} finding(s) out of bounds ({oob_topics})] {chair_decision.summary}"
+            elif chair_decision.final_verdict == "escalate" and chair_decision.escalation is not None:
+                verdict = "reject"
+                reason = chair_decision.rejection_reason
+                escalated_q = chair_decision.escalation.question_for_doug
+                escalated_rec = chair_decision.escalation.recommendation
+                notes = f"[Chair Escalation to Doug] {escalated_q} (Recommendation: {escalated_rec})"
+            else:
+                verdict = "reject"
+                reason = chair_decision.rejection_reason
+                directives = "; ".join(f"({i}) {u.directive}" for i, u in enumerate(chair_decision.upheld, 1))
+                notes = f"[Chair Upheld ({len(chair_decision.upheld)} in-bounds, {len(chair_decision.out_of_bounds)} ruled out of bounds)] {directives}"
+
+    final_end = time.time()
     store.record_review(
         run_id=run_id,
         item=item.item,
@@ -1129,7 +1261,7 @@ def review_completed_run(
         verdict=verdict,
         rejection_reason=reason,
         notes=notes,
-        duration_sec=rev_end - rev_start,
+        duration_sec=final_end - t0,
         now=now,
     )
     return ReviewOutcome(
@@ -1140,5 +1272,7 @@ def review_completed_run(
         reviewer_model=reviewer_model,
         diff_sha256=diff_sha256,
         changed_paths=changed_paths,
-        duration_sec=rev_end - t0,
+        duration_sec=final_end - t0,
+        escalated_question=escalated_q,
+        escalated_recommendation=escalated_rec,
     )
