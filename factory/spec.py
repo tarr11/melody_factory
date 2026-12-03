@@ -312,7 +312,7 @@ def classify_repo_path_languages(path: str) -> set[str] | None:
     if path.endswith(".py"):
         return {"python"}
     if (
-        path.endswith((".sh", ".bash"))
+        path.endswith((".sh", ".bash", ".service", ".timer", ".socket", ".target"))
         or path.startswith((".githooks/", "dev/hooks/"))
         or bool(_PACKAGING_BIN_RE.fullmatch(path))
     ):
@@ -329,7 +329,7 @@ def classify_repo_path_languages(path: str) -> set[str] | None:
         or (path.startswith("docs/") and path.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".txt")))
     ):
         return {"docs"}
-    if path.endswith((".json", ".toml", ".txt", ".tsv")) or name == ".gitignore":
+    if path.endswith((".json", ".toml", ".txt", ".tsv", ".patch", ".diff")) or name == ".gitignore":
         return set(ALLOWED_LANGUAGE_TOKENS)
     return set()
 
@@ -337,6 +337,9 @@ def classify_repo_path_languages(path: str) -> set[str] | None:
 def check_diff_against_sealed_languages(
     changed_paths: list[str] | tuple[str, ...],
     sealed_allowed_languages: tuple[str, ...],
+    *,
+    deleted_paths: set[str] | frozenset[str] = frozenset(),
+    spec_text: str | None = None,
 ) -> tuple[str | None, list[str]]:
     """Validate worker diff paths against SQLite's pre-dispatch sealed allowed_languages.
 
@@ -345,7 +348,12 @@ def check_diff_against_sealed_languages(
     if any changed file falls outside SQLite's sealed `allowed_languages`.
     """
     errors: list[str] = []
-    review_tamper = [p for p in changed_paths if p.startswith("docs/plan-reviews/")]
+    allows_review_retirement = bool(spec_text and "docs/plan-reviews/" in _strip_non_goals(spec_text))
+    review_tamper = [
+        p
+        for p in changed_paths
+        if p.startswith("docs/plan-reviews/") and not (allows_review_retirement and p in deleted_paths)
+    ]
     if review_tamper:
         for p in sorted(review_tamper):
             errors.append(

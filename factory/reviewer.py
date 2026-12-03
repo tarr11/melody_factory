@@ -778,9 +778,18 @@ def review_completed_run(
         if review_stage == "design_review" and item.allowed_languages
         else item.allowed_languages
     )
+    del_proc = subprocess.run(
+        ["git", "-C", str(worktree_path), "diff", "--name-only", "--diff-filter=D", "--no-renames", base_sha, head_sha],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    deleted_set = {p.strip() for p in del_proc.stdout.splitlines() if p.strip()} if del_proc.returncode == 0 else set()
     lang_reason, lang_errors = check_diff_against_sealed_languages(
         changed_paths,
         effective_langs,
+        deleted_paths=deleted_set,
+        spec_text=item.spec_text,
     )
     if lang_reason is not None:
         t1 = time.time()
