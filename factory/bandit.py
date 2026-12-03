@@ -388,6 +388,7 @@ class PoolQuotaSnapshot:
     cancelling: bool = False
     weekly_remaining_pct: float = 100.0
     weekly_hours_until_reset: float = 168.0
+    reserve_pct: float = 1.0
 
     def scarcity_weight(self) -> float:
         if self.cancelling:
@@ -400,7 +401,8 @@ class PoolQuotaSnapshot:
 
     @property
     def exhausted(self) -> bool:
-        return self.remaining_pct <= 2.0 or self.weekly_remaining_pct <= 1.0
+        floor = 0.0 if self.cancelling else max(0.0, self.reserve_pct)
+        return self.remaining_pct <= floor or self.weekly_remaining_pct <= floor
 
 
 _AGY_5H_RE = re.compile(
@@ -418,6 +420,7 @@ def parse_agy_usage_text(
     text: str,
     *,
     cancelling: bool = False,
+    reserve_pct: float = 1.0,
 ) -> PoolQuotaSnapshot:
     """Parse `agy /usage` output reporting 5h and weekly usage/remaining percentages."""
     rem_5h = 100.0
@@ -443,6 +446,7 @@ def parse_agy_usage_text(
         cancelling=cancelling,
         weekly_remaining_pct=rem_wk,
         weekly_hours_until_reset=hrs_wk,
+        reserve_pct=reserve_pct,
     )
 
 
@@ -454,6 +458,7 @@ def parse_codex_usage(
     weekly_used_percent: float = 0.0,
     weekly_hours_until_reset: float = 168.0,
     cancelling: bool = False,
+    reserve_pct: float = 1.0,
 ) -> PoolQuotaSnapshot:
     return PoolQuotaSnapshot(
         pool_id=pool_id,
@@ -462,6 +467,7 @@ def parse_codex_usage(
         cancelling=cancelling,
         weekly_remaining_pct=max(0.0, 100.0 - float(weekly_used_percent)),
         weekly_hours_until_reset=max(0.0, float(weekly_hours_until_reset)),
+        reserve_pct=reserve_pct,
     )
 
 
@@ -608,7 +614,7 @@ class BanditRouter:
         arms: list[ArmSpec] | tuple[ArmSpec, ...] = DEFAULT_ARMS,
         *,
         explore_rate: float = 0.125,
-        cost_scale: float = 0.04,
+        cost_scale: float = 0.0,
         token_cost_scale: float = 0.08,
         rng: random.Random | None = None,
     ) -> None:
@@ -785,12 +791,13 @@ class BanditRouter:
                 PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
             )
             sampled_prob = self._rng.betavariate(post.alpha, post.beta)
-            scarcity = snap.scarcity_weight()
-            quota_penalty = self.cost_scale * scarcity * post.ewma_quota_pct
-            token_penalty = self.token_cost_scale * math.log1p(max(0.0, post.ewma_cost_usd))
+            # Remaining % only gates the 1% reserve (`exhausted`); cost uses pure API-equivalent USD ($1 = $1 across pools).
+            quota_penalty = (self.cost_scale * snap.scarcity_weight() * post.ewma_quota_pct) if self.cost_scale > 0.0 else 0.0
+            token_penalty = 0.0 if snap.cancelling else (self.token_cost_scale * math.log1p(max(0.0, post.ewma_cost_usd)))
+            cancelling_bonus = 0.12 if snap.cancelling else 0.0
             penalty = quota_penalty + token_penalty
             speed_penalty = 0.002 * min(post.ewma_wall_min, 60.0)
-            utility = sampled_prob - penalty - speed_penalty
+            utility = sampled_prob + cancelling_bonus - penalty - speed_penalty
             if utility > best_utility:
                 best_utility = utility
                 best_choice = RoutingChoice(

@@ -606,6 +606,10 @@ class Dispatcher:
                 head_sha=head_sha,
                 quota_delta_pct=quota_delta_pct,
                 failure_class="score_gap",
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                est_cost_usd=est_cost_usd,
                 now=ts,
             )
             construct, why, repro, receipt_sha = self._load_score_gap_receipt(
@@ -739,6 +743,10 @@ class Dispatcher:
                 quota_delta_pct=quota_delta_pct,
                 changed_files_count=changed_files_count,
                 changed_crates_count=changed_crates_count,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                est_cost_usd=est_cost_usd,
                 now=ts,
             )
             self.store.update_item_state(
@@ -772,6 +780,10 @@ class Dispatcher:
             changed_files_count=changed_files_count,
             changed_crates_count=changed_crates_count,
             failure_class=sig,
+            input_tokens=input_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=output_tokens,
+            est_cost_usd=est_cost_usd,
             now=ts,
         )
         host_signal_abort = exit_code in (137, -15)

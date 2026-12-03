@@ -106,6 +106,7 @@ def read_codex_session_quota(
             weekly_used_percent=effective_weekly_used,
             weekly_hours_until_reset=prim_hrs,
             cancelling=pool.cancelling,
+            reserve_pct=pool.reserve_pct,
         )
 
     prim_used, prim_hrs = _window_used_and_hours(
@@ -123,6 +124,7 @@ def read_codex_session_quota(
         weekly_used_percent=weekly_used,
         weekly_hours_until_reset=sec_hrs,
         cancelling=pool.cancelling,
+        reserve_pct=pool.reserve_pct,
     )
 
 
@@ -170,6 +172,7 @@ def read_usage_history_tsv_quota(
             cancelling=pool.cancelling,
             weekly_remaining_pct=eff_weekly_rem,
             weekly_hours_until_reset=168.0,
+            reserve_pct=pool.reserve_pct,
         )
     return None
 
@@ -202,7 +205,7 @@ def probe_pool_quota(
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                parsed = parse_agy_usage_text(pool.pool_id, proc.stdout, cancelling=pool.cancelling)
+                parsed = parse_agy_usage_text(pool.pool_id, proc.stdout, cancelling=pool.cancelling, reserve_pct=pool.reserve_pct)
                 if reserve > 0.0:
                     parsed = replace(
                         parsed,
@@ -219,6 +222,7 @@ def probe_pool_quota(
         cancelling=pool.cancelling,
         weekly_remaining_pct=max(0.0, 100.0 - reserve),
         weekly_hours_until_reset=168.0,
+        reserve_pct=pool.reserve_pct,
     )
 
 

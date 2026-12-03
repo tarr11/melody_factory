@@ -40,6 +40,7 @@ class PoolConfig:
     cancelling: bool = False
     reset_window_hours: float = 5.0
     max_slots: int = 6
+    reserve_pct: float = 1.0
     weekly_reserve_pct: float = 0.0
     session_dir: Path | None = None
     usage_tsv_key: str | None = None
@@ -280,6 +281,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
             cancelling=bool(entry.get("cancelling", False)),
             reset_window_hours=float(entry.get("reset_window_hours", 5.0)),
             max_slots=int(entry.get("max_slots", 6)),
+            reserve_pct=float(entry.get("reserve_pct", 1.0)),
             weekly_reserve_pct=float(entry.get("weekly_reserve_pct", 0.0)),
             session_dir=(
                 Path(str(entry["session_dir"])).expanduser().resolve()

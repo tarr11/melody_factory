@@ -216,5 +216,37 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 store.close()
 
 
+    def test_remaining_pct_gates_one_percent_reserve_only_without_distorting_cost(self) -> None:
+        router = BanditRouter(explore_rate=0.0, rng=random.Random(99))
+        # Equal pass rate & equal $0.50 USD cost on codex vs claude
+        for _ in range(30):
+            router.record_outcome("review_chair:astra:xhigh:codex", clean_land=True, cost_usd=0.50, wall_minutes=3.0)
+            router.record_outcome("review_chair:fable:xhigh:claude", clean_land=True, cost_usd=0.50, wall_minutes=3.0)
+
+        # Even if claude is at 5% remaining (> 1% reserve) and codex is at 95% remaining,
+        # remaining_pct does NOT penalize claude's cost; both win ~50/50!
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=95.0, hours_until_reset=4.5, reserve_pct=1.0),
+            "claude": PoolQuotaSnapshot("claude", remaining_pct=5.0, hours_until_reset=4.5, reserve_pct=1.0),
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=0.0, hours_until_reset=4.5, reserve_pct=1.0),
+        }
+        picks = {"codex": 0, "claude": 0}
+        for _ in range(200):
+            ch = router.select_arm("review_chair", quotas, round_number=2)
+            picks[ch.arm.pool] += 1
+        self.assertGreater(picks["claude"], 65)
+        self.assertGreater(picks["codex"], 65)
+
+        # Once claude hits <= 1.0% reserve, it is cleanly gated out (100% -> codex)!
+        quotas_at_reserve = {
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=95.0, hours_until_reset=4.5, reserve_pct=1.0),
+            "claude": PoolQuotaSnapshot("claude", remaining_pct=1.0, hours_until_reset=4.5, reserve_pct=1.0),
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=0.5, hours_until_reset=4.5, reserve_pct=1.0),
+        }
+        for _ in range(20):
+            ch = router.select_arm("review_chair", quotas_at_reserve, round_number=2)
+            self.assertEqual(ch.arm.pool, "codex")
+
+
 if __name__ == "__main__":
     unittest.main()
