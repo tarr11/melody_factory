@@ -534,7 +534,11 @@ class Dispatcher:
                 worktree_path=worktree_path,
                 brief_path=brief_path,
             )
-            proc = launch_in_session(cmd, cwd=worktree_path, log_path=log_path)
+            worker_env = dict(os.environ)
+            selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
+            if selected_hosts:
+                worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
+            proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
             proc_start_ticks = self._read_proc_ticks(pid)
