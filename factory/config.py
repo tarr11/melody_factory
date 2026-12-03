@@ -112,8 +112,11 @@ class FactoryConfig:
     def effective_backup_env_file(self) -> Path | None:
         if self.backup_env_file is not None:
             return self.backup_env_file
-        default_cand = Path.home() / ".config" / "melodydb" / "cloudflare-r2.env"
-        return default_cand if default_cand.is_file() else None
+        for fname in ("cloudflare-r2.env", "cloudflare.env"):
+            cand = Path.home() / ".config" / "melodydb" / fname
+            if cand.is_file():
+                return cand
+        return None
 
     def resolve_cli_model(self, model_name: str, effort: str | None = None) -> str:
         _reject_forbidden_model(model_name, "resolve_cli_model")
