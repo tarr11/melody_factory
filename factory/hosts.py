@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import getpass
 import json
 import os
 from pathlib import Path
@@ -101,7 +102,7 @@ def discover_build_hosts(
         for entry_name, rec in raw.items():
             if not isinstance(rec, dict) or entry_name == "codex":
                 continue
-            addr = str(rec.get("address") or "doug@127.0.0.1")
+            addr = str(rec.get("address") or f"{getpass.getuser()}@127.0.0.1")
             port = int(rec.get("port") or 22022)
             alias = str(rec.get("host_key_alias") or entry_name)
             kh = str(

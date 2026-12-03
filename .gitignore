@@ -8,3 +8,8 @@ __pycache__/
 *.sqlite3.gz
 .env
 *.env
+*.pem
+*.key
+factory.toml
+state/
+worktrees/

@@ -231,7 +231,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             text=True,
             check=True,
         ).stdout.splitlines()
-        private_re = re.compile(r"(/home/doug|douglastarr|gmail\.com|melody-codex|R2_SECRET_ACCESS_KEY\s*=\s*['\"]?[A-Za-z0-9]{12,})")
+        private_re = re.compile(r"(/(?:home|Users)/[A-Za-z0-9._-]+|@gmail\.com|[0-9a-f]{32}\.r2\.cloudflarestorage\.com|R2_SECRET_ACCESS_KEY\s*=\s*['\"]?[A-Za-z0-9]{12,}|CLOUDFLARE_API_TOKEN\s*=\s*['\"]?[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,})")
         leaks: list[str] = []
         for rel in files:
             if rel.endswith("plan_and_backup_test.py"):
