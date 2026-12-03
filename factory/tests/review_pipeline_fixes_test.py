@@ -298,5 +298,37 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                 store.close()
 
 
+
+    def test_deleted_unclassified_legacy_extensions_allowed_while_additions_rejected(self) -> None:
+        from factory.spec import check_diff_against_sealed_languages
+
+        # Pure deletion of legacy .h/.cpp/.c files alongside Rust cleanup passes
+        reason_del, errs_del = check_diff_against_sealed_languages(
+            ["open/melody-ffi/src/lib.rs", "open/melody-ffi/include/melody.h", "open/melody-ffi/cpp/demo.cpp"],
+            ("rust",),
+            deleted_paths={"open/melody-ffi/src/lib.rs", "open/melody-ffi/include/melody.h", "open/melody-ffi/cpp/demo.cpp"},
+        )
+        self.assertIsNone(reason_del, errs_del)
+        self.assertEqual(errs_del, [])
+
+        # Adding or editing an unclassified .h/.cpp/.c file still fails closed!
+        reason_edit, errs_edit = check_diff_against_sealed_languages(
+            ["open/melody-ffi/include/melody.h"],
+            ("rust", "python", "shell", "web", "docs", "score", "sql"),
+            deleted_paths=set(),
+        )
+        self.assertEqual(reason_edit, "language_violation")
+        self.assertEqual(len(errs_edit), 1)
+
+        # Deleting a classified file outside sealed_allowed_languages still fails closed!
+        reason_py, errs_py = check_diff_against_sealed_languages(
+            ["open/melody-ffi/python/melody.py"],
+            ("rust",),
+            deleted_paths={"open/melody-ffi/python/melody.py"},
+        )
+        self.assertEqual(reason_py, "language_violation")
+        self.assertEqual(len(errs_py), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

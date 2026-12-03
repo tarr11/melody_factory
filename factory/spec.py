@@ -368,6 +368,8 @@ def check_diff_against_sealed_languages(
     allowed_set = set(sealed_allowed_languages)
     for cpath in sorted(set(changed_paths)):
         acceptable = classify_repo_path_languages(cpath)
+        if acceptable == set() and cpath in deleted_paths:
+            continue
         if acceptable is not None and not (acceptable & allowed_set):
             allowed_str = ", ".join(sorted(allowed_set))
             errors.append(
