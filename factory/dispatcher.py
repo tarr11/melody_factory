@@ -37,7 +37,7 @@ from .metrics import (
     compute_quantified_telemetry,
     touches_process_surface,
 )
-from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded
+from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .quota import collect_live_quotas
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
@@ -483,7 +483,11 @@ class Dispatcher:
         elif cmd_builder is not None:
             worktree_path.mkdir(parents=True, exist_ok=True)
             cmd = cmd_builder(row, routing, worktree_path)
-            proc = launch_in_session(cmd, cwd=worktree_path, log_path=log_path)
+            worker_env = dict(os.environ)
+            selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
+            if selected_hosts:
+                worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
+            proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
             proc_start_ticks = self._read_proc_ticks(pid)

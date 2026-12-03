@@ -32,6 +32,7 @@ class BuildHostSpec:
     host_key_alias: str = ""
     known_hosts: str = ""
     disk_path: str = "/"
+    hosts_file: str = ""
     config_sources: tuple[str, ...] = ()
 
 
@@ -99,19 +100,37 @@ def discover_build_hosts(
             continue
         if not isinstance(raw, dict):
             continue
+        ssh_dir = Path.home() / ".ssh"
         for entry_name, rec in raw.items():
             if not isinstance(rec, dict) or entry_name == "codex":
                 continue
             addr = str(rec.get("address") or f"{getpass.getuser()}@127.0.0.1")
             port = int(rec.get("port") or 22022)
-            alias = str(rec.get("host_key_alias") or entry_name)
-            kh = str(
-                Path(str(rec.get("known_hosts") or (Path.home() / ".ssh" / "known_hosts"))).expanduser()
-            )
+            raw_alias = str(rec.get("host_key_alias") or "").strip()
+            raw_kh = str(rec.get("known_hosts") or "").strip()
+            if raw_alias and raw_kh:
+                alias = raw_alias
+                kh = str(Path(raw_kh).expanduser())
+            else:
+                alias = raw_alias or entry_name
+                kh = str((Path(raw_kh) if raw_kh else (ssh_dir / "known_hosts")).expanduser())
+                for cand_alias, cand_kh in (
+                    (f"melody-{entry_name}", ssh_dir / f"known_hosts_melody_{entry_name}"),
+                    (entry_name, ssh_dir / f"known_hosts_{entry_name}"),
+                ):
+                    if cand_kh.is_file():
+                        if not raw_alias:
+                            alias = cand_alias
+                        if not raw_kh:
+                            kh = str(cand_kh)
+                        break
             disk_root = str(rec.get("root") or "/")
             key = (addr, port, alias)
             slot = seen_ssh.get(key)
             tag = f"{entry_name}@{cfg_file.name}"
+            is_preferred_file = cfg_file.name == "hosts.json" or (
+                "no-mbx" not in cfg_file.name and "only" not in cfg_file.name
+            )
             if slot is None:
                 seen_ssh[key] = {
                     "addr": addr,
@@ -119,27 +138,29 @@ def discover_build_hosts(
                     "alias": alias,
                     "kh": kh,
                     "disk_root": disk_root,
+                    "hosts_file": str(cfg_file),
+                    "has_preferred_file": is_preferred_file,
                     "sources": [tag],
-                    "is_active_default": (cfg_file.name == "hosts.json"),
                 }
             else:
                 slot["sources"].append(tag)
-                if cfg_file.name == "hosts.json":
-                    slot["is_active_default"] = True
+                if cfg_file.name == "hosts.json" or (is_preferred_file and not slot["has_preferred_file"]):
+                    slot["hosts_file"] = str(cfg_file)
+                    slot["has_preferred_file"] = True
 
     for idx, ((addr, port, alias), info) in enumerate(sorted(seen_ssh.items(), key=lambda x: x[0][1]), start=1):
         hid = f"ssh-{port}"
-        role_note = "Active Offload" if info["is_active_default"] else "Standby Offload"
         hosts.append(
             BuildHostSpec(
                 host_id=hid,
-                label=f"{role_note} (:{port})",
+                label=f"SSH Offload (:{port})",
                 mode="ssh",
                 ssh_address=addr,
                 ssh_port=port,
                 host_key_alias=alias,
                 known_hosts=info["kh"],
                 disk_path=info["disk_root"],
+                hosts_file=str(info["hosts_file"]),
                 config_sources=tuple(info["sources"]),
             )
         )
@@ -360,3 +381,53 @@ def is_any_build_host_overloaded(
         if load_1m > max(8.0, float(cpus) * 2.0):
             return True
     return False
+
+
+def select_offload_hosts_file(
+    config: FactoryConfig,
+    store: FactoryStore,
+    worktree_slug: str,
+    *,
+    offload_root: Path | None = None,
+) -> str | None:
+    """Choose `MELODY_CARGO_HOSTS` across all reachable SSH offload hosts (sticky + load-aware)."""
+    import zlib
+
+    ssh_specs = [
+        s for s in discover_build_hosts(config, offload_root=offload_root)
+        if s.mode == "ssh" and s.hosts_file
+    ]
+    if not ssh_specs:
+        return None
+    if len(ssh_specs) == 1:
+        return ssh_specs[0].hosts_file
+
+    samples = store.latest_host_samples()
+    scored: list[tuple[float, BuildHostSpec]] = []
+    for spec in ssh_specs:
+        samp = samples.get(spec.host_id)
+        if samp is not None:
+            if not samp.get("reachable"):
+                continue
+            if is_any_build_host_overloaded([samp]):
+                continue
+            cpus = max(1.0, float(samp.get("cpus") or 1.0))
+            load_norm = float(samp.get("load_1m") or 0.0) / cpus
+            mem_norm = float(samp.get("mem_pct") or 0.0) / 200.0
+            score = load_norm + mem_norm
+        else:
+            score = 0.0
+        scored.append((score, spec))
+
+    if not scored:
+        return None
+    if len(scored) == 1:
+        return scored[0][1].hosts_file
+
+    # Sticky per worktree_slug for warm Cargo target affinity unless another host is >= 0.35 less loaded
+    home_idx = zlib.crc32(worktree_slug.encode("utf-8")) % len(scored)
+    home_score, home_spec = scored[home_idx]
+    best_score, best_spec = min(scored, key=lambda pair: (pair[0], pair[1].ssh_port))
+    if (home_score - best_score) >= 0.35:
+        return best_spec.hosts_file
+    return home_spec.hosts_file

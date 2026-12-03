@@ -126,5 +126,49 @@ class HostUtilizationTests(unittest.TestCase):
                 store.close()
 
 
+
+    def test_select_offload_hosts_file_balances_idle_host_and_sticky_affinity(self) -> None:
+        from dataclasses import replace
+        from factory.hosts import select_offload_hosts_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            offload = root / "offload"
+            offload.mkdir(parents=True, exist_ok=True)
+            h1 = offload / "hosts.json"
+            h2 = offload / "hosts-pc2.json"
+            h1.write_text(json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22022, "host_key_alias": "host-a"}}), encoding="utf-8")
+            h2.write_text(json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22023, "host_key_alias": "host-b"}}), encoding="utf-8")
+
+            cfg = replace(FactoryConfig.default_for_root(root), cargo_offload_dir=offload)
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                now = time.time()
+                # When ssh-22022 is busy (load 20 / 32 = 0.625) and ssh-22023 is idle (load 0.2 / 32 = 0.006),
+                # EVERY worktree spills to the idle host-b (hosts-pc2.json)!
+                store.record_host_samples(
+                    [
+                        {"host_id": "ssh-22022", "label": "SSH (:22022)", "hostname": "box", "sampled_at": now, "reachable": True, "cpus": 32, "cpu_pct": 65.0, "load_1m": 20.0, "mem_total_gib": 120.0, "mem_used_gib": 48.0, "mem_pct": 40.0, "disk_total_gib": 500.0, "disk_free_gib": 200.0, "disk_pct": 60.0},
+                        {"host_id": "ssh-22023", "label": "SSH (:22023)", "hostname": "pc2", "sampled_at": now, "reachable": True, "cpus": 32, "cpu_pct": 1.0, "load_1m": 0.2, "mem_total_gib": 108.0, "mem_used_gib": 2.0, "mem_pct": 1.8, "disk_total_gib": 2000.0, "disk_free_gib": 340.0, "disk_pct": 83.0},
+                    ],
+                    now=now,
+                )
+                for slug in ("item-alpha", "item-beta", "item-gamma", "item-delta"):
+                    self.assertEqual(select_offload_hosts_file(cfg, store, slug, offload_root=offload), str(h2))
+
+                # When both hosts are evenly loaded, worktrees shard across both hosts with sticky affinity!
+                store.record_host_samples(
+                    [
+                        {"host_id": "ssh-22022", "label": "SSH (:22022)", "hostname": "box", "sampled_at": now + 10, "reachable": True, "cpus": 32, "cpu_pct": 10.0, "load_1m": 2.0, "mem_total_gib": 120.0, "mem_used_gib": 20.0, "mem_pct": 16.0, "disk_total_gib": 500.0, "disk_free_gib": 200.0, "disk_pct": 60.0},
+                        {"host_id": "ssh-22023", "label": "SSH (:22023)", "hostname": "pc2", "sampled_at": now + 10, "reachable": True, "cpus": 32, "cpu_pct": 10.0, "load_1m": 2.0, "mem_total_gib": 108.0, "mem_used_gib": 18.0, "mem_pct": 16.0, "disk_total_gib": 2000.0, "disk_free_gib": 340.0, "disk_pct": 83.0},
+                    ],
+                    now=now + 10,
+                )
+                chosen = {select_offload_hosts_file(cfg, store, f"wt-{i}", offload_root=offload) for i in range(20)}
+                self.assertEqual(chosen, {str(h1), str(h2)})
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
