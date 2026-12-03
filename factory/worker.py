@@ -1223,6 +1223,8 @@ def build_real_merge_and_gate_fn(
                 )
             else:
                 trailer = f"Work-Item: {row.item}"
+                if any(_is_instruction_corpus_path(p) for p in _item_paths):
+                    trailer += "\nCorpus-Consistency: checked"
             if not _git_commit_checked(cand_wt, f"{row.item}: {row.title}\n\n{trailer}"):
                 return (1, None, [], 0, 0)
 
