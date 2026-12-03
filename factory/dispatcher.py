@@ -996,12 +996,19 @@ class Dispatcher:
         """Batch-merge ready items onto one candidate, run push-gate once, and record metrics."""
         ts = time.time() if now is None else now
         all_items = self.store.list_items()
+        by_id = {m.item: m for m in all_items}
         ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
         if not self.is_master_green():
             ready_candidates = [r for r in ready_candidates if r.tier == 1]
         ready_ids = {r.item for r in ready_candidates}
         ready: list[WorkItemRow] = []
         for r in ready_candidates:
+            if r.depends_on:
+                if any(
+                    by_id.get(dep) is None or (by_id[dep].status != "landed" and dep not in ready_ids)
+                    for dep in r.depends_on
+                ):
+                    continue
             if r.atomic_group:
                 grp_members = [
                     m for m in all_items if m.atomic_group == r.atomic_group and m.status != "landed"

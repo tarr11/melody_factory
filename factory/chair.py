@@ -58,6 +58,27 @@ class ChairDecision:
     chair_effort: str = "high"
 
 
+def format_atomic_group_context(item: WorkItemRow, siblings: list[WorkItemRow] | tuple[WorkItemRow, ...]) -> str:
+    """Format atomic_group sibling context so reviewers/Chair do not deadlock coupled language slices."""
+    if not item.atomic_group or not siblings:
+        return ""
+    lines = [
+        f"--- BEGIN ATOMIC BATCH CONTEXT (`atomic_group = {item.atomic_group}`) ---",
+        "This item is one language-restricted slice of a coupled multi-item atomic batch.",
+        "`land_ready_batch` holds all slices below until EVERY slice passes review, then merges them onto ONE candidate and runs `push-gate.sh` across the combined tree:",
+    ]
+    for s in siblings:
+        s_langs = ",".join(s.allowed_languages) if s.allowed_languages else "any"
+        lines.append(f"- `{s.item}` (`allowed_languages={s_langs}`, status=`{s.status}`): {s.title}")
+    lines.append(
+        "CRITICAL RULE: Workers in this worktree are mechanically forbidden from editing files outside this item's `allowed_languages`. "
+        "Judge ONLY whether this item's own diff fulfills its Sealed Spec slice; NEVER reject (and Review Chair MUST rule `out_of_bounds`) "
+        "because cross-language updates owned by the sibling `atomic_group` items above are not yet merged into this isolated worktree."
+    )
+    lines.append("--- END ATOMIC BATCH CONTEXT ---\n")
+    return "\n".join(lines) + "\n"
+
+
 def format_out_of_bounds_ledger(topics: list[dict[str, str]] | tuple[dict[str, str], ...]) -> str:
     """Format settled Chair out-of-bounds rulings for injection into worker & reviewer prompts."""
     if not topics:
@@ -115,6 +136,7 @@ def build_chair_prompt(
     worktree_path: Path | None,
     settled_out_of_bounds: list[dict[str, str]],
     reviewer_rejections: list[tuple[str, str, str, str]],
+    atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
 ) -> str:
     """Build prompt for Review Chair. `reviewer_rejections` has `(pool, model, reason, notes)`."""
     spec_block = (item.spec_text or f"item: {item.item}\ntitle: {item.title}").strip()
@@ -126,6 +148,7 @@ def build_chair_prompt(
             "--- END APPROVED DESIGN ---\n\n"
         )
     oob_section = format_out_of_bounds_ledger(settled_out_of_bounds)
+    atomic_section = format_atomic_group_context(item, atomic_siblings)
     if review_stage == "design_review":
         altitude_rules = (
             "STAGE ALTITUDE = ARCHITECTURAL DESIGN (`docs/designs/*.md`, <= 230 non-empty lines):\n"
@@ -180,6 +203,7 @@ def build_chair_prompt(
         "--- BEGIN SEALED ACCEPTANCE SPEC ---\n"
         f"{spec_block}\n"
         "--- END SEALED ACCEPTANCE SPEC ---\n\n"
+        f"{atomic_section}"
         f"{design_section}"
         f"{oob_section}\n"
         "--- BEGIN CLAUDE.MD ---\n"

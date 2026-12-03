@@ -25,6 +25,7 @@ from .bandit import BanditRouter, PoolQuotaSnapshot
 from .chair import (
     ChairDecision,
     build_chair_prompt,
+    format_atomic_group_context,
     format_out_of_bounds_ledger,
     parse_chair_json,
     select_chair_reviewer,
@@ -550,6 +551,7 @@ def build_cold_review_prompt(
     worktree_path: Path | None = None,
     changed_paths: tuple[str, ...] = (),
     settled_out_of_bounds: list[dict[str, str]] | None = None,
+    atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -648,6 +650,7 @@ def build_cold_review_prompt(
         "--- BEGIN SEALED ACCEPTANCE SPEC ---\n"
         f"{spec_block.strip()}\n"
         "--- END SEALED ACCEPTANCE SPEC ---\n\n"
+        f"{format_atomic_group_context(item, atomic_siblings)}"
         f"{format_out_of_bounds_ledger(settled_out_of_bounds or [])}"
         f"{design_section}"
         "--- BEGIN CLAUDE.MD ---\n"
@@ -968,6 +971,11 @@ def review_completed_run(
         if mem_idx.is_file():
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
+    atomic_sibs = (
+        [s for s in store.list_items() if s.atomic_group == item.atomic_group and s.item != item.item]
+        if item.atomic_group
+        else []
+    )
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
@@ -979,6 +987,7 @@ def review_completed_run(
         worktree_path=worktree_path,
         changed_paths=changed_paths,
         settled_out_of_bounds=settled_oob,
+        atomic_siblings=atomic_sibs,
     )
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
@@ -1255,6 +1264,7 @@ def review_completed_run(
             worktree_path=worktree_path,
             settled_out_of_bounds=settled_oob,
             reviewer_rejections=rej_tuples,
+            atomic_siblings=atomic_sibs,
         )
         chair_decision: ChairDecision | None = None
         chair_usage = UsageMetrics()

@@ -159,5 +159,55 @@ class FactoryStewardAndDagTests(unittest.TestCase):
                 store.close()
 
 
+    def test_atomic_group_context_injected_into_reviewer_and_chair_prompts(self) -> None:
+        from factory.chair import build_chair_prompt
+        from factory.reviewer import build_cold_review_prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("s1a", "Remove Email from Probe Score", requires_spec=False)
+                store.upsert_item("s1d", "Update Probe shell script", requires_spec=False)
+                store.set_item_edges("s1a", atomic_group="stage1-probe")
+                store.set_item_edges("s1d", atomic_group="stage1-probe")
+                s1a = store.get_item("s1a")
+                s1d = store.get_item("s1d")
+                assert s1a is not None and s1d is not None
+
+                r_prompt = build_cold_review_prompt(
+                    item=s1d,
+                    claude_md_text="# Rules\n",
+                    diff_stat="1 file changed",
+                    unified_diff="+test",
+                    atomic_siblings=[s1a],
+                )
+                self.assertIn("BEGIN ATOMIC BATCH CONTEXT (`atomic_group = stage1-probe`)", r_prompt)
+                self.assertIn("`s1a`", r_prompt)
+
+                c_prompt = build_chair_prompt(
+                    item=s1d,
+                    review_stage="diff_review",
+                    claude_md_text="# Rules\n",
+                    memory_index_text="",
+                    diff_stat="1 file changed",
+                    worktree_path=None,
+                    settled_out_of_bounds=[],
+                    reviewer_rejections=[("claude", "fable", "bug", "root.score still requires Email")],
+                    atomic_siblings=[s1a],
+                )
+                self.assertIn("BEGIN ATOMIC BATCH CONTEXT (`atomic_group = stage1-probe`)", c_prompt)
+                self.assertIn("NEVER reject (and Review Chair MUST rule `out_of_bounds`)", c_prompt)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
