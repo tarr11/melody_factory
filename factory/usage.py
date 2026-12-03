@@ -1,0 +1,226 @@
+"""Per-invocation token & API-equivalent USD cost extraction across Codex, Claude, and AGY CLIs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from .bandit import DEFAULT_MODEL_CARDS, ModelCardSpec
+
+_CODEX_TOKENS_RE = re.compile(r"tokens\s+used\s*\n\s*([0-9][0-9,]*)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class UsageMetrics:
+    uncached_input_tokens: int = 0
+    cached_tokens: int = 0
+    output_tokens: int = 0
+    est_cost_usd: float = 0.0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.uncached_input_tokens + self.cached_tokens + self.output_tokens
+
+
+def find_model_card(
+    pool: str,
+    model: str,
+    cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
+) -> ModelCardSpec | None:
+    key = f"{pool}:{model}"
+    for c in cards:
+        if c.card_key == key:
+            return c
+    # Match canonical suffix if CLI model id passed (e.g. gpt-6.2-astra -> astra)
+    low = model.lower()
+    for c in cards:
+        if c.pool == pool and c.model.lower() in low:
+            return c
+    return None
+
+
+def price_tokens_usd(
+    *,
+    pool: str,
+    model: str,
+    uncached_input_tokens: int,
+    cached_tokens: int,
+    output_tokens: int,
+    reported_cost_usd: float | None = None,
+    cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
+) -> float:
+    if reported_cost_usd is not None and reported_cost_usd > 0.0:
+        return round(float(reported_cost_usd), 6)
+    card = find_model_card(pool, model, cards)
+    if card is not None:
+        return card.compute_cost_usd(
+            uncached_input_tokens=uncached_input_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=output_tokens,
+        )
+    # Conservative default ($2.50 / $0.25 / $12.00 per MTok)
+    cost = (
+        max(0, uncached_input_tokens) * 2.50
+        + max(0, cached_tokens) * 0.25
+        + max(0, output_tokens) * 12.00
+    ) / 1_000_000.0
+    return round(cost, 6)
+
+
+def parse_codex_session_tokens_since(
+    session_dir: Path | None,
+    *,
+    started_at: float,
+) -> tuple[int, int, int] | None:
+    """Read newest Codex rollout `.jsonl` modified since `started_at` for exact token breakdown."""
+    if session_dir is None:
+        return None
+    sessions_root = session_dir / "sessions"
+    if not sessions_root.exists():
+        return None
+    candidates: list[tuple[float, Path]] = []
+    for p in sessions_root.rglob("*.jsonl"):
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if mt >= started_at - 2.0:
+            candidates.append((mt, p))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: t[0], reverse=True)
+    for _mt, path in candidates[:3]:
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in reversed(lines):
+            if "token_count" not in ln and "total_token_usage" not in ln:
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            payload = obj.get("payload") if isinstance(obj, dict) else None
+            info = (payload.get("info") if isinstance(payload, dict) else None) or payload or {}
+            tot = info.get("total_token_usage") if isinstance(info, dict) else None
+            if isinstance(tot, dict):
+                raw_in = int(tot.get("input_tokens") or 0)
+                cached = int(tot.get("cached_input_tokens") or 0)
+                uncached = max(0, raw_in - cached)
+                out_tok = int(tot.get("output_tokens") or 0)
+                if uncached + cached + out_tok > 0:
+                    return (uncached, cached, out_tok)
+    return None
+
+
+def unwrap_cli_output_and_usage(
+    raw_text: str,
+    *,
+    log_text: str = "",
+    pool: str,
+    model: str,
+    cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
+    codex_session_dir: Path | None = None,
+    started_at: float | None = None,
+) -> tuple[str, UsageMetrics]:
+    """Unwrap `--output-format json` envelopes (if present) and extract exact token/cost metrics."""
+    stripped = raw_text.strip()
+    unwrapped = raw_text
+    uncached_in = 0
+    cached_in = 0
+    out_tok = 0
+    reported_usd: float | None = None
+
+    # 1. Single JSON object envelope (`claude -p --output-format json` or `agy -p --output-format json`)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            obj = json.loads(stripped)
+        except json.JSONDecodeError:
+            obj = None
+        if isinstance(obj, dict) and ("usage" in obj or "total_cost_usd" in obj or "stats" in obj):
+            if isinstance(obj.get("result"), str):
+                unwrapped = obj["result"]
+            elif isinstance(obj.get("response"), str):
+                unwrapped = obj["response"]
+            if obj.get("total_cost_usd") is not None:
+                try:
+                    reported_usd = float(obj["total_cost_usd"])
+                except (TypeError, ValueError):
+                    reported_usd = None
+            u = obj.get("usage") or obj.get("stats") or {}
+            if isinstance(u, dict):
+                # Claude separates input_tokens (uncached), cache_creation_input_tokens, cache_read_input_tokens
+                in_base = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+                cache_create = int(u.get("cache_creation_input_tokens") or 0)
+                cache_read = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cached_input_tokens") or 0)
+                if "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+                    uncached_in = in_base + cache_create
+                    cached_in = cache_read
+                else:
+                    cached_in = cache_read
+                    uncached_in = max(0, in_base - cached_in)
+                out_tok = int(u.get("output_tokens") or u.get("candidates_token_count") or u.get("completion_tokens") or 0)
+
+    # 2. Codex `--json` NDJSON stream (`turn.completed` + `item.completed`)
+    if uncached_in + cached_in + out_tok == 0 and "\n" in stripped and '"turn.completed"' in stripped:
+        msgs: list[str] = []
+        for ln in stripped.splitlines():
+            ln_s = ln.strip()
+            if not ln_s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(ln_s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "turn.completed" and isinstance(ev.get("usage"), dict):
+                u = ev["usage"]
+                raw_in = int(u.get("input_tokens") or 0)
+                c_in = int(u.get("cached_input_tokens") or 0)
+                uncached_in += max(0, raw_in - c_in)
+                cached_in += c_in
+                out_tok += int(u.get("output_tokens") or 0)
+            elif ev.get("type") == "item.completed" and isinstance(ev.get("item"), dict):
+                it = ev["item"]
+                if isinstance(it.get("text"), str):
+                    msgs.append(it["text"])
+        if msgs and unwrapped == raw_text:
+            unwrapped = msgs[-1]
+
+    # 3. Codex rollout session `.jsonl` (exact input/cached/output breakdown)
+    if uncached_in + cached_in + out_tok == 0 and pool == "codex" and started_at is not None:
+        sess_toks = parse_codex_session_tokens_since(codex_session_dir, started_at=started_at)
+        if sess_toks is not None:
+            uncached_in, cached_in, out_tok = sess_toks
+
+    # 4. Fallback: `tokens used\n43,986` printed by `codex exec` in worker.log / stderr
+    if uncached_in + cached_in + out_tok == 0:
+        combined = f"{log_text}\n{raw_text}"
+        matches = _CODEX_TOKENS_RE.findall(combined)
+        if matches:
+            total_tok = int(matches[-1].replace(",", ""))
+            # Typical agentic mix when only aggregate total is printed: 20% uncached in, 65% cached in, 15% out
+            uncached_in = int(total_tok * 0.20)
+            cached_in = int(total_tok * 0.65)
+            out_tok = max(0, total_tok - uncached_in - cached_in)
+
+    cost_usd = price_tokens_usd(
+        pool=pool,
+        model=model,
+        uncached_input_tokens=uncached_in,
+        cached_tokens=cached_in,
+        output_tokens=out_tok,
+        reported_cost_usd=reported_usd,
+        cards=cards,
+    )
+    return unwrapped, UsageMetrics(
+        uncached_input_tokens=uncached_in,
+        cached_tokens=cached_in,
+        output_tokens=out_tok,
+        est_cost_usd=cost_usd,
+    )

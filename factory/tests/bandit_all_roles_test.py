@@ -1,0 +1,220 @@
+"""Tests for closed-loop BanditRouter across all roles + per-model token & USD cost normalization."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import subprocess
+import tempfile
+import unittest
+
+from factory.bandit import BanditRouter, DEFAULT_MODEL_CARDS, PoolQuotaSnapshot, build_arms_from_model_cards
+from factory.chair import select_chair_reviewer
+from factory.config import FactoryConfig, PoolConfig
+from factory.reviewer import review_completed_run
+from factory.spec import validate_acceptance_spec
+from factory.state import FactoryStore
+from factory.usage import unwrap_cli_output_and_usage
+
+
+def _init_repo(root: Path) -> tuple[Path, str, str]:
+    repo = root / "repo"
+    subprocess.run(["git", "init", "-b", "master", str(repo)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    (repo / "CLAUDE.md").write_text("# Rules\n", encoding="utf-8")
+    (repo / "docs" / "designs").mkdir(parents=True)
+    (repo / "docs" / "designs" / "eng.md").write_text("# Draft v0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "base"], check=True)
+    base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    (repo / "docs" / "designs" / "eng.md").write_text("# Clean\n\n## Back-of-the-Envelope & Concurrency\n| A | B |\n|---|---|\n| 1 | 1 |\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "update"], check=True)
+    head_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+    return repo, base_sha, head_sha
+
+
+def _spec_text() -> str:
+    return "\n".join(
+        [
+            "item: eng",
+            "melody_class: architectural_design",
+            "allowed_languages: docs",
+            "## Outcome",
+            "Define Public Engine Interface v0 seven-method trait.",
+            "Specify Score release operator boundaries.",
+            "Document Stage 1-5 deletion exit criteria.",
+            "## Non-goals",
+            "- Never put SQL ASTs in the public engine interface.",
+            "- Never add `.rs` files under `open/control/`.",
+            "- Never invent pre-launch state migrations.",
+            "## Sketch",
+            "```score",
+            "release Prod for App {",
+            "  use { Sqlite, LocalServer }",
+            "}",
+            "```",
+        ]
+    )
+
+
+class BanditAllRolesAndTokenCostTests(unittest.TestCase):
+    def test_intra_family_model_rates_and_half_token_preference_at_full_headroom(self) -> None:
+        by_key = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
+        # Within Codex family: terra < sol < astra per MTok
+        self.assertLess(by_key["codex:terra"].output_usd_per_mtok, by_key["codex:sol"].output_usd_per_mtok)
+        self.assertLess(by_key["codex:sol"].output_usd_per_mtok, by_key["codex:astra"].output_usd_per_mtok)
+        # Within Claude family: haiku < sonnet < fable per MTok
+        self.assertLess(by_key["claude:haiku"].output_usd_per_mtok, by_key["claude:sonnet"].output_usd_per_mtok)
+        self.assertLess(by_key["claude:sonnet"].output_usd_per_mtok, by_key["claude:fable"].output_usd_per_mtok)
+
+        # Equal pass rate (25/25) at 100% pool headroom: Astra using half the tokens/cost of Fable wins systematically
+        router = BanditRouter(explore_rate=0.0, rng=random.Random(42))
+        a_key = "review_chair:astra:xhigh:codex"
+        f_key = "review_chair:fable:xhigh:claude"
+        for _ in range(25):
+            router.record_outcome(a_key, clean_land=True, cost_usd=0.35, wall_minutes=3.0)
+            router.record_outcome(f_key, clean_land=True, cost_usd=1.80, wall_minutes=4.0)
+
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=98.0, hours_until_reset=4.5),
+            "claude": PoolQuotaSnapshot("claude", remaining_pct=98.0, hours_until_reset=4.5),
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=0.0, hours_until_reset=4.5),
+        }
+        wins = {"codex": 0, "claude": 0}
+        for _ in range(100):
+            ch = router.select_arm("review_chair", quotas, round_number=2)
+            wins[ch.arm.pool] += 1
+        self.assertGreater(wins["codex"], 80)
+
+    def test_claude_and_codex_json_usage_unwrapping_and_pricing(self) -> None:
+        inner_verdict = json.dumps(
+            {
+                "multiply_n_and_rtt_flaws": [],
+                "concurrency_and_crash_bugs": [],
+                "redundant_layers_or_stepping_stones": [],
+                "spec_or_thesis_conflicts": [],
+                "verdict": "approve",
+                "rejection_reason": "none",
+                "notes": "Clean.",
+            }
+        )
+        claude_envelope = json.dumps(
+            {
+                "type": "result",
+                "subtype": "success",
+                "result": inner_verdict,
+                "total_cost_usd": 0.4125,
+                "usage": {
+                    "input_tokens": 1500,
+                    "cache_creation_input_tokens": 2500,
+                    "cache_read_input_tokens": 40000,
+                    "output_tokens": 900,
+                },
+            }
+        )
+        unwrapped, usage = unwrap_cli_output_and_usage(claude_envelope, pool="claude", model="fable")
+        self.assertEqual(unwrapped, inner_verdict)
+        self.assertEqual(usage.uncached_input_tokens, 4000)
+        self.assertEqual(usage.cached_tokens, 40000)
+        self.assertEqual(usage.output_tokens, 900)
+        self.assertAlmostEqual(usage.est_cost_usd, 0.4125, places=4)
+
+        # Codex text log fallback priced with sol vs astra rate cards
+        _, u_sol = unwrap_cli_output_and_usage("done", log_text="tokens used\n50,000\n", pool="codex", model="sol")
+        _, u_astra = unwrap_cli_output_and_usage("done", log_text="tokens used\n50,000\n", pool="codex", model="astra")
+        self.assertEqual(u_sol.total_tokens, 50000)
+        self.assertLess(u_sol.est_cost_usd, u_astra.est_cost_usd)
+
+    def test_chair_routes_via_bandit_and_penalizes_overruled_weed_chasing_reviewers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha = _init_repo(root)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                repo_root=repo,
+                pools={"codex": PoolConfig("codex"), "claude": PoolConfig("claude")},
+                reviewer_commands={
+                    "claude": ("/bin/echo", "{prompt_path}"),
+                    "codex": ("/bin/echo", "{prompt_path}"),
+                },
+            )
+            router = BanditRouter(build_arms_from_model_cards(), explore_rate=0.0, rng=random.Random(7))
+            sel = select_chair_reviewer(cfg, router=router, round_number=2)
+            assert sel is not None
+            self.assertIn(sel[0], {"claude", "codex"})
+            self.assertEqual(sel[3], "xhigh")
+
+            # Verify Chair overruling a weed-only CLI reviewer records a failure in role_arm_outcomes & router
+            fake_claude = root / "fake_claude.py"
+            fake_claude.write_text(
+                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'type':'result','total_cost_usd':0.22,'usage':{'input_tokens':500,'cache_read_input_tokens':5000,'output_tokens':300},'result':json.dumps({'multiply_n_and_rtt_flaws':[],'concurrency_and_crash_bugs':['PRAGMA nitpick'],'redundant_layers_or_stepping_stones':[],'spec_or_thesis_conflicts':[],'verdict':'reject','rejection_reason':'bug','notes':'PRAGMA nitpick'})}))\n",
+                encoding="utf-8",
+            )
+            fake_claude.chmod(0o755)
+            cfg2 = FactoryConfig(
+                state_db_path=root / "factory2.sqlite3",
+                worktrees_root=root / "wts2",
+                score_gaps_dir=root / "gaps2",
+                runs_dir=root / "runs2",
+                repo_root=repo,
+                pools={"codex": PoolConfig("codex"), "claude": PoolConfig("claude")},
+                reviewer_commands={"claude": (str(fake_claude), "{prompt_path}")},
+            )
+            store = FactoryStore(cfg2.state_db_path)
+            try:
+                store.upsert_item("eng", "Engine v0", pipeline_stage="design")
+                spec = validate_acceptance_spec(_spec_text(), approved_by="Doug")
+                store.attach_spec(spec)
+                store.record_run_start(
+                    run_id="run-eng-1",
+                    item="eng",
+                    worktree_slug="eng",
+                    round_number=2,
+                    arm_key="architectural_design:astra:xhigh:codex",
+                    pid=999,
+                    pgid=999,
+                )
+                row = store.get_item("eng")
+                assert row is not None
+                out = review_completed_run(
+                    config=cfg2,
+                    store=store,
+                    run_id="run-eng-1",
+                    item=row,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    worktree_path=repo,
+                    worker_pool="codex",
+                    router=router,
+                    review_stage="design_review",
+                    round_number=2,
+                    chair_fn=lambda *_: json.dumps(
+                        {
+                            "upheld": [],
+                            "out_of_bounds": [
+                                {"topic": "pragma-weeds", "finding": "PRAGMA nitpick", "why_out_of_bounds": "Stage 2 driver detail"}
+                            ],
+                            "escalate": None,
+                            "rejection_reason": "none",
+                            "summary": "Ruled PRAGMA nitpick out of bounds.",
+                        }
+                    ),
+                )
+                self.assertTrue(out.approved)
+                live = store.query_live_arm_stats()
+                fable_stats = [r for r in live if r["melody_class"] == "design_review" and r["model"] == "fable"]
+                self.assertEqual(len(fable_stats), 1)
+                self.assertEqual(fable_stats[0]["failures"], 1)
+                self.assertAlmostEqual(fable_stats[0]["avg_cost_usd"], 0.22, places=3)
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -178,6 +178,29 @@ CREATE TABLE IF NOT EXISTS reviews (
     rejection_reason TEXT NOT NULL,
     notes TEXT NOT NULL,
     duration_sec REAL NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS role_arm_outcomes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    melody_class TEXT NOT NULL,
+    pool TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    succeeded INTEGER NOT NULL,
+    duration_sec REAL NOT NULL,
+    quota_delta_pct REAL NOT NULL DEFAULT 0.0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL NOT NULL DEFAULT 0.0,
+    detail TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL
 );
 
@@ -210,6 +233,7 @@ CREATE TABLE IF NOT EXISTS chair_rulings (
     spec_sha256 TEXT NOT NULL DEFAULT '',
     chair_pool TEXT NOT NULL,
     chair_model TEXT NOT NULL,
+    chair_effort TEXT NOT NULL DEFAULT 'high',
     final_verdict TEXT NOT NULL,
     rejection_reason TEXT NOT NULL,
     upheld_json TEXT NOT NULL,
@@ -352,6 +376,20 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "failure_class", "TEXT"),
     ("reviews", "stage", "TEXT NOT NULL DEFAULT 'diff_review'"),
     ("reviews", "reviewer_effort", "TEXT NOT NULL DEFAULT 'high'"),
+    ("runs", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("runs", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("reviews", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("reviews", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("reviews", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("reviews", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("chair_rulings", "chair_effort", "TEXT NOT NULL DEFAULT 'high'"),
+    ("chair_rulings", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("chair_rulings", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("chair_rulings", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("chair_rulings", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("bandit_posteriors", "ewma_cost_usd", "REAL NOT NULL DEFAULT 0.25"),
 )
 
 
@@ -1057,6 +1095,10 @@ class FactoryStore:
         changed_files_count: int | None = None,
         changed_crates_count: int | None = None,
         failure_class: str | None = None,
+        input_tokens: int | None = None,
+        cached_tokens: int | None = None,
+        output_tokens: int | None = None,
+        est_cost_usd: float | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -1072,6 +1114,10 @@ class FactoryStore:
                     changed_files_count = COALESCE(?, changed_files_count),
                     changed_crates_count = COALESCE(?, changed_crates_count),
                     failure_class = COALESCE(?, failure_class),
+                    input_tokens = COALESCE(?, input_tokens),
+                    cached_tokens = COALESCE(?, cached_tokens),
+                    output_tokens = COALESCE(?, output_tokens),
+                    est_cost_usd = COALESCE(?, est_cost_usd),
                     current_phase = 'done',
                     last_heartbeat_at = ?,
                     ended_at = ?
@@ -1086,6 +1132,10 @@ class FactoryStore:
                     changed_files_count,
                     changed_crates_count,
                     failure_class,
+                    input_tokens,
+                    cached_tokens,
+                    output_tokens,
+                    est_cost_usd,
                     ts,
                     ts,
                     run_id,
@@ -1152,6 +1202,11 @@ class FactoryStore:
         duration_sec: float,
         stage: str = "diff_review",
         reviewer_effort: str = "high",
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        update_item_verdict: bool = True,
         now: float | None = None,
     ) -> int:
         if verdict not in VALID_REVIEW_VERDICTS:
@@ -1170,8 +1225,9 @@ class FactoryStore:
                 """
                 INSERT INTO reviews (
                     run_id, item, stage, reviewer_pool, reviewer_model, reviewer_effort,
-                    spec_sha256, diff_sha256, verdict, rejection_reason, notes, duration_sec, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    spec_sha256, diff_sha256, verdict, rejection_reason, notes,
+                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1186,17 +1242,22 @@ class FactoryStore:
                     rejection_reason,
                     notes,
                     max(0.0, float(duration_sec)),
+                    int(input_tokens),
+                    int(cached_tokens),
+                    int(output_tokens),
+                    float(est_cost_usd),
                     ts,
                 ),
             )
-            self._conn.execute(
-                """
-                UPDATE work_items
-                SET review_verdict = ?, review_reason = ?, updated_at = ?
-                WHERE item = ?
-                """,
-                (verdict, rejection_reason, ts, item),
-            )
+            if update_item_verdict:
+                self._conn.execute(
+                    """
+                    UPDATE work_items
+                    SET review_verdict = ?, review_reason = ?, updated_at = ?
+                    WHERE item = ?
+                    """,
+                    (verdict, rejection_reason, ts, item),
+                )
             return int(cur.lastrowid or 0)
 
     def list_reviews(self, *, item: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
@@ -1225,6 +1286,7 @@ class FactoryStore:
         spec_sha256: str,
         chair_pool: str,
         chair_model: str,
+        chair_effort: str = "high",
         final_verdict: str,
         rejection_reason: str,
         upheld: list[dict[str, str]],
@@ -1233,6 +1295,10 @@ class FactoryStore:
         escalate_recommendation: str | None,
         chair_summary: str,
         duration_sec: float,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
@@ -1240,10 +1306,11 @@ class FactoryStore:
             cur = self._conn.execute(
                 """
                 INSERT INTO chair_rulings (
-                    run_id, item, stage, spec_sha256, chair_pool, chair_model,
+                    run_id, item, stage, spec_sha256, chair_pool, chair_model, chair_effort,
                     final_verdict, rejection_reason, upheld_json, out_of_bounds_json,
-                    escalate_question, escalate_recommendation, chair_summary, duration_sec, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    escalate_question, escalate_recommendation, chair_summary, duration_sec,
+                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1252,6 +1319,7 @@ class FactoryStore:
                     spec_sha256,
                     chair_pool,
                     chair_model,
+                    chair_effort,
                     final_verdict,
                     rejection_reason,
                     json.dumps(upheld),
@@ -1260,6 +1328,60 @@ class FactoryStore:
                     escalate_recommendation,
                     chair_summary,
                     max(0.0, float(duration_sec)),
+                    int(input_tokens),
+                    int(cached_tokens),
+                    int(output_tokens),
+                    float(est_cost_usd),
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def record_role_arm_outcome(
+        self,
+        *,
+        run_id: str,
+        item: str,
+        melody_class: str,
+        pool: str,
+        model: str,
+        effort: str,
+        succeeded: bool,
+        duration_sec: float,
+        quota_delta_pct: float = 0.0,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        detail: str = "",
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO role_arm_outcomes (
+                    run_id, item, melody_class, pool, model, effort,
+                    succeeded, duration_sec, quota_delta_pct,
+                    input_tokens, cached_tokens, output_tokens, est_cost_usd,
+                    detail, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    item,
+                    melody_class,
+                    pool,
+                    model,
+                    effort,
+                    1 if succeeded else 0,
+                    max(0.0, float(duration_sec)),
+                    max(0.0, float(quota_delta_pct)),
+                    int(input_tokens),
+                    int(cached_tokens),
+                    int(output_tokens),
+                    max(0.0, float(est_cost_usd)),
+                    detail,
                     ts,
                 ),
             )
@@ -1919,7 +2041,9 @@ class FactoryStore:
                 SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN r.quota_delta_pct ELSE 0.0 END) AS quota_sum,
                 SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
                 SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 60.0 ELSE 0.0 END) AS wall_sum,
-                SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 ELSE 0 END) AS wall_cnt
+                SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 ELSE 0 END) AS wall_cnt,
+                SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN r.est_cost_usd ELSE 0.0 END) AS cost_sum,
+                SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
             FROM runs r
             LEFT JOIN work_items w ON w.item = r.item
             WHERE r.status IN ('succeeded', 'plumbing_ready', 'failed')
@@ -1945,13 +2069,16 @@ class FactoryStore:
                         THEN 1
                         WHEN rv.verdict = 'approve'
                              AND rv.stage = 'design_review'
-                             AND EXISTS (
-                                 SELECT 1 FROM inbox_events ie
-                                 WHERE ie.item = rv.item
-                                   AND ie.category = 'needs_you'
-                                   AND ie.created_at >= rv.created_at - 5.0
-                                   AND ie.created_at <= rv.created_at + 60.0
-                                   AND ie.resolution LIKE 'approved:%'
+                             AND (
+                                 (w.status = 'landed' AND rn.status IN ('succeeded', 'plumbing_ready'))
+                                 OR EXISTS (
+                                     SELECT 1 FROM inbox_events ie
+                                     WHERE ie.item = rv.item
+                                       AND ie.category = 'needs_you'
+                                       AND ie.created_at >= rv.created_at - 5.0
+                                       AND ie.created_at <= rv.created_at + 60.0
+                                       AND ie.resolution LIKE 'approved:%'
+                                 )
                              )
                         THEN 1
                         ELSE 0
@@ -1989,12 +2116,80 @@ class FactoryStore:
                 0.0 AS quota_sum,
                 0 AS quota_cnt,
                 SUM(CASE WHEN rv.duration_sec > 0 THEN rv.duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
-                SUM(CASE WHEN rv.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt
+                SUM(CASE WHEN rv.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
+                SUM(CASE WHEN rv.est_cost_usd > 0 THEN rv.est_cost_usd ELSE 0.0 END) AS cost_sum,
+                SUM(CASE WHEN rv.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
             FROM reviews rv
             LEFT JOIN runs rn ON rn.run_id = rv.run_id
             LEFT JOIN work_items w ON w.item = rv.item
             WHERE rv.reviewer_pool NOT IN ('mechanical', 'injected')
+              AND INSTR(rv.reviewer_pool, '+') = 0
             GROUP BY melody_class, rv.reviewer_pool, rv.reviewer_model, raw_effort
+            """
+        ).fetchall()
+
+        role_rows = self._conn.execute(
+            """
+            SELECT
+                melody_class,
+                pool,
+                model,
+                NULLIF(effort, '') AS raw_effort,
+                SUM(CASE WHEN succeeded = 1 THEN 1 ELSE 0 END) AS passes,
+                SUM(CASE WHEN succeeded = 0 THEN 1 ELSE 0 END) AS failures,
+                SUM(CASE WHEN quota_delta_pct > 0 THEN quota_delta_pct ELSE 0.0 END) AS quota_sum,
+                SUM(CASE WHEN quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
+                SUM(CASE WHEN duration_sec > 0 THEN duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
+                SUM(CASE WHEN duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
+                SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0.0 END) AS cost_sum,
+                SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+            FROM role_arm_outcomes
+            WHERE pool NOT IN ('mechanical', 'injected', 'injected-chair')
+            GROUP BY melody_class, pool, model, raw_effort
+            """
+        ).fetchall()
+
+        chair_rows = self._conn.execute(
+            """
+            SELECT
+                'review_chair' AS melody_class,
+                cr.chair_pool AS pool,
+                cr.chair_model AS model,
+                NULLIF(cr.chair_effort, '') AS raw_effort,
+                SUM(
+                    CASE
+                        WHEN cr.final_verdict = 'approve'
+                             AND w.status = 'landed'
+                             AND COALESCE(rn.failure_class, '') NOT LIKE 'gate_%'
+                        THEN 1
+                        WHEN cr.final_verdict = 'reject'
+                             AND w.status IN ('ready_to_land', 'landed')
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS passes,
+                SUM(
+                    CASE
+                        WHEN cr.final_verdict = 'approve'
+                             AND (COALESCE(rn.failure_class, '') LIKE 'gate_%' OR rn.status = 'failed')
+                        THEN 1
+                        WHEN cr.final_verdict = 'reject'
+                             AND w.status = 'parked'
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS failures,
+                0.0 AS quota_sum,
+                0 AS quota_cnt,
+                SUM(CASE WHEN cr.duration_sec > 0 THEN cr.duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
+                SUM(CASE WHEN cr.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
+                SUM(CASE WHEN cr.est_cost_usd > 0 THEN cr.est_cost_usd ELSE 0.0 END) AS cost_sum,
+                SUM(CASE WHEN cr.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+            FROM chair_rulings cr
+            LEFT JOIN runs rn ON rn.run_id = cr.run_id
+            LEFT JOIN work_items w ON w.item = cr.item
+            WHERE cr.chair_pool NOT IN ('mechanical', 'injected', 'injected-chair')
+            GROUP BY cr.chair_pool, cr.chair_model, raw_effort
             """
         ).fetchall()
 
@@ -2010,7 +2205,7 @@ class FactoryStore:
             "gemini-4-carbon-high": ("carbon", "high"),
         }
         merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        for raw in [*run_rows, *rev_rows]:
+        for raw in [*run_rows, *rev_rows, *role_rows, *chair_rows]:
             cls_name = normalize_melody_class(str(raw["melody_class"]))
             pool = str(raw["pool"])
             raw_m = str(raw["model"])
@@ -2019,7 +2214,9 @@ class FactoryStore:
             key = (cls_name, pool, model, effort)
             passes = int(raw["passes"] or 0)
             failures = int(raw["failures"] or 0)
-            if passes + failures <= 0:
+            c_sum = float(raw["cost_sum"] or 0.0)
+            c_cnt = int(raw["cost_cnt"] or 0)
+            if passes + failures <= 0 and c_cnt <= 0:
                 continue
             q_sum = float(raw["quota_sum"] or 0.0)
             q_cnt = int(raw["quota_cnt"] or 0)
@@ -2038,6 +2235,8 @@ class FactoryStore:
                     "q_cnt": q_cnt,
                     "w_sum": w_sum,
                     "w_cnt": w_cnt,
+                    "c_sum": c_sum,
+                    "c_cnt": c_cnt,
                 }
             else:
                 cur["passes"] += passes
@@ -2046,6 +2245,8 @@ class FactoryStore:
                 cur["q_cnt"] += q_cnt
                 cur["w_sum"] += w_sum
                 cur["w_cnt"] += w_cnt
+                cur["c_sum"] += c_sum
+                cur["c_cnt"] += c_cnt
 
         out: list[dict[str, Any]] = []
         for entry in merged.values():
@@ -2059,6 +2260,7 @@ class FactoryStore:
                     "failures": entry["failures"],
                     "avg_quota_pct": (entry["q_sum"] / entry["q_cnt"]) if entry["q_cnt"] > 0 else None,
                     "avg_wall_min": (entry["w_sum"] / entry["w_cnt"]) if entry["w_cnt"] > 0 else None,
+                    "avg_cost_usd": (entry["c_sum"] / entry["c_cnt"]) if entry["c_cnt"] > 0 else None,
                 }
             )
         return out

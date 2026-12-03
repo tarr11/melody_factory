@@ -27,6 +27,7 @@ from .config import FactoryConfig
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
 from .spec import summarize_diff_footprint
+from .usage import unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, is_proc_zombie
 
 _JOB_ID_RE = re.compile(
@@ -361,6 +362,9 @@ def write_worker_brief(
             "- Move 4 (Dominance check on stepping stones & reused owners): Never introduce a temporary stepping-stone "
             "with >= dependencies than the real target, never invent pre-launch state migrations, inspect `requires`/imports "
             "of any reused file against Spec Non-goals, and obey `CLAUDE.md` language/ratchet invariants.\n"
+            "- Citation & New-Path Rule: Every backticked repo path in `.md` files that does not exist yet at HEAD MUST be "
+            "marked `(new)` on that same line (or verified with `PYTHONPATH=/home/doug/dev/factory python3 -m factory.cli check-citations --worktree "
+            f"{worktree_path}`).\n"
             "- Move 5 (1-second local truth probes & subtractive cut before commit): Before committing, run a "
             "quick local check against the real host library/binary (`python3 -c 'import sqlite3...'`, symbol/ABI check, "
             "CLI `--help`, or compiler check) for every concrete SQL statement, transaction state, FFI symbol, or CLI flag "
@@ -598,12 +602,26 @@ def poll_and_advance_runs(
         wall_minutes = max(0.1, total_exec / 60.0)
 
         pool_id = str(run.get("pool") or "")
+        model_id = str(run.get("model") or "")
+        run_dir_p = cfg.effective_runs_dir / run_id
+        w_res_txt = (run_dir_p / "worker_result.txt").read_text(encoding="utf-8", errors="replace") if (run_dir_p / "worker_result.txt").is_file() else ""
+        w_log_txt = (run_dir_p / "worker.log").read_text(encoding="utf-8", errors="replace")[-16_000:] if (run_dir_p / "worker.log").is_file() else ""
+        codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
+        _unw, w_usage = unwrap_cli_output_and_usage(
+            w_res_txt if w_res_txt.strip() else w_log_txt,
+            log_text=w_log_txt,
+            pool=pool_id,
+            model=model_id,
+            cards=cfg.model_cards,
+            codex_session_dir=codex_sdir,
+            started_at=float(run.get("started_at") or 0.0) or None,
+        )
         quota_before = run.get("quota_before_pct")
         quota_after = quotas[pool_id].remaining_pct if (quotas and pool_id in quotas) else None
         quota_delta = (
             max(0.0, float(quota_before) - float(quota_after))
             if (quota_before is not None and quota_after is not None)
-            else 1.0
+            else 0.0
         )
 
         score_loc, rust_loc = (
@@ -620,6 +638,10 @@ def poll_and_advance_runs(
                 score_gap_receipt_path=gap_receipt,
                 quota_delta_pct=quota_delta,
                 wall_minutes=wall_minutes,
+                input_tokens=w_usage.uncached_input_tokens,
+                cached_tokens=w_usage.cached_tokens,
+                output_tokens=w_usage.output_tokens,
+                est_cost_usd=w_usage.est_cost_usd,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
                 now=now,
@@ -634,6 +656,10 @@ def poll_and_advance_runs(
                 failure_signature=f"worker_exit:{exit_code}",
                 quota_delta_pct=quota_delta,
                 wall_minutes=wall_minutes,
+                input_tokens=w_usage.uncached_input_tokens,
+                cached_tokens=w_usage.cached_tokens,
+                output_tokens=w_usage.output_tokens,
+                est_cost_usd=w_usage.est_cost_usd,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
                 now=now,
@@ -745,6 +771,10 @@ def poll_and_advance_runs(
                 failure_signature=f"review_reject:{rev.rejection_reason}",
                 quota_delta_pct=quota_delta,
                 wall_minutes=wall_minutes,
+                input_tokens=w_usage.uncached_input_tokens,
+                cached_tokens=w_usage.cached_tokens,
+                output_tokens=w_usage.output_tokens,
+                est_cost_usd=w_usage.est_cost_usd,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
                 changed_files_count=files_cnt,
@@ -794,6 +824,10 @@ def poll_and_advance_runs(
             head_sha=head_sha,
             quota_delta_pct=quota_delta,
             wall_minutes=wall_minutes,
+            input_tokens=w_usage.uncached_input_tokens,
+            cached_tokens=w_usage.cached_tokens,
+            output_tokens=w_usage.output_tokens,
+            est_cost_usd=w_usage.est_cost_usd,
             score_loc_delta=score_loc,
             rust_loc_delta=rust_loc,
             changed_files_count=files_cnt,

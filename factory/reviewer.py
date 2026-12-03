@@ -30,6 +30,7 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
+from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import check_diff_against_sealed_languages, validate_acceptance_spec
 from .state import VALID_REJECTION_REASONS, VALID_REVIEW_VERDICTS, FactoryStore, WorkItemRow
 
@@ -441,23 +442,17 @@ def select_dual_red_team_reviewers(
     chosen = [first]
     first_pool = first[0]
     remaining_pools = set(config.reviewer_commands.keys()) - {first_pool}
-    # First reviewer is already strictly cross-vendor from `worker_pool`; for the second parallel
-    # red-teamer in design_review, prefer claude/codex Tier-3 arms over slower Tier-2 fallbacks.
-    tier3_pools = ({p for p in remaining_pools if p in {"claude", "codex"}} if review_stage == "design_review" else set())
-    if tier3_pools:
-        remaining_pools = tier3_pools
-    elif worker_pool and len(remaining_pools - {worker_pool}) > 0:
-        remaining_pools = remaining_pools - {worker_pool}
     if not remaining_pools:
         return chosen
-
+    # First reviewer is already strictly cross-vendor from `worker_pool`; second red-teamer
+    # routes via BanditRouter across all remaining configured pools (penalizing slow/timing-out arms empirically).
     if router is not None:
         try:
             choice2 = router.select_arm(
                 review_stage,
                 quotas or {},
                 round_number=max(2, round_number),
-                exclude_pools={first_pool, *(({worker_pool} if worker_pool in ( set(config.reviewer_commands.keys()) - remaining_pools ) else set()))},
+                exclude_pools={first_pool},
                 allowed_pools=remaining_pools,
             )
             p2 = choice2.arm.pool
@@ -986,12 +981,85 @@ def review_completed_run(
         settled_out_of_bounds=settled_oob,
     )
 
+    codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
+
+    def _record_role_error(
+        role_cls: str,
+        sel: tuple[str, str, str, str, tuple[str, ...]],
+        dur_s: float,
+        exc: Exception,
+    ) -> None:
+        p_e, m_e, _cli_e, eff_e, _argv_e = sel
+        store.record_role_arm_outcome(
+            run_id=run_id,
+            item=item.item,
+            melody_class=role_cls,
+            pool=p_e,
+            model=m_e,
+            effort=eff_e,
+            succeeded=False,
+            duration_sec=dur_s,
+            detail=f"error:{type(exc).__name__}",
+            now=now,
+        )
+        if router is not None:
+            router.record_outcome(
+                f"{role_cls}:{m_e}:{eff_e}:{p_e}",
+                clean_land=False,
+                wall_minutes=max(0.1, dur_s / 60.0),
+            )
+
+    def _invoke_tracked_reviewer(
+        sel: tuple[str, str, str, str, tuple[str, ...]],
+        *,
+        r_dir: Path,
+        p_path: Path,
+        g_common: str,
+        role_cls: str,
+        suffix: str = "",
+    ) -> tuple[str, str, str, str, UsageMetrics, float]:
+        t_arm0 = time.time()
+        try:
+            p_i, m_i, eff_i, raw_i = _invoke_one_cli_reviewer(
+                selected=sel,
+                run_dir=r_dir,
+                prompt_path=p_path,
+                worktree_path=worktree_path,
+                git_common=g_common,
+                run_id=run_id,
+                item_id=item.item,
+                suffix=suffix,
+            )
+            dur_s = max(0.01, time.time() - t_arm0)
+            unwrapped_i, usage_i = unwrap_cli_output_and_usage(
+                raw_i,
+                pool=p_i,
+                model=m_i,
+                cards=config.model_cards,
+                codex_session_dir=codex_sdir,
+                started_at=t_arm0,
+            )
+            return p_i, m_i, eff_i, unwrapped_i, usage_i, dur_s
+        except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
+            _record_role_error(role_cls, sel, max(0.01, time.time() - t_arm0), exc)
+            raise
+
     reviewer_effort = "high"
+    rev_usage = UsageMetrics()
+    eval_entries: list[tuple[str, str, str, str, str, str, UsageMetrics, float]] = []
+
     if reviewer_fn is not None:
         reviewer_pool = "injected"
         reviewer_model = "injected-cold-reviewer"
         raw_reply = reviewer_fn(prompt, item, unified_diff)
-        verdict, reason, notes = parse_reviewer_json(raw_reply)
+        unwrapped_reply, rev_usage = unwrap_cli_output_and_usage(
+            raw_reply,
+            pool=reviewer_pool,
+            model=reviewer_model,
+            cards=config.model_cards,
+        )
+        verdict, reason, notes = parse_reviewer_json(unwrapped_reply)
+        eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, 0.05))
     elif review_stage == "design_review" and len(config.reviewer_commands) >= 2:
         dual = select_dual_red_team_reviewers(
             config,
@@ -1017,14 +1085,12 @@ def review_completed_run(
         with ThreadPoolExecutor(max_workers=len(dual)) as ex:
             futs = [
                 ex.submit(
-                    _invoke_one_cli_reviewer,
-                    selected=sel,
-                    run_dir=run_dir,
-                    prompt_path=prompt_path,
-                    worktree_path=worktree_path,
-                    git_common=git_common,
-                    run_id=run_id,
-                    item_id=item.item,
+                    _invoke_tracked_reviewer,
+                    sel,
+                    r_dir=run_dir,
+                    p_path=prompt_path,
+                    g_common=git_common,
+                    role_cls=review_stage,
                 )
                 for sel in dual
             ]
@@ -1045,32 +1111,54 @@ def review_completed_run(
         if post_head != head_sha or post_dirty:
             raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
 
-        parsed_list: list[tuple[str, str, str, str, str, str]] = []
-        for r_pool, r_model, r_eff, r_raw in results:
-            v_i, r_i, n_i = parse_reviewer_json(r_raw)
-            parsed_list.append((r_pool, r_model, r_eff, v_i, r_i, n_i))
-            # Persist secondary review rows individually for full auditability
-            if len(parsed_list) > 1:
-                store.record_review(
-                    run_id=run_id,
-                    item=item.item,
-                    stage=review_stage,
-                    reviewer_pool=r_pool,
-                    reviewer_model=r_model,
-                    reviewer_effort=r_eff,
-                    spec_sha256=spec_sha,
-                    diff_sha256=diff_sha256,
-                    verdict=v_i,
-                    rejection_reason=r_i,
-                    notes=n_i,
-                    duration_sec=time.time() - rev_start,
-                    now=now,
+        tot_in = tot_c = tot_out = 0
+        tot_usd = 0.0
+        for idx_r, (r_pool, r_model, r_eff, r_unwrapped, u_i, dur_i) in enumerate(results):
+            try:
+                v_i, r_i, n_i = parse_reviewer_json(r_unwrapped)
+            except ValueError as exc:
+                _record_role_error(review_stage, dual[idx_r], dur_i, exc)
+                raise
+            eval_entries.append((r_pool, r_model, r_eff, v_i, r_i, n_i, u_i, dur_i))
+            tot_in += u_i.uncached_input_tokens
+            tot_c += u_i.cached_tokens
+            tot_out += u_i.output_tokens
+            tot_usd += u_i.est_cost_usd
+            # Persist individual per-arm review rows (without clobbering final item verdict) for live SQLite stats
+            store.record_review(
+                run_id=run_id,
+                item=item.item,
+                stage=review_stage,
+                reviewer_pool=r_pool,
+                reviewer_model=r_model,
+                reviewer_effort=r_eff,
+                spec_sha256=spec_sha,
+                diff_sha256=diff_sha256,
+                verdict=v_i,
+                rejection_reason=r_i,
+                notes=n_i,
+                duration_sec=dur_i,
+                input_tokens=u_i.uncached_input_tokens,
+                cached_tokens=u_i.cached_tokens,
+                output_tokens=u_i.output_tokens,
+                est_cost_usd=u_i.est_cost_usd,
+                update_item_verdict=False,
+                now=now,
+            )
+            if router is not None and u_i.est_cost_usd > 0.0:
+                router.record_outcome(
+                    f"{review_stage}:{r_model}:{r_eff}:{r_pool}",
+                    clean_land=True,
+                    zero_penalty=True,
+                    wall_minutes=max(0.1, dur_i / 60.0),
+                    cost_usd=u_i.est_cost_usd,
                 )
 
-        rejections = [entry for entry in parsed_list if entry[3] != "approve"]
-        reviewer_pool = "+".join(e[0] for e in parsed_list)
-        reviewer_model = "+".join(e[1] for e in parsed_list)
-        reviewer_effort = parsed_list[0][2]
+        rev_usage = UsageMetrics(tot_in, tot_c, tot_out, round(tot_usd, 6))
+        rejections = [entry for entry in eval_entries if entry[3] != "approve"]
+        reviewer_pool = "+".join(e[0] for e in eval_entries)
+        reviewer_model = "+".join(e[1] for e in eval_entries)
+        reviewer_effort = eval_entries[0][2]
         if rejections:
             verdict = "reject"
             reason = rejections[0][4]
@@ -1078,7 +1166,7 @@ def review_completed_run(
         else:
             verdict = "approve"
             reason = "none"
-            notes = " || ".join(f"[{e[0]}:{e[1]} PASS] {e[5]}" for e in parsed_list)
+            notes = " || ".join(f"[{e[0]}:{e[1]} PASS] {e[5]}" for e in eval_entries)
     else:
         selected = select_cross_vendor_reviewer(
             config,
@@ -1092,7 +1180,6 @@ def review_completed_run(
             raise RuntimeError(
                 "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
             )
-        reviewer_pool, reviewer_model, _cli_m, reviewer_effort, _argv_t = selected
         run_dir = config.effective_runs_dir / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = run_dir / "review_prompt.md"
@@ -1103,14 +1190,12 @@ def review_completed_run(
             text=True,
             check=True,
         ).stdout.strip()
-        reviewer_pool, reviewer_model, reviewer_effort, raw_reply = _invoke_one_cli_reviewer(
-            selected=selected,
-            run_dir=run_dir,
-            prompt_path=prompt_path,
-            worktree_path=worktree_path,
-            git_common=git_common,
-            run_id=run_id,
-            item_id=item.item,
+        reviewer_pool, reviewer_model, reviewer_effort, unwrapped_reply, rev_usage, dur_single = _invoke_tracked_reviewer(
+            selected,
+            r_dir=run_dir,
+            p_path=prompt_path,
+            g_common=git_common,
+            role_cls=review_stage,
         )
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -1126,7 +1211,21 @@ def review_completed_run(
         ).stdout.strip()
         if post_head != head_sha or post_dirty:
             raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
-        verdict, reason, notes = parse_reviewer_json(raw_reply)
+        try:
+            verdict, reason, notes = parse_reviewer_json(unwrapped_reply)
+        except ValueError as exc:
+            _record_role_error(review_stage, selected, dur_single, exc)
+            raise
+        eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, dur_single))
+        if router is not None and rev_usage.est_cost_usd > 0.0:
+            router.record_outcome(
+                f"{review_stage}:{reviewer_model}:{reviewer_effort}:{reviewer_pool}",
+                clean_land=True,
+                zero_penalty=True,
+                wall_minutes=max(0.1, dur_single / 60.0),
+                cost_usd=rev_usage.est_cost_usd,
+            )
+
     rev_end = time.time()
     store.record_phase_span(
         run_id=run_id,
@@ -1143,12 +1242,8 @@ def review_completed_run(
     should_run_chair = verdict == "reject" and (chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands)))
     if should_run_chair:
         chair_t0 = time.time()
-        rej_tuples: list[tuple[str, str, str, str]] = []
-        if "rejections" in locals() and rejections:
-            for r_pool_i, r_model_i, _r_eff_i, _v_i, r_reas_i, n_i in rejections:
-                rej_tuples.append((r_pool_i, r_model_i, r_reas_i, n_i))
-        else:
-            rej_tuples.append((reviewer_pool, reviewer_model, reason, notes))
+        rej_entries = [e for e in eval_entries if e[3] != "approve"]
+        rej_tuples = [(e[0], e[1], e[4], e[5]) for e in rej_entries]
 
         chair_prompt = build_chair_prompt(
             item=item,
@@ -1162,16 +1257,29 @@ def review_completed_run(
             reviewer_rejections=rej_tuples,
         )
         chair_decision: ChairDecision | None = None
+        chair_usage = UsageMetrics()
         if chair_fn is not None:
             raw_chair = chair_fn(chair_prompt, item)
-            chair_decision = parse_chair_json(
+            unwrapped_chair, chair_usage = unwrap_cli_output_and_usage(
                 raw_chair,
+                pool="injected-chair",
+                model="chair",
+                cards=config.model_cards,
+            )
+            chair_decision = parse_chair_json(
+                unwrapped_chair,
                 chair_pool="injected-chair",
                 chair_model="chair",
+                chair_effort="high",
                 fallback_reason=reason,
             )
         else:
-            chair_sel = select_chair_reviewer(config, router=router, quotas=quotas)
+            chair_sel = select_chair_reviewer(
+                config,
+                router=router,
+                quotas=quotas,
+                round_number=round_number,
+            )
             if chair_sel is not None:
                 run_dir = config.effective_runs_dir / run_id
                 run_dir.mkdir(parents=True, exist_ok=True)
@@ -1183,22 +1291,33 @@ def review_completed_run(
                     text=True,
                     check=True,
                 ).stdout.strip()
-                c_pool, c_model, _c_eff, raw_chair = _invoke_one_cli_reviewer(
-                    selected=chair_sel,
-                    run_dir=run_dir,
-                    prompt_path=chair_prompt_path,
-                    worktree_path=worktree_path,
-                    git_common=git_common,
-                    run_id=run_id,
-                    item_id=item.item,
+                c_pool, c_model, c_eff, unwrapped_chair, chair_usage, dur_chair = _invoke_tracked_reviewer(
+                    chair_sel,
+                    r_dir=run_dir,
+                    p_path=chair_prompt_path,
+                    g_common=git_common,
+                    role_cls="review_chair",
                     suffix="_chair",
                 )
-                chair_decision = parse_chair_json(
-                    raw_chair,
-                    chair_pool=c_pool,
-                    chair_model=c_model,
-                    fallback_reason=reason,
-                )
+                try:
+                    chair_decision = parse_chair_json(
+                        unwrapped_chair,
+                        chair_pool=c_pool,
+                        chair_model=c_model,
+                        chair_effort=c_eff,
+                        fallback_reason=reason,
+                    )
+                except ValueError as exc:
+                    _record_role_error("review_chair", chair_sel, dur_chair, exc)
+                    raise
+                if router is not None and chair_usage.est_cost_usd > 0.0:
+                    router.record_outcome(
+                        f"review_chair:{c_model}:{c_eff}:{c_pool}",
+                        clean_land=True,
+                        zero_penalty=True,
+                        wall_minutes=max(0.1, dur_chair / 60.0),
+                        cost_usd=chair_usage.est_cost_usd,
+                    )
 
         if chair_decision is not None:
             chair_t1 = time.time()
@@ -1218,6 +1337,7 @@ def review_completed_run(
                 spec_sha256=spec_sha,
                 chair_pool=chair_decision.chair_pool,
                 chair_model=chair_decision.chair_model,
+                chair_effort=chair_decision.chair_effort,
                 final_verdict=chair_decision.final_verdict,
                 rejection_reason=chair_decision.rejection_reason,
                 upheld=[{"finding": u.finding, "directive": u.directive} for u in chair_decision.upheld],
@@ -1229,8 +1349,43 @@ def review_completed_run(
                 escalate_recommendation=chair_decision.escalation.recommendation if chair_decision.escalation else None,
                 chair_summary=chair_decision.summary,
                 duration_sec=chair_t1 - chair_t0,
+                input_tokens=chair_usage.uncached_input_tokens,
+                cached_tokens=chair_usage.cached_tokens,
+                output_tokens=chair_usage.output_tokens,
+                est_cost_usd=chair_usage.est_cost_usd,
                 now=now,
             )
+            # Closed-loop feedback onto Cold Reviewers from Chair ruling:
+            #   - If Chair overruled 100% of findings (`approve`), penalize the weed-chasing reviewer arm(s).
+            #   - If Chair upheld >= 1 finding, reward the rejecting reviewer arm(s).
+            reviewer_upheld = chair_decision.final_verdict != "approve"
+            for rp_i, rm_i, reff_i, _rv_i, _rr_i, _rn_i, ru_i, rdur_i in rej_entries:
+                if rp_i in {"injected", "mechanical"}:
+                    continue
+                store.record_role_arm_outcome(
+                    run_id=run_id,
+                    item=item.item,
+                    melody_class=review_stage,
+                    pool=rp_i,
+                    model=rm_i,
+                    effort=reff_i,
+                    succeeded=reviewer_upheld,
+                    duration_sec=rdur_i,
+                    input_tokens=ru_i.uncached_input_tokens,
+                    cached_tokens=ru_i.cached_tokens,
+                    output_tokens=ru_i.output_tokens,
+                    est_cost_usd=ru_i.est_cost_usd,
+                    detail="chair_upheld" if reviewer_upheld else "chair_overruled_out_of_bounds",
+                    now=now,
+                )
+                if router is not None:
+                    router.record_outcome(
+                        f"{review_stage}:{rm_i}:{reff_i}:{rp_i}",
+                        clean_land=reviewer_upheld,
+                        wall_minutes=max(0.1, rdur_i / 60.0),
+                        cost_usd=ru_i.est_cost_usd if ru_i.est_cost_usd > 0 else None,
+                    )
+
             if chair_decision.final_verdict == "approve":
                 verdict = "approve"
                 reason = "none"
@@ -1262,6 +1417,10 @@ def review_completed_run(
         rejection_reason=reason,
         notes=notes,
         duration_sec=final_end - t0,
+        input_tokens=rev_usage.uncached_input_tokens,
+        cached_tokens=rev_usage.cached_tokens,
+        output_tokens=rev_usage.output_tokens,
+        est_cost_usd=rev_usage.est_cost_usd,
         now=now,
     )
     return ReviewOutcome(

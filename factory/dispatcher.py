@@ -571,6 +571,10 @@ class Dispatcher:
         score_gap_receipt_path: Path | None = None,
         quota_delta_pct: float = 1.0,
         wall_minutes: float = 5.0,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
         score_loc_delta: int = 0,
         rust_loc_delta: int = 0,
         changed_files_count: int | None = None,
@@ -631,6 +635,7 @@ class Dispatcher:
                 zero_penalty=True,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,
+                cost_usd=est_cost_usd if est_cost_usd > 0 else None,
             )
             self.store.save_bandit_posterior(post, now=ts)
             self.store.record_metric(
@@ -657,6 +662,10 @@ class Dispatcher:
                 exit_code=0,
                 head_sha=head_sha,
                 quota_delta_pct=quota_delta_pct,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                est_cost_usd=est_cost_usd,
                 now=ts,
             )
             restored_round = max(1, row.round_count - 1)
@@ -683,6 +692,10 @@ class Dispatcher:
                     exit_code=0,
                     head_sha=head_sha,
                     quota_delta_pct=quota_delta_pct,
+                    input_tokens=input_tokens,
+                    cached_tokens=cached_tokens,
+                    output_tokens=output_tokens,
+                    est_cost_usd=est_cost_usd,
                     now=ts,
                 )
                 is_docs_only_deliverable = tuple(row.allowed_languages) == ("docs",) and bool(branch_ref and head_sha)
@@ -699,6 +712,7 @@ class Dispatcher:
                     zero_penalty=False,
                     quota_delta_pct=quota_delta_pct,
                     wall_minutes=wall_minutes,
+                    cost_usd=est_cost_usd if est_cost_usd > 0 else None,
                 )
                 self.store.save_bandit_posterior(post, now=ts)
                 if is_docs_only_deliverable:
@@ -742,6 +756,7 @@ class Dispatcher:
                 zero_penalty=False,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,
+                cost_usd=est_cost_usd if est_cost_usd > 0 else None,
             )
             self.store.save_bandit_posterior(post, now=ts)
             return "ready_to_land"
@@ -766,6 +781,7 @@ class Dispatcher:
             zero_penalty=host_signal_abort,
             quota_delta_pct=quota_delta_pct,
             wall_minutes=wall_minutes,
+            cost_usd=est_cost_usd if est_cost_usd > 0 else None,
         )
         self.store.save_bandit_posterior(post, now=ts)
         new_failures = row.consecutive_failures + 1

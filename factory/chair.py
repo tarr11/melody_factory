@@ -55,6 +55,7 @@ class ChairDecision:
     summary: str
     chair_pool: str
     chair_model: str
+    chair_effort: str = "high"
 
 
 def format_out_of_bounds_ledger(topics: list[dict[str, str]] | tuple[dict[str, str], ...]) -> str:
@@ -78,35 +79,26 @@ def select_chair_reviewer(
     *,
     router: BanditRouter | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    round_number: int = 1,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Select Principal Chair model (prefers claude:fable:xhigh per smart-model-means-fable.md, else codex:astra:xhigh)."""
+    """Route Review Chair via BanditRouter (`review_chair` class, Tier-3 model-card ceiling)."""
     if not config.reviewer_commands:
         return None
-    for preferred_pool, preferred_model, preferred_eff in (
-        ("claude", "fable", "xhigh"),
-        ("codex", "astra", "xhigh"),
-    ):
-        if preferred_pool not in config.reviewer_commands:
-            continue
-        if quotas and preferred_pool in quotas and quotas[preferred_pool].remaining_pct <= 2.0:
-            continue
-        cli_model = config.resolve_cli_model(preferred_model, preferred_eff)
-        return (
-            preferred_pool,
-            preferred_model,
-            cli_model,
-            preferred_eff,
-            config.reviewer_commands[preferred_pool],
-        )
+    avail_pools = set(config.reviewer_commands.keys())
     if router is not None:
-        try:
-            choice = router.select_arm("design_review", quotas or {}, round_number=3)
-            p = choice.arm.pool
-            if p in config.reviewer_commands:
+        for cls_name in ("review_chair", "design_review"):
+            try:
+                choice = router.select_arm(
+                    cls_name,
+                    quotas or {},
+                    round_number=max(1, int(round_number)),
+                    allowed_pools=avail_pools,
+                )
+                p = choice.arm.pool
                 cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort)
                 return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
-        except RuntimeError:
-            pass
+            except RuntimeError:
+                continue
     p0 = next(iter(config.reviewer_commands))
     m0, e0 = config.reviewer_models.get(p0, ("default-chair", "high"))
     return p0, m0, config.resolve_cli_model(m0, e0), e0, config.reviewer_commands[p0]
@@ -213,6 +205,7 @@ def parse_chair_json(
     *,
     chair_pool: str,
     chair_model: str,
+    chair_effort: str = "high",
     fallback_reason: str = "bug",
 ) -> ChairDecision:
     """Parse and validate Chair JSON output; forbid empty rulings when findings were submitted."""
@@ -294,4 +287,5 @@ def parse_chair_json(
         summary=summary,
         chair_pool=chair_pool,
         chair_model=chair_model,
+        chair_effort=chair_effort,
     )

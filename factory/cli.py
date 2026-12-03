@@ -43,6 +43,14 @@ def build_parser() -> argparse.ArgumentParser:
     hold_p.add_argument("--item", required=True)
     hold_p.add_argument("--release", action="store_true", help="Clear hold_landing so next tick lands the item")
 
+    cit_p = sub.add_parser("check-citations", help="Run 1-second deterministic markdown link/citation check on a worktree")
+    cit_p.add_argument("--worktree", required=True)
+    cit_p.add_argument("--base", default="origin/master")
+
+    diag_p = sub.add_parser("approve-diagnosis", help="Record whole-path diagnosis and re-queue a paused_diagnosis item")
+    diag_p.add_argument("--item", required=True)
+    diag_p.add_argument("--note", required=True)
+
     spec_p = sub.add_parser("attach-spec", help="Validate and attach a 15-25 line Acceptance Spec")
     spec_p.add_argument("--spec-file", required=True)
     spec_p.add_argument("--approved-by", default=None)
@@ -90,6 +98,35 @@ def main(argv: list[str] | None = None) -> int:
         from dataclasses import replace
 
         cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
+
+    if args.command == "check-citations":
+        from .reviewer import check_markdown_citations_and_links
+
+        wt = Path(args.worktree).resolve()
+        diff_p = subprocess.run(
+            ["git", "-C", str(wt), "diff", "--name-only", "--no-renames", args.base, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        changed = tuple(ln.strip() for ln in diff_p.stdout.splitlines() if ln.strip())
+        udiff = subprocess.run(
+            ["git", "-C", str(wt), "diff", "--no-renames", args.base, "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        errs = check_markdown_citations_and_links(
+            worktree_path=wt,
+            changed_paths=changed,
+            unified_diff=udiff,
+        )
+        if errs:
+            for e in errs:
+                print(f"FAIL: {e}", file=sys.stderr)
+            return 1
+        print(f"OK: {len(changed)} changed file(s) passed citation & link gate")
+        return 0
 
     if args.command == "serve-web":
         server = create_web_server(cfg, host=args.host, port=args.port)
@@ -152,6 +189,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "hold-landing":
             store.set_item_hold_landing(args.item, not args.release)
             print(f"hold_landing={not args.release} for {args.item}")
+            return 0
+
+        if args.command == "approve-diagnosis":
+            store.update_item_state(
+                args.item,
+                status="queued",
+                consecutive_failures=0,
+                diagnosis_note=args.note,
+            )
+            print(f"re-queued {args.item} with diagnosis_note")
             return 0
 
         if args.command == "attach-spec":

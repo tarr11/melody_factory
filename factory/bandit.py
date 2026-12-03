@@ -18,6 +18,7 @@ Key properties:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import random
 import re
 from typing import Any
@@ -29,6 +30,7 @@ MELODY_CLASSES: tuple[str, ...] = (
     "scoped_spec_draft",
     "architectural_design",
     "design_review",
+    "review_chair",
     # Build stages (classified from approved design + spec)
     "mechanical_sync",
     "score_ui",
@@ -47,6 +49,7 @@ MELODY_CLASS_STAGE: dict[str, str] = {
     "scoped_spec_draft": "design",
     "architectural_design": "design",
     "design_review": "design_review",
+    "review_chair": "review_chair",
     "mechanical_sync": "build",
     "score_ui": "build",
     "score_workflow": "build",
@@ -64,6 +67,7 @@ MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "scoped_spec_draft": 1,
     "architectural_design": 3,
     "design_review": 3,
+    "review_chair": 3,
     "mechanical_sync": 1,
     "score_ui": 1,
     "score_workflow": 2,
@@ -98,6 +102,9 @@ class ModelCardSpec:
     supported_efforts: tuple[str, ...]
     ceiling_tier: int  # 1 = focused/mini/flash, 2 = everyday/multi-component, 3 = frontier systems/review
     effort_quota_priors: dict[str, float] = field(default_factory=dict)
+    input_usd_per_mtok: float = 2.50
+    cached_input_usd_per_mtok: float = 0.25
+    output_usd_per_mtok: float = 12.00
     summary: str = ""
 
     def __post_init__(self) -> None:
@@ -115,6 +122,35 @@ class ModelCardSpec:
     def quota_prior_for(self, effort: str) -> float:
         return float(self.effort_quota_priors.get(effort, 2.0))
 
+    def compute_cost_usd(
+        self,
+        *,
+        uncached_input_tokens: int,
+        cached_tokens: int,
+        output_tokens: int,
+    ) -> float:
+        cost = (
+            max(0, int(uncached_input_tokens)) * self.input_usd_per_mtok
+            + max(0, int(cached_tokens)) * self.cached_input_usd_per_mtok
+            + max(0, int(output_tokens)) * self.output_usd_per_mtok
+        ) / 1_000_000.0
+        return round(cost, 6)
+
+    def cost_prior_usd_for(self, effort: str) -> float:
+        out_mtok = {
+            "low": 0.005,
+            "medium": 0.012,
+            "high": 0.025,
+            "xhigh": 0.045,
+            "max": 0.075,
+        }.get(effort, 0.020)
+        return round(
+            0.03 * self.input_usd_per_mtok
+            + 0.12 * self.cached_input_usd_per_mtok
+            + out_mtok * self.output_usd_per_mtok,
+            4,
+        )
+
 
 DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     # OpenAI / Codex (`models_cache.json` + OpenAI Reasoning Guide)
@@ -124,6 +160,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high"),
         ceiling_tier=1,
         effort_quota_priors={"low": 0.4, "medium": 0.7, "high": 1.1},
+        input_usd_per_mtok=0.40,
+        cached_input_usd_per_mtok=0.10,
+        output_usd_per_mtok=1.60,
         summary="Mini model for focused, mechanical edits and formatting",
     ),
     ModelCardSpec(
@@ -132,6 +171,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high", "xhigh"),
         ceiling_tier=2,
         effort_quota_priors={"low": 0.6, "medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        input_usd_per_mtok=1.50,
+        cached_input_usd_per_mtok=0.375,
+        output_usd_per_mtok=6.00,
         summary="Everyday coding and multi-component engineering across effort tiers",
     ),
     ModelCardSpec(
@@ -140,6 +182,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high", "xhigh", "max"),
         ceiling_tier=3,
         effort_quota_priors={"low": 0.9, "medium": 1.6, "high": 2.8, "xhigh": 4.2, "max": 6.0},
+        input_usd_per_mtok=2.50,
+        cached_input_usd_per_mtok=0.625,
+        output_usd_per_mtok=15.00,
         summary="Frontier model for demanding systems reasoning, design, and cold review (default effort: low)",
     ),
     # Anthropic / Claude (Anthropic Model & Effort Docs; `fable` replaces `opus`)
@@ -149,6 +194,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high"),
         ceiling_tier=1,
         effort_quota_priors={"low": 0.3, "medium": 0.5, "high": 0.9},
+        input_usd_per_mtok=0.80,
+        cached_input_usd_per_mtok=0.08,
+        output_usd_per_mtok=4.00,
         summary="Fastest tier for classification, extraction, and mechanical edits",
     ),
     ModelCardSpec(
@@ -157,6 +205,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high"),
         ceiling_tier=2,
         effort_quota_priors={"low": 0.8, "medium": 1.4, "high": 2.4},
+        input_usd_per_mtok=3.00,
+        cached_input_usd_per_mtok=0.30,
+        output_usd_per_mtok=15.00,
         summary="Balanced everyday software engineering and multi-module coding",
     ),
     ModelCardSpec(
@@ -165,6 +216,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("low", "medium", "high", "xhigh", "max"),
         ceiling_tier=3,
         effort_quota_priors={"low": 1.2, "medium": 2.2, "high": 3.8, "xhigh": 5.5, "max": 7.5},
+        input_usd_per_mtok=15.00,
+        cached_input_usd_per_mtok=1.50,
+        output_usd_per_mtok=75.00,
         summary="Frontier Claude model for architectural design, deep invariants, diagnosis, and cold review",
     ),
     # Google / Gemini (`agy` CLI + Gemini Thinking Guide)
@@ -174,6 +228,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("high",),
         ceiling_tier=1,
         effort_quota_priors={"high": 0.6},
+        input_usd_per_mtok=0.30,
+        cached_input_usd_per_mtok=0.075,
+        output_usd_per_mtok=2.50,
         summary="Flash workhorse for scoped plan drafts, first-pass diagnosis, unit tests, and UI scaffolding",
     ),
     ModelCardSpec(
@@ -182,6 +239,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("medium", "high", "xhigh"),
         ceiling_tier=2,
         effort_quota_priors={"medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        input_usd_per_mtok=1.25,
+        cached_input_usd_per_mtok=0.31,
+        output_usd_per_mtok=10.00,
         summary="Standard multi-step feature and cross-module implementation",
     ),
     ModelCardSpec(
@@ -190,6 +250,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         supported_efforts=("medium", "high"),
         ceiling_tier=3,
         effort_quota_priors={"medium": 1.8, "high": 3.0},
+        input_usd_per_mtok=2.50,
+        cached_input_usd_per_mtok=0.625,
+        output_usd_per_mtok=15.00,
         summary="Deep multi-file architectural analysis, invariants, and gating review",
     ),
 )
@@ -219,6 +282,13 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "design_review": (
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "review_chair": (
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",
@@ -403,6 +473,7 @@ class ArmSpec:
     pool: str  # e.g. "codex", "claude", "agy"
     tier: int  # within-class role: 1 = cheaper discovery, 2 = workhorse, 3 = escalated retry
     quota_prior_pct: float = 2.0
+    cost_prior_usd: float = 0.25
 
     def __post_init__(self) -> None:
         if self.model.lower() in FORBIDDEN_MODELS or "opus" in self.model.lower():
@@ -474,6 +545,7 @@ def build_arms_from_model_cards(
                     pool=pool,
                     tier=arm_tier,
                     quota_prior_pct=card.quota_prior_for(effort),
+                    cost_prior_usd=card.cost_prior_usd_for(effort),
                 )
             )
     return tuple(built)
@@ -517,6 +589,7 @@ class ArmPosterior:
     observations: int = 0
     ewma_quota_pct: float = 2.0
     ewma_wall_min: float = 10.0
+    ewma_cost_usd: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -536,22 +609,32 @@ class BanditRouter:
         *,
         explore_rate: float = 0.125,
         cost_scale: float = 0.04,
+        token_cost_scale: float = 0.08,
         rng: random.Random | None = None,
     ) -> None:
         if not (0.0 <= explore_rate <= 0.50):
             raise ValueError(f"explore_rate must be in [0.0, 0.5], got {explore_rate}")
         self.explore_rate = explore_rate
         self.cost_scale = cost_scale
+        self.token_cost_scale = token_cost_scale
         self._rng = rng or random.Random()
         self.posteriors: dict[str, ArmPosterior] = {
-            arm.arm_key: ArmPosterior(arm=arm, ewma_quota_pct=max(0.1, arm.quota_prior_pct))
+            arm.arm_key: ArmPosterior(
+                arm=arm,
+                ewma_quota_pct=max(0.1, arm.quota_prior_pct),
+                ewma_cost_usd=max(0.005, arm.cost_prior_usd),
+            )
             for arm in arms
         }
 
     def register_arm(self, arm: ArmSpec) -> None:
         self.posteriors.setdefault(
             arm.arm_key,
-            ArmPosterior(arm=arm, ewma_quota_pct=max(0.1, arm.quota_prior_pct)),
+            ArmPosterior(
+                arm=arm,
+                ewma_quota_pct=max(0.1, arm.quota_prior_pct),
+                ewma_cost_usd=max(0.005, arm.cost_prior_usd),
+            ),
         )
 
     def load_posterior(
@@ -563,6 +646,7 @@ class BanditRouter:
         observations: int,
         ewma_quota_pct: float,
         ewma_wall_min: float,
+        ewma_cost_usd: float | None = None,
     ) -> None:
         self.posteriors[arm.arm_key] = ArmPosterior(
             arm=arm,
@@ -571,6 +655,7 @@ class BanditRouter:
             observations=max(0, observations),
             ewma_quota_pct=max(0.05, ewma_quota_pct),
             ewma_wall_min=max(0.1, ewma_wall_min),
+            ewma_cost_usd=max(0.005, ewma_cost_usd if ewma_cost_usd is not None else arm.cost_prior_usd),
         )
 
     def hydrate_from_live_rows(self, rows: list[dict[str, Any]]) -> None:
@@ -581,6 +666,7 @@ class BanditRouter:
             post.observations = 0
             post.ewma_quota_pct = max(0.1, post.arm.quota_prior_pct)
             post.ewma_wall_min = 10.0
+            post.ewma_cost_usd = max(0.005, post.arm.cost_prior_usd)
 
         for row in rows:
             raw_cls = str(row.get("melody_class") or "single_module_rust")
@@ -613,6 +699,9 @@ class BanditRouter:
             avg_m = row.get("avg_wall_min")
             if avg_m is not None and float(avg_m) > 0.0:
                 post.ewma_wall_min = max(0.1, float(avg_m))
+            avg_c = row.get("avg_cost_usd")
+            if avg_c is not None and float(avg_c) > 0.0:
+                post.ewma_cost_usd = max(0.005, float(avg_c))
 
     def has_available_arm(
         self,
@@ -697,7 +786,9 @@ class BanditRouter:
             )
             sampled_prob = self._rng.betavariate(post.alpha, post.beta)
             scarcity = snap.scarcity_weight()
-            penalty = self.cost_scale * scarcity * post.ewma_quota_pct
+            quota_penalty = self.cost_scale * scarcity * post.ewma_quota_pct
+            token_penalty = self.token_cost_scale * math.log1p(max(0.0, post.ewma_cost_usd))
+            penalty = quota_penalty + token_penalty
             speed_penalty = 0.002 * min(post.ewma_wall_min, 60.0)
             utility = sampled_prob - penalty - speed_penalty
             if utility > best_utility:
@@ -720,6 +811,7 @@ class BanditRouter:
         zero_penalty: bool = False,
         quota_delta_pct: float = 0.0,
         wall_minutes: float = 1.0,
+        cost_usd: float | None = None,
     ) -> ArmPosterior:
         if arm_key not in self.posteriors:
             parts = arm_key.split(":")
@@ -730,7 +822,14 @@ class BanditRouter:
                 raise KeyError(f"unknown bandit arm: {arm_key}")
         post = self.posteriors[arm_key]
         weight = 0.25
-        post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * max(0.05, quota_delta_pct)
+        if quota_delta_pct > 0.0:
+            post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * quota_delta_pct
+        elif cost_usd is not None and cost_usd > 0.0:
+            # Estimate subscription window burn when coarse integer pool snapshots did not tick
+            est_pct = max(0.05, min(15.0, cost_usd * 2.5))
+            post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * est_pct
+        if cost_usd is not None and cost_usd > 0.0:
+            post.ewma_cost_usd = (1.0 - weight) * post.ewma_cost_usd + weight * max(0.005, cost_usd)
         post.ewma_wall_min = (1.0 - weight) * post.ewma_wall_min + weight * max(0.1, wall_minutes)
         if not zero_penalty:
             post.observations += 1
