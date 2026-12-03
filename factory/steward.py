@@ -557,21 +557,37 @@ def run_steward_sweep(
                 now=now,
             )
         elif decision.action == "escalate":
-            store.update_item_state(
-                row.item,
-                status="paused_escalated",
-                park_reason=decision.question_for_doug,
-                diagnosis_note=note_str,
+            from .proxy import adjudicate_escalation_via_proxy
+
+            p_dec = adjudicate_escalation_via_proxy(
+                config=cfg,
+                store=store,
+                router=router,
+                quotas=quotas,
+                item=row,
+                run_id=inc.run_id,
+                source_role="factory_steward",
+                question=decision.question_for_doug,
+                recommendation=decision.recommendation,
                 now=now,
             )
-            store.add_inbox_event(
-                category="needs_you",
-                item=row.item,
-                summary=decision.question_for_doug,
-                detail=f"Steward recommendation: {decision.recommendation}",
-                push_notify=True,
-                now=now,
-            )
+            if p_dec.action == "decide_and_continue":
+                store.update_item_state(
+                    row.item,
+                    status="queued",
+                    consecutive_failures=0,
+                    park_reason=None,
+                    diagnosis_note=f"[Doug's Proxy — unreviewed guess]: {p_dec.decision_made} (Why: {p_dec.why})",
+                    now=now,
+                )
+            else:
+                store.update_item_state(
+                    row.item,
+                    status="parked_for_doug",
+                    park_reason=p_dec.decision_made,
+                    diagnosis_note=f"[Parked for Doug via agy ({p_dec.reserved_reason})]: {p_dec.decision_made}",
+                    now=now,
+                )
 
         store.record_steward_action(
             item=row.item,

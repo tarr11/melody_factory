@@ -408,6 +408,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
     inbox["moving"] = [_enrich_moving_lane(config, m, now_ts) for m in inbox["moving"]]
     recent_reviews = store.list_reviews(limit=20)
     recent_landings = store.list_landings(limit=20)
+    proxy_decisions = store.list_proxy_decisions(limit=50)
     raw_last_tick = store.get_flag("last_tick_at", "")
     candidate_stamps: list[float] = []
     if raw_last_tick:
@@ -438,24 +439,25 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "last_tick_age_sec": last_tick_age_sec,
         "recent_reviews": recent_reviews,
         "recent_landings": recent_landings,
+        "proxy_decisions": proxy_decisions,
     }
 
 
 def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str, flash: str = "") -> bytes:
     budget = payload["budget"]
     inbox = payload["inbox"]
-    needs_cnt = len(inbox["needs_you"])
+    proxy_cnt = sum(1 for d in payload.get("proxy_decisions", []) if d.get("status") in {"proxy_decided", "parked_for_doug"})
     moving_cnt = len(inbox["moving"])
     ms_cnt = len(inbox["left_to_milestone"])
     badge_cls = "badge-ok" if budget["within_budget"] else "badge-warn"
     badge_txt = (
-        f"Slots {budget['product_slots']}/{budget['total_slots']} Product"
+        f"Read-Only · Slots {budget['product_slots']}/{budget['total_slots']}"
         if budget["within_budget"]
         else f"Budget Trip ({', '.join(budget['tripped_reasons'])})"
     )
     tabs = [
-        ("/", "needs", f"Needs ({needs_cnt})"),
-        ("/moving", "moving", f"Moving ({moving_cnt})"),
+        ("/", "moving", f"Moving ({moving_cnt})"),
+        ("/decisions", "decisions", f"Proxy ({proxy_cnt})"),
         ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Telemetry"),
         ("/milestone", "milestone", f"Milestone ({ms_cnt})"),
@@ -491,55 +493,44 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     return doc.encode("utf-8")
 
 
-def render_needs_you_tab(payload: dict[str, Any], csrf_token: str) -> str:
-    events = payload["inbox"]["needs_you"]
-    if not events:
-        return (
-            '<div class="card"><h2>Nothing needs you</h2>'
-            '<p class="muted">All queued specs are approved and no lanes are escalated.</p></div>'
+def render_decisions_tab(payload: dict[str, Any]) -> str:
+    """Read-only view of Doug's Proxy assumed decisions and any reserved red-line holds."""
+    decisions = payload.get("proxy_decisions", [])
+    intro = (
+        '<div class="card"><h2>Doug\'s Proxy &amp; Milestone Review List (Read-Only)</h2>'
+        '<p class="muted">Reversible design/UX forks are decided automatically by <strong>Doug\'s Proxy</strong> so lanes never wait on web forms. '
+        'Every guess below is explicitly marked unreviewed — tell <code>agy</code> in chat to override any choice at milestone review.</p></div>'
+    )
+    if not decisions:
+        return intro + '<div class="card"><p class="muted">No Proxy guesses or reserved holds recorded yet.</p></div>'
+
+    cards: list[str] = []
+    for d in decisions:
+        raw_item = str(d["item"])
+        st = str(d.get("status") or "proxy_decided")
+        if st == "parked_for_doug":
+            badge = '<span class="badge badge-bad">Reserved for Doug (ask via agy)</span>'
+        elif st == "overridden_by_doug":
+            badge = '<span class="badge badge-warn">Overridden by Doug</span>'
+        else:
+            badge = '<span class="badge badge-ok">Proxy guess · unreviewed by Doug</span>'
+        ov_html = (
+            f"<div class='callout'><strong>Doug override:</strong> {_esc(d.get('doug_override'))}</div>"
+            if d.get("doug_override")
+            else ""
         )
-    parts: list[str] = []
-    for ev in events:
-        raw_item = str(ev["item"])
-        item = _esc(raw_item)
-        ev_id = int(ev["id"])
-        cat = _esc(ev["category"])
-        approve_form = ""
-        summary_txt = str(ev.get("summary", ""))
-        if ev["category"] == "needs_you" and (
-            "Approve Acceptance Spec" in summary_txt or "Approve Design" in summary_txt
-        ):
-            btn_label = "Approve Design" if "Approve Design" in summary_txt else "Approve Spec"
-            approve_form = f"""
-            <form method="post" action="/action/approve">
-              <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-              <input type="hidden" name="item" value="{item}">
-              <button class="btn btn-approve" type="submit">{btn_label} ({item})</button>
-            </form>
-            """
-        item_link_html = (
-            ""
-            if ev["category"] == "budget_trip" or raw_item == "master"
-            else f' · <a class="item-link" href="{_esc(item_href(raw_item))}">View {item} &rarr;</a>'
+        cards.append(
+            f"<div class='card'>"
+            f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;'>"
+            f"<div><strong>#{int(d['id'])}</strong> &middot; <a class='item-link' href='{_esc(item_href(raw_item))}'>{_esc(raw_item)}</a> "
+            f"<span class='muted'>({_esc(d.get('proxy_pool'))}:{_esc(d.get('proxy_model'))} via {_esc(d.get('source_role'))})</span></div>"
+            f"{badge}</div>"
+            f"<div style='font-size:14px;margin-bottom:4px;'><strong>{_esc(d.get('decision_made'))}</strong></div>"
+            f"<div class='muted'>Question: {_esc(d.get('question'))}</div>"
+            f"<div class='muted'>Why: {_esc(d.get('why'))} &middot; How to undo: {_esc(d.get('undo_how'))}</div>"
+            f"{ov_html}</div>"
         )
-        parts.append(
-            f"""
-            <div class="card">
-              <div class="muted">{cat} · #{ev_id}{item_link_html}</div>
-              <h3>{_esc(ev["summary"])}</h3>
-              <pre>{_esc(ev["detail"])}</pre>
-              {approve_form}
-              <form method="post" action="/action/comment">
-                <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-                <input type="hidden" name="item" value="{item}">
-                <input type="hidden" name="event_id" value="{ev_id}">
-                <textarea name="feedback" rows="2" placeholder="Reply or request spec change..."></textarea>
-                <button class="btn btn-secondary" type="submit">Send Feedback</button>
-              </form>
-            </div>
-            """
-        )
-    return "".join(parts)
+    return intro + "".join(cards)
 
 
 def render_moving_tab(payload: dict[str, Any]) -> str:
@@ -980,12 +971,12 @@ def create_web_server(
                     html_bytes = _layout(run_id, "moving", payload, render_run_detail_page(detail, csrf), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
-                if parsed.path == "/":
-                    html_bytes = _layout("Needs You", "needs", payload, render_needs_you_tab(payload, csrf), flash)
+                if parsed.path in {"/", "/moving"}:
+                    html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
-                if parsed.path == "/moving":
-                    html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
+                if parsed.path == "/decisions":
+                    html_bytes = _layout("Proxy Decisions", "decisions", payload, render_decisions_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/builds":
@@ -1008,56 +999,10 @@ def create_web_server(
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_request_host_and_origin(is_post=True):
                 return
-            parsed = urlparse(self.path)
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_bytes(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", b"invalid Content-Length")
-                return
-            if length <= 0 or length > 65536:
-                self._send_bytes(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", b"invalid body length")
-                return
-            raw_form = self.rfile.read(length).decode("utf-8", errors="replace")
-            form = {k: v[0] for k, v in parse_qs(raw_form, keep_blank_values=True).items()}
-
-            store = FactoryStore(db_path)
-            try:
-                expected_csrf = ensure_csrf_token(store)
-                supplied_csrf = form.get("csrf_token", "")
-                if not supplied_csrf or not hmac.compare_digest(supplied_csrf, expected_csrf):
-                    self._send_bytes(HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"csrf check failed")
-                    return
-
-                base_dest = _sanitize_return_to(form.get("return_to", ""))
-                sep = "&" if "?" in base_dest else "?"
-
-                if parsed.path == "/action/approve":
-                    item = form.get("item", "").strip()
-                    approver = form.get("approved_by", "Doug").strip() or "Doug"
-                    row = store.get_item(item)
-                    if row is not None and row.design_text and not row.spec_text:
-                        store.approve_design(item, approver)
-                    else:
-                        store.approve_spec(item, approver)
-                    self._redirect(f"{base_dest}{sep}msg={quote_plus(f'Approved {item}')}")
-                    return
-
-                if parsed.path == "/action/comment":
-                    item = form.get("item", "").strip()
-                    feedback = form.get("feedback", "").strip()
-                    ev_raw = form.get("event_id", "").strip()
-                    ev_id = int(ev_raw) if ev_raw.isdigit() else None
-                    if not feedback:
-                        self._redirect(f"{base_dest}{sep}msg={quote_plus('Feedback cannot be empty')}")
-                        return
-                    store.comment_on_item(item, "Doug", feedback, event_id=ev_id)
-                    self._redirect(f"{base_dest}{sep}msg={quote_plus(f'Recorded feedback on {item}')}")
-                    return
-
-                self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"unknown action")
-            except (KeyError, ValueError) as exc:
-                self._send_bytes(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", str(exc).encode("utf-8"))
-            finally:
-                store.close()
+            self._send_bytes(
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                "text/plain; charset=utf-8",
+                b"factory web UI is read-only; steer via agy / factory.cli",
+            )
 
     return ThreadingHTTPServer((bind_host, bind_port), FactoryHandler)

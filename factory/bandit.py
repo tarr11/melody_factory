@@ -31,6 +31,7 @@ MELODY_CLASSES: tuple[str, ...] = (
     "architectural_design",
     "design_review",
     "review_chair",
+    "product_proxy",
     # Build stages (classified from approved design + spec)
     "mechanical_sync",
     "score_ui",
@@ -50,6 +51,7 @@ MELODY_CLASS_STAGE: dict[str, str] = {
     "architectural_design": "design",
     "design_review": "design_review",
     "review_chair": "review_chair",
+    "product_proxy": "product_proxy",
     "mechanical_sync": "build",
     "score_ui": "build",
     "score_workflow": "build",
@@ -68,6 +70,7 @@ MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "architectural_design": 3,
     "design_review": 3,
     "review_chair": 3,
+    "product_proxy": 3,
     "mechanical_sync": 1,
     "score_ui": 1,
     "score_workflow": 2,
@@ -289,6 +292,13 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:xhigh:3",
     ),
     "review_chair": (
+        "claude:fable:high:2",
+        "codex:astra:high:2",
+        "agy:carbon:high:2",
+        "claude:fable:xhigh:3",
+        "codex:astra:xhigh:3",
+    ),
+    "product_proxy": (
         "claude:fable:high:2",
         "codex:astra:high:2",
         "agy:carbon:high:2",

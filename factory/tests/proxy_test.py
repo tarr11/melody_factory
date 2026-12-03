@@ -1,0 +1,136 @@
+"""Tests for Doug's Proxy (`product_proxy`), unreviewed attribution, red-line parking, overrides, and read-only web UI."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from factory.bandit import BanditRouter, build_arms_from_model_cards
+from factory.config import FactoryConfig, PoolConfig
+from factory.proxy import adjudicate_escalation_via_proxy, build_milestone_review_digest
+from factory.state import FactoryStore
+from factory.web import render_decisions_tab
+
+
+class DougProxyTests(unittest.TestCase):
+    def test_proxy_decides_reversible_fork_marks_unreviewed_and_supports_override_penalty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem = root / "memory"
+            mem.mkdir()
+            (mem / "MEMORY.md").write_text("- [Declare once](declare-once-principle.md)\n", encoding="utf-8")
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                shared_memory_dir=mem,
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            router = BanditRouter(build_arms_from_model_cards())
+            try:
+                store.upsert_item("r5-std", "Add join_bytes helper", requires_spec=False)
+                item = store.get_item("r5-std")
+                assert item is not None
+
+                dec = adjudicate_escalation_via_proxy(
+                    config=cfg,
+                    store=store,
+                    router=router,
+                    quotas=None,
+                    item=item,
+                    run_id="run-1",
+                    source_role="review_chair",
+                    question="Should Std gain join_bytes or keep it in chord?",
+                    recommendation="Put join_bytes in chord to keep Std small.",
+                    proxy_fn=lambda _prompt, _it: json.dumps(
+                        {
+                            "action": "decide_and_continue",
+                            "decision_made": "Keep join_bytes in a reusable Score chord rather than Std.",
+                            "why": "CLAUDE.md keeps Std small.",
+                            "undo_how": "Move to Std in a 20-line follow-up if needed across planner.",
+                            "reserved_reason": None,
+                        }
+                    ),
+                )
+                self.assertEqual(dec.action, "decide_and_continue")
+                digest = build_milestone_review_digest(store)
+                self.assertEqual(len(digest["unreviewed_proxy_guesses"]), 1)
+                self.assertEqual(len(digest["parked_for_doug"]), 0)
+
+                html_tab = render_decisions_tab({"proxy_decisions": store.list_proxy_decisions()})
+                self.assertIn("Proxy guess &middot; unreviewed by Doug", html_tab.replace("·", "&middot;"))
+                self.assertNotIn("<form", html_tab)
+
+                # Override by Doug via agy re-queues item with Doug's direction
+                d_id = int(digest["unreviewed_proxy_guesses"][0]["id"])
+                store.override_proxy_decision(d_id, "Actually expose Std.join_bytes directly")
+                updated = store.get_item("r5-std")
+                assert updated is not None
+                self.assertEqual(updated.status, "queued")
+                self.assertIn("Doug Override", updated.diagnosis_note or "")
+            finally:
+                store.close()
+
+    def test_proxy_parks_reserved_red_line_for_doug_via_agy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("gate-edit", "Gate edit", requires_spec=False)
+                item = store.get_item("gate-edit")
+                assert item is not None
+                dec = adjudicate_escalation_via_proxy(
+                    config=cfg,
+                    store=store,
+                    router=None,
+                    quotas=None,
+                    item=item,
+                    run_id="run-g",
+                    source_role="factory_steward",
+                    question="May we skip push-gate check X?",
+                    recommendation="Do not loosen push-gate without Doug.",
+                    proxy_fn=lambda _p, _it: json.dumps(
+                        {
+                            "action": "park_for_doug",
+                            "decision_made": "Ask Doug via agy whether check X in push-gate may be relaxed.",
+                            "why": "Loosening push-gate is on Doug's reserved red-line list.",
+                            "undo_how": "N/A — parked before change.",
+                            "reserved_reason": "loosen_gate_or_security",
+                        }
+                    ),
+                )
+                self.assertEqual(dec.action, "park_for_doug")
+                digest = build_milestone_review_digest(store)
+                self.assertEqual(len(digest["parked_for_doug"]), 1)
+            finally:
+                store.close()
+
+    def test_extract_plain_goal_preserves_backticked_nouns_and_paths(self) -> None:
+        from factory.web_detail import _extract_plain_goal
+
+        spec = (
+            "item: stage1b-probe-rust\n"
+            "## Outcome\n"
+            "- Remove `alert_email`, `email_provider`, and `SendAlert` layout encoding in `open/control/melody-probe/src/lib.rs`.\n"
+        )
+        goal = _extract_plain_goal({"title": "Stage 1b", "human_summary": None, "spec_text": spec})
+        self.assertEqual(
+            goal,
+            "Remove alert_email, email_provider, and SendAlert layout encoding in open/control/melody-probe/src/lib.rs.",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

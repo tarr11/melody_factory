@@ -187,6 +187,29 @@ CREATE TABLE IF NOT EXISTS reviews (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS proxy_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item TEXT NOT NULL,
+    run_id TEXT,
+    source_role TEXT NOT NULL,
+    question TEXT NOT NULL,
+    decision_made TEXT NOT NULL,
+    why TEXT NOT NULL,
+    undo_how TEXT NOT NULL,
+    reserved_reason TEXT,
+    status TEXT NOT NULL DEFAULT 'proxy_decided',
+    doug_override TEXT,
+    proxy_pool TEXT NOT NULL,
+    proxy_model TEXT NOT NULL,
+    proxy_effort TEXT NOT NULL DEFAULT 'high',
+    duration_sec REAL NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL NOT NULL DEFAULT 0.0,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS role_arm_outcomes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -843,7 +866,7 @@ class FactoryStore:
             next_status = "paused_spec_feedback"
             next_failures = row.consecutive_failures
             next_park_reason: str | None = note
-        elif row.status in {"paused_escalated", "paused_diagnosis"}:
+        elif row.status in {"paused_escalated", "paused_diagnosis", "parked_for_doug"}:
             next_status = "queued"
             next_failures = 0
             next_park_reason = None
@@ -1586,6 +1609,115 @@ class FactoryStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def record_proxy_decision(
+        self,
+        *,
+        item: str,
+        run_id: str | None,
+        source_role: str,
+        question: str,
+        decision_made: str,
+        why: str,
+        undo_how: str,
+        reserved_reason: str | None = None,
+        status: str = "proxy_decided",
+        proxy_pool: str = "injected-proxy",
+        proxy_model: str = "proxy",
+        proxy_effort: str = "high",
+        duration_sec: float = 0.0,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO proxy_decisions (
+                    item, run_id, source_role, question, decision_made, why, undo_how,
+                    reserved_reason, status, proxy_pool, proxy_model, proxy_effort,
+                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item,
+                    run_id,
+                    source_role,
+                    question,
+                    decision_made,
+                    why,
+                    undo_how,
+                    reserved_reason,
+                    status,
+                    proxy_pool,
+                    proxy_model,
+                    proxy_effort,
+                    max(0.0, float(duration_sec)),
+                    int(input_tokens),
+                    int(cached_tokens),
+                    int(output_tokens),
+                    max(0.0, float(est_cost_usd)),
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_proxy_decisions(self, *, item: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        if item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM proxy_decisions WHERE item = ? ORDER BY id DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM proxy_decisions ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def override_proxy_decision(
+        self,
+        decision_id: int,
+        doug_direction: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        ts = time.time() if now is None else now
+        row = self._conn.execute("SELECT * FROM proxy_decisions WHERE id = ?", (decision_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"unknown proxy_decision id={decision_id}")
+        rec = dict(row)
+        with self._conn:
+            self._conn.execute(
+                "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ? WHERE id = ?",
+                (doug_direction.strip(), decision_id),
+            )
+        # Penalize the product_proxy arm that guessed wrong so the bandit learns empirically
+        if rec["proxy_pool"] not in {"injected-proxy", "mechanical"}:
+            self.record_role_arm_outcome(
+                run_id=rec.get("run_id") or f"proxy-override-{decision_id}",
+                item=str(rec["item"]),
+                melody_class="product_proxy",
+                pool=str(rec["proxy_pool"]),
+                model=str(rec["proxy_model"]),
+                effort=str(rec["proxy_effort"]),
+                succeeded=False,
+                duration_sec=float(rec.get("duration_sec") or 1.0),
+                detail="overridden_by_doug",
+                now=ts,
+            )
+        self.update_item_state(
+            str(rec["item"]),
+            status="queued",
+            consecutive_failures=0,
+            park_reason=None,
+            diagnosis_note=f"[Doug Override of Proxy #{decision_id}]: {doug_direction.strip()}",
+            now=ts,
+        )
+        return rec
 
     def list_runs_for_item(self, item: str, *, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(

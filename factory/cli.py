@@ -56,6 +56,12 @@ def build_parser() -> argparse.ArgumentParser:
     edge_p.add_argument("--depends-on", default=None, help="Comma-separated prerequisite item IDs")
     edge_p.add_argument("--atomic-group", default=None, help="Group slug whose members must batch-land together")
 
+    sub.add_parser("milestone-digest", help="Print plain-English Milestone Review List & Doug's Proxy guesses")
+
+    ov_p = sub.add_parser("override-proxy", help="Override an unreviewed Doug's Proxy guess and re-queue the item")
+    ov_p.add_argument("--id", type=int, required=True, help="proxy_decisions ID")
+    ov_p.add_argument("--direction", required=True, help="Doug's correction in plain English")
+
     spec_p = sub.add_parser("attach-spec", help="Validate and attach a 15-25 line Acceptance Spec")
     spec_p.add_argument("--spec-file", required=True)
     spec_p.add_argument("--approved-by", default=None)
@@ -204,6 +210,17 @@ def main(argv: list[str] | None = None) -> int:
                 diagnosis_note=args.note,
             )
             print(f"re-queued {args.item} with diagnosis_note")
+            return 0
+
+        if args.command == "milestone-digest":
+            from .proxy import build_milestone_review_digest
+
+            print(json.dumps(build_milestone_review_digest(store), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "override-proxy":
+            rec = store.override_proxy_decision(args.id, args.direction)
+            print(f"overrode proxy decision #{args.id} on {rec['item']} and re-queued")
             return 0
 
         if args.command == "set-edges":

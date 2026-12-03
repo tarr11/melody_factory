@@ -729,6 +729,20 @@ def poll_and_advance_runs(
 
         files_cnt, crates_cnt = summarize_diff_footprint(rev.changed_paths)
         if not rev.approved and rev.escalated_question:
+            from .proxy import adjudicate_escalation_via_proxy
+
+            p_dec = adjudicate_escalation_via_proxy(
+                config=cfg,
+                store=store,
+                router=dispatcher.router,
+                quotas=quotas,
+                item=row,
+                run_id=run_id,
+                source_role="review_chair",
+                question=rev.escalated_question,
+                recommendation=rev.escalated_recommendation or "",
+                now=now,
+            )
             store.finish_run_record(
                 run_id,
                 status="failed",
@@ -737,29 +751,38 @@ def poll_and_advance_runs(
                 quota_delta_pct=quota_delta,
                 changed_files_count=files_cnt,
                 changed_crates_count=crates_cnt,
-                failure_class="chair_escalated",
+                failure_class="proxy_adjudicated",
+                input_tokens=w_usage.uncached_input_tokens,
+                cached_tokens=w_usage.cached_tokens,
+                output_tokens=w_usage.output_tokens,
+                est_cost_usd=w_usage.est_cost_usd,
                 now=now,
             )
-            store.update_item_state(
-                item_id,
-                status="paused_escalated",
-                park_reason=rev.escalated_question,
-                now=now,
-            )
-            store.add_inbox_event(
-                category="needs_you",
-                item=item_id,
-                summary=rev.escalated_question,
-                detail=f"Recommendation: {rev.escalated_recommendation or ''}",
-                push_notify=True,
-                now=now,
-            )
+            if p_dec.action == "decide_and_continue":
+                store.update_item_state(
+                    item_id,
+                    status="queued",
+                    consecutive_failures=0,
+                    park_reason=None,
+                    diagnosis_note=f"[Doug's Proxy — unreviewed guess]: {p_dec.decision_made} (Why: {p_dec.why})",
+                    now=now,
+                )
+                next_st = "queued"
+            else:
+                store.update_item_state(
+                    item_id,
+                    status="parked_for_doug",
+                    park_reason=p_dec.decision_made,
+                    diagnosis_note=f"[Parked for Doug via agy ({p_dec.reserved_reason})]: {p_dec.decision_made}",
+                    now=now,
+                )
+                next_st = "parked_for_doug"
             outcomes.append(
                 {
                     "run_id": run_id,
                     "item": item_id,
-                    "state": "paused_escalated",
-                    "review_verdict": "escalate",
+                    "state": next_st,
+                    "review_verdict": "proxy_decided" if next_st == "queued" else "parked_for_doug",
                     "rejection_reason": rev.rejection_reason,
                 }
             )

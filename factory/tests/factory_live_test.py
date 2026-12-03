@@ -282,33 +282,25 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 resp = conn.getresponse()
                 home_html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
-                self.assertIn("Approve Spec (factory-job-01)", home_html)
+                self.assertNotIn("<form", home_html)
 
-                csrf_match = re.search(r'name="csrf_token" value="([^"]+)"', home_html)
-                self.assertIsNotNone(csrf_match)
-                csrf_token = csrf_match.group(1)
-
-                # Missing CSRF token -> 403 Forbidden
+                # Web UI is strictly read-only: POST /action/approve returns 405 Method Not Allowed
                 conn.request(
                     "POST",
                     "/action/approve",
                     body=urlencode({"item": "factory-job-01"}),
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
-                r403 = conn.getresponse()
-                r403.read()
-                self.assertEqual(r403.status, 403)
+                r405 = conn.getresponse()
+                r405.read()
+                self.assertEqual(r405.status, 405)
 
-                # Valid mobile one-tap Approve Spec -> 303 redirect & marks SQLite spec approved!
-                conn.request(
-                    "POST",
-                    "/action/approve",
-                    body=urlencode({"csrf_token": csrf_token, "item": "factory-job-01"}),
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
-                r303 = conn.getresponse()
-                r303.read()
-                self.assertEqual(r303.status, 303)
+                # Approve spec via FactoryStore (agy / CLI channel)!
+                s_app = FactoryStore(cfg.state_db_path)
+                try:
+                    s_app.approve_spec("factory-job-01", "Doug")
+                finally:
+                    s_app.close()
 
                 # Tick 1: Dispatches real worker in linked git worktree!
                 store = FactoryStore(cfg.state_db_path)
@@ -357,7 +349,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                     store.close()
 
                 # Verify all 4 mobile UI tabs and /api/status reflect landed run + telemetry
-                for route in ("/", "/moving", "/builds", "/telemetry", "/milestone", "/api/status", "/api/builds", "/api/health"):
+                for route in ("/", "/moving", "/decisions", "/builds", "/telemetry", "/milestone", "/api/status", "/api/builds", "/api/health"):
                     conn.request("GET", route)
                     r = conn.getresponse()
                     body = r.read().decode("utf-8")
@@ -392,43 +384,19 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 r404.read()
                 self.assertEqual(r404.status, 404)
 
-                # Verify open-redirect guard on return_to="//evil.example" and "/\evil.example", plus valid "/item/..."
-                for bad_ret in ("//evil.example", "/\\evil.example", "/unknown-route"):
-                    conn.request(
-                        "POST",
-                        "/action/comment",
-                        body=urlencode(
-                            {
-                                "csrf_token": csrf_token,
-                                "item": "factory-job-01",
-                                "feedback": "Looks clean",
-                                "return_to": bad_ret,
-                            }
-                        ),
-                        headers={"Content-Type": "application/x-www-form-urlencoded"},
-                    )
-                    r_safe_redir = conn.getresponse()
-                    r_safe_redir.read()
-                    self.assertEqual(r_safe_redir.status, 303)
-                    self.assertTrue((r_safe_redir.getheader("Location") or "").startswith("/?msg="), bad_ret)
-
+                # Verify read-only item detail page has zero <form> elements and POST /action/comment returns 405
+                conn.request("GET", "/item/factory-job-01")
+                r_det_ro = conn.getresponse()
+                self.assertNotIn("<form", r_det_ro.read().decode("utf-8"))
                 conn.request(
                     "POST",
                     "/action/comment",
-                    body=urlencode(
-                        {
-                            "csrf_token": csrf_token,
-                            "item": "factory-job-01",
-                            "feedback": "Stay on item view",
-                            "return_to": "/item/factory-job-01",
-                        }
-                    ),
+                    body=urlencode({"item": "factory-job-01", "feedback": "Blocked"}),
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                 )
-                r_item_redir = conn.getresponse()
-                r_item_redir.read()
-                self.assertEqual(r_item_redir.status, 303)
-                self.assertTrue((r_item_redir.getheader("Location") or "").startswith("/item/factory-job-01?msg="))
+                r_c405 = conn.getresponse()
+                r_c405.read()
+                self.assertEqual(r_c405.status, 405)
                 conn.close()
             finally:
                 server.shutdown()
@@ -1158,7 +1126,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 self.assertEqual(store.get_item("W-1").status, "queued")
 
                 # 6. Design-stage comment_on_item stays queued/steering, stop_run restores round, git flag guard & master link omission
-                from factory.web import render_needs_you_tab
+                from factory.web import render_decisions_tab
                 from factory.web_detail import _worktree_diff_summary
 
                 store.upsert_item(
@@ -1200,23 +1168,8 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 (embedded_wt / ".git").mkdir(parents=True, exist_ok=True)
                 self.assertEqual(_worktree_diff_summary(cfg, "embedded-repo", "a" * 40), "")
 
-                needs_html = render_needs_you_tab(
-                    {
-                        "inbox": {
-                            "needs_you": [
-                                {
-                                    "id": 77,
-                                    "item": "master",
-                                    "category": "budget_trip",
-                                    "summary": "Master red",
-                                    "detail": "cargo test failed",
-                                }
-                            ]
-                        }
-                    },
-                    csrf_token="tok",
-                )
-                self.assertNotIn("/item/master", needs_html)
+                dec_html = render_decisions_tab({"proxy_decisions": []})
+                self.assertIn("Read-Only", dec_html)
                 # 7. Hermetic /builds Cargo offload receipt leaderboard check
                 from factory.web_builds import scan_cargo_offload_jobs
 

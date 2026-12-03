@@ -155,7 +155,8 @@ def _human_item_badge(status: str) -> str:
         "queued": ("Queued", "badge-warn"),
         "ready_to_land": ("Pre-screened · Ready for gate", "badge-ok"),
         "landed": ("Landed on master", "badge-ok"),
-        "paused_escalated": ("Paused · Needs guidance", "badge-bad"),
+        "paused_escalated": ("Paused · Proxy reviewing", "badge-warn"),
+        "parked_for_doug": ("Parked · Reserved for Doug (via agy)", "badge-bad"),
         "paused_diagnosis": ("Paused · Diagnosis ready", "badge-bad"),
         "paused_spec_feedback": ("Waiting on spec update", "badge-warn"),
         "parked_score_gap": ("Parked · Score compiler gap", "badge-warn"),
@@ -233,6 +234,7 @@ def build_item_detail_payload(
     reviews = store.list_reviews(item=item_id, limit=30)
     chair_rulings = store.list_chair_rulings(item=item_id, limit=30)
     steward_actions = store.list_steward_actions(item=item_id, limit=20)
+    proxy_decisions = store.list_proxy_decisions(item=item_id, limit=20)
     spans = store.list_phase_spans(item=item_id, limit=80)
     allowed_roots = (config.effective_runs_dir, config.worktrees_root)
 
@@ -288,6 +290,7 @@ def build_item_detail_payload(
         "reviews": reviews,
         "chair_rulings": chair_rulings,
         "steward_actions": steward_actions,
+        "proxy_decisions": proxy_decisions,
         "phase_spans": spans,
         "gate_logs": gate_logs,
         "latest_worker_exited": latest_worker_exited,
@@ -392,9 +395,9 @@ def _extract_plain_goal(it: dict[str, Any]) -> str:
             if ln.startswith("## "):
                 break
             if ln:
-                # Strip inline repo paths or code backticks for human readability
-                cleaned = re.sub(r"`[^`]+`", "", ln)
-                cleaned = re.sub(r"\b(?:open|dev|docs|demos)/[A-Za-z0-9_./-]+", "", cleaned)
+                # Unwrap inline code backticks and strip leading bullet markers without deleting nouns/paths!
+                cleaned = re.sub(r"^[-*]\s+", "", ln)
+                cleaned = re.sub(r"`([^`]+)`", r"\1", cleaned)
                 cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
                 if cleaned:
                     return cleaned
@@ -497,17 +500,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
 
     needs_spec_app = bool(it.get("pipeline_stage") != "design" and it.get("spec_text") and not it.get("spec_approved_by"))
     needs_des_app = bool(it.get("design_text") and not it.get("design_approved_by"))
-    approve_btn = ""
-    if needs_spec_app or needs_des_app:
-        lbl = "Approve Design" if (needs_des_app and not needs_spec_app) else "Approve Spec"
-        approve_btn = f"""
-        <form method="post" action="/action/approve">
-          <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-          <input type="hidden" name="item" value="{_esc(item_id)}">
-          <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <button class="btn btn-approve" type="submit">{lbl} ({_esc(item_id)})</button>
-        </form>
-        """
+    # Read-only dashboard: all steering happens via agy / factory.cli
 
     active_run = next((r for r in runs if r.get("status") == "running"), None)
     plain_summary = _build_plain_summary(it, runs, reviews_by_run, gates_by_run, now)
@@ -559,7 +552,21 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             f"</div>"
         )
 
-    header_card = steward_banner + f"""
+    proxy_banner = ""
+    p_decs = detail.get("proxy_decisions") or []
+    if p_decs:
+        pd0 = p_decs[0]
+        p_lbl = "Parked for Doug (via agy)" if pd0.get("status") == "parked_for_doug" else "Doug's Proxy Guess (unreviewed by Doug)"
+        proxy_banner = (
+            f"<div class='card' style='border-left:3px solid #38bdf8;'>"
+            f"<div style='font-size:12px;font-weight:700;color:#38bdf8;margin-bottom:4px;'>"
+            f"{_esc(p_lbl)} &middot; {_esc(pd0.get('proxy_pool'))}:{_esc(pd0.get('proxy_model'))}</div>"
+            f"<div style='font-size:13.5px;'><strong>{_esc(pd0.get('decision_made') or '')}</strong></div>"
+            f"<div class='muted' style='margin-top:4px;'>Why: {_esc(pd0.get('why') or '')} &middot; Undo: {_esc(pd0.get('undo_how') or '')}</div>"
+            f"</div>"
+        )
+
+    header_card = proxy_banner + steward_banner + f"""
     <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
@@ -575,17 +582,6 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         <li><span class="human-label">Right now</span>{_esc(now_txt)}</li>
       </ul>
       {siblings_html}
-      {approve_btn}
-      <details class="fold"{steer_open} style="margin-top:10px;">
-        <summary>Leave guidance or steer this item</summary>
-        <form method="post" action="/action/comment" style="margin-top:8px;">
-          <input type="hidden" name="csrf_token" value="{_esc(csrf_token)}">
-          <input type="hidden" name="item" value="{_esc(item_id)}">
-          <input type="hidden" name="return_to" value="{_esc(self_url)}">
-          <textarea name="feedback" rows="2" placeholder="Give plain-English direction or unpause this item..."></textarea>
-          <button class="btn btn-secondary" type="submit">Save Guidance Note</button>
-        </form>
-      </details>
     </div>
     """
 
