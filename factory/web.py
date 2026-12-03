@@ -85,8 +85,10 @@ pre {
   background: #0b1120; border: 1px solid var(--border); border-radius: 8px; padding: 10px;
   overflow-x: auto; font-size: 12px; white-space: pre-wrap; word-break: break-word;
 }
-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
+th.num, td.num { text-align: right; white-space: nowrap; }
+table.roi-table { table-layout: fixed; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .btn {
   display: inline-block; min-height: 44px; padding: 10px 16px; border-radius: 8px; border: none;
@@ -445,6 +447,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
     recent_reviews = store.list_reviews(limit=20)
     recent_landings = store.list_landings(limit=20)
     proxy_decisions = store.list_proxy_decisions(limit=50)
+    est_by_item = store.compute_item_clock_estimates(now=now_ts)
     specs_list = []
     for row in store.list_items():
         if row.spec_text or row.design_text:
@@ -463,6 +466,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
                     "spec_approved_by": row.spec_approved_by,
                     "design_text": row.design_text,
                     "design_approved_by": row.design_approved_by,
+                    **est_by_item.get(row.item, {}),
                 }
             )
     raw_last_tick = store.get_flag("last_tick_at", "")
@@ -593,12 +597,21 @@ def render_specs_tab(payload: dict[str, Any]) -> str:
                 if s.get("design_text")
                 else ""
             )
+            s_fp = float(s.get("first_pass_hours") or 0.4)
+            s_sc = float(s.get("scaled_hours") or 0.7)
+            s_el = float(s.get("elapsed_hours") or 0.0)
+            est_pill = (
+                f"Actual {s_el:.1f}h (est {s_fp:.1f}h / {s_sc:.1f}h)"
+                if is_landed
+                else f"Est {s_fp:.1f}h 1st · {s_sc:.1f}h scaled"
+            )
             out.append(
                 f"<div class='card' style='margin-top:8px;'>"
                 f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;'>"
                 f"<div><a class='item-link' href='{_esc(item_href(raw_item))}'>{_esc(raw_item)}</a> "
                 f"&middot; <span style='font-weight:600;'>{_esc(s.get('title') or '')}</span></div>"
-                f"<span class='badge {b_cls}'>{_esc(st.replace('_', ' '))}</span></div>"
+                f"<div style='display:flex;gap:6px;align-items:center;'><span class='lane-chip'>{_esc(est_pill)}</span>"
+                f"<span class='badge {b_cls}'>{_esc(st.replace('_', ' '))}</span></div></div>"
                 f"{summary_sub}"
                 f"<details class='fold'{open_attr} style='margin-top:4px;'>"
                 f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by + sha_txt)})</span></summary>"
@@ -711,6 +724,8 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                     meta_parts.append(f"{m['commits_ahead']} commit(s)")
                 if m.get("changed_files"):
                     meta_parts.append(f"{m['changed_files']} file(s)")
+                if m.get("first_pass_hours") is not None:
+                    meta_parts.append(f"Est {float(m['first_pass_hours']):.1f}h ({float(m.get('scaled_hours') or 0.0):.1f}h scaled)")
                 prog_meta = " · ".join(meta_parts)
 
                 last_act = _strip_md_inline(str(m.get("last_action") or ""))
@@ -762,11 +777,13 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
             if gid != "standalone" or len(grouped_qp) > 1:
                 stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
                 qp_rows_list.append(
-                    f"<tr class='group-row'><td colspan='4'><span class='group-title'>{_esc(gtitle)}</span>"
+                    f"<tr class='group-row'><td colspan='5'><span class='group-title'>{_esc(gtitle)}</span>"
                     f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
                 )
             for idx, q in enumerate(items):
                 branch_chr = ("└─ " if idx == len(items) - 1 else "├─ ") if gid != "standalone" else ""
+                q_fp = float(q.get("first_pass_hours") or 0.4)
+                q_sc = float(q.get("scaled_hours") or 0.7)
                 qp_rows_list.append(
                     f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
                     f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
@@ -774,10 +791,11 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                     f"<a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
                     f"<br><span class='muted'>{_esc(q.get('task_class') or '')} · {_esc(q['title'])}</span></td>"
                     f"<td><code>{_esc(q['status'])}</code></td>"
-                    f"<td>#{q['round']}</td>"
+                    f"<td class='num'>{q_fp:.1f}h / <strong>{q_sc:.1f}h</strong></td>"
+                    f"<td class='num'>#{q['round']}</td>"
                     f"<td class='muted'>{_esc(q.get('last_failure_sig') or '-')}</td></tr>"
                 )
-        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th>Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
+        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th class="num">Est (1st / Scaled)</th><th class="num">Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
 
     now_render = time.time()
     actual_landings = [l for l in landings if int(l.get("gate_exit_code", 1)) == 0]
@@ -850,23 +868,30 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
     roi_by_class = t.get("roi_by_class", {})
     untested = t.get("untested_candidates_by_class", {})
     if roi_by_class:
-        cls_blocks: list[str] = []
+        roi_rows_html: list[str] = []
         for cls_name, crows in sorted(roi_by_class.items()):
             u_cnt = int(untested.get(cls_name, 0))
-            sub_note = f" · +{u_cnt} untested card candidates" if u_cnt else ""
-            tr_html = "".join(
-                f"<tr><td>{_esc(r['pool'])}:<strong>{_esc(r['model'])}+{_esc(r['effort'])}</strong></td>"
-                f"<td>{r['observations']}</td><td>{r['measured_pass_rate']*100:.0f}%</td>"
-                f"<td>{'$' if r.get('has_measured_cost') else '~$'}{float(r.get('ewma_cost_usd', 0.25)):.2f}"
-                f"{'' if r.get('has_measured_cost') else ' (prior)'} / {r['ewma_wall_min']:.1f}m</td>"
-                f"<td><strong>{float(r.get('clean_passes_per_usd', 0.0)):.2f}</strong></td></tr>"
-                for r in crows
+            sub_note = f"+{u_cnt} untested card candidates" if u_cnt else ""
+            roi_rows_html.append(
+                f"<tr class='group-row'><td colspan='6'><span class='group-title'>{_esc(cls_name)}</span>"
+                f"<span class='muted' style='float:right;'>{_esc(sub_note)}</span></td></tr>"
             )
-            cls_blocks.append(
-                f"<h3 style='margin-top:10px;'><code>{_esc(cls_name)}</code>"
-                f"<span class='muted'>{_esc(sub_note)}</span></h3>"
-                f"<table><tr><th>Model + Strength</th><th>Runs</th><th>Pass</th><th>API $ / Min</th><th>Passes / $1</th></tr>{tr_html}</table>"
-            )
+            for r in crows:
+                usd_val = float(r.get("ewma_cost_usd", 0.25))
+                cost_cell = (
+                    f"${usd_val:.2f}"
+                    if r.get("has_measured_cost")
+                    else f"~${usd_val:.2f} <span class='muted' style='font-size:11px;'>(prior)</span>"
+                )
+                roi_rows_html.append(
+                    f"<tr><td style='padding-left:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'>"
+                    f"{_esc(r['pool'])}:<strong>{_esc(r['model'])}+{_esc(r['effort'])}</strong></td>"
+                    f"<td class='num'>{r['observations']}</td>"
+                    f"<td class='num'>{r['measured_pass_rate']*100:.0f}%</td>"
+                    f"<td class='num'>{cost_cell}</td>"
+                    f"<td class='num'>{r['ewma_wall_min']:.1f}m</td>"
+                    f"<td class='num'><strong>{float(r.get('clean_passes_per_usd', 0.0)):.2f}</strong></td></tr>"
+                )
         other_untested = [f"{k} ({v})" for k, v in sorted(untested.items()) if k not in roi_by_class]
         footer = (
             f"<p class='muted' style='margin-top:10px;'>Untested classes with eligible model-card arms: {_esc(', '.join(other_untested))}</p>"
@@ -875,7 +900,12 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
         )
         roi_card = (
             '<div class="card"><h2>Model + Strength ROI by Melody Class (Measured Runs)</h2>'
-            + "".join(cls_blocks)
+            '<table class="roi-table">'
+            '<colgroup><col style="width:32%;"><col style="width:10%;"><col style="width:12%;">'
+            '<col style="width:19%;"><col style="width:13%;"><col style="width:14%;"></colgroup>'
+            '<thead><tr><th>Model + Strength</th><th class="num">Runs</th><th class="num">Pass</th>'
+            '<th class="num">API $</th><th class="num">Avg Min</th><th class="num">Passes / $1</th></tr></thead>'
+            f"<tbody>{''.join(roi_rows_html)}</tbody></table>"
             + footer
             + "</div>"
         )
@@ -920,10 +950,13 @@ def render_milestone_tab(payload: dict[str, Any]) -> str:
     t = payload["telemetry"]
     items = payload["inbox"]["left_to_milestone"]
     group_rollups = payload["inbox"].get("groups", {})
+    rem_scaled_sum = sum(float(m.get("remaining_scaled_hours") or m.get("scaled_hours") or m.get("estimated_hours", 1.0)) for m in items)
+    fp_sum = sum(float(m.get("first_pass_hours") or m.get("estimated_hours", 1.0)) for m in items)
+    shown_scaled = rem_scaled_sum if items else float(t["scaled_milestone_eta_hours"])
     header = (
-        f'<div class="card"><h2>Left to Milestone — {t["scaled_milestone_eta_hours"]:.1f} clock hours (scaled)</h2>'
-        f'<p class="muted">{len(items)} unlanded milestone item(s), {t["raw_milestone_hours"]:.1f}h unscaled estimate '
-        f'at {t["effective_pass_rate"]*100:.0f}% effective first-pass rate.</p></div>'
+        f'<div class="card"><h2>Left to Milestone — {shown_scaled:.1f}h remaining (scaled) &middot; {fp_sum:.1f}h first-pass</h2>'
+        f'<p class="muted">{len(items)} unlanded milestone item(s) — each item shows both single-pass clock hours '
+        f'and failure/gate-scaled clock hours ({t["effective_pass_rate"]*100:.0f}% rolling first-pass rate).</p></div>'
     )
     if not items:
         return header + '<div class="card"><p class="muted">No unlanded milestone items queued.</p></div>'
@@ -933,21 +966,27 @@ def render_milestone_tab(payload: dict[str, Any]) -> str:
         if gid != "standalone" or len(grouped) > 1:
             stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
             t_rows.append(
-                f"<tr class='group-row'><td colspan='5'><span class='group-title'>{_esc(gtitle)}</span>"
+                f"<tr class='group-row'><td colspan='7'><span class='group-title'>{_esc(gtitle)}</span>"
                 f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
             )
         for idx, m in enumerate(gitems):
             branch_chr = ("└─ " if idx == len(gitems) - 1 else "├─ ") if gid != "standalone" else ""
+            fp_h = float(m.get("first_pass_hours") or m.get("estimated_hours", 0.4))
+            sc_h = float(m.get("scaled_hours") or (fp_h / 0.7 + 0.08))
+            el_h = float(m.get("elapsed_hours") or 0.0)
             t_rows.append(
                 f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
                 f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
                 f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
                 f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a></td>"
                 f"<td>T{m['tier']}</td>"
-                f"<td>{_esc(m['status'])}</td><td>{float(m.get('estimated_hours', 1.0)):.1f}h</td>"
+                f"<td>{_esc(m['status'])}</td>"
+                f"<td class='num'>{fp_h:.1f}h</td>"
+                f"<td class='num'><strong>{sc_h:.1f}h</strong></td>"
+                f"<td class='num muted'>{el_h:.1f}h</td>"
                 f"<td>{_esc(m['title'])}</td></tr>"
             )
-    return header + f'<div class="card"><table><tr><th>Epic / Item</th><th>Tier</th><th>Status</th><th>Est</th><th>Title</th></tr>{"".join(t_rows)}</table></div>'
+    return header + f'<div class="card"><table><tr><th>Epic / Item</th><th>Tier</th><th>Status</th><th class="num">1st-Pass</th><th class="num">Scaled</th><th class="num">Elapsed</th><th>Title</th></tr>{"".join(t_rows)}</table></div>'
 
 
 def _sanitize_return_to(raw_ret: str) -> str:

@@ -268,6 +268,8 @@ def build_item_detail_payload(
 
     item_dict = asdict(row)
     item_dict["melody_class"] = normalize_melody_class(row.task_class)
+    est_map = store.compute_item_clock_estimates(now=now)
+    item_dict.update(est_map.get(item_id, {}))
     gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
     item_dict["resolved_group_id"] = gid
     item_dict["resolved_group_title"] = gtitle
@@ -403,6 +405,22 @@ def _extract_plain_goal(it: dict[str, Any]) -> str:
                 if cleaned:
                     return cleaned
     return str(it.get("title") or "")
+
+
+def _format_item_clock_line(it: dict[str, Any]) -> str:
+    fp = float(it.get("first_pass_hours") or it.get("estimated_hours") or 0.4)
+    sc = float(it.get("scaled_hours") or (fp / 0.7 + 0.08))
+    el = float(it.get("elapsed_hours") or 0.0)
+    rem = float(it.get("remaining_scaled_hours") or 0.0)
+    rate_pct = round(float(it.get("effective_class_pass_rate") or 0.70) * 100)
+    st = str(it.get("status") or "")
+    if st == "landed":
+        return f"Completed in {el:.1f}h actual clock time (estimated {fp:.1f}h first-pass · {sc:.1f}h failure/gate-scaled)."
+    if st == "ready_to_land":
+        return f"{fp:.1f}h first-pass · {sc:.1f}h scaled ({rate_pct}% class pass rate) · {el:.1f}h elapsed (~{rem:.1f}h gate wait left)."
+    if el > 0.02:
+        return f"{fp:.1f}h first-pass · {sc:.1f}h scaled ({rate_pct}% class pass rate) · {el:.1f}h elapsed (~{rem:.1f}h remaining)."
+    return f"{fp:.1f}h first-pass · {sc:.1f}h failure/gate-scaled ({rate_pct}% class pass rate + push-gate)."
 
 
 def _build_human_card_bullets(
@@ -581,6 +599,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         <li><span class="human-label">What this does</span>{_esc(goal_txt)}</li>
         <li><span class="human-label">Progress so far</span>{_esc(prog_txt)}</li>
         <li><span class="human-label">Right now</span>{_esc(now_txt)}</li>
+        <li><span class="human-label">Clock-hour estimate</span>{_esc(_format_item_clock_line(it))}</li>
       </ul>
       {siblings_html}
     </div>

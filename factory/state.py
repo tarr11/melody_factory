@@ -2074,6 +2074,149 @@ class FactoryStore:
             for r in rows
         ]
 
+    def compute_item_clock_estimates(self, *, now: float | None = None) -> dict[str, dict[str, float]]:
+        """Compute per-item `(first_pass_hours, scaled_hours, elapsed_hours, remaining_scaled_hours)` from SQLite.
+
+        Follows `milestone-done-means-product-checked.md`: always provide two numbers:
+          1. `first_pass_hours`: single clean attempt (worker + cold review + Chair), calibrated by `melody_class`
+          2. `scaled_hours`: scaled by measured failure rate (`1 / effective_pass_rate`) + batch `push_gate` wait
+        """
+        ts = time.time() if now is None else now
+        class_priors_hr: dict[str, float] = {
+            "scoped_spec_draft": 0.25,
+            "mechanical_sync": 0.25,
+            "single_module_rust": 0.35,
+            "score_ui": 0.40,
+            "score_workflow": 0.45,
+            "architectural_design": 0.55,
+            "cross_crate_plumbing": 0.65,
+            "compiler_k3_core": 0.80,
+        }
+
+        cls_rows = self._conn.execute(
+            """
+            SELECT
+                COALESCE(NULLIF(w.task_class, ''), NULLIF(r.task_class, ''), 'single_module_rust') AS raw_cls,
+                SUM(CASE WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
+                SUM(CASE WHEN r.status = 'failed' THEN 1 ELSE 0 END) AS failures,
+                AVG(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 3600.0 END) AS avg_worker_hr,
+                COUNT(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 END) AS dur_cnt
+            FROM runs r
+            LEFT JOIN work_items w ON w.item = r.item
+            WHERE COALESCE(r.stage, 'build') IN ('build', 'design')
+              AND COALESCE(r.exit_code, -1) NOT IN (42, 137, -15, -2)
+            GROUP BY raw_cls
+            """
+        ).fetchall()
+
+        cls_agg: dict[str, dict[str, float]] = {}
+        total_passes = 0
+        total_failures = 0
+        for cr in cls_rows:
+            c = normalize_melody_class(str(cr["raw_cls"]))
+            p = int(cr["passes"] or 0)
+            f = int(cr["failures"] or 0)
+            dcnt = int(cr["dur_cnt"] or 0)
+            whr = float(cr["avg_worker_hr"] or 0.0)
+            total_passes += p
+            total_failures += f
+            cur = cls_agg.setdefault(c, {"passes": 0.0, "failures": 0.0, "dur_sum": 0.0, "dur_cnt": 0.0})
+            cur["passes"] += p
+            cur["failures"] += f
+            cur["dur_sum"] += whr * dcnt
+            cur["dur_cnt"] += dcnt
+
+        rev_row = self._conn.execute(
+            "SELECT AVG(duration_sec) / 3600.0 AS avg_rev_hr FROM phase_spans WHERE phase IN ('adversarial_review', 'review_chair') AND duration_sec > 0"
+        ).fetchone()
+        avg_rev_hr = float(rev_row["avg_rev_hr"] or 0.08) if rev_row else 0.08
+        avg_rev_hr = min(0.30, max(0.04, avg_rev_hr))
+
+        gate_rows = self._conn.execute(
+            "SELECT duration_sec / 3600.0 AS g_hr FROM landings WHERE gate_exit_code = 0 AND duration_sec > 0 ORDER BY id DESC LIMIT 20"
+        ).fetchall()
+        if gate_rows:
+            g_vals = sorted(float(r["g_hr"]) for r in gate_rows)
+            med_gate_hr = g_vals[len(g_vals) // 2]
+            gate_share_hr = max(0.03, min(0.25, med_gate_hr / 2.0))
+        else:
+            gate_share_hr = 0.08
+
+        global_pass_rate = (
+            max(0.25, min(1.0, (total_passes + 2.0) / (total_passes + total_failures + 3.0)))
+            if (total_passes + total_failures) > 0
+            else 0.70
+        )
+
+        run_elapsed_rows = self._conn.execute(
+            """
+            SELECT item,
+                   SUM(
+                       CASE
+                           WHEN status = 'running' THEN MAX(0.0, ? - started_at)
+                           WHEN ended_at IS NOT NULL AND ended_at > started_at THEN (ended_at - started_at)
+                           ELSE 0.0
+                       END
+                   ) / 3600.0 AS worker_hr,
+                   SUM(CASE WHEN status = 'running' THEN MAX(0.0, ? - started_at) ELSE 0.0 END) / 3600.0 AS active_hr
+            FROM runs
+            GROUP BY item
+            """,
+            (ts, ts),
+        ).fetchall()
+        worker_hr_by_item = {str(r["item"]): (float(r["worker_hr"] or 0.0), float(r["active_hr"] or 0.0)) for r in run_elapsed_rows}
+
+        span_extra_rows = self._conn.execute(
+            """
+            SELECT item, SUM(MAX(0.0, duration_sec)) / 3600.0 AS extra_hr
+            FROM phase_spans
+            WHERE phase IN ('adversarial_review', 'review_chair', 'push_gate')
+            GROUP BY item
+            """
+        ).fetchall()
+        extra_hr_by_item = {str(r["item"]): float(r["extra_hr"] or 0.0) for r in span_extra_rows}
+
+        out: dict[str, dict[str, float]] = {}
+        for row in self.list_items():
+            cls_name = normalize_melody_class(row.task_class)
+            prior_hr = class_priors_hr.get(cls_name, 0.40)
+            c_stat = cls_agg.get(cls_name)
+            if abs(float(row.estimated_hours) - 1.0) > 1e-6:
+                first_pass_hr = max(0.10, float(row.estimated_hours))
+            elif c_stat and c_stat["dur_cnt"] >= 2:
+                meas_attempt_hr = (c_stat["dur_sum"] / c_stat["dur_cnt"]) + avg_rev_hr
+                first_pass_hr = max(0.15, min(2.5, 0.5 * prior_hr + 0.5 * meas_attempt_hr))
+            else:
+                first_pass_hr = prior_hr
+
+            if c_stat and (c_stat["passes"] + c_stat["failures"]) >= 2:
+                cls_rate = (c_stat["passes"] + 2.0) / (c_stat["passes"] + c_stat["failures"] + 3.0)
+                eff_rate = max(0.25, min(1.0, 0.6 * cls_rate + 0.4 * global_pass_rate))
+            else:
+                eff_rate = global_pass_rate
+
+            scaled_hr = first_pass_hr / eff_rate + gate_share_hr
+            w_hr, act_hr = worker_hr_by_item.get(row.item, (0.0, 0.0))
+            elapsed_hr = w_hr + extra_hr_by_item.get(row.item, 0.0)
+
+            if row.status == "landed":
+                rem_hr = 0.0
+            elif row.status == "ready_to_land":
+                rem_hr = gate_share_hr
+            elif row.status == "running":
+                rem_hr = max(0.08, scaled_hr - min(act_hr, scaled_hr * 0.85))
+            else:
+                rem_hr = scaled_hr
+
+            out[row.item] = {
+                "first_pass_hours": round(first_pass_hr, 2),
+                "scaled_hours": round(scaled_hr, 2),
+                "elapsed_hours": round(elapsed_hr, 2),
+                "remaining_scaled_hours": round(rem_hr, 2),
+                "effective_class_pass_rate": round(eff_rate, 3),
+            }
+        return out
+
     def export_mobile_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         """Export live state from SQLite for the mobile Tailscale web UI and status CLI."""
         ts = time.time() if now is None else now
@@ -2098,6 +2241,7 @@ class FactoryStore:
             else:
                 g["queued"] += 1
 
+        est_by_item = self.compute_item_clock_estimates(now=ts)
         active_by_item = {str(r["item"]): r for r in self.list_active_runs()}
         moving = []
         for row in all_items:
@@ -2134,6 +2278,7 @@ class FactoryStore:
                         "pc_job_id": run.get("pc_job_id") if run else None,
                         "age_min": age_min,
                         "heartbeat_age_sec": hb_sec,
+                        **est_by_item.get(row.item, {}),
                     }
                 )
         queued_or_paused = []
@@ -2151,6 +2296,7 @@ class FactoryStore:
                         "round": row.round_count,
                         "max_rounds": row.max_rounds,
                         "last_failure_sig": row.last_failure_sig,
+                        **est_by_item.get(row.item, {}),
                     }
                 )
         landed = [
@@ -2159,6 +2305,7 @@ class FactoryStore:
                 "title": row.title,
                 "head_sha": row.head_sha,
                 "review_verdict": row.review_verdict,
+                **est_by_item.get(row.item, {}),
             }
             for row in all_items
             if row.status == "landed"
@@ -2167,6 +2314,7 @@ class FactoryStore:
         for row in all_items:
             if row.on_milestone and row.status != "landed":
                 gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
+                est_info = est_by_item.get(row.item, {})
                 left_to_milestone.append(
                     {
                         "item": row.item,
@@ -2175,7 +2323,8 @@ class FactoryStore:
                         "title": row.title,
                         "status": row.status,
                         "tier": row.tier,
-                        "estimated_hours": row.estimated_hours,
+                        "estimated_hours": est_info.get("first_pass_hours", row.estimated_hours),
+                        **est_info,
                     }
                 )
         return {

@@ -268,9 +268,23 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         self.assertEqual(rows[0].model, "astra")
         self.assertGreater(rows[0].clean_passes_per_usd, rows[1].clean_passes_per_usd)
         html_out = render_telemetry_tab({"telemetry": asdict(telem), "recent_reviews": [], "pool_quotas": {}})
-        self.assertIn("<th>API $ / Min</th>", html_out)
-        self.assertIn("<th>Passes / $1</th>", html_out)
-        self.assertNotIn("<th>Quota / Min</th>", html_out)
+        self.assertIn('class="roi-table"', html_out)
+        self.assertIn('<th class="num">API $</th>', html_out)
+        self.assertIn('<th class="num">Avg Min</th>', html_out)
+        self.assertIn('<th class="num">Passes / $1</th>', html_out)
+        self.assertNotIn("Quota / Min", html_out)
+
+        # Verify per-item first-pass & scaled clock-hour estimates
+        with tempfile.TemporaryDirectory() as tmp:
+            s_est = FactoryStore(Path(tmp) / "est.sqlite3")
+            try:
+                s_est.upsert_item("m-1", "Compiler slice", task_class="compiler_k3_core", on_milestone=True, requires_spec=False)
+                s_est.upsert_item("m-2", "Mechanical slice", task_class="mechanical_sync", on_milestone=True, requires_spec=False)
+                est_map = s_est.compute_item_clock_estimates()
+                self.assertGreater(est_map["m-1"]["first_pass_hours"], est_map["m-2"]["first_pass_hours"])
+                self.assertGreater(est_map["m-1"]["scaled_hours"], est_map["m-1"]["first_pass_hours"])
+            finally:
+                s_est.close()
 
 
 if __name__ == "__main__":
