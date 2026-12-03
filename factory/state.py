@@ -107,6 +107,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     head_sha TEXT,
     review_verdict TEXT,
     review_reason TEXT,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    atomic_group TEXT,
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
@@ -201,6 +203,25 @@ CREATE TABLE IF NOT EXISTS role_arm_outcomes (
     output_tokens INTEGER NOT NULL DEFAULT 0,
     est_cost_usd REAL NOT NULL DEFAULT 0.0,
     detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS steward_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    item TEXT NOT NULL,
+    run_id TEXT,
+    incident_kind TEXT NOT NULL,
+    steward_pool TEXT NOT NULL,
+    steward_model TEXT NOT NULL,
+    steward_effort TEXT NOT NULL DEFAULT 'high',
+    action TEXT NOT NULL,
+    diagnosis TEXT NOT NULL,
+    fix_scope TEXT NOT NULL DEFAULT '',
+    duration_sec REAL NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    est_cost_usd REAL NOT NULL DEFAULT 0.0,
     created_at REAL NOT NULL
 );
 
@@ -357,6 +378,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "group_title", "TEXT"),
     ("work_items", "human_summary", "TEXT"),
     ("work_items", "hold_landing", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_items", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("work_items", "atomic_group", "TEXT"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
     ("runs", "model", "TEXT"),
@@ -427,6 +450,8 @@ class WorkItemRow:
     group_title: str | None = None
     human_summary: str | None = None
     hold_landing: bool = False
+    depends_on: tuple[str, ...] = ()
+    atomic_group: str | None = None
     updated_at: float = 0.0
 
 
@@ -913,6 +938,8 @@ class FactoryStore:
             group_title=row["group_title"],
             human_summary=row["human_summary"],
             hold_landing=bool(row["hold_landing"]) if "hold_landing" in row.keys() else False,
+            depends_on=tuple(json.loads(row["depends_on_json"] or "[]")) if "depends_on_json" in row.keys() else (),
+            atomic_group=row["atomic_group"] if "atomic_group" in row.keys() else None,
             updated_at=float(row["updated_at"] or 0.0),
         )
 
@@ -1477,6 +1504,95 @@ class FactoryStore:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    def set_item_edges(
+        self,
+        item: str,
+        *,
+        depends_on: list[str] | tuple[str, ...] | None = None,
+        atomic_group: str | None = _UNSET,  # type: ignore[assignment]
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        row = self.get_item(item)
+        if row is None:
+            raise KeyError(f"unknown work item: {item}")
+        new_deps = json.dumps(list(row.depends_on if depends_on is None else depends_on))
+        new_grp = row.atomic_group if atomic_group is _UNSET else atomic_group
+        with self._conn:
+            self._conn.execute(
+                "UPDATE work_items SET depends_on_json = ?, atomic_group = ?, updated_at = ? WHERE item = ?",
+                (new_deps, new_grp, ts, item),
+            )
+
+    def record_steward_action(
+        self,
+        *,
+        item: str,
+        run_id: str | None,
+        incident_kind: str,
+        steward_pool: str,
+        steward_model: str,
+        steward_effort: str,
+        action: str,
+        diagnosis: str,
+        fix_scope: str = "",
+        duration_sec: float = 0.0,
+        input_tokens: int = 0,
+        cached_tokens: int = 0,
+        output_tokens: int = 0,
+        est_cost_usd: float = 0.0,
+        now: float | None = None,
+    ) -> int:
+        ts = time.time() if now is None else now
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                INSERT INTO steward_actions (
+                    item, run_id, incident_kind, steward_pool, steward_model, steward_effort,
+                    action, diagnosis, fix_scope, duration_sec,
+                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item,
+                    run_id,
+                    incident_kind,
+                    steward_pool,
+                    steward_model,
+                    steward_effort,
+                    action,
+                    diagnosis,
+                    fix_scope,
+                    max(0.0, float(duration_sec)),
+                    int(input_tokens),
+                    int(cached_tokens),
+                    int(output_tokens),
+                    max(0.0, float(est_cost_usd)),
+                    ts,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_steward_actions(self, *, item: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        if item is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM steward_actions WHERE item = ? ORDER BY id DESC LIMIT ?",
+                (item, limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM steward_actions ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_runs_for_item(self, item: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM runs WHERE item = ? ORDER BY started_at DESC LIMIT ?",
+            (item, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def set_item_hold_landing(self, item: str, hold: bool, *, now: float | None = None) -> None:
         ts = time.time() if now is None else now

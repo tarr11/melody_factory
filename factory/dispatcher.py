@@ -114,6 +114,7 @@ class TickSummary:
     land_outcome: BatchLandOutcome | None
     dispatched: tuple[str, ...]
     active_runs: int
+    steward_actions: tuple[dict[str, Any], ...] = ()
 
 
 class Dispatcher:
@@ -242,7 +243,8 @@ class Dispatcher:
         if available_slots == 0:
             return []
 
-        queued = self.store.list_items(status="queued")
+        all_by_id = {it.item: it for it in self.store.list_items()}
+        queued = [it for it in all_by_id.values() if it.status == "queued"]
         selected: list[WorkItemRow] = []
         repair_used = 0
         product_used = 0
@@ -250,6 +252,22 @@ class Dispatcher:
         for row in queued:
             if len(selected) >= available_slots:
                 break
+            if row.depends_on:
+                if any(all_by_id.get(dep) is None or all_by_id[dep].status != "landed" for dep in row.depends_on):
+                    continue
+                # Automatically inherit approved design_text from landed design predecessor if unset
+                if not row.design_text:
+                    for dep in row.depends_on:
+                        pred = all_by_id.get(dep)
+                        if pred and pred.design_text:
+                            self.store.attach_design(
+                                row.item,
+                                pred.design_text,
+                                approved_by=pred.design_approved_by or "factory-dag",
+                                reset_for_build=False,
+                            )
+                            row = self.store.get_item(row.item) or row
+                            break
             if not row.on_milestone and row.round_count >= row.max_rounds:
                 continue
             if (
@@ -497,6 +515,14 @@ class Dispatcher:
             gate_fn = merge_and_gate_fn or build_real_merge_and_gate_fn(self.config, self.store)
             land_outcome = self.land_ready_batch(merge_and_gate_fn=gate_fn, now=now)
 
+        from .steward import run_steward_sweep
+
+        steward_outcomes = run_steward_sweep(
+            self,
+            quotas=effective_quotas,
+            now=now,
+        )
+
         eligible = self.select_dispatchable_items(
             quotas=effective_quotas,
             host_overloaded=host_overloaded,
@@ -521,6 +547,7 @@ class Dispatcher:
             land_outcome=land_outcome,
             dispatched=tuple(dispatched_ids),
             active_runs=len(self.store.list_active_runs()),
+            steward_actions=tuple(steward_outcomes),
         )
 
     # --- Session-ID Only Stop (`never-script-kill-lists.md`) ---
@@ -968,9 +995,20 @@ class Dispatcher:
     ) -> BatchLandOutcome:
         """Batch-merge ready items onto one candidate, run push-gate once, and record metrics."""
         ts = time.time() if now is None else now
-        ready = [r for r in self.store.list_items(status="ready_to_land") if not r.hold_landing]
+        all_items = self.store.list_items()
+        ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
         if not self.is_master_green():
-            ready = [r for r in ready if r.tier == 1]
+            ready_candidates = [r for r in ready_candidates if r.tier == 1]
+        ready_ids = {r.item for r in ready_candidates}
+        ready: list[WorkItemRow] = []
+        for r in ready_candidates:
+            if r.atomic_group:
+                grp_members = [
+                    m for m in all_items if m.atomic_group == r.atomic_group and m.status != "landed"
+                ]
+                if any(m.item not in ready_ids for m in grp_members):
+                    continue
+            ready.append(r)
         if not ready:
             return BatchLandOutcome(
                 landed=False,
@@ -995,13 +1033,24 @@ class Dispatcher:
             )
 
         if gate_rc != 0 or not pushed_sha:
-            if len(ready) > 1:
+            # Partition `ready` into indivisible atomic units (`atomic_group` stays together!)
+            units: list[list[WorkItemRow]] = []
+            seen_groups: set[str] = set()
+            for r in ready:
+                if r.atomic_group:
+                    if r.atomic_group in seen_groups:
+                        continue
+                    seen_groups.add(r.atomic_group)
+                    units.append([x for x in ready if x.atomic_group == r.atomic_group])
+                else:
+                    units.append([r])
+            if len(units) > 1:
                 landed_items: list[str] = []
                 last_sha: str | None = None
                 last_rc = gate_rc
-                for single in ready:
+                for unit in units:
                     s_t0 = time.monotonic()
-                    s_rc, s_sha, s_paths, s_score, s_rust = merge_and_gate_fn([single])
+                    s_rc, s_sha, s_paths, s_score, s_rust = merge_and_gate_fn(unit)
                     s_wait = max(0.01, (time.monotonic() - s_t0) / 60.0)
                     if s_rc == 75:
                         last_rc = 75
@@ -1009,30 +1058,32 @@ class Dispatcher:
                     if s_rc == 0 and s_sha:
                         if touches_process_surface(s_paths):
                             self.store.register_canary_epoch(s_sha, runs=10, now=ts)
-                        self._mark_item_landed(
-                            single,
-                            pushed_sha=s_sha,
-                            gate_wait_min=s_wait,
-                            score_loc_delta=s_score,
-                            rust_loc_delta=s_rust,
-                            now=ts,
-                        )
-                        landed_items.append(single.item)
+                        for u_item in unit:
+                            self._mark_item_landed(
+                                u_item,
+                                pushed_sha=s_sha,
+                                gate_wait_min=s_wait,
+                                score_loc_delta=s_score // len(unit),
+                                rust_loc_delta=s_rust // len(unit),
+                                now=ts,
+                            )
+                            landed_items.append(u_item.item)
                         last_sha = s_sha
                     else:
                         last_rc = s_rc
-                        self.store.mark_latest_succeeded_run_failed(
-                            single.item,
-                            f"gate_rc:{s_rc}",
-                            now=ts,
-                        )
-                        self.store.update_item_state(
-                            single.item,
-                            status="queued",
-                            consecutive_failures=single.consecutive_failures + 1,
-                            last_failure_sig=f"gate_rc:{s_rc}",
-                            now=ts,
-                        )
+                        for u_item in unit:
+                            self.store.mark_latest_succeeded_run_failed(
+                                u_item.item,
+                                f"gate_rc:{s_rc}",
+                                now=ts,
+                            )
+                            self.store.update_item_state(
+                                u_item.item,
+                                status="queued",
+                                consecutive_failures=u_item.consecutive_failures + 1,
+                                last_failure_sig=f"gate_rc:{s_rc}",
+                                now=ts,
+                            )
                 if landed_items:
                     return BatchLandOutcome(
                         landed=True,

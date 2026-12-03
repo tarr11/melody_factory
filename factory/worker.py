@@ -429,17 +429,18 @@ def build_configured_worker_command(
     }
     real_argv = [part.format(**substitutions) for part in template]
     shim_script = Path(__file__).with_name("runner_shim.py").resolve()
-    return [
+    needs_stdin = any(part == "-" for part in template) or not any("{brief_path}" in part for part in template)
+    shim_argv = [
         sys.executable,
         "-B",
         str(shim_script),
         "--exit-file",
         str(exit_file),
-        "--stdin-file",
-        str(brief_path),
-        "--",
-        *real_argv,
     ]
+    if needs_stdin:
+        shim_argv.extend(["--stdin-file", str(brief_path)])
+    shim_argv.extend(["--", *real_argv])
+    return shim_argv
 
 
 def inspect_worker_log(log_path: Path) -> tuple[str, str | None, float]:

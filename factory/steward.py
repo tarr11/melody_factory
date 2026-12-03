@@ -1,0 +1,609 @@
+"""Autonomous Factory Steward (Duty Officer) for the Melody Software Factory.
+
+Dormant (zero tokens, zero latency) on healthy ticks. Wakes ONLY on anomalies:
+  1. `runaway_lane`: Running worker exceeds stage wall-clock budget (`design`: 25m, `build`: 40m).
+  2. `paused_diagnosis`: Item hit `>= diagnosis_pause_failures` consecutive failures without diagnosis.
+  3. `reviewer_error_loop`: Item hit `>= 2` consecutive `reviewer_error` runs without advancing.
+  4. `coupled_gate_failure`: Item failed `push-gate.sh` while sibling items in the same `group_id`
+     are still unfinished and `atomic_group` is unset.
+
+Inspects logs, reviews, Chair rulings, and worktree state READ-ONLY (routed via BanditRouter
+`diagnosis` class) and emits strictly validated typed DB actions (`rerun`, `stop_and_requeue`,
+`group_coupled_items`, `park`, `escalate`) — never raw shell commands or kill lists.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import subprocess
+import time
+from typing import Any, Callable
+
+from .bandit import BanditRouter, PoolQuotaSnapshot
+from .config import FactoryConfig
+from .reviewer import _invoke_one_cli_reviewer
+from .state import FactoryStore, WorkItemRow
+from .usage import UsageMetrics, unwrap_cli_output_and_usage
+
+_FORBIDDEN_SHELL_RE = re.compile(r"\b(?:killall|pkill|pgrep|rm\s+-rf)\b")
+VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
+    {"rerun", "stop_and_requeue", "group_coupled_items", "park", "escalate"}
+)
+
+
+@dataclass(frozen=True)
+class StewardIncident:
+    kind: str  # "runaway_lane" | "paused_diagnosis" | "reviewer_error_loop" | "coupled_gate_failure"
+    item: str
+    run_id: str | None
+    summary: str
+    severity_round: int = 2
+    elapsed_min: float = 0.0
+    sibling_items: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StewardDecision:
+    action: str
+    diagnosis: str
+    fix_scope: str = ""
+    atomic_group: str | None = None
+    coupled_items: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = ()
+    park_reason: str = ""
+    queue_compiler_item: str | None = None
+    question_for_doug: str = ""
+    recommendation: str = ""
+    steward_pool: str = "injected-steward"
+    steward_model: str = "steward"
+    steward_effort: str = "high"
+
+
+def detect_steward_incidents(
+    config: FactoryConfig,
+    store: FactoryStore,
+    *,
+    now: float | None = None,
+    design_max_min: float = 25.0,
+    build_max_min: float = 40.0,
+) -> list[StewardIncident]:
+    """Scan SQLite in <1ms for anomalies requiring Steward intervention."""
+    ts = time.time() if now is None else now
+    incidents: list[StewardIncident] = []
+    seen_items: set[str] = set()
+
+    # Cooldown guard: do not re-trigger Steward on the exact same run_id or item within 120s
+    recent_actions = store.list_steward_actions(limit=40)
+    recently_handled_runs = {
+        str(a["run_id"])
+        for a in recent_actions
+        if a.get("run_id") and (ts - float(a.get("created_at") or 0.0)) < 600.0
+    }
+    recently_handled_items = {
+        (str(a["item"]), str(a["incident_kind"]))
+        for a in recent_actions
+        if (ts - float(a.get("created_at") or 0.0)) < 120.0
+    }
+
+    # 1. Runaway / wedged active lanes
+    for run in store.list_active_runs():
+        rid = str(run["run_id"])
+        item_id = str(run["item"])
+        if rid in recently_handled_runs:
+            continue
+        started = float(run.get("started_at") or ts)
+        elapsed_m = max(0.0, (ts - started) / 60.0)
+        stage = str(run.get("stage") or "build")
+        limit_m = design_max_min if stage == "design" else build_max_min
+        if elapsed_m >= limit_m:
+            incidents.append(
+                StewardIncident(
+                    kind="runaway_lane",
+                    item=item_id,
+                    run_id=rid,
+                    summary=f"Run {rid} ({run.get('pool')}:{run.get('model')}) exceeded {stage} wall limit ({elapsed_m:.1f}m >= {limit_m:.0f}m)",
+                    severity_round=2,
+                    elapsed_min=elapsed_m,
+                )
+            )
+            seen_items.add(item_id)
+
+    all_items = store.list_items()
+    by_group: dict[str, list[WorkItemRow]] = {}
+    for it in all_items:
+        if it.group_id:
+            by_group.setdefault(it.group_id, []).append(it)
+
+    for row in all_items:
+        if row.item in seen_items:
+            continue
+
+        # 2. Paused whole-path diagnosis (2nd+ consecutive failure)
+        if row.status == "paused_diagnosis" and (row.item, "paused_diagnosis") not in recently_handled_items:
+            latest_runs = store.list_runs_for_item(row.item, limit=1)
+            last_rid = str(latest_runs[0]["run_id"]) if latest_runs else None
+            incidents.append(
+                StewardIncident(
+                    kind="paused_diagnosis",
+                    item=row.item,
+                    run_id=last_rid,
+                    summary=f"{row.item} paused after {row.consecutive_failures} failures ({row.last_failure_sig or 'unknown'})",
+                    severity_round=max(2, row.round_count),
+                )
+            )
+            seen_items.add(row.item)
+            continue
+
+        # 3. Coupled push-gate failure with unfinished siblings in the same group
+        if (
+            row.status in {"queued", "paused_diagnosis"}
+            and (row.last_failure_sig or "").startswith("gate_rc:")
+            and row.group_id
+            and not row.atomic_group
+            and (row.item, "coupled_gate_failure") not in recently_handled_items
+        ):
+            sibs = [
+                s.item
+                for s in by_group.get(row.group_id, [])
+                if s.item != row.item and s.status not in {"landed", "parked"}
+            ]
+            if sibs:
+                incidents.append(
+                    StewardIncident(
+                        kind="coupled_gate_failure",
+                        item=row.item,
+                        run_id=None,
+                        summary=f"{row.item} failed push-gate ({row.last_failure_sig}) while siblings {sibs} are unfinished",
+                        severity_round=2,
+                        sibling_items=tuple([row.item, *sibs]),
+                    )
+                )
+                seen_items.add(row.item)
+                continue
+
+        # 4. Consecutive reviewer_error loop (>= 2 back-to-back reviewer_error runs)
+        if row.status == "queued" and (row.item, "reviewer_error_loop") not in recently_handled_items:
+            recent_r = store.list_runs_for_item(row.item, limit=2)
+            if len(recent_r) >= 2 and all(str(r.get("status")) == "reviewer_error" for r in recent_r):
+                rid0 = str(recent_r[0]["run_id"])
+                if rid0 not in recently_handled_runs:
+                    incidents.append(
+                        StewardIncident(
+                            kind="reviewer_error_loop",
+                            item=row.item,
+                            run_id=rid0,
+                            summary=f"{row.item} hit 2 consecutive reviewer_error runs ({recent_r[0].get('failure_class')})",
+                            severity_round=2,
+                        )
+                    )
+                    seen_items.add(row.item)
+
+    return incidents
+
+
+def select_steward_arm(
+    config: FactoryConfig,
+    *,
+    router: BanditRouter | None = None,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    round_number: int = 2,
+    exclude_pools: set[str] | None = None,
+) -> tuple[str, str, str, str, tuple[str, ...]] | None:
+    """Route Factory Steward via BanditRouter (`diagnosis` class)."""
+    if not config.reviewer_commands:
+        return None
+    avail_pools = set(config.reviewer_commands.keys())
+    blocked = exclude_pools or set()
+    if blocked and not (avail_pools - blocked):
+        blocked = set()
+    if router is not None:
+        for cls_name in ("diagnosis", "review_chair", "diff_review"):
+            try:
+                choice = router.select_arm(
+                    cls_name,
+                    quotas or {},
+                    round_number=max(1, int(round_number)),
+                    exclude_pools=blocked,
+                    allowed_pools=avail_pools,
+                )
+                p = choice.arm.pool
+                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort)
+                return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
+            except RuntimeError:
+                continue
+    p0 = next(iter(avail_pools - blocked))
+    m0, e0 = config.reviewer_models.get(p0, ("default-steward", "high"))
+    return p0, m0, config.resolve_cli_model(m0, e0), e0, config.reviewer_commands[p0]
+
+
+def build_steward_prompt(
+    *,
+    config: FactoryConfig,
+    store: FactoryStore,
+    incident: StewardIncident,
+    row: WorkItemRow,
+    worktree_path: Path,
+) -> str:
+    runs = store.list_runs_for_item(row.item, limit=4)
+    reviews = store.list_reviews(item=row.item, limit=4)
+    chairs = store.list_chair_rulings(item=row.item, limit=3)
+
+    wt_status = ""
+    wt_log = ""
+    if (worktree_path / ".git").exists():
+        wt_status = subprocess.run(
+            ["git", "-C", str(worktree_path), "status", "-s"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        wt_log = subprocess.run(
+            ["git", "-C", str(worktree_path), "log", "-3", "--oneline"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+
+    wlog_tail = ""
+    if incident.run_id:
+        wlog_p = config.effective_runs_dir / incident.run_id / "worker.log"
+        if wlog_p.is_file():
+            try:
+                wlog_tail = wlog_p.read_text(encoding="utf-8", errors="replace")[-3500:]
+            except OSError:
+                wlog_tail = ""
+
+    runs_summary = "\n".join(
+        f"- {r['run_id']}: status={r['status']} pool={r.get('pool')}:{r.get('model')} fail={r.get('failure_class')}"
+        for r in runs
+    )
+    rev_summary = "\n".join(
+        f"- {rv['run_id']} ({rv['reviewer_pool']}:{rv['reviewer_model']} -> {rv['verdict']}:{rv['rejection_reason']}): {str(rv.get('notes') or '')[:400]}"
+        for rv in reviews
+    )
+    chair_summary = "\n".join(
+        f"- {cr['run_id']} -> {cr['final_verdict']}: {cr.get('chair_summary', '')}"
+        for cr in chairs
+    )
+
+    return (
+        "You are the **Factory Steward (Duty Officer)** for the Melody Software Factory.\n"
+        "You wake ONLY when an item hits an operational exception or falls between deterministic stages.\n"
+        "Diagnose the root cause across the whole path and return ONLY a single JSON object choosing one typed action:\n"
+        "- `stop_and_requeue`: When `incident.kind == 'runaway_lane'` (wedged/looping worker). Stops that `run_id` cleanly\n"
+        "  by recorded PGID and re-queues the item with your `diagnosis` + `fix_scope` note.\n"
+        "- `rerun`: When `incident.kind == 'paused_diagnosis'` or `'reviewer_error_loop'` and the root cause is a fixable\n"
+        "  code/doc defect in the worktree. Supply a concise, subtractive `diagnosis` and `fix_scope`.\n"
+        "- `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature\n"
+        "  slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.\n"
+        "- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.\n"
+        "- `escalate`: When blocked on a genuine product decision for Doug OR a bug inside `/home/doug/dev/factory` itself\n"
+        "  that workers cannot edit (`question_for_doug` + `recommendation`).\n"
+        "NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).\n\n"
+        "JSON schema:\n"
+        '{"action": "rerun" | "stop_and_requeue" | "group_coupled_items" | "park" | "escalate", '
+        '"diagnosis": "...", "fix_scope": "...", '
+        '"atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], '
+        '"park_reason": "", "queue_compiler_item": null, '
+        '"question_for_doug": "", "recommendation": ""}\n\n'
+        f"Incident kind: {incident.kind}\n"
+        f"Incident summary: {incident.summary}\n"
+        f"Item: {row.item} (status={row.status}, stage={row.pipeline_stage}, round={row.round_count}/{row.max_rounds})\n"
+        f"Sibling items: {list(incident.sibling_items)}\n"
+        f"Worktree ({worktree_path}) git log:\n{wt_log or '(none)'}\n"
+        f"Worktree git status:\n{wt_status or '(clean)'}\n\n"
+        "--- BEGIN SEALED SPEC ---\n"
+        f"{(row.spec_text or '').strip()}\n"
+        "--- END SEALED SPEC ---\n\n"
+        f"Recent runs:\n{runs_summary or '(none)'}\n\n"
+        f"Recent reviews:\n{rev_summary or '(none)'}\n\n"
+        f"Recent Chair rulings:\n{chair_summary or '(none)'}\n\n"
+        f"Worker log tail:\n{wlog_tail or '(empty)'}\n"
+    )
+
+
+def parse_steward_json(
+    raw_text: str,
+    *,
+    incident: StewardIncident,
+    steward_pool: str = "injected-steward",
+    steward_model: str = "steward",
+    steward_effort: str = "high",
+) -> StewardDecision:
+    text = raw_text.strip()
+    decoder = json.JSONDecoder(strict=False)
+    parsed: dict[str, Any] | None = None
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] == "{":
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+                if isinstance(obj, dict) and "action" in obj:
+                    parsed = obj
+                    break
+            except json.JSONDecodeError:
+                continue
+    if parsed is None:
+        raise ValueError(f"Steward output did not contain valid JSON action: {text[:240]!r}")
+
+    for k, v in parsed.items():
+        if isinstance(v, str) and _FORBIDDEN_SHELL_RE.search(v):
+            raise ValueError(f"Steward field {k!r} contains forbidden raw process/shell command: {v!r}")
+
+    action = str(parsed.get("action") or "").strip()
+    if action not in VALID_STEWARD_ACTIONS:
+        raise ValueError(f"invalid Steward action {action!r}; expected {sorted(VALID_STEWARD_ACTIONS)}")
+    if action == "stop_and_requeue" and not incident.run_id:
+        action = "rerun"
+
+    diagnosis = str(parsed.get("diagnosis") or incident.summary).strip()
+    fix_scope = str(parsed.get("fix_scope") or "Apply minimal subtractive fix matching Sealed Spec.").strip()
+    atomic_group = str(parsed["atomic_group"]).strip() if parsed.get("atomic_group") else None
+    coupled = tuple(str(x).strip() for x in (parsed.get("coupled_items") or []) if str(x).strip())
+    deps = tuple(str(x).strip() for x in (parsed.get("depends_on") or []) if str(x).strip())
+    park_reason = str(parsed.get("park_reason") or diagnosis).strip()
+    q_comp = str(parsed["queue_compiler_item"]).strip() if parsed.get("queue_compiler_item") else None
+    q_doug = str(parsed.get("question_for_doug") or "").strip()
+    rec = str(parsed.get("recommendation") or "Follow Sealed Spec.").strip()
+
+    if action == "escalate" and not q_doug:
+        q_doug = diagnosis
+
+    return StewardDecision(
+        action=action,
+        diagnosis=diagnosis,
+        fix_scope=fix_scope,
+        atomic_group=atomic_group,
+        coupled_items=coupled,
+        depends_on=deps,
+        park_reason=park_reason,
+        queue_compiler_item=q_comp,
+        question_for_doug=q_doug,
+        recommendation=rec,
+        steward_pool=steward_pool,
+        steward_model=steward_model,
+        steward_effort=steward_effort,
+    )
+
+
+def run_steward_sweep(
+    dispatcher: Any,
+    *,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    steward_fn: Callable[[StewardIncident, str], str] | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Detect anomalies and apply validated Steward decisions. Zero cost when `incidents == []`."""
+    cfg: FactoryConfig = dispatcher.config
+    store: FactoryStore = dispatcher.store
+    router: BanditRouter = dispatcher.router
+
+    if steward_fn is None and not cfg.reviewer_commands:
+        return []
+
+    incidents = detect_steward_incidents(cfg, store, now=now)
+    if not incidents:
+        return []
+
+    codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
+    applied: list[dict[str, Any]] = []
+
+    for inc in incidents:
+        row = store.get_item(inc.item)
+        if row is None:
+            continue
+        slug = row.item.lower().replace(".", "-")
+        wt_path = cfg.worktrees_root / slug
+        prompt = build_steward_prompt(
+            config=cfg,
+            store=store,
+            incident=inc,
+            row=row,
+            worktree_path=wt_path,
+        )
+        t0 = time.time()
+        usage = UsageMetrics()
+
+        # If a runaway lane wedged on pool P, prefer diagnosing from a different pool
+        wedged_pool: set[str] = set()
+        if inc.run_id:
+            r_rec = store.get_run(inc.run_id)
+            if r_rec and r_rec.get("pool"):
+                wedged_pool = {str(r_rec["pool"])}
+
+        try:
+            if steward_fn is not None:
+                raw_out = steward_fn(inc, prompt)
+                unwrapped, usage = unwrap_cli_output_and_usage(
+                    raw_out,
+                    pool="injected-steward",
+                    model="steward",
+                    cards=cfg.model_cards,
+                )
+                decision = parse_steward_json(unwrapped, incident=inc)
+            else:
+                sel = select_steward_arm(
+                    cfg,
+                    router=router,
+                    quotas=quotas,
+                    round_number=inc.severity_round,
+                    exclude_pools=wedged_pool,
+                )
+                if sel is None:
+                    continue
+                s_dir = cfg.effective_runs_dir / (inc.run_id or f"steward-{row.item}-{int(t0)}")
+                s_dir.mkdir(parents=True, exist_ok=True)
+                p_path = s_dir / "steward_prompt.md"
+                p_path.write_text(prompt, encoding="utf-8")
+                git_common = str(cfg.repo_root / ".git")
+                if (wt_path / ".git").exists():
+                    gc = subprocess.run(
+                        ["git", "-C", str(wt_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if gc.returncode == 0 and gc.stdout.strip():
+                        git_common = gc.stdout.strip()
+                exec_cwd = wt_path if wt_path.is_dir() else cfg.repo_root
+                s_pool, s_model, s_eff, raw_out = _invoke_one_cli_reviewer(
+                    selected=sel,
+                    run_dir=s_dir,
+                    prompt_path=p_path,
+                    worktree_path=exec_cwd,
+                    git_common=git_common,
+                    run_id=inc.run_id or f"steward-{row.item}",
+                    item_id=row.item,
+                    suffix="_steward",
+                )
+                unwrapped, usage = unwrap_cli_output_and_usage(
+                    raw_out,
+                    pool=s_pool,
+                    model=s_model,
+                    cards=cfg.model_cards,
+                    codex_session_dir=codex_sdir,
+                    started_at=t0,
+                )
+                decision = parse_steward_json(
+                    unwrapped,
+                    incident=inc,
+                    steward_pool=s_pool,
+                    steward_model=s_model,
+                    steward_effort=s_eff,
+                )
+        except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
+            dur_err = max(0.01, time.time() - t0)
+            if steward_fn is None and "sel" in locals() and sel is not None:
+                store.record_role_arm_outcome(
+                    run_id=inc.run_id or f"steward-{row.item}",
+                    item=row.item,
+                    melody_class="diagnosis",
+                    pool=sel[0],
+                    model=sel[1],
+                    effort=sel[3],
+                    succeeded=False,
+                    duration_sec=dur_err,
+                    detail=f"steward_error:{type(exc).__name__}",
+                    now=now,
+                )
+            continue
+
+        dur = max(0.01, time.time() - t0)
+        note_str = f"[Steward] {decision.diagnosis}" + (f" | fix: {decision.fix_scope}" if decision.fix_scope else "")
+
+        # Apply validated typed action
+        if decision.action == "stop_and_requeue" and inc.run_id:
+            dispatcher.stop_run_by_session_id(inc.run_id, now=now)
+            store.update_item_state(
+                row.item,
+                status="queued",
+                consecutive_failures=0,
+                diagnosis_note=note_str,
+                now=now,
+            )
+        elif decision.action == "rerun":
+            store.update_item_state(
+                row.item,
+                status="queued",
+                consecutive_failures=0,
+                diagnosis_note=note_str,
+                now=now,
+            )
+        elif decision.action == "group_coupled_items":
+            grp = decision.atomic_group or f"batch-{row.group_id or row.item}"
+            targets = decision.coupled_items or inc.sibling_items or (row.item,)
+            for t_item in targets:
+                if store.get_item(t_item) is not None:
+                    store.set_item_edges(t_item, atomic_group=grp, now=now)
+            store.update_item_state(
+                row.item,
+                status="queued",
+                consecutive_failures=0,
+                diagnosis_note=note_str,
+                now=now,
+            )
+        elif decision.action == "park":
+            if decision.queue_compiler_item:
+                store.enqueue_compiler_item_if_absent(
+                    decision.queue_compiler_item,
+                    f"Compiler prerequisite for {row.item}: {decision.park_reason}",
+                    now=now,
+                )
+            store.update_item_state(
+                row.item,
+                status="parked",
+                park_reason=decision.park_reason,
+                diagnosis_note=note_str,
+                now=now,
+            )
+        elif decision.action == "escalate":
+            store.update_item_state(
+                row.item,
+                status="paused_escalated",
+                park_reason=decision.question_for_doug,
+                diagnosis_note=note_str,
+                now=now,
+            )
+            store.add_inbox_event(
+                category="needs_you",
+                item=row.item,
+                summary=decision.question_for_doug,
+                detail=f"Steward recommendation: {decision.recommendation}",
+                push_notify=True,
+                now=now,
+            )
+
+        store.record_steward_action(
+            item=row.item,
+            run_id=inc.run_id,
+            incident_kind=inc.kind,
+            steward_pool=decision.steward_pool,
+            steward_model=decision.steward_model,
+            steward_effort=decision.steward_effort,
+            action=decision.action,
+            diagnosis=decision.diagnosis,
+            fix_scope=decision.fix_scope,
+            duration_sec=dur,
+            input_tokens=usage.uncached_input_tokens,
+            cached_tokens=usage.cached_tokens,
+            output_tokens=usage.output_tokens,
+            est_cost_usd=usage.est_cost_usd,
+            now=now,
+        )
+        if decision.steward_pool not in {"injected-steward", "mechanical"}:
+            store.record_role_arm_outcome(
+                run_id=inc.run_id or f"steward-{row.item}",
+                item=row.item,
+                melody_class="diagnosis",
+                pool=decision.steward_pool,
+                model=decision.steward_model,
+                effort=decision.steward_effort,
+                succeeded=True,
+                duration_sec=dur,
+                input_tokens=usage.uncached_input_tokens,
+                cached_tokens=usage.cached_tokens,
+                output_tokens=usage.output_tokens,
+                est_cost_usd=usage.est_cost_usd,
+                detail=f"steward:{inc.kind}->{decision.action}",
+                now=now,
+            )
+            router.record_outcome(
+                f"diagnosis:{decision.steward_model}:{decision.steward_effort}:{decision.steward_pool}",
+                clean_land=True,
+                wall_minutes=max(0.1, dur / 60.0),
+                cost_usd=usage.est_cost_usd if usage.est_cost_usd > 0 else None,
+            )
+
+        applied.append(
+            {
+                "item": row.item,
+                "run_id": inc.run_id,
+                "incident": inc.kind,
+                "action": decision.action,
+                "diagnosis": decision.diagnosis,
+            }
+        )
+
+    return applied

@@ -232,6 +232,7 @@ def build_item_detail_payload(
     runs = store.list_runs(item=item_id, limit=30)
     reviews = store.list_reviews(item=item_id, limit=30)
     chair_rulings = store.list_chair_rulings(item=item_id, limit=30)
+    steward_actions = store.list_steward_actions(item=item_id, limit=20)
     spans = store.list_phase_spans(item=item_id, limit=80)
     allowed_roots = (config.effective_runs_dir, config.worktrees_root)
 
@@ -286,6 +287,7 @@ def build_item_detail_payload(
         "runs": runs,
         "reviews": reviews,
         "chair_rulings": chair_rulings,
+        "steward_actions": steward_actions,
         "phase_spans": spans,
         "gate_logs": gate_logs,
         "latest_worker_exited": latest_worker_exited,
@@ -544,7 +546,20 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     goal_txt, prog_txt, now_txt = _build_human_card_bullets(it, detail, runs)
     clean_title = re.sub(r"^#\d+\s*·\s*", "", str(it["title"])).strip()
 
-    header_card = f"""
+    steward_banner = ""
+    s_acts = detail.get("steward_actions") or []
+    if s_acts:
+        sa0 = s_acts[0]
+        steward_banner = (
+            f"<div class='card' style='border-left:3px solid #f59e0b;'>"
+            f"<div style='font-size:12px;font-weight:700;color:#fbbf24;margin-bottom:4px;'>"
+            f"Factory Steward ({_esc(sa0.get('steward_pool'))}:{_esc(sa0.get('steward_model'))}) &middot; "
+            f"{_esc(sa0.get('incident_kind'))} &rarr; {_esc(sa0.get('action'))}</div>"
+            f"<div style='font-size:13px;'>{_esc(sa0.get('diagnosis') or '')}</div>"
+            f"</div>"
+        )
+
+    header_card = steward_banner + f"""
     <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">

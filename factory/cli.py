@@ -51,6 +51,11 @@ def build_parser() -> argparse.ArgumentParser:
     diag_p.add_argument("--item", required=True)
     diag_p.add_argument("--note", required=True)
 
+    edge_p = sub.add_parser("set-edges", help="Set depends_on and/or atomic_group DAG edges on a work item")
+    edge_p.add_argument("--item", required=True)
+    edge_p.add_argument("--depends-on", default=None, help="Comma-separated prerequisite item IDs")
+    edge_p.add_argument("--atomic-group", default=None, help="Group slug whose members must batch-land together")
+
     spec_p = sub.add_parser("attach-spec", help="Validate and attach a 15-25 line Acceptance Spec")
     spec_p.add_argument("--spec-file", required=True)
     spec_p.add_argument("--approved-by", default=None)
@@ -199,6 +204,13 @@ def main(argv: list[str] | None = None) -> int:
                 diagnosis_note=args.note,
             )
             print(f"re-queued {args.item} with diagnosis_note")
+            return 0
+
+        if args.command == "set-edges":
+            deps = [x.strip() for x in args.depends_on.split(",") if x.strip()] if args.depends_on is not None else None
+            grp_kwargs = {"atomic_group": (args.atomic_group or None)} if args.atomic_group is not None else {}
+            store.set_item_edges(args.item, depends_on=deps, **grp_kwargs)
+            print(f"updated edges for {args.item}: depends_on={deps} {grp_kwargs}")
             return 0
 
         if args.command == "attach-spec":
