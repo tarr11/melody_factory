@@ -39,6 +39,7 @@ PROCESS_SURFACE_PREFIXES: tuple[str, ...] = (
 
 REJECTION_REASON_BUCKETS: tuple[str, ...] = (
     "workaround",
+    "overengineering",
     "stub_or_mock",
     "language_violation",
     "unverified_claim",

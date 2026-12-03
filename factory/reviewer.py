@@ -200,22 +200,50 @@ def build_cold_review_prompt(
         else (unified_diff[:max_diff_chars] + "\n... [diff truncated at 90k chars] ...\n")
     )
     allowed = ", ".join(item.allowed_languages) if item.allowed_languages else "unrestricted"
-    role_desc = (
-        "design & specification reviewer"
-        if review_stage == "design_review"
-        else "independent code reviewer"
+    reason_enum = (
+        '"none" | "workaround" | "overengineering" | "stub_or_mock" | '
+        '"language_violation" | "unverified_claim" | "bug"'
     )
+
+    if review_stage == "design_review":
+        header = (
+            "You are a cold, skeptical Principal Architectural Reviewer for the Melody Software Factory.\n"
+            "You did NOT author this design. Evaluate it strictly against the Sealed Acceptance Spec and\n"
+            "CLAUDE.md invariants below using these architectural review laws:\n"
+            "  1. Sealed Acceptance Spec outranks superseded plan rows: When the Sealed Acceptance Spec\n"
+            "     replaces, supersedes, or deletes an older plan row or legacy subsystem, NEVER force the\n"
+            "     design to preserve that superseded row or keep legacy machinery alive; verify instead\n"
+            "     that the design cleanly names what it supersedes or deletes.\n"
+            "  2. Read cited 'reuse/adapt' files against Non-goals: Do not merely check that a linked path\n"
+            "     exists on disk. Read the actual declarations/imports of any existing file proposed as a\n"
+            "     reused root or owner and REJECT (`workaround` or `bug`) if reusing it smuggles in banned\n"
+            "     dependencies, hardcoded integrations, or violations of the Spec's Non-goals.\n"
+            "  3. Reject gold-plating & pre-launch legacy state migrations (`overengineering`): Unless the\n"
+            "     Sealed Acceptance Spec explicitly asks to migrate pre-existing live production data,\n"
+            "     assume zero legacy stores exist to migrate pre-launch. REJECT (`overengineering`) any\n"
+            "     invented legacy data-migration bridge, dual-stack compatibility shim, or throwaway work\n"
+            "     built for a subsystem slated for deletion.\n"
+            "  4. Verify mechanical repository & language invariants: Every cited path, anchor, and symbol\n"
+            "     must resolve (unless explicitly marked new), and every proposed implementation path must\n"
+            "     obey CLAUDE.md's `allowed_languages` and directory ratchets.\n"
+        )
+    else:
+        header = (
+            "You are a cold, skeptical independent code reviewer for the Melody Software Factory.\n"
+            "You did NOT author this artifact. Grade strictly against the sealed Acceptance Spec,\n"
+            "Approved Design (if present), and CLAUDE.md invariants below. Reject any workaround,\n"
+            "overengineered compatibility shim (`overengineering`), stub/mock (such as /bin/true),\n"
+            "unapproved language file, swallowed error, or unverified claim.\n"
+        )
+
     return (
-        f"You are a cold, skeptical {role_desc} for the Melody Software Factory.\n"
-        "You did NOT author this artifact. Grade strictly against the sealed Acceptance Spec,\n"
-        "Approved Design (if present), and CLAUDE.md invariants below. Reject any workaround,\n"
-        "stub/mock (such as /bin/true), unapproved language file, swallowed error, or unverified claim.\n"
+        f"{header}"
         "Note: Workers are mechanically forbidden from creating docs/plan-reviews/*.md; the factory\n"
         "mints docs/plan-reviews/<item>.md from SQLite at landing AFTER your review approves, so a\n"
         "commit trailer citing docs/plan-reviews/<item>.md before landing is expected.\n\n"
         "Respond with ONLY a single JSON object matching this exact schema:\n"
         '{"verdict": "approve" | "reject", '
-        '"rejection_reason": "none" | "workaround" | "stub_or_mock" | "language_violation" | "unverified_claim" | "bug", '
+        f'"rejection_reason": {reason_enum}, '
         '"notes": "<concise specific evidence citing file paths>"}\n\n'
         f"Review stage: {review_stage}\n"
         f"Sealed SQLite allowed_languages: {allowed}\n"
@@ -234,7 +262,6 @@ def build_cold_review_prompt(
         f"{clipped_diff.strip()}\n"
         "--- END GIT DIFF ---\n"
     )
-
 
 def review_completed_run(
     *,

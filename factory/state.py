@@ -34,7 +34,7 @@ _UNSET: Any = object()
 
 VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
 VALID_REJECTION_REASONS: frozenset[str] = frozenset(
-    {"none", "workaround", "stub_or_mock", "language_violation", "unverified_claim", "bug"}
+    {"none", "workaround", "overengineering", "stub_or_mock", "language_violation", "unverified_claim", "bug"}
 )
 
 
