@@ -489,7 +489,7 @@ class Dispatcher:
         )
 
         land_outcome: BatchLandOutcome | None = None
-        if self.store.list_items(status="ready_to_land"):
+        if [r for r in self.store.list_items(status="ready_to_land") if not r.hold_landing]:
             gate_fn = merge_and_gate_fn or build_real_merge_and_gate_fn(self.config, self.store)
             land_outcome = self.land_ready_batch(merge_and_gate_fn=gate_fn, now=now)
 
@@ -936,7 +936,7 @@ class Dispatcher:
     ) -> BatchLandOutcome:
         """Batch-merge ready items onto one candidate, run push-gate once, and record metrics."""
         ts = time.time() if now is None else now
-        ready = self.store.list_items(status="ready_to_land")
+        ready = [r for r in self.store.list_items(status="ready_to_land") if not r.hold_landing]
         if not self.is_master_green():
             ready = [r for r in ready if r.tier == 1]
         if not ready:

@@ -247,6 +247,61 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
                 assert updated is not None
                 self.assertEqual(updated.status, "ready_to_land")
                 self.assertEqual(updated.head_sha, "b" * 40)
+
+                # Lock #2: hold_landing pauses auto-landing at ready_to_land without bypassing Factory
+                store.set_item_hold_landing("eng-sub", True)
+                held_out = disp.land_ready_batch(merge_and_gate_fn=lambda _rows: (0, "c" * 40, [], 0, 0))
+                self.assertFalse(held_out.landed)
+                self.assertEqual(store.get_item("eng-sub").status, "ready_to_land")
+                store.set_item_hold_landing("eng-sub", False)
+                released_out = disp.land_ready_batch(merge_and_gate_fn=lambda _rows: (0, "c" * 40, [], 0, 0))
+                self.assertTrue(released_out.landed)
+                self.assertEqual(store.get_item("eng-sub").status, "landed")
+
+                # Lock #3: factory_landing_receipts round-trip
+                store.record_landing_receipt(
+                    candidate_sha="c" * 40,
+                    tree_sha="d" * 40,
+                    base_sha="a" * 40,
+                    items=["eng-sub"],
+                )
+                self.assertTrue(
+                    store.has_landing_receipt(candidate_sha="c" * 40, tree_sha="d" * 40, base_sha="a" * 40)
+                )
+                self.assertFalse(
+                    store.has_landing_receipt(candidate_sha="e" * 40, tree_sha="d" * 40, base_sha="a" * 40)
+                )
+
+                # Lock #1: /tmp shadow store and unrecorded CLI run_id are mechanically blocked
+                shadow_store = FactoryStore(root / "shadow_tmp.sqlite3")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Factory bypass blocked"):
+                        review_completed_run(
+                            config=cfg,
+                            store=shadow_store,
+                            run_id="fake-run",
+                            item=updated,
+                            base_sha="a" * 40,
+                            head_sha="b" * 40,
+                            worktree_path=root,
+                            worker_pool="agy",
+                        )
+                finally:
+                    shadow_store.close()
+
+                from dataclasses import replace
+                cfg_with_rev = replace(cfg, reviewer_commands={"codex": ("rev-codex",)})
+                with self.assertRaisesRegex(RuntimeError, "Factory bypass blocked"):
+                    review_completed_run(
+                        config=cfg_with_rev,
+                        store=store,
+                        run_id="unrecorded-adhoc-run",
+                        item=updated,
+                        base_sha="a" * 40,
+                        head_sha="b" * 40,
+                        worktree_path=root,
+                        worker_pool="agy",
+                    )
             finally:
                 store.close()
 

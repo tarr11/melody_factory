@@ -194,6 +194,14 @@ CREATE TABLE IF NOT EXISTS landings (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS factory_landing_receipts (
+    candidate_sha TEXT PRIMARY KEY,
+    tree_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    items_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS score_gaps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     app_item TEXT NOT NULL,
@@ -305,6 +313,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "group_id", "TEXT"),
     ("work_items", "group_title", "TEXT"),
     ("work_items", "human_summary", "TEXT"),
+    ("work_items", "hold_landing", "INTEGER NOT NULL DEFAULT 0"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
     ("runs", "model", "TEXT"),
@@ -360,6 +369,7 @@ class WorkItemRow:
     group_id: str | None = None
     group_title: str | None = None
     human_summary: str | None = None
+    hold_landing: bool = False
     updated_at: float = 0.0
 
 
@@ -424,6 +434,7 @@ class FactoryStore:
         group_id: str | None = None,
         group_title: str | None = None,
         human_summary: str | None = None,
+        hold_landing: bool | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -437,8 +448,8 @@ class FactoryStore:
                 """
                 INSERT INTO work_items (
                     item, title, tier, task_class, pipeline_stage, requires_spec, on_milestone,
-                    estimated_hours, group_id, group_title, human_summary, status, max_rounds, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+                    estimated_hours, group_id, group_title, human_summary, hold_landing, status, max_rounds, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)
                 ON CONFLICT(item) DO UPDATE SET
                     title = excluded.title,
                     tier = excluded.tier,
@@ -450,6 +461,7 @@ class FactoryStore:
                     group_id = COALESCE(excluded.group_id, work_items.group_id),
                     group_title = COALESCE(excluded.group_title, work_items.group_title),
                     human_summary = COALESCE(excluded.human_summary, work_items.human_summary),
+                    hold_landing = CASE WHEN ? IS NULL THEN work_items.hold_landing ELSE ? END,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -464,9 +476,12 @@ class FactoryStore:
                     group_id,
                     group_title,
                     human_summary,
+                    1 if hold_landing else 0,
                     max_rounds,
                     ts,
                     ts,
+                    None if hold_landing is None else (1 if hold_landing else 0),
+                    0 if not hold_landing else 1,
                 ),
             )
 
@@ -840,6 +855,7 @@ class FactoryStore:
             group_id=row["group_id"],
             group_title=row["group_title"],
             human_summary=row["human_summary"],
+            hold_landing=bool(row["hold_landing"]) if "hold_landing" in row.keys() else False,
             updated_at=float(row["updated_at"] or 0.0),
         )
 
@@ -1216,6 +1232,59 @@ class FactoryStore:
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    def set_item_hold_landing(self, item: str, hold: bool, *, now: float | None = None) -> None:
+        ts = time.time() if now is None else now
+        if self.get_item(item) is None:
+            raise KeyError(f"unknown item {item!r}")
+        with self._conn:
+            self._conn.execute(
+                "UPDATE work_items SET hold_landing = ?, updated_at = ? WHERE item = ?",
+                (1 if hold else 0, ts, item),
+            )
+
+    def record_landing_receipt(
+        self,
+        *,
+        candidate_sha: str,
+        tree_sha: str,
+        base_sha: str,
+        items: list[str] | tuple[str, ...],
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO factory_landing_receipts (candidate_sha, tree_sha, base_sha, items_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(candidate_sha) DO UPDATE SET
+                    tree_sha = excluded.tree_sha,
+                    base_sha = excluded.base_sha,
+                    items_json = excluded.items_json,
+                    created_at = excluded.created_at
+                """,
+                (candidate_sha, tree_sha, base_sha, json.dumps(list(items)), ts),
+            )
+
+    def has_landing_receipt(
+        self,
+        *,
+        candidate_sha: str,
+        tree_sha: str,
+        base_sha: str | None = None,
+    ) -> bool:
+        if base_sha is not None:
+            row = self._conn.execute(
+                "SELECT 1 FROM factory_landing_receipts WHERE candidate_sha = ? AND tree_sha = ? AND base_sha = ?",
+                (candidate_sha, tree_sha, base_sha),
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT 1 FROM factory_landing_receipts WHERE candidate_sha = ? AND tree_sha = ?",
+                (candidate_sha, tree_sha),
+            ).fetchone()
+        return row is not None
 
     def list_landings(self, *, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._conn.execute(

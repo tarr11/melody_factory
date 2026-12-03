@@ -670,6 +670,16 @@ def review_completed_run(
     now: float | None = None,
 ) -> ReviewOutcome:
     """Run mechanical diff checks + cold adversarial diff review and persist to SQLite."""
+    if store.db_path.resolve() != config.state_db_path.resolve():
+        raise RuntimeError(
+            f"Factory bypass blocked: store.db_path ({store.db_path}) != canonical config.state_db_path "
+            f"({config.state_db_path}). Run reviews exclusively via Dispatcher.tick()."
+        )
+    if reviewer_fn is None and config.reviewer_commands and store.get_run(run_id) is None:
+        raise RuntimeError(
+            f"Factory bypass blocked: run_id {run_id!r} is not a Dispatcher-recorded run in {store.db_path}. "
+            "Never invoke review_completed_run from ad-hoc scripts outside Dispatcher."
+        )
     t0 = time.time()
     spec_sha = item.spec_sha256 or hashlib.sha256(item.item.encode("utf-8")).hexdigest()
 

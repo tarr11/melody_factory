@@ -1080,7 +1080,19 @@ def build_real_merge_and_gate_fn(
             )
             return (gate_proc.returncode, None, changed, score_loc, rust_loc)
 
-        # Step 4: Push HEAD:<push_target_ref>
+        # Step 4: Seal Factory landing receipt in SQLite (checked by dev/hooks/pre-push) and push HEAD:<push_target_ref>
+        cand_tree_sha = subprocess.run(
+            ["git", "-C", str(cand_wt), "rev-parse", f"{cand_sha}^{{tree}}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        store.record_landing_receipt(
+            candidate_sha=cand_sha,
+            tree_sha=cand_tree_sha,
+            base_sha=base_sha,
+            items=[r.item for r in ready_rows],
+        )
         push_proc = subprocess.run(
             ["git", "-C", str(cand_wt), "push", push_remote, f"HEAD:{push_target_ref}"],
             capture_output=True,
