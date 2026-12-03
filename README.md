@@ -1,3 +1,5 @@
+This is the software factory that I'm using to build https://runmelody.dev 
+
 # Melody Software Factory
 
 A deterministic, SQLite-backed autonomous software factory that turns short, human-approved **Acceptance Specs** into verified commits on `master` — combining isolated git worktrees, cross-vendor adversarial review, a scope-enforcing Review Chair, closed-loop Thompson-sampling model routing, autonomous failure diagnosis, and a strictly read-only Tailscale observability UI.
