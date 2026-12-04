@@ -20,8 +20,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import random
-import threading
 import re
+import threading
+import time
 from typing import Any
 
 FORBIDDEN_MODELS: frozenset[str] = frozenset()
@@ -548,6 +549,82 @@ def parse_codex_usage(
     )
 
 
+_MONTH_MAP: dict[str, int] = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_REL_RESET_RE = re.compile(
+    r"(?:resets?\s+in|try\s+again\s+in|retry\s+after)\s*"
+    r"(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?",
+    re.IGNORECASE,
+)
+_CAL_RESET_RE = re.compile(
+    r"resets?\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
+    re.IGNORECASE,
+)
+
+
+def parse_429_cooldown_seconds(text: str, *, now: float | None = None) -> float | None:
+    """Return cooldown duration in seconds when CLI output indicates a 429 / quota limit, else `None`."""
+    low = text.lower()
+    is_429 = (
+        "usage_limit_reached" in low
+        or "rate_limit_error" in low
+        or '"api_error_status": 429' in low
+        or '"api_error_status":429' in low
+        or "api_error_status=429" in low
+        or "http 429" in low
+        or ("hit your " in low and " limit" in low)
+    )
+    if not is_429:
+        return None
+
+    ts = time.time() if now is None else float(now)
+
+    rel_m = _REL_RESET_RE.search(text)
+    if rel_m and any(rel_m.groups()):
+        days = int(rel_m.group(1) or 0)
+        hours = int(rel_m.group(2) or 0)
+        mins = int(rel_m.group(3) or 0)
+        secs = int(rel_m.group(4) or 0)
+        total = days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs
+        if total > 0:
+            return max(60.0, min(7 * 86400.0, total))
+
+    cal_m = _CAL_RESET_RE.search(text)
+    if cal_m:
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+
+        mon_key = cal_m.group(1)[:3].lower()
+        month = _MONTH_MAP.get(mon_key)
+        day = int(cal_m.group(2))
+        hour = int(cal_m.group(3))
+        minute = int(cal_m.group(4) or 0)
+        ampm = (cal_m.group(5) or "").lower()
+        tz_name = (cal_m.group(6) or "").strip()
+        if ampm == "pm" and hour < 12:
+            hour += 12
+        elif ampm == "am" and hour == 12:
+            hour = 0
+        if month is not None and 0 <= hour <= 23 and 0 <= minute <= 59:
+            try:
+                tz = ZoneInfo(tz_name) if tz_name else datetime.fromtimestamp(ts).astimezone().tzinfo or timezone.utc
+            except Exception:
+                tz = timezone.utc
+            cur_dt = datetime.fromtimestamp(ts, tz=tz)
+            for yr in (cur_dt.year, cur_dt.year + 1):
+                try:
+                    cand = datetime(yr, month, day, hour, minute, tzinfo=tz)
+                except ValueError:
+                    continue
+                delta = cand.timestamp() - ts
+                if delta > -300.0:
+                    return max(60.0, min(7 * 86400.0, max(60.0, delta)))
+
+    return 900.0
+
+
 @dataclass(frozen=True)
 class ArmSpec:
     task_class: str  # Melody task class (e.g. "score_ui", "single_module_rust", "compiler_k3_core", "diff_review")
@@ -703,6 +780,7 @@ class BanditRouter:
         self.token_cost_scale = token_cost_scale
         self._rng = rng or random.Random()
         self._lock = threading.RLock()
+        self._cooled_models: set[str] = set()
         self.posteriors: dict[str, ArmPosterior] = {
             arm.arm_key: ArmPosterior(
                 arm=arm,
@@ -793,6 +871,18 @@ class BanditRouter:
                 post.ewma_cost_usd = max(0.005, float(avg_c))
                 post.has_measured_cost = True
 
+    def set_model_cooldowns(self, cooled: set[str] | frozenset[str]) -> None:
+        with self._lock:
+            self._cooled_models = set(cooled)
+
+    def mark_model_cooled_down(self, pool: str, model: str) -> None:
+        with self._lock:
+            self._cooled_models.add(f"{pool}:{model}")
+
+    def cooled_models(self) -> frozenset[str]:
+        with self._lock:
+            return frozenset(self._cooled_models)
+
     def has_available_arm(
         self,
         task_class: str,
@@ -820,6 +910,7 @@ class BanditRouter:
         return any(
             post.arm.task_class == effective_class
             and post.arm.pool not in blocked
+            and f"{post.arm.pool}:{post.arm.model}" not in self._cooled_models
             and (allowed_pools is None or post.arm.pool in allowed_pools)
             and not quotas.get(
                 post.arm.pool,
@@ -864,6 +955,7 @@ class BanditRouter:
             for post in self.posteriors.values()
             if post.arm.task_class == effective_class
             and post.arm.pool not in blocked
+            and f"{post.arm.pool}:{post.arm.model}" not in self._cooled_models
             and (allowed_pools is None or post.arm.pool in allowed_pools)
             and not quotas.get(
                 post.arm.pool,

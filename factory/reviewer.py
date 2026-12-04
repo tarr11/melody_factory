@@ -21,7 +21,7 @@ import subprocess
 import time
 from typing import Any, Callable
 
-from .bandit import BanditRouter, PoolQuotaSnapshot
+from .bandit import BanditRouter, PoolQuotaSnapshot, parse_429_cooldown_seconds
 from .chair import (
     ChairDecision,
     build_chair_prompt,
@@ -510,6 +510,46 @@ def select_dual_red_team_reviewers(
     return chosen
 
 
+def _next_429_failover_reviewer(
+    *,
+    config: FactoryConfig | None,
+    router: BanditRouter | None,
+    quotas: dict[str, PoolQuotaSnapshot] | None,
+    worker_pool: str | None,
+    effort: str,
+    tried: set[str],
+) -> tuple[str, str, str, str, tuple[str, ...]] | None:
+    """Pick the best non-cooled, non-exhausted fallback `(pool, model, cli_model, effort, argv)` on 429."""
+    if config is None or not config.reviewer_commands:
+        return None
+    cooled = set(router.cooled_models()) if router is not None else set()
+    non_ex = [
+        p for p in config.reviewer_commands
+        if not (quotas and p in quotas and quotas[p].exhausted)
+    ]
+    if not non_ex:
+        return None
+    ordered_pools = [p for p in non_ex if p != worker_pool] + [p for p in non_ex if p == worker_pool]
+
+    cards_by_pool: dict[str, list[Any]] = {}
+    for card in sorted(config.model_cards, key=lambda c: (-c.ceiling_tier, c.input_usd_per_mtok)):
+        if card.ceiling_tier >= 2:
+            cards_by_pool.setdefault(card.pool, []).append(card)
+
+    for p in ordered_pools:
+        def_m, def_e = config.reviewer_models.get(p, ("default-reviewer", effort))
+        cand_models: list[tuple[str, str]] = [(def_m, effort if effort else def_e)]
+        for c in cards_by_pool.get(p, ()):
+            eff_use = effort if effort in c.supported_efforts else c.supported_efforts[-1]
+            cand_models.append((c.model, eff_use))
+        for m, eff_use in cand_models:
+            key = f"{p}:{m}"
+            if key in tried or key in cooled:
+                continue
+            return p, m, config.resolve_cli_model(m, eff_use), eff_use, config.reviewer_commands[p]
+    return None
+
+
 def _invoke_one_cli_reviewer(
     *,
     selected: tuple[str, str, str, str, tuple[str, ...]],
@@ -520,8 +560,17 @@ def _invoke_one_cli_reviewer(
     run_id: str,
     item_id: str,
     suffix: str = "",
+    config: FactoryConfig | None = None,
+    store: FactoryStore | None = None,
+    router: BanditRouter | None = None,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    worker_pool: str | None = None,
+    now: float | None = None,
+    _tried: set[str] | None = None,
 ) -> tuple[str, str, str, str]:
     reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+    tried = set(_tried) if _tried is not None else set()
+    tried.add(f"{reviewer_pool}:{reviewer_model}")
     tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
     result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
     substitutions = {
@@ -563,21 +612,58 @@ def _invoke_one_cli_reviewer(
     if proc.stderr:
         (run_dir / f"review_stderr{tag}.txt").write_bytes(proc.stderr)
     stderr_text = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
-    combined_probe = f"{raw_reply}\n{stderr_text}".lower()
-    is_quota_429 = "usage_limit_reached" in combined_probe or ("hit your " in combined_probe and " limit" in combined_probe)
-    if is_quota_429 and reviewer_pool == "claude" and reviewer_model != "opus":
+    combined_probe = f"{raw_reply}\n{stderr_text}"
+    cooldown_s = parse_429_cooldown_seconds(combined_probe, now=now)
+    if cooldown_s is not None:
+        if store is not None:
+            store.record_model_cooldown(reviewer_pool, reviewer_model, cooldown_s, now=now)
+        if router is not None:
+            router.mark_model_cooled_down(reviewer_pool, reviewer_model)
         result_path.unlink(missing_ok=True)
-        return _invoke_one_cli_reviewer(
-            selected=(reviewer_pool, "opus", "opus", reviewer_effort, argv_template),
-            run_dir=run_dir,
-            prompt_path=prompt_path,
-            worktree_path=worktree_path,
-            git_common=git_common,
-            run_id=run_id,
-            item_id=item_id,
-            suffix=suffix,
+        nxt = _next_429_failover_reviewer(
+            config=config,
+            router=router,
+            quotas=quotas,
+            worker_pool=worker_pool,
+            effort=reviewer_effort,
+            tried=tried,
         )
-    if is_quota_429:
+        if nxt is not None:
+            return _invoke_one_cli_reviewer(
+                selected=nxt,
+                run_dir=run_dir,
+                prompt_path=prompt_path,
+                worktree_path=worktree_path,
+                git_common=git_common,
+                run_id=run_id,
+                item_id=item_id,
+                suffix=suffix,
+                config=config,
+                store=store,
+                router=router,
+                quotas=quotas,
+                worker_pool=worker_pool,
+                now=now,
+                _tried=tried,
+            )
+        if reviewer_pool == "claude" and reviewer_model != "opus" and "claude:opus" not in tried:
+            return _invoke_one_cli_reviewer(
+                selected=(reviewer_pool, "opus", "opus", reviewer_effort, argv_template),
+                run_dir=run_dir,
+                prompt_path=prompt_path,
+                worktree_path=worktree_path,
+                git_common=git_common,
+                run_id=run_id,
+                item_id=item_id,
+                suffix=suffix,
+                config=config,
+                store=store,
+                router=router,
+                quotas=quotas,
+                worker_pool=worker_pool,
+                now=now,
+                _tried=tried,
+            )
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
         )
@@ -1057,6 +1143,12 @@ def review_completed_run(
                 run_id=run_id,
                 item_id=item.item,
                 suffix=suffix,
+                config=config,
+                store=None if in_worker_thread else store,
+                router=router,
+                quotas=quotas,
+                worker_pool=worker_pool,
+                now=now,
             )
             dur_s = max(0.01, time.time() - t_arm0)
             unwrapped_i, usage_i = unwrap_cli_output_and_usage(

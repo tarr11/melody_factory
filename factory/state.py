@@ -618,6 +618,48 @@ class FactoryStore:
         ).fetchone()
         return str(row["value"]) if row else default
 
+    def record_model_cooldown(
+        self,
+        pool: str,
+        model: str,
+        cooldown_sec: float,
+        *,
+        now: float | None = None,
+    ) -> float:
+        """Persist a temporary per-`pool:model` 429 cooldown expiry timestamp in `factory_flags`."""
+        ts = time.time() if now is None else float(now)
+        raw = self.get_flag("model_cooldowns", "{}")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            parsed = {}
+        active: dict[str, float] = {
+            str(k): float(v)
+            for k, v in (parsed.items() if isinstance(parsed, dict) else ())
+            if isinstance(v, (int, float)) and float(v) > ts
+        }
+        key = f"{pool}:{model}"
+        expires_at = max(float(active.get(key) or 0.0), ts + max(60.0, float(cooldown_sec)))
+        active[key] = expires_at
+        self.set_flag("model_cooldowns", json.dumps(active, sort_keys=True), now=ts)
+        return expires_at
+
+    def active_model_cooldowns(self, *, now: float | None = None) -> set[str]:
+        """Return `{pool:model}` entries whose 429 cooldown has not yet expired."""
+        ts = time.time() if now is None else float(now)
+        raw = self.get_flag("model_cooldowns", "{}")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return set()
+        if not isinstance(parsed, dict):
+            return set()
+        return {
+            str(k)
+            for k, v in parsed.items()
+            if isinstance(v, (int, float)) and float(v) > ts
+        }
+
     def upsert_item(
         self,
         item: str,

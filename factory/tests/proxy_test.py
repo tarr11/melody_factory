@@ -207,6 +207,91 @@ class DougProxyTests(unittest.TestCase):
             rc = cli_main(["--config", str(cfg_file), "check-citations", "--worktree", str(wt), "--base", base_sha])
             self.assertEqual(rc, 0)
 
+    def test_429_model_cooldown_parses_reset_and_fails_over_across_models_and_pools(self) -> None:
+        import sys
+        from factory.bandit import BanditRouter, PoolQuotaSnapshot, build_arms_from_model_cards, parse_429_cooldown_seconds
+        from factory.reviewer import _invoke_one_cli_reviewer
+
+        # 1. Calendar reset parsing ("resets Dec 10, 3am (America/Los_Angeles)") and relative fallback
+        msg = 'is_error=true api_error=usage_limit_reached "You\'ve hit your Fable limit · resets Dec 10, 3am (America/Los_Angeles)"'
+        cd = parse_429_cooldown_seconds(msg, now=1796390000.0)
+        self.assertIsNotNone(cd)
+        assert cd is not None
+        self.assertGreater(cd, 3600.0)
+        self.assertEqual(parse_429_cooldown_seconds("plain compile failure"), None)
+        self.assertEqual(parse_429_cooldown_seconds("HTTP 429 rate_limit_error"), 900.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = FactoryStore(root / "state.sqlite3")
+            try:
+                # 2. Store + BanditRouter skip cooled-down pool:model until expiry
+                store.record_model_cooldown("claude", "fable", 1800.0, now=1000.0)
+                self.assertEqual(store.active_model_cooldowns(now=1500.0), {"claude:fable"})
+                self.assertEqual(store.active_model_cooldowns(now=2900.0), set())
+
+                arms = build_arms_from_model_cards()
+                router = BanditRouter(arms, explore_rate=0.0)
+                router.set_model_cooldowns(store.active_model_cooldowns(now=1500.0))
+                quotas = {
+                    "claude": PoolQuotaSnapshot("claude", 100.0, 5.0),
+                    "codex": PoolQuotaSnapshot("codex", 80.0, 5.0),
+                    "agy": PoolQuotaSnapshot("agy", 3.0, 5.0, reserve_pct=5.0),
+                }
+                for _ in range(20):
+                    ch = router.select_arm("compiler_k3_core", quotas, round_number=2)
+                    self.assertNotEqual(f"{ch.arm.pool}:{ch.arm.model}", "claude:fable")
+                    self.assertNotEqual(ch.arm.pool, "agy")
+
+                # 3. Cross-pool review failover when claude models 429 -> fails over to codex without raising!
+                mock_cli = root / "mock_rev.py"
+                mock_cli.write_text(
+                    "import sys\n"
+                    "m = sys.argv[1]\n"
+                    "if m in ('fable', 'opus', 'sonnet'):\n"
+                    "    print('{\"is_error\": true, \"api_error_status\": 429, \"message\": \"usage_limit_reached\"}')\n"
+                    "    raise SystemExit(1)\n"
+                    "print('{\"verdict\": \"approve\", \"rejection_reason\": \"none\", \"notes\": \"ok\"}')\n",
+                    encoding="utf-8",
+                )
+                cmd_tpl = (sys.executable, str(mock_cli), "{model}")
+                cfg = FactoryConfig(
+                    state_db_path=root / "state.sqlite3",
+                    worktrees_root=root / "wts",
+                    score_gaps_dir=root / "gaps",
+                    repo_root=root,
+                    pools={"claude": PoolConfig("claude"), "codex": PoolConfig("codex"), "agy": PoolConfig("agy", reserve_pct=5.0)},
+                    reviewer_commands={"claude": cmd_tpl, "codex": cmd_tpl, "agy": cmd_tpl},
+                    reviewer_models={"claude": ("fable", "high"), "codex": ("astra", "high"), "agy": ("carbon", "high")},
+                )
+                p_file = root / "prompt.md"
+                p_file.write_text("review prompt", encoding="utf-8")
+                out_pool, out_model, _eff, raw = _invoke_one_cli_reviewer(
+                    selected=("claude", "fable", "fable", "high", cmd_tpl),
+                    run_dir=root,
+                    prompt_path=p_file,
+                    worktree_path=root,
+                    git_common=str(root),
+                    run_id="r1",
+                    item_id="it1",
+                    config=cfg,
+                    store=store,
+                    router=router,
+                    quotas=quotas,
+                    worker_pool="agy",
+                    now=1500.0,
+                )
+                self.assertEqual(out_pool, "codex")
+                self.assertEqual(out_model, "astra")
+                self.assertIn('"verdict": "approve"', raw)
+                cooled_after = store.active_model_cooldowns(now=1500.0)
+                self.assertIn("claude:fable", cooled_after)
+                self.assertIn("claude:opus", cooled_after)
+                self.assertIn("claude:sonnet", cooled_after)
+                self.assertNotIn("agy:carbon", cooled_after)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -600,6 +600,11 @@ def run_steward_sweep(
                     run_id=inc.run_id or f"steward-{row.item}",
                     item_id=row.item,
                     suffix="_steward",
+                    config=cfg,
+                    store=store,
+                    router=router,
+                    quotas=quotas,
+                    now=now,
                 )
                 unwrapped, usage = unwrap_cli_output_and_usage(
                     raw_out,

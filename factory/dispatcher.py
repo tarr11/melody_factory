@@ -146,6 +146,7 @@ class Dispatcher:
             else:
                 for saved_arm, saved_stats in self.store.load_bandit_posteriors():
                     self.router.load_posterior(saved_arm, **saved_stats)
+        self.router.set_model_cooldowns(self.store.active_model_cooldowns())
         self.metrics = metrics or MetricsLedger(
             first_pass_min=config.first_pass_budget_min,
             median_gate_wait_max_min=config.median_gate_wait_budget_max_min,
@@ -750,6 +751,7 @@ class Dispatcher:
             is_red = failed_marker.is_file() and failed_marker.stat().st_size > 0
             self.set_master_deferred_failed(is_red, sync_marker_file=False)
 
+        self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         if quotas is None and self.config.worker_commands:
             ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)

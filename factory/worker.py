@@ -655,8 +655,15 @@ def poll_and_advance_runs(
             continue
 
         if exit_code != 0 or not head_sha or not base_sha:
-            probe_q = f"{w_res_txt}\n{w_log_txt}".lower()
-            if exit_code != 0 and ("usage_limit_reached" in probe_q or ("hit your " in probe_q and " limit" in probe_q)):
+            from .bandit import parse_429_cooldown_seconds
+
+            probe_q = f"{w_res_txt}\n{w_log_txt}"
+            cooldown_s = parse_429_cooldown_seconds(probe_q, now=now) if exit_code != 0 else None
+            if cooldown_s is not None:
+                if pool_id and model_id:
+                    store.record_model_cooldown(pool_id, model_id, cooldown_s, now=now)
+                    if dispatcher.router is not None:
+                        dispatcher.router.mark_model_cooled_down(pool_id, model_id)
                 cur_row = store.get_item(item_id)
                 store.release_worktree_lock(slug, run_id=run_id)
                 store.finish_run_record(
@@ -675,8 +682,6 @@ def poll_and_advance_runs(
                         round_count=max(0, cur_row.round_count - 1),
                         now=now,
                     )
-                if dispatcher.router is not None and run.get("arm_key"):
-                    dispatcher.router.record_outcome(str(run["arm_key"]), clean_land=False, wall_minutes=wall_minutes)
                 outcomes.append({"run_id": run_id, "item": item_id, "state": "queued", "quota_429": True})
                 continue
             new_state = dispatcher.complete_run(

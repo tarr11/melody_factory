@@ -250,6 +250,11 @@ def adjudicate_escalation_via_proxy(
             run_id=run_id or f"proxy-{item.item}",
             item_id=item.item,
             suffix="_proxy",
+            config=config,
+            store=store,
+            router=router,
+            quotas=quotas,
+            now=now,
         )
         unwrapped, usage = unwrap_cli_output_and_usage(
             raw_out,
