@@ -327,6 +327,79 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_flag_factory_bug_does_not_reloop_or_clobber_concurrent_approve_diagnosis(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("lv", "LiveView", pipeline_stage="design", requires_spec=False)
+                store.record_run_start(
+                    run_id="run-lv-r6",
+                    item="lv",
+                    worktree_slug="lv",
+                    round_number=6,
+                    arm_key="architectural_design:astra:xhigh:codex",
+                    pid=99999,
+                    pgid=99999,
+                    stage="design",
+                    model="astra",
+                    effort="xhigh",
+                    pool="codex",
+                    now=1000.0,
+                )
+                store.finish_run_record("run-lv-r6", status="failed", exit_code=1, now=1100.0)
+                store.update_item_state("lv", status="paused_diagnosis", consecutive_failures=2, now=1100.0)
+                disp = Dispatcher(cfg, store)
+
+                # First Steward sweep flags Factory bug -> stays paused_diagnosis with [Factory Plumbing]
+                actions = run_steward_sweep(
+                    disp,
+                    steward_fn=lambda _inc, _p: json.dumps(
+                        {"action": "flag_factory_bug", "diagnosis": "Missing proxy ruling in review prompt.", "fix_scope": "Fix reviewer.py."}
+                    ),
+                    now=1200.0,
+                )
+                self.assertEqual(len(actions), 1)
+                # Even 10 minutes later (>120s cooldown), Steward MUST NOT re-diagnose the same flagged run!
+                self.assertEqual(detect_steward_incidents(cfg, store, now=1800.0), [])
+
+                # Simulate concurrent approve-diagnosis happening WHILE an in-flight Steward call runs
+                store.update_item_state("lv", status="paused_diagnosis", park_reason=None, now=2000.0)
+                store.record_run_start(
+                    run_id="run-lv-r7",
+                    item="lv",
+                    worktree_slug="lv",
+                    round_number=7,
+                    arm_key="architectural_design:astra:xhigh:codex",
+                    pid=99998,
+                    pgid=99998,
+                    stage="design",
+                    model="astra",
+                    effort="xhigh",
+                    pool="codex",
+                    now=2010.0,
+                )
+                store.finish_run_record("run-lv-r7", status="failed", exit_code=1, now=2020.0)
+                store.update_item_state("lv", status="paused_diagnosis", park_reason=None, now=2020.0)
+
+                def _concurrent_approve(_inc: object, _p: str) -> str:
+                    store.update_item_state("lv", status="queued", park_reason=None, diagnosis_note="Fixed Factory bug; resume.", now=2025.0)
+                    return json.dumps({"action": "flag_factory_bug", "diagnosis": "Stale in-flight diagnosis.", "fix_scope": "None"})
+
+                run_steward_sweep(disp, steward_fn=_concurrent_approve, now=2030.0)
+                row_after = store.get_item("lv")
+                assert row_after is not None
+                self.assertEqual(row_after.status, "queued")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

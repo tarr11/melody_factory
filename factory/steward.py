@@ -118,14 +118,27 @@ def detect_steward_incidents(
         if it.group_id:
             by_group.setdefault(it.group_id, []).append(it)
 
+    already_diagnosed_paused_runs = {
+        str(a["run_id"])
+        for a in recent_actions
+        if a.get("run_id") and str(a.get("incident_kind")) == "paused_diagnosis"
+    }
+
     for row in all_items:
         if row.item in seen_items:
             continue
 
         # 2. Paused whole-path diagnosis (2nd+ consecutive failure)
-        if row.status == "paused_diagnosis" and (row.item, "paused_diagnosis") not in recently_handled_items:
+        # Never re-run Steward on an item already parked for `[Factory Plumbing]` or whose latest run_id was already diagnosed.
+        if (
+            row.status == "paused_diagnosis"
+            and not (row.park_reason or "").startswith("[Factory Plumbing]")
+            and (row.item, "paused_diagnosis") not in recently_handled_items
+        ):
             latest_runs = store.list_runs_for_item(row.item, limit=1)
             last_rid = str(latest_runs[0]["run_id"]) if latest_runs else None
+            if last_rid and last_rid in already_diagnosed_paused_runs:
+                continue
             incidents.append(
                 StewardIncident(
                     kind="paused_diagnosis",
@@ -614,6 +627,12 @@ def run_steward_sweep(
 
         dur = max(0.01, time.time() - t0)
         note_str = f"[Steward] {decision.diagnosis}" + (f" | fix: {decision.fix_scope}" if decision.fix_scope else "")
+
+        # Guard against clobbering concurrent `approve-diagnosis` or state transitions during Steward LLM execution
+        if not is_fleet_incident and inc.kind == "paused_diagnosis":
+            fresh_row = store.get_item(row.item)
+            if fresh_row is None or fresh_row.status != "paused_diagnosis":
+                continue
 
         # Apply validated typed action
         if is_fleet_incident:
