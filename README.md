@@ -163,3 +163,9 @@ periods are excluded. Missing costs and landing timestamps remain unavailable.
 Worker costs include retries and unsuccessful tasks but exclude other roles and
 infrastructure. Unfinished work and task difficulty can explain differences.
 This view never changes model routing.
+
+### Proposed strategy experiments
+
+[Versioned factory strategy experiments](docs/strategy-experiments.md) describes
+reviewed workflow variants, stable defaults, bounded experimental allocation,
+independent evaluation and promotion. It is a design proposal, not active policy.
