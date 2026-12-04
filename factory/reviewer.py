@@ -562,8 +562,27 @@ def _invoke_one_cli_reviewer(
             result_path.write_text(raw_reply, encoding="utf-8")
     if proc.stderr:
         (run_dir / f"review_stderr{tag}.txt").write_bytes(proc.stderr)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+    combined_probe = f"{raw_reply}\n{stderr_text}".lower()
+    is_quota_429 = "usage_limit_reached" in combined_probe or ("hit your " in combined_probe and " limit" in combined_probe)
+    if is_quota_429 and reviewer_pool == "claude" and reviewer_model != "opus":
+        result_path.unlink(missing_ok=True)
+        return _invoke_one_cli_reviewer(
+            selected=(reviewer_pool, "opus", "opus", reviewer_effort, argv_template),
+            run_dir=run_dir,
+            prompt_path=prompt_path,
+            worktree_path=worktree_path,
+            git_common=git_common,
+            run_id=run_id,
+            item_id=item_id,
+            suffix=suffix,
+        )
+    if is_quota_429:
+        raise RuntimeError(
+            f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
+        )
     if proc.returncode != 0 and not raw_reply.strip():
-        stderr_tail = proc.stderr.decode("utf-8", errors="replace")[-300:]
+        stderr_tail = stderr_text[-300:]
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) failed rc={proc.returncode}: {stderr_tail}"
         )

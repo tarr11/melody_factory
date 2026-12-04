@@ -124,6 +124,12 @@ def detect_steward_incidents(
         if a.get("run_id") and str(a.get("incident_kind")) == "paused_diagnosis"
     }
 
+    already_diagnosed_coupled_items = {
+        str(a["item"])
+        for a in recent_actions
+        if str(a.get("incident_kind")) == "coupled_gate_failure" and (ts - float(a.get("created_at") or 0.0)) < 3600.0
+    }
+
     for row in all_items:
         if row.item in seen_items:
             continue
@@ -154,6 +160,8 @@ def detect_steward_incidents(
         # 3. Coupled push-gate failure with unfinished siblings in the same group
         if (
             row.status in {"queued", "paused_diagnosis"}
+            and not (row.park_reason or "").startswith("[Factory Plumbing]")
+            and row.item not in already_diagnosed_coupled_items
             and (row.last_failure_sig or "").startswith("gate_rc:")
             and row.group_id
             and not row.atomic_group

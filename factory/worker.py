@@ -655,6 +655,30 @@ def poll_and_advance_runs(
             continue
 
         if exit_code != 0 or not head_sha or not base_sha:
+            probe_q = f"{w_res_txt}\n{w_log_txt}".lower()
+            if exit_code != 0 and ("usage_limit_reached" in probe_q or ("hit your " in probe_q and " limit" in probe_q)):
+                cur_row = store.get_item(item_id)
+                store.release_worktree_lock(slug, run_id=run_id)
+                store.finish_run_record(
+                    run_id,
+                    status="quota_exhausted",
+                    exit_code=exit_code,
+                    head_sha=head_sha,
+                    quota_delta_pct=quota_delta,
+                    failure_class="worker_quota_429",
+                    now=now,
+                )
+                if cur_row is not None:
+                    store.update_item_state(
+                        item_id,
+                        status="queued",
+                        round_count=max(0, cur_row.round_count - 1),
+                        now=now,
+                    )
+                if dispatcher.router is not None and run.get("arm_key"):
+                    dispatcher.router.record_outcome(str(run["arm_key"]), clean_land=False, wall_minutes=wall_minutes)
+                outcomes.append({"run_id": run_id, "item": item_id, "state": "queued", "quota_429": True})
+                continue
             new_state = dispatcher.complete_run(
                 run_id,
                 exit_code=exit_code if exit_code != 0 else 1,
