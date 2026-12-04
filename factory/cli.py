@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 from dataclasses import asdict
 import json
 import os
@@ -27,6 +28,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("status", help="Print live factory status, telemetry, and mobile inbox JSON")
     sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %, and ROI JSON")
+
+    sub.add_parser("learning-periods", help="List learning periods without changing routing")
+    period_p = sub.add_parser("start-learning-period", help="Start fresh model learning; preserve historical evidence")
+    period_p.add_argument("--name", required=True)
+    period_p.add_argument("--reason", required=True, help="Material methodology change, not a scoring correction")
 
     add_p = sub.add_parser("enqueue", help="Enqueue a work item")
     add_p.add_argument("--item", required=True)
@@ -182,6 +188,16 @@ def main(argv: list[str] | None = None) -> int:
 
     store = FactoryStore(cfg.state_db_path)
     try:
+        if args.command == "learning-periods":
+            print(json.dumps(store.list_learning_periods(), indent=2))
+            return 0
+        if args.command == "start-learning-period":
+            # Serialize the boundary with the deployed dispatcher tick.
+            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                period = store.start_learning_period(args.name, args.reason)
+            print(json.dumps(period, indent=2))
+            return 0
         dispatcher = Dispatcher(cfg, store)
         if args.command == "status":
             payload = build_status_payload(cfg, store)

@@ -64,6 +64,30 @@ flowchart LR
 
 ---
 
+## Learning periods
+
+Model routing and the Models page use only the active learning period, including
+success, cost, speed, and exploration coverage. Start a named period when worker
+prompts, review methodology, or other working conditions change materially:
+
+~~~bash
+python3 -B -m factory.cli --config /path/to/factory.toml start-learning-period \
+  --name "Revised review methodology" --reason "Describe the material change"
+python3 -B -m factory.cli --config /path/to/factory.toml learning-periods
+~~~
+
+Starting a period waits for the dispatcher tick lock. It does not delete records,
+stop workers, reset work-item rounds, or relax gates. Attempts and linked reviews,
+Chair decisions, and diagnoses belong to the period where the worker attempt
+started, including late completions. Roles without a worker run use their own
+recorded decision timestamp. New periods start with model priors, not old cached
+scores. Scoring-only corrections recalculate the existing period without a reset.
+
+Use the period selector on /telemetry (or /api/status?period=<id>) to compare
+earlier periods. Viewing history never changes active routing. Factory health,
+release estimates, and error-budget gates continue to use their existing evidence
+windows; they are not reset along with model learning.
+
 ## Agent Prompts (`prompts/`)
 
 Every prompt used by the Factory lives as a standalone Markdown template in [`prompts/`](prompts/README.md) (rendered fail-closed via `factory/prompts.py`):

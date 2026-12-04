@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import html
+from datetime import datetime
 from typing import Any
 
 from .bandit import normalize_melody_class
@@ -35,9 +36,11 @@ def model_name(row: dict[str, Any]) -> str:
     return f"{str(row['model']).capitalize()} · {EFFORT_NAMES.get(row.get('effort'), row.get('effort') or 'unspecified')} reasoning"
 
 
-def build_bandit_payload(config: FactoryConfig, store: FactoryStore) -> dict[str, Any]:
-    trials = store.query_arm_trial_items()
-    stats = store.query_live_arm_stats()
+def build_bandit_payload(config: FactoryConfig, store: FactoryStore, *, period_id: int | None = None) -> dict[str, Any]:
+    period = store.learning_period(period_id)
+    period_id = period['id']
+    trials = store.query_arm_trial_items(period_id)
+    stats = store.query_live_arm_stats(period_id)
     evidence = []
     for row in stats:
         key = f"{row['melody_class']}:{row['model']}:{row['effort']}:{row['pool']}"
@@ -54,7 +57,7 @@ def build_bandit_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
                 for (cls, pool, model), items in sorted(families.items())]
     items = {row.item: row for row in store.list_items()}
     recent = []
-    for run in store.list_runs(limit=8):
+    for run in store.list_learning_runs(period_id, limit=8):
         item = items.get(run['item'])
         recent.append({"run_id": run['run_id'], "item": run['item'],
                        "title": item.title if item else run['item'],
@@ -62,7 +65,7 @@ def build_bandit_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
                        "pool": run.get('pool'), "round": run['round_number'],
                        "mode": run.get('routing_mode'), "status": run['status'],
                        "phase": run.get('current_phase'), "exit_code": run.get('exit_code')})
-    return {"evidence": evidence, "coverage": coverage, "recent": recent,
+    return {"period": period, "periods": store.list_learning_periods(), "evidence": evidence, "coverage": coverage, "recent": recent,
             "explore_rate": config.explore_rate}
 
 
@@ -105,6 +108,29 @@ def learning_notes(evidence: list[dict[str, Any]]) -> list[dict[str, str]]:
 
 def render_bandit_story(data: dict[str, Any]) -> str:
     esc = html.escape
+    period = data.get('period')
+    historical = bool(period and period.get('ended_at') is not None)
+    banner = ''
+    if period:
+        options = ''.join(
+            f"<option value='{p['id']}'{' selected' if p['id'] == period['id'] else ''}>"
+            f"{esc(p['name'])}{' (current)' if p.get('ended_at') is None else ''}</option>"
+            for p in data.get('periods', [])
+        )
+        started = (datetime.fromtimestamp(period['started_at']).astimezone().strftime('%b %d, %Y %H:%M %Z')
+                   if period['started_at'] else 'Before the first recorded boundary')
+        scope = ('Historical comparison only. These results do not drive current routing.'
+                 if historical else 'Only evidence from this period drives current model choices.')
+        banner = (
+            '<section class="card bandit-story"><h2>Learning period</h2>'
+            f"<p><strong>{esc(period['name'])}</strong></p><p>{esc(scope)}</p>"
+            f"<p class='muted'>{esc(started)} · {esc(period['reason'])}</p>"
+            '<form class="period-picker" method="get" action="/telemetry">'
+            f'<select name="period" aria-label="Learning period">{options}</select>'
+            '<button class="btn btn-secondary" type="submit">View period</button></form>'
+            '<p class="muted">Attempts and their reviews stay with the period where the attempt started, '
+            'even if they finish later. Scoring corrections recalculate a period without erasing history.</p></section>'
+        )
     notes = learning_notes(data.get('evidence', []))
     lessons = ''.join(
         f"<article class='bandit-note'><h3>{esc(n['title'])}</h3><p>{esc(n['body'])}</p>"
@@ -142,6 +168,10 @@ def render_bandit_story(data: dict[str, Any]) -> str:
         + '<p class="muted">These are gaps in our evidence, not a scheduled queue. Task eligibility, '
         'available quota, temporary cooldowns and independent-review rules still determine who can run.</p></section>'
     )
+    if historical:
+        doing = ('<section class="card bandit-story"><h2>Historical comparison</h2>'
+                 '<p>These observations are preserved for comparison, not used to choose today’s models.</p>'
+                 '<a class="item-link" href="/telemetry">View the current learning period</a></section>')
     reasons = {
         'explore': 'Exploration — selected from models tried on fewer distinct tasks.',
         'thompson': 'Learned choice — randomized selection using success, cost and speed.',
@@ -167,4 +197,4 @@ def render_bandit_story(data: dict[str, Any]) -> str:
     recent = ('<section class="card bandit-story"><h2>Recent model choices</h2>'
               '<p class="muted">Latest worker attempts, newest first. Open a task for its full record.</p>'
               + (''.join(choices) or '<p>No worker attempts recorded yet.</p>') + '</section>')
-    return learned + doing + recent
+    return banner + learned + doing + recent

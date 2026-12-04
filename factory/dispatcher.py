@@ -140,12 +140,8 @@ class Dispatcher:
         self._custom_router = router is not None
         self.router = router or BanditRouter(config.arms, explore_rate=config.explore_rate)
         if not self._custom_router:
-            live_stats = self.store.query_live_arm_stats()
-            if live_stats:
-                self.router.hydrate_from_live_rows(live_stats)
-            else:
-                for saved_arm, saved_stats in self.store.load_bandit_posteriors():
-                    self.router.load_posterior(saved_arm, **saved_stats)
+            # The current period can be empty: never fall back to old cached scores.
+            self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
         self.router.set_trial_items(self.store.query_arm_trial_items())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns())
         self.metrics = metrics or MetricsLedger(
@@ -212,11 +208,13 @@ class Dispatcher:
         )
         return self.metrics.allocate_slots(cap, snap)
 
-    def telemetry_report(self, *, now: float | None = None) -> QuantifiedTelemetry:
-        if not self._custom_router:
-            live_stats = self.store.query_live_arm_stats()
-            if live_stats:
-                self.router.hydrate_from_live_rows(live_stats)
+    def telemetry_report(self, *, now: float | None = None, period_id: int | None = None) -> QuantifiedTelemetry:
+        report_router = self.router
+        if period_id is not None:
+            report_router = BanditRouter(self.config.arms, explore_rate=self.config.explore_rate)
+            report_router.hydrate_from_live_rows(self.store.query_live_arm_stats(period_id))
+        elif not self._custom_router:
+            report_router.hydrate_from_live_rows(self.store.query_live_arm_stats())
         snap = self.metrics.summarize(
             self.store.list_metrics(),
             master_green=self.is_master_green(),
@@ -227,7 +225,7 @@ class Dispatcher:
             milestone_items=mobile["left_to_milestone"],
             reviews=self.store.list_reviews(limit=500),
             phase_spans=self.store.list_phase_spans(limit=1000),
-            posteriors=list(self.router.posteriors.values()),
+            posteriors=list(report_router.posteriors.values()),
             class_calibration=self.store.query_class_diff_calibration(),
         )
 
@@ -467,6 +465,8 @@ class Dispatcher:
                     "--- END APPROVED DESIGN ---\n"
                 )
 
+        if not self._custom_router:
+            self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
         self.router.set_trial_items(self.store.query_arm_trial_items())
         saturated = self._saturated_pools(self._active_pool_counts())
         routing = self.router.select_arm(
@@ -954,6 +954,7 @@ class Dispatcher:
             )
             post = self.router.record_outcome(
                 arm_key,
+                learning_eligible=self.store.run_in_active_learning_period(run_id),
                 clean_land=False,
                 zero_penalty=True,
                 quota_delta_pct=quota_delta_pct,
@@ -1031,6 +1032,7 @@ class Dispatcher:
                 )
                 post = self.router.record_outcome(
                     arm_key,
+                    learning_eligible=self.store.run_in_active_learning_period(run_id),
                     clean_land=True,
                     zero_penalty=False,
                     quota_delta_pct=quota_delta_pct,
@@ -1079,6 +1081,7 @@ class Dispatcher:
             )
             post = self.router.record_outcome(
                 arm_key,
+                learning_eligible=self.store.run_in_active_learning_period(run_id),
                 clean_land=True,
                 zero_penalty=False,
                 quota_delta_pct=quota_delta_pct,
@@ -1108,6 +1111,7 @@ class Dispatcher:
         host_signal_abort = exit_code in (137, -15)
         post = self.router.record_outcome(
             arm_key,
+            learning_eligible=self.store.run_in_active_learning_period(run_id),
             clean_land=False,
             zero_penalty=host_signal_abort,
             quota_delta_pct=quota_delta_pct,

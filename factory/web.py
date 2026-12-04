@@ -104,6 +104,10 @@ table.roi-table { min-width: 740px; }
 .bandit-details > summary:focus-visible { outline: 2px solid var(--accent); }
 .bandit-method summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 10px 0; }
 .bandit-table-scroll { overflow-x: auto; }
+.period-picker { display: flex; gap: 8px; margin: 10px 0; flex-wrap: wrap; }
+.period-picker select { flex: 1; min-width: 0; max-width: 100%; color: var(--fg); background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 10px; font: inherit; }
+.period-picker button { width: auto; margin: 0; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .btn {
   display: inline-block; min-height: 44px; padding: 10px 16px; border-radius: 8px; border: none;
@@ -462,11 +466,11 @@ def _group_items_for_table(
     return [(gid, titles[gid], group_rollups.get(gid), by_gid[gid]) for gid in order]
 
 
-def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str, Any]:
+def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning_period_id: int | None = None) -> dict[str, Any]:
     disp = Dispatcher(config, store)
     budget = disp.current_budget()
     snap = disp.metrics.summarize(store.list_metrics(), master_green=disp.is_master_green())
-    telem = disp.telemetry_report()
+    telem = disp.telemetry_report(period_id=learning_period_id)
     now_ts = time.time()
     inbox = store.export_mobile_snapshot(now=now_ts)
     inbox["moving"] = [_enrich_moving_lane(config, m, now_ts) for m in inbox["moving"]]
@@ -520,7 +524,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "budget": asdict(budget),
         "metrics": asdict(snap),
         "telemetry": asdict(telem),
-        "bandit": build_bandit_payload(config, store),
+        "bandit": build_bandit_payload(config, store, period_id=learning_period_id),
         "pool_quotas": pool_quotas,
         "inbox": inbox,
         "last_tick_age_sec": last_tick_age_sec,
@@ -1119,7 +1123,7 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
     return (
         render_bandit_story(bandit)
         + '<details class="bandit-details"><summary>Detailed results and factory health</summary>'
-        + roi_card + eta_card + q_card + rej_card + ph_card + calib_card + rev_list + '</details>'
+        + roi_card + '<h2>Factory health across periods</h2>' + eta_card + q_card + rej_card + ph_card + calib_card + rev_list + '</details>'
     )
 
 
@@ -1320,7 +1324,15 @@ def create_web_server(
                     body = json.dumps(detail, indent=2, sort_keys=True).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
                     return
-                payload = build_status_payload(config, store)
+                period_id = None
+                if parsed.path in {"/telemetry", "/api/status"} and "period" in qs:
+                    try:
+                        period_id = int(qs["period"][0])
+                        store.learning_period(period_id)
+                    except ValueError:
+                        self._send_bytes(HTTPStatus.BAD_REQUEST, "text/plain; charset=utf-8", b"Unknown learning period")
+                        return
+                payload = build_status_payload(config, store, learning_period_id=period_id)
                 if parsed.path == "/api/status":
                     body = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)

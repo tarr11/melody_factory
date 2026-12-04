@@ -1120,6 +1120,7 @@ def review_completed_run(
         if router is not None:
             router.record_outcome(
                 f"{role_cls}:{m_e}:{eff_e}:{p_e}",
+                learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=False,
                 wall_minutes=max(0.1, dur_s / 60.0),
             )
@@ -1279,6 +1280,7 @@ def review_completed_run(
             if router is not None and u_i.est_cost_usd > 0.0:
                 router.record_outcome(
                     f"{review_stage}:{r_model}:{r_eff}:{r_pool}",
+                    learning_eligible=store.run_in_active_learning_period(run_id),
                     clean_land=True,
                     zero_penalty=True,
                     wall_minutes=max(0.1, dur_i / 60.0),
@@ -1351,6 +1353,7 @@ def review_completed_run(
         if router is not None and rev_usage.est_cost_usd > 0.0:
             router.record_outcome(
                 f"{review_stage}:{reviewer_model}:{reviewer_effort}:{reviewer_pool}",
+                learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=True,
                 zero_penalty=True,
                 wall_minutes=max(0.1, dur_single / 60.0),
@@ -1446,6 +1449,7 @@ def review_completed_run(
                 if router is not None and chair_usage.est_cost_usd > 0.0:
                     router.record_outcome(
                         f"review_chair:{c_model}:{c_eff}:{c_pool}",
+                        learning_eligible=store.run_in_active_learning_period(run_id),
                         clean_land=True,
                         zero_penalty=True,
                         wall_minutes=max(0.1, dur_chair / 60.0),
@@ -1514,6 +1518,7 @@ def review_completed_run(
                 if router is not None:
                     router.record_outcome(
                         f"{review_stage}:{rm_i}:{reff_i}:{rp_i}",
+                        learning_eligible=store.run_in_active_learning_period(run_id),
                         clean_land=reviewer_upheld,
                         wall_minutes=max(0.1, rdur_i / 60.0),
                         cost_usd=ru_i.est_cost_usd if ru_i.est_cost_usd > 0 else None,

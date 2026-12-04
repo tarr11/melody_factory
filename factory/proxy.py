@@ -322,6 +322,7 @@ def adjudicate_escalation_via_proxy(
         if router is not None:
             router.record_outcome(
                 f"product_proxy:{decision.proxy_model}:{decision.proxy_effort}:{decision.proxy_pool}",
+                learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=True,
                 wall_minutes=max(0.1, dur / 60.0),
                 cost_usd=usage.est_cost_usd if usage.est_cost_usd > 0 else None,

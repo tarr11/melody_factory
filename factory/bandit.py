@@ -1027,6 +1027,7 @@ class BanditRouter:
         arm_key: str,
         *,
         clean_land: bool,
+        learning_eligible: bool = True,
         zero_penalty: bool = False,
         quota_delta_pct: float = 0.0,
         wall_minutes: float = 1.0,
@@ -1036,6 +1037,7 @@ class BanditRouter:
             return self._record_outcome_unlocked(
                 arm_key,
                 clean_land=clean_land,
+                learning_eligible=learning_eligible,
                 zero_penalty=zero_penalty,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,
@@ -1047,6 +1049,7 @@ class BanditRouter:
         arm_key: str,
         *,
         clean_land: bool,
+        learning_eligible: bool = True,
         zero_penalty: bool = False,
         quota_delta_pct: float = 0.0,
         wall_minutes: float = 1.0,
@@ -1056,10 +1059,14 @@ class BanditRouter:
             parts = arm_key.split(":")
             if len(parts) == 4:
                 synth = ArmSpec(parts[0], parts[1], parts[2], parts[3], tier=2)
+                if not learning_eligible:
+                    return ArmPosterior(arm=synth)
                 self.posteriors[arm_key] = ArmPosterior(arm=synth)
             else:
                 raise KeyError(f"unknown bandit arm: {arm_key}")
         post = self.posteriors[arm_key]
+        if not learning_eligible:
+            return post
         weight = 0.25
         if quota_delta_pct > 0.0:
             post.ewma_quota_pct = (1.0 - weight) * post.ewma_quota_pct + weight * quota_delta_pct

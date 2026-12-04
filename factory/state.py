@@ -334,6 +334,15 @@ CREATE TABLE IF NOT EXISTS canary_epochs (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS learning_periods (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    started_at REAL NOT NULL UNIQUE
+);
+INSERT OR IGNORE INTO learning_periods (id, name, reason, started_at)
+VALUES (1, 'Earlier methodology', 'Records before the first explicit learning period.', 0.0);
+
 CREATE TABLE IF NOT EXISTS bandit_posteriors (
     arm_key TEXT PRIMARY KEY,
     task_class TEXT NOT NULL,
@@ -2596,23 +2605,83 @@ class FactoryStore:
             )
         return out
 
-    def query_arm_trial_items(self) -> dict[str, set[str]]:
-        """Exposure counts distinct tasks, including in-flight worker attempts."""
+    def list_learning_periods(self) -> list[dict[str, Any]]:
+        return [dict(row) for row in self._conn.execute("""
+            SELECT *, LEAD(started_at) OVER (ORDER BY started_at) AS ended_at
+            FROM learning_periods ORDER BY started_at DESC
+        """)]
+
+    def learning_period(self, period_id: int | None = None) -> dict[str, Any]:
+        periods = self.list_learning_periods()
+        if period_id is None:
+            return periods[0]
+        for period in periods:
+            if period['id'] == period_id:
+                return period
+        raise ValueError(f"Unknown learning period: {period_id}")
+
+    def start_learning_period(self, name: str, reason: str, *, now: float | None = None) -> dict[str, Any]:
+        if not name.strip() or not reason.strip():
+            raise ValueError("A learning period needs a name and a methodology-change reason")
+        stamp = time.time() if now is None else now
+        with self._conn:
+            cursor = self._conn.execute("""
+                INSERT INTO learning_periods (name, reason, started_at)
+                SELECT ?, ?, ? WHERE ? > (SELECT MAX(started_at) FROM learning_periods)
+            """, (name.strip(), reason.strip(), stamp, stamp))
+            if cursor.rowcount != 1:
+                raise ValueError("A new learning period must start after the current period")
+            period_id = cursor.lastrowid
+        return self.learning_period(period_id)
+
+    def run_in_active_learning_period(self, run_id: str | None) -> bool:
+        run = self.get_run(run_id) if run_id else None
+        return run is None or run['started_at'] >= self.learning_period()['started_at']
+
+    def list_learning_runs(self, period_id: int | None = None, *, limit: int = 8) -> list[dict[str, Any]]:
+        period = self.learning_period(period_id)
         rows = self._conn.execute("""
+            SELECT * FROM runs WHERE started_at >= ? AND started_at < ?
+            ORDER BY started_at DESC LIMIT ?
+        """, (period['started_at'], period['ended_at'] or float('inf'), limit))
+        return [dict(row) for row in rows]
+
+    def _learning_sources(self, period_id: int | None) -> tuple[str, tuple[float, float]]:
+        """Keep a run and its later assessments in the period where it started.
+
+        Roles without a worker run use their own recorded decision timestamp.
+        Later outcomes can still grade a decision within its original period.
+        """
+        period = self.learning_period(period_id)
+        ctes = ["learning_bounds AS (SELECT ? AS lo, ? AS hi)",
+                "learning_runs AS (SELECT * FROM runs WHERE started_at >= (SELECT lo FROM learning_bounds) "
+                "AND started_at < (SELECT hi FROM learning_bounds))"]
+        for table in ('reviews', 'role_arm_outcomes', 'chair_rulings', 'steward_actions'):
+            ctes.append(f"""learning_{table} AS (
+                SELECT v.* FROM {table} v LEFT JOIN runs r ON r.run_id = v.run_id
+                WHERE COALESCE(r.started_at, v.created_at) >= (SELECT lo FROM learning_bounds)
+                  AND COALESCE(r.started_at, v.created_at) < (SELECT hi FROM learning_bounds)
+            )""")
+        return "WITH " + ",\n".join(ctes) + "\n", (period['started_at'], period['ended_at'] or float('inf'))
+
+    def query_arm_trial_items(self, period_id: int | None = None) -> dict[str, set[str]]:
+        """Exposure counts distinct tasks, including in-flight worker attempts."""
+        sources, bounds = self._learning_sources(period_id)
+        rows = self._conn.execute(sources + """
             SELECT CASE WHEN COALESCE(r.stage, 'build') = 'build'
                         THEN COALESCE(NULLIF(w.task_class, ''), r.task_class)
                         ELSE COALESCE(NULLIF(r.task_class, ''), r.stage) END AS cls,
                    r.pool, r.model, COALESCE(NULLIF(r.effort, ''), 'high') AS effort, r.item
-            FROM runs r LEFT JOIN work_items w ON w.item = r.item
+            FROM learning_runs r LEFT JOIN work_items w ON w.item = r.item
             UNION
-            SELECT stage, reviewer_pool, reviewer_model, reviewer_effort, item FROM reviews
+            SELECT stage, reviewer_pool, reviewer_model, reviewer_effort, item FROM learning_reviews
             UNION
-            SELECT melody_class, pool, model, effort, item FROM role_arm_outcomes
+            SELECT melody_class, pool, model, effort, item FROM learning_role_arm_outcomes
             UNION
-            SELECT 'review_chair', chair_pool, chair_model, chair_effort, item FROM chair_rulings
+            SELECT 'review_chair', chair_pool, chair_model, chair_effort, item FROM learning_chair_rulings
             UNION
-            SELECT 'diagnosis', steward_pool, steward_model, steward_effort, item FROM steward_actions
-        """).fetchall()
+            SELECT 'diagnosis', steward_pool, steward_model, steward_effort, item FROM learning_steward_actions
+        """, bounds).fetchall()
         trials: dict[str, set[str]] = {}
         for row in rows:
             if row['cls'] and row['model'] and row['pool']:
@@ -2620,15 +2689,16 @@ class FactoryStore:
                 trials.setdefault(key, set()).add(row['item'])
         return trials
 
-    def query_live_arm_stats(self) -> list[dict[str, Any]]:
+    def query_live_arm_stats(self, period_id: int | None = None) -> list[dict[str, Any]]:
         """Live `<1ms` SQLite aggregation over `runs` + `reviews` grouped by `(melody_class, pool, model, effort)`.
 
         Excludes zero-penalty `SCORE_GAP` (`exit 42`) and host signal aborts (`137`, `-15`).
         Because `build` runs join `work_items.task_class`, re-labeling items via `reclassify_items()`
         immediately regroups historical stats without any posterior cache rebuild.
         """
+        sources, bounds = self._learning_sources(period_id)
         run_rows = self._conn.execute(
-            """
+            sources + """
             SELECT
                 CASE
                     WHEN COALESCE(r.stage, 'build') = 'build'
@@ -2646,17 +2716,17 @@ class FactoryStore:
                 SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 ELSE 0 END) AS wall_cnt,
                 SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN r.est_cost_usd ELSE 0.0 END) AS cost_sum,
                 SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
-            FROM runs r
+            FROM learning_runs r
             LEFT JOIN work_items w ON w.item = r.item
             WHERE r.status IN ('succeeded', 'plumbing_ready', 'failed')
               AND COALESCE(r.exit_code, -1) NOT IN (42, 137, -15, -2)
               AND r.pool IS NOT NULL AND r.model IS NOT NULL
             GROUP BY melody_class, r.pool, r.model, raw_effort
-            """
+            """, bounds
         ).fetchall()
 
         rev_rows = self._conn.execute(
-            """
+            sources + """
             SELECT
                 COALESCE(NULLIF(rv.stage, ''), 'diff_review') AS melody_class,
                 rv.reviewer_pool AS pool,
@@ -2721,17 +2791,17 @@ class FactoryStore:
                 SUM(CASE WHEN rv.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
                 SUM(CASE WHEN rv.est_cost_usd > 0 THEN rv.est_cost_usd ELSE 0.0 END) AS cost_sum,
                 SUM(CASE WHEN rv.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
-            FROM reviews rv
+            FROM learning_reviews rv
             LEFT JOIN runs rn ON rn.run_id = rv.run_id
             LEFT JOIN work_items w ON w.item = rv.item
             WHERE rv.reviewer_pool NOT IN ('mechanical', 'injected')
               AND INSTR(rv.reviewer_pool, '+') = 0
             GROUP BY melody_class, rv.reviewer_pool, rv.reviewer_model, raw_effort
-            """
+            """, bounds
         ).fetchall()
 
         role_rows = self._conn.execute(
-            """
+            sources + """
             SELECT
                 melody_class,
                 pool,
@@ -2745,24 +2815,24 @@ class FactoryStore:
                 SUM(CASE WHEN duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
                 SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0.0 END) AS cost_sum,
                 SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
-            FROM role_arm_outcomes
+            FROM learning_role_arm_outcomes
             WHERE pool NOT IN ('mechanical', 'injected', 'injected-chair')
               AND melody_class != 'diagnosis'
             GROUP BY melody_class, pool, model, raw_effort
-            """
+            """, bounds
         ).fetchall()
 
         # Repeated diagnoses cannot all claim the same recovery. Legacy role
         # rewards are ignored; only the next run after a rerun action is evidence.
         diagnosis_rows = self._conn.execute(
-            """
-            WITH evidence AS (
+            sources + """
+            , evidence AS (
                 SELECT sa.*, (
                     SELECT r.run_id FROM runs r
                     WHERE r.item = sa.item AND r.started_at > sa.created_at
                     ORDER BY r.started_at, r.run_id LIMIT 1
                 ) AS successor
-                FROM steward_actions sa
+                FROM learning_steward_actions sa
                 WHERE sa.steward_pool NOT IN ('mechanical', 'injected-steward')
             ), graded AS (
                 SELECT e.*, r.status AS result_status, r.exit_code AS result_exit,
@@ -2783,11 +2853,11 @@ class FactoryStore:
                 SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0 END) AS cost_sum,
                 SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
             FROM graded GROUP BY steward_pool, steward_model, steward_effort
-            """
+            """, bounds
         ).fetchall()
 
         chair_rows = self._conn.execute(
-            """
+            sources + """
             SELECT
                 'review_chair' AS melody_class,
                 cr.chair_pool AS pool,
@@ -2822,12 +2892,12 @@ class FactoryStore:
                 SUM(CASE WHEN cr.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
                 SUM(CASE WHEN cr.est_cost_usd > 0 THEN cr.est_cost_usd ELSE 0.0 END) AS cost_sum,
                 SUM(CASE WHEN cr.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
-            FROM chair_rulings cr
+            FROM learning_chair_rulings cr
             LEFT JOIN runs rn ON rn.run_id = cr.run_id
             LEFT JOIN work_items w ON w.item = cr.item
             WHERE cr.chair_pool NOT IN ('mechanical', 'injected', 'injected-chair')
             GROUP BY cr.chair_pool, cr.chair_model, raw_effort
-            """
+            """, bounds
         ).fetchall()
 
         alias_models: dict[str, tuple[str, str | None]] = {
