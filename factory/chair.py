@@ -97,6 +97,28 @@ def format_out_of_bounds_ledger(topics: list[dict[str, str]] | tuple[dict[str, s
     return "\n".join(lines) + "\n"
 
 
+def format_proxy_decisions_context(decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
+    """Format active Product Proxy / Owner scope rulings so Reviewers and Chair honor them."""
+    active: list[str] = []
+    for dec in reversed(list(decisions)):
+        status = str(dec.get("status") or "").strip()
+        if status == "overridden_by_doug" and dec.get("doug_override"):
+            active.append(f"- [Owner Override]: {str(dec['doug_override']).strip()}")
+        elif status == "proxy_decided" and dec.get("decision_made"):
+            why = str(dec.get("why") or "").strip()
+            why_suffix = f" (Rationale: {why})" if why else ""
+            active.append(f"- [Product Proxy Ruling]: {str(dec['decision_made']).strip()}{why_suffix}")
+    if not active:
+        return ""
+    lines = [
+        "## Authoritative Scope Rulings (BINDING ON WORKER, REVIEWERS, AND CHAIR)",
+        "The Product Owner / Product Proxy issued the following scope ruling(s) for this item.",
+        "Reviewers MUST NOT reject work for following these rulings, and the Review Chair MUST rule any finding that contradicts or ignores these rulings `out_of_bounds`:",
+        *active[-10:],
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def select_chair_reviewer(
     config: FactoryConfig,
     *,
@@ -140,6 +162,7 @@ def build_chair_prompt(
     settled_out_of_bounds: list[dict[str, str]],
     reviewer_rejections: list[tuple[str, str, str, str]],
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
+    proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> str:
     """Build prompt for Review Chair. `reviewer_rejections` has `(pool, model, reason, notes)`."""
     spec_block = (item.spec_text or f"item: {item.item}\ntitle: {item.title}").strip()
@@ -150,7 +173,7 @@ def build_chair_prompt(
             f"{item.design_text.strip()[:24_000]}\n"
             "--- END APPROVED DESIGN ---\n\n"
         )
-    oob_section = format_out_of_bounds_ledger(settled_out_of_bounds)
+    oob_section = format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds)
     atomic_section = format_atomic_group_context(item, atomic_siblings)
     rev_blocks = []
     for idx, (r_pool, r_model, r_reason, r_notes) in enumerate(reviewer_rejections, 1):

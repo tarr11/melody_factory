@@ -27,6 +27,7 @@ from .chair import (
     build_chair_prompt,
     format_atomic_group_context,
     format_out_of_bounds_ledger,
+    format_proxy_decisions_context,
     parse_chair_json,
     select_chair_reviewer,
 )
@@ -590,6 +591,7 @@ def build_cold_review_prompt(
     changed_paths: tuple[str, ...] = (),
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
+    proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -643,7 +645,7 @@ def build_cold_review_prompt(
         spec_sha256=item.spec_sha256 or "none",
         spec_block=spec_block.strip(),
         atomic_group_context=format_atomic_group_context(item, atomic_siblings),
-        out_of_bounds_ledger=format_out_of_bounds_ledger(settled_out_of_bounds or []),
+        out_of_bounds_ledger=format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds or []),
         design_section=design_section,
         claude_md_text=claude_md_text.strip(),
         memory_section=memory_section,
@@ -966,6 +968,7 @@ def review_completed_run(
         if mem_idx.is_file():
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
+    proxy_decs = store.list_proxy_decisions(item=item.item)
     atomic_sibs = (
         [s for s in store.list_items() if s.atomic_group == item.atomic_group and s.item != item.item]
         if item.atomic_group
@@ -983,6 +986,7 @@ def review_completed_run(
         changed_paths=changed_paths,
         settled_out_of_bounds=settled_oob,
         atomic_siblings=atomic_sibs,
+        proxy_decisions=proxy_decs,
     )
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
@@ -1270,6 +1274,7 @@ def review_completed_run(
             settled_out_of_bounds=settled_oob,
             reviewer_rejections=rej_tuples,
             atomic_siblings=atomic_sibs,
+            proxy_decisions=proxy_decs,
         )
         chair_decision: ChairDecision | None = None
         chair_usage = UsageMetrics()

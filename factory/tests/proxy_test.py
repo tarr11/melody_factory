@@ -131,6 +131,54 @@ class DougProxyTests(unittest.TestCase):
             "Remove alert_email, email_provider, and SendAlert layout encoding in open/control/melody-probe/src/lib.rs.",
         )
 
+    def test_proxy_decisions_injected_into_reviewer_and_chair_prompts(self) -> None:
+        from factory.chair import build_chair_prompt
+        from factory.reviewer import build_cold_review_prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = FactoryStore(root / "state.sqlite3")
+            try:
+                store.upsert_item("staged-doc", "Staged doc", requires_spec=False)
+                store.record_proxy_decision(
+                    item="staged-doc",
+                    run_id="run-1",
+                    source_role="factory_steward",
+                    question="Split design into per-step designs starting with Step 1?",
+                    decision_made="Yes, split the work and review Step 1 first.",
+                    why="Smaller slices avoid full-document review ping-pong.",
+                    undo_how="Merge step designs at milestone review.",
+                )
+                item = store.get_item("staged-doc")
+                assert item is not None
+                decs = store.list_proxy_decisions(item="staged-doc")
+                rev_prompt = build_cold_review_prompt(
+                    item=item,
+                    claude_md_text="# Rules",
+                    diff_stat="1 file changed",
+                    unified_diff="+Step 1",
+                    review_stage="design_review",
+                    proxy_decisions=decs,
+                )
+                chair_prompt = build_chair_prompt(
+                    item=item,
+                    review_stage="design_review",
+                    claude_md_text="# Rules",
+                    memory_index_text="",
+                    diff_stat="1 file changed",
+                    unified_diff="+Step 1",
+                    worktree_path=None,
+                    settled_out_of_bounds=[],
+                    reviewer_rejections=[("codex", "astra", "bug", "Stage 3 missing")],
+                    proxy_decisions=decs,
+                )
+                self.assertIn("Authoritative Scope Rulings", rev_prompt)
+                self.assertIn("Yes, split the work and review Step 1 first.", rev_prompt)
+                self.assertIn("Authoritative Scope Rulings", chair_prompt)
+                self.assertIn("Yes, split the work and review Step 1 first.", chair_prompt)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
