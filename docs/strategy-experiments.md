@@ -237,7 +237,8 @@ environment changes and provider drift; exact task replay alone is not sufficien
 
 ## Experiment lifecycle, review and defaults document
 
-Lifecycle: draft -> reviewed -> active -> draining -> evaluated -> retired.
+Lifecycle: draft -> reviewed -> queued -> active -> draining -> evaluated -> retired.
+Review authorizes bounded automatic activation, not automatic promotion.
 Promotion is a separate reviewed activation of a new default. Before promotion,
 rollback, or a materially different evaluator/host deployment, stop admission to
 affected experiments and drain their pinned assignments. New comparisons receive
@@ -273,6 +274,90 @@ are audited and the document is reconciled; emergencies do not grant candidates
 permission to promote themselves. Return to a previously approved configuration is
 not permission to activate arbitrary unreviewed code.
 
+## Experiment queue and automatic scheduler
+
+The infrastructure owns a durable queue of reviewed experiment plans. The bandit
+allocates experimental tasks only among active candidates; it does not choose
+which proposals bypass review or manage experiment lifecycle.
+
+Initially allow one challenger at a time. Its slot remains occupied while draining
+and through completion of the required observation/follow-up windows. This prevents
+overlapping challengers from consuming scarce evidence and recovery capacity.
+Review can later authorize a higher concurrency limit; candidates cannot change it.
+
+A queue entry pins the reviewed experiment policy and includes priority,
+enqueue time, not-before time, approval expiry, latest start time, maximum time
+without an eligible assignment, maximum active duration and maximum drain duration.
+It also specifies minimum comparable evidence, observation/follow-up windows,
+spend/resource caps, stopping rules and automatic recovery behavior.
+Every value must be concrete before admission; defaults do not imply unlimited waits.
+
+Queue operations are host-owned, authenticated and audited. New proposals can be
+generated automatically, but enter as drafts. Independent approval is required
+before enqueueing. Reordering within the approved policy does not approve changes
+to eligibility, budgets or stopping rules. Cancellation closes admission and drains
+existing work; it cannot erase observations or incurred costs.
+
+On each existing dispatcher tick, the scheduler:
+
+1. Reconciles leases, usage reservations and outcomes, then evaluates lifecycle
+   deadlines and stopping rules using authoritative events.
+2. If no challenger occupies the slot, selects the highest-priority ready entry,
+   breaking ties by enqueue order. Readiness requires unexpired approval, matching
+   baseline/evaluator/host compatibility, available budget and suitable queued work.
+   A temporarily unready entry does not block ready entries behind it.
+3. Atomically rechecks readiness, claims the slot, reserves the approved experiment
+   budget and records activation. The dispatcher remains the only execution owner;
+   do not add a competing scheduler process or DB writer.
+4. Uses the existing bounded assignment path for new original tasks. Queue priority
+   cannot override the 10% share, per-stratum gates, quota or resource limits.
+5. Closes admission when a preregistered stopping rule fires: sufficient evidence,
+   unacceptable quality harm, budget exhaustion, maximum duration, approval expiry, or lack of
+   eligible work for the allowed interval. Safety stops may trigger immediate
+   recovery; ordinary stopping allows already admitted work to drain.
+6. After outcomes and follow-up mature, produces an immutable evidence report,
+   records the conclusion and releases the slot. It can then start the next ready
+   experiment without requiring the user to supervise normal lifecycle steps.
+
+Starting a challenger does not reserve particular future tasks or guarantee that
+its randomized allocation will fill. Admission and no-work deadlines bound this
+wait. Queued entries that pass their latest start or approval expiry become
+evaluated as inconclusive with a reason such as “not started: insufficient eligible
+work” or “approval expired”; they have no fabricated outcome samples.
+Approval expiry applies throughout execution, not only at startup: expiry closes
+new admission and moves an active experiment to draining. Already authorized work
+follows its pinned completion/recovery plan; no new experimental roots are admitted.
+A paused or skipped entry retains its age and deadlines unless a reviewed revision
+explicitly changes them. Record readiness failures so starvation is visible.
+
+Stopping admission is not the same as reaching a conclusion. The report gives one
+of: recommend promotion for independent review, reject, or inconclusive. It cites
+the exact stopping rule, treatment/control versions, analysis population, completed
+and pending roots, quality follow-up, total spend and recovery costs.
+Repeated checks must use the preregistered analysis schedule or sequential method;
+ordinary polling is not permission to stop on a lucky statistical result.
+
+At maximum drain duration, the host stops or recovers outstanding steps according
+to the approved plan and reports incomplete evidence as inconclusive unless a
+predefined safety rejection already applies. Do not release the execution slot
+while candidate work or recovery is still running. If safe cleanup cannot finish,
+block new experiments and surface the exception; ordinary default work may continue.
+Late observations remain attached and produce a superseding report revision rather
+than rewriting the report used for a prior decision.
+
+A changed default invalidates queued comparisons against the old baseline:
+mark them as requiring revalidation, close admission to affected active experiments,
+and require a new reviewed experiment revision/ID before requeueing. Never silently
+substitute the new default. Evaluator or incompatible host changes use the same rule.
+Automatic promotion is forbidden; a recommendation creates a review request, and
+only the separately reviewed activation path changes the default and its document.
+
+The defaults document contains the approved scheduler policy and experiment plans,
+not manually edited live queue counters. Runtime queue events reference those
+approved revisions and are reflected in the UI automatically. Starting an already
+approved queued plan therefore needs no new policy edit; modifying its treatment,
+limits, baseline or promotion decision requires the usual document and review gate.
+
 ## Durable additions and ownership
 
 Extend the existing SQLite store with additive tables; names below are proposed.
@@ -282,6 +367,8 @@ Extend the existing SQLite store with additive tables; names below are proposed.
 | strategy_versions | Immutable package digest, source/runtime/protocol, manifest |
 | experiment_policies | Candidate/default/evaluator digests, hypothesis, eligibility, analysis and caps |
 | experiment_reviews | Reviewed digest set, independent reviewer, verdict, evidence |
+| experiment_queue | Policy revision, priority/order, lifecycle, deadlines, readiness reason, slot lease |
+| experiment_reports | Immutable report revision, stopping reason, evidence cutoff, conclusion, supersedes |
 | active_policy | Revision and atomic activation receipt |
 | root_assignments | Root/group, pinned versions, original contract, stratum, probabilities, status |
 | assignment_steps | Parent/root links, action key, leases, inputs/outputs, recovery flag |
@@ -292,6 +379,10 @@ Extend the existing SQLite store with additive tables; names below are proposed.
 Runs and existing role records reference root_assignment_id and step_id.
 Budget reservation, assignment and approval checks are one transaction with unique
 constraints; events have idempotency keys. Host reconciliation owns orphan leases.
+Queue state transitions use compare-and-swap revisions and a unique active/draining
+slot constraint. Activation reserves budget once; repeated ticks or crashes cannot
+double-start an experiment or extend a deadline. Reports snapshot references to
+immutable evidence and record their analysis version.
 Keep derived statistics in queries, not a second source of outcome truth.
 
 dispatcher.py remains the host state-machine owner. Extract strategy decision code
@@ -319,7 +410,9 @@ visible. Lead with one supported statement: “Collecting evidence,” “Inconc
 or a specific reviewed finding about comparable outcomes.
 
 Show the current default and why, experimental allocation and budget, candidate
-hypotheses, and changes awaiting review. Keep counts and raw evidence expandable.
+hypotheses, and changes awaiting review. Show what is running, what is queued next,
+why an entry is waiting, and each experiment's decision deadline and conclusion.
+A lack of suitable work should be stated plainly, not shown as a stalled percentage. Keep counts and raw evidence expandable.
 Never present completion of older work versus unfinished new work as improvement.
 A promotion entry explains what changed, evidence, tradeoffs, reviewer and rollback.
 
@@ -335,6 +428,7 @@ A promotion entry explains what changed, evidence, tradeoffs, reviewer and rollb
    Prove behavior parity and enforce real isolation before executing candidate code.
 4. Complete hard allocation/resource limits, evidence capture, independent
    admission and promotion review, and the defaults-document consistency gate.
+   Add the durable queue and idempotent scheduler lifecycle to the existing tick.
    Prove that stale/missing approvals or mismatched documents block activation.
 5. Introduce one reviewed challenger, first on a stable test suite, then within
    the bounded production share. Enable multiple candidate arms only after the
@@ -348,6 +442,10 @@ experimental admission; invalid approvals and stale document digests reject
 activation; quota fallback is recorded; draining/revocation/rollback preserve
 running-task identity; an experiment cannot weaken final acceptance; pending
 outcomes never become failures merely because a dashboard is queried.
+Queue tests must cover concurrent activation, restart during activation/drain/report,
+unready-head skipping, queued and active approval expiry, latest-start expiry, no-eligible-work timeout,
+baseline revalidation, deadline preservation across pauses, immutable report
+revision, cleanup failure, and rejection of promotion without independent review.
 
 Before first activation, independent review must accept the exact default,
 candidate, task eligibility, quality threshold, measurement windows, budget,
@@ -363,3 +461,9 @@ with equal observation windows, document/review gates before production activati
 and a precise cumulative allocation guarantee without a false no-clustering claim.
 All four were resolved and rechecked. This is not approval to activate experiments
 or change production policy.
+
+Queue extension review: separate read-only agent, review_experiment_queue.
+Disposition: ready as a proposed design; no remaining material findings.
+The review required active approval expiry to close admission and drain existing
+work. That rule and its acceptance test were added and rechecked.
+This review does not authorize runtime activation or production-policy changes.
