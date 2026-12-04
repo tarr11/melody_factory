@@ -325,5 +325,55 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         self.assertIn("opus", seen_models)
 
 
+
+    def test_reserve_pct_threshold_excludes_pool_across_all_roles(self) -> None:
+        from factory.bandit import BanditRouter, PoolQuotaSnapshot
+        from factory.chair import select_chair_reviewer
+        from factory.config import FactoryConfig, PoolConfig
+        from factory.proxy import select_proxy_arm
+        from factory.reviewer import select_cross_vendor_reviewer, select_dual_red_team_reviewers
+        from factory.steward import select_steward_arm
+
+        cfg = FactoryConfig(
+            state_db_path=Path("/tmp/test-res-5pct.sqlite3"),
+            worktrees_root=Path("/tmp/wts"),
+            score_gaps_dir=Path("/tmp/gaps"),
+            pools={
+                "agy": PoolConfig("agy", reserve_pct=5.0),
+                "claude": PoolConfig("claude", reserve_pct=1.0),
+                "codex": PoolConfig("codex", reserve_pct=1.0),
+            },
+            reviewer_commands={
+                "agy": ("agy", "{prompt_path}"),
+                "claude": ("claude", "{prompt_path}"),
+                "codex": ("codex", "{prompt_path}"),
+            },
+            reviewer_models={"agy": ("carbon", "high"), "claude": ("opus", "high"), "codex": ("astra", "high")},
+        )
+        router = BanditRouter(cfg.arms)
+        quotas = {
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=69.0, hours_until_reset=5.0, weekly_remaining_pct=5.0, reserve_pct=5.0),
+            "claude": PoolQuotaSnapshot("claude", remaining_pct=90.0, hours_until_reset=5.0, weekly_remaining_pct=65.0, reserve_pct=1.0),
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=80.0, hours_until_reset=5.0, weekly_remaining_pct=80.0, reserve_pct=1.0),
+        }
+        self.assertTrue(quotas["agy"].exhausted)
+        for _ in range(25):
+            self.assertNotEqual(router.select_arm("single_module_rust", quotas, round_number=1).arm.pool, "agy")
+        rev1 = select_cross_vendor_reviewer(cfg, "claude", router=router, quotas=quotas)
+        assert rev1 is not None
+        self.assertEqual(rev1[0], "codex")
+        dual = select_dual_red_team_reviewers(cfg, "claude", router=router, quotas=quotas)
+        self.assertEqual([d[0] for d in dual], ["codex", "claude"])
+        chair = select_chair_reviewer(cfg, router=router, quotas=quotas)
+        assert chair is not None
+        self.assertIn(chair[0], {"claude", "codex"})
+        stew = select_steward_arm(cfg, router=router, quotas=quotas)
+        assert stew is not None
+        self.assertIn(stew[0], {"claude", "codex"})
+        prx = select_proxy_arm(cfg, router=router, quotas=quotas)
+        assert prx is not None
+        self.assertIn(prx[0], {"claude", "codex"})
+
+
 if __name__ == "__main__":
     unittest.main()

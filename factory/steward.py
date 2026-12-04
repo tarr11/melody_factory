@@ -316,7 +316,8 @@ def select_steward_arm(
                 return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
             except RuntimeError:
                 continue
-    p0 = next(iter(avail_pools - blocked))
+    non_ex = [p for p in (avail_pools - blocked) if not (quotas and p in quotas and quotas[p].exhausted)]
+    p0 = non_ex[0] if non_ex else next(iter(avail_pools - blocked))
     m0, e0 = config.reviewer_models.get(p0, ("default-steward", "high"))
     return p0, m0, config.resolve_cli_model(m0, e0), e0, config.reviewer_commands[p0]
 

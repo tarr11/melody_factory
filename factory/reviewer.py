@@ -435,8 +435,13 @@ def select_cross_vendor_reviewer(
         except RuntimeError:
             pass
 
-    preferred_pools = [p for p in config.reviewer_commands if p != worker_pool]
-    chosen_pool = preferred_pools[0] if preferred_pools else next(iter(config.reviewer_commands))
+    non_exhausted = [
+        p for p in config.reviewer_commands
+        if not (quotas and p in quotas and quotas[p].exhausted)
+    ]
+    pool_source = non_exhausted if non_exhausted else list(config.reviewer_commands)
+    preferred_pools = [p for p in pool_source if p != worker_pool]
+    chosen_pool = preferred_pools[0] if preferred_pools else pool_source[0]
     template = config.reviewer_commands[chosen_pool]
     if chosen_pool in config.reviewer_models:
         canonical_model, effort = config.reviewer_models[chosen_pool]
@@ -468,7 +473,10 @@ def select_dual_red_team_reviewers(
         return []
     chosen = [first]
     first_pool = first[0]
-    remaining_pools = set(config.reviewer_commands.keys()) - {first_pool}
+    remaining_pools = {
+        p for p in config.reviewer_commands.keys()
+        if p != first_pool and not (quotas and p in quotas and quotas[p].exhausted)
+    }
     if not remaining_pools:
         return chosen
     # First reviewer is already strictly cross-vendor from `worker_pool`; second red-teamer
