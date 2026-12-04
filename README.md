@@ -150,15 +150,16 @@ Apache-2.0.
 
 ### Progress across learning periods
 
-The Models page includes “Are we improving?”: task-level completion so far,
-recorded worker cost per completion, median first-build-to-landing time, and
-completion without a worker retry. Expand a task type to compare similar work.
-All periods use the same definitions, independent of bandit reward scores.
+The Models page answers “Are we improving?” in plain language. Until comparable
+completed work exists, it says it is too early to tell. Supporting evidence is
+collapsed by default and shows completed and unfinished task counts, completion
+time, recorded worker cost and retries by task type. Completion percentages are
+not presented as performance comparisons.
 
-Tasks belong to their first recorded build period and task class. Tasks with build
-attempts across periods are counted as mixed and excluded. Unfinished and parked
-tasks remain visible; newer cohorts have had less time to finish. Percentage
-charts show task counts and Wilson 95% intervals, not causal evidence of improvement.
-Worker costs include failed attempts and retries but exclude other roles and
-infrastructure. Missing costs or landing timestamps show unavailable metrics.
-Historical task cohorts update as tasks finish; this view never changes routing.
+Early descriptive comparisons require five completions of the same task type in
+each of the latest two periods; this display threshold is not statistical proof.
+Tasks belong to their first recorded build period and task class. Tasks spanning
+periods are excluded. Missing costs and landing timestamps remain unavailable.
+Worker costs include retries and unsuccessful tasks but exclude other roles and
+infrastructure. Unfinished work and task difficulty can explain differences.
+This view never changes model routing.

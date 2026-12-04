@@ -93,12 +93,6 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-nu
 th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
 th.num, td.num { text-align: right; white-space: nowrap; }
 table.roi-table { min-width: 740px; }
-.progress-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 16px; }
-.progress-chart { padding: 14px; border: 1px solid var(--border); border-radius: 12px; min-width: 0; }
-.progress-chart h3 { margin-top: 0; }
-.progress-row { margin: 14px 0; overflow-wrap: anywhere; }
-.progress-track { background: #263447; border-radius: 4px; height: 8px; margin: 7px 0; }
-.progress-track > div { background: #60a5fa; border-radius: 4px; height: 100%; }
 .bandit-story p { margin: 8px 0; }
 .bandit-story h2 { font-size: 18px; }
 .bandit-note, .bandit-choice { border-top: 1px solid var(--border); padding: 14px 0 6px; }

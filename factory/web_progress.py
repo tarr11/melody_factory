@@ -80,85 +80,73 @@ def build_progress(periods: list[dict], records: dict) -> list[dict[str, Any]]:
     return result
 
 
-def _chart(rows: list[dict], key: str, title: str, unit: str) -> str:
-    esc = html.escape
-    values = [r[key] for r in rows if r[key] is not None]
-    maximum = 1 if unit == "%" else max(values, default=1) or 1
-    lines = []
-    for row in rows:
-        value = row[key]
-        label = ("Unavailable" if value is None else
-                 f"{value:.0%}" if unit == "%" else
-                 "$" + f"{value:.2f}" if unit == "$" else f"{value:.1f} h")
-        interval_key = {"completion_rate": "completion_interval", "first_pass_rate": "first_pass_interval"}.get(key)
-        interval = row.get(interval_key) if interval_key else None
-        uncertainty = f" · 95% range {interval[0]:.0%}–{interval[1]:.0%}" if interval else ""
-        if key == "completion_rate":
-            sample = f"{row['completed']}/{row['tasks']} tasks"
-        elif key == "first_pass_rate":
-            sample = f"{row['first_pass']}/{row['completed']} completed tasks"
-        elif key == "median_hours":
-            sample = f"{row['timed_completions']}/{row['completed']} completions have timing"
-        else:
-            sample = f"{row['completed']} completed; {row['missing_cost']} tasks missing full worker costs"
-        width = 100*value/maximum if value is not None else 0
-        lines.append(
-            f"<div class='progress-row'><a class='item-link' href='/telemetry?period={row['id']}'>"
-            f"{esc(row['name'])}{' (current)' if row['current'] else ''}</a>"
-            f"<div><strong>{label}</strong><span class='muted'>{uncertainty}</span></div>"
-            f"<div class='progress-track' aria-hidden='true'><div style='width:{width:.3f}%'></div></div>"
-            f"<small class='muted'>{sample}</small></div>"
-        )
-    return f"<article class='progress-chart'><h3>{esc(title)}</h3>{''.join(lines)}</article>"
-
-
 def render_progress(groups: list[dict], task_names: dict[str, str]) -> str:
     if not groups:
         return ""
-    def group_body(group):
+    esc = html.escape
+    comparable = []
+    for group in groups[1:]:
         rows = group["periods"]
-        charts = "".join(_chart(rows, key, title, unit) for key, title, unit in (
-            ("completion_rate", "Tasks completed so far ↑", "%"),
-            ("cost_per_completion", "Recorded worker cost per completion ↓", "$"),
-            ("median_hours", "Median time to completion ↓", "h"),
-            ("first_pass_rate", "Completed without a worker retry ↑", "%"),
-        ))
-        samples = "".join(
-            f"<li><strong>{html.escape(r['name'])}:</strong> {r['tasks']} tasks, "
-            f"{r['unfinished']} unfinished or parked, {r['mixed']} spanning periods excluded."
-            f" <span class='muted'>{html.escape(r['reason'])}</span></li>" for r in rows
-        )
-        return f"<div class='progress-grid'>{charts}</div><ul>{samples}</ul>"
-    current = groups[0]["periods"][-1]
-    early = ("<p><strong>Too early to judge improvement.</strong> The current period has "
-             f"{current['completed']} completed tasks out of {current['tasks']} eligible tasks. "
-             "Let more work finish before interpreting differences.</p>"
-             if current["completed"] < 5 else "")
-    overall = group_body(groups[0])
-    classes = "".join(
-        f"<details><summary>{html.escape(task_names.get(g['task_class'], g['task_class']))}</summary>"
-        f"{group_body(g)}</details>" for g in groups[1:]
-    )
+        if len(rows) < 2:
+            continue
+        previous, current = rows[-2:]
+        # A display threshold, not statistical proof of improvement.
+        if min(previous["completed"], current["completed"]) >= 5:
+            comparable.append((group["task_class"], previous, current))
+    if comparable:
+        answer = "We have early comparisons, but cannot yet say the new approach is better overall."
+        explanation = ("Some task types now have completed work in both periods. "
+                       "The evidence below compares their time, worker cost and retries. "
+                       "Different task difficulty and unfinished work can still explain differences.")
+    else:
+        answer = "Too early to tell whether the new approach is better."
+        explanation = ("We need more completed tasks of the same kind under both approaches. "
+                       "Work still underway is not a failure.")
+    findings = []
+    for cls, previous, current in comparable:
+        facts = []
+        if previous["median_hours"] is not None and current["median_hours"] is not None:
+            facts.append(f"Median completion time: {current['median_hours']:.1f} hours now, "
+                         f"{previous['median_hours']:.1f} hours previously.")
+        if previous["cost_per_completion"] is not None and current["cost_per_completion"] is not None:
+            facts.append("Recorded worker cost per completion: "
+                         + "$" + f"{current['cost_per_completion']:.2f} now, "
+                         + "$" + f"{previous['cost_per_completion']:.2f} previously.")
+        facts.append(f"Completed without a worker retry: {current['first_pass']}/{current['completed']} now, "
+                     f"{previous['first_pass']}/{previous['completed']} previously.")
+        findings.append(f"<h3>{esc(task_names.get(cls, cls))}</h3><p>{esc(' '.join(facts))}</p>")
+    evidence = []
+    for group in groups:
+        rows = []
+        for row in group["periods"]:
+            name = esc(row["name"])
+            timing = f"{row['median_hours']:.1f} h" if row["median_hours"] is not None else "Unavailable"
+            cost = "$" + f"{row['cost_per_completion']:.2f}" if row["cost_per_completion"] is not None else "Unavailable"
+            rows.append(
+                f"<article class='bandit-note'><h4><a class='item-link' href='/telemetry?period={row['id']}'>"
+                f"{name}</a></h4><p>{row['completed']} completed · {row['unfinished']} unfinished or parked</p>"
+                f"<p class='muted'>Median completion time: {timing}. Recorded worker cost per completion: {cost}. "
+                f"Completed without a worker retry: {row['first_pass']}/{row['completed']}.</p>"
+                f"<p class='muted'>{row['mixed']} tasks spanning periods excluded. "
+                f"{row['missing_cost']} tasks missing full worker costs; "
+                f"{row['timed_completions']}/{row['completed']} completions have timing.</p></article>"
+            )
+        title = "All task types (different work mixes)" if group["task_class"] == "all" else task_names.get(group["task_class"], group["task_class"])
+        evidence.append(f"<details><summary>{esc(title)}</summary>{''.join(rows)}</details>")
     return (
         "<section class='card bandit-story'><h2>Are we improving?</h2>"
-        "<p>Progress across learning periods, oldest first. ↑ Higher is better; ↓ lower is better.</p>" + early +
-        "<p class='muted'>These are observations, not proof that a methodology caused improvement. "
-        "Newer periods have had less time to finish. Overall results also change with the task mix; "
-        "open a task type below for a closer comparison.</p>" + overall +
-        "<h3>Compare the same kind of work</h3>" + (classes or "<p>No worker tasks recorded yet.</p>") +
-        "<details class='bandit-method'><summary>How these comparisons are measured</summary>"
-        "<p>Each task is counted once, in the period of its first recorded build attempt, using that attempt’s task type. "
-        "Tasks with build attempts across periods are shown as mixed and excluded from the charts. "
-        "Completion means the task is marked landed, not merely that a worker passed its checks. "
-        "Unfinished and parked tasks remain in the completion denominator; they are not declared failures.</p>"
-        "<p>Worker cost includes recorded build retries and unsuccessful tasks, divided by completed tasks. "
-        "It excludes reviews, design, diagnosis, infrastructure and subscription billing. "
-        "Missing or zero cost records make that period’s cost unavailable, not free. "
-        "Time runs from the first recorded build attempt to a successful landing receipt, including waiting; "
-        "missing receipts make timing unavailable. First-attempt success is measured among completed tasks.</p>"
-        "<p>The same definitions are applied to all periods without using historical bandit reward scores. "
-        "95% ranges describe task-level sampling uncertainty, not differences in task difficulty or incomplete history. "
-        "Only recorded attempts are available; imported tasks may have earlier unrecorded work. "
-        "Historical cohorts can still change as their tasks finish. These charts do not affect model routing.</p>"
-        "</details></section>"
+        f"<p><strong>{esc(answer)}</strong></p><p>{esc(explanation)}</p>"
+        "<p class='muted'>The question is whether similar work costs less, finishes sooner, "
+        "and needs fewer retries—not whether older work has finished.</p>"
+        "<details class='bandit-method'><summary>See supporting evidence</summary>"
+        + "".join(findings) + "".join(evidence) +
+        "<p class='muted'>Each task belongs to its first recorded build period and task type. "
+        "Completed means landed. Tasks with attempts in multiple periods are excluded. "
+        "Early comparisons appear after at least five completions of the same type in each of the latest two periods; "
+        "that is a minimum sample for display, not proof of improvement.</p>"
+        "<p class='muted'>Time includes waiting from first build to landing. Worker cost includes retries "
+        "and unsuccessful tasks, divided by completions; it excludes other roles and infrastructure. "
+        "Missing records are unavailable, not zero. Unfinished work can change these numbers. "
+        "Only recorded attempts are included. These observations do not establish causation "
+        "or change model routing.</p></details></section>"
     )

@@ -98,7 +98,11 @@ class LearningProgressTests(unittest.TestCase):
         self.assertIn("New &lt;method&gt;", page)
         self.assertNotIn("New <method>", page)
         self.assertIn("Unavailable", page)
-        self.assertIn("95% range", page)
+        self.assertNotIn("95% range", page)
+        self.assertNotIn("progress-track", page)
+        self.assertIn("Too early to tell whether the new approach is better.", page)
+        self.assertIn("See supporting evidence", page)
+        self.assertIn("unfinished or parked", page)
         self.assertIn("/telemetry?period=2", page)
 
 
