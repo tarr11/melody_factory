@@ -767,29 +767,7 @@ def run_steward_sweep(
             est_cost_usd=usage.est_cost_usd,
             now=now,
         )
-        if decision.steward_pool not in {"injected-steward", "mechanical"}:
-            store.record_role_arm_outcome(
-                run_id=inc.run_id or f"steward-{row.item}",
-                item=row.item,
-                melody_class="diagnosis",
-                pool=decision.steward_pool,
-                model=decision.steward_model,
-                effort=decision.steward_effort,
-                succeeded=True,
-                duration_sec=dur,
-                input_tokens=usage.uncached_input_tokens,
-                cached_tokens=usage.cached_tokens,
-                output_tokens=usage.output_tokens,
-                est_cost_usd=usage.est_cost_usd,
-                detail=f"steward:{inc.kind}->{decision.action}",
-                now=now,
-            )
-            router.record_outcome(
-                f"diagnosis:{decision.steward_model}:{decision.steward_effort}:{decision.steward_pool}",
-                clean_land=True,
-                wall_minutes=max(0.1, dur / 60.0),
-                cost_usd=usage.est_cost_usd if usage.est_cost_usd > 0 else None,
-            )
+        # Reward is derived from the next run, not from returning an action.
 
         applied.append(
             {

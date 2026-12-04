@@ -4,14 +4,13 @@ Key properties:
   - Separates Melody task classes (`MELODY_CLASSES` across design, design_review, build,
     diff_review, and diagnosis) from vendor model-card capability profiles (`ModelCardSpec`).
   - Mechanically enforces upward model-card ceilings (never routes small/fast models above
-    what their vendor card advertises) and forbids `opus` (`fable` is the frontier Claude model),
+    what their vendor card advertises),
     while allowing strong models at `low`/`medium` effort (`astra+low`, `fable+low`) to compete
     in lighter classes when minimal thinking tokens burn less quota.
   - Derives live pass-rate and quota-burn posteriors directly from SQLite `runs` (`GROUP BY`
     `melody_class, pool, model, effort`) with zero stale cache rebuilds.
-  - Explores cheaper (`tier == 1`) or under-sampled (`observations < 3`) eligible combinations
-    on ~10-15% (`explore_rate`) of Round-1 runs, and escalates to top eligible strength on
-    `round_number >= 2`.
+  - Explores least-tested eligible models on every round, balancing distinct-item
+    coverage before effort coverage; retries retain all eligible candidates.
   - Zero penalty on `SCORE_GAP` (`exit 42`) or host signal aborts (`137`, `-15`).
 """
 
@@ -274,7 +273,7 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
 )
 
 # Canonical Melody class -> eligible `pool:model:effort` candidates (with optional `:tier` override).
-# Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = retry escalation.
+# Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = frontier candidate (not a retry restriction).
 DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
     "scoped_spec_draft": (
         "codex:terra:low:1",
@@ -631,7 +630,7 @@ class ArmSpec:
     model: str  # e.g. "hydrogen", "neon", "carbon", "terra", "sol", "astra", "haiku", "sonnet", "fable"
     effort: str  # e.g. "low", "medium", "high", "xhigh", "max"
     pool: str  # e.g. "codex", "claude", "agy"
-    tier: int  # within-class role: 1 = cheaper discovery, 2 = workhorse, 3 = escalated retry
+    tier: int  # within-class role: 1 = cheaper discovery, 2 = workhorse, 3 = frontier candidate
     quota_prior_pct: float = 2.0
     cost_prior_usd: float = 0.25
 
@@ -756,7 +755,7 @@ class ArmPosterior:
 @dataclass(frozen=True)
 class RoutingChoice:
     arm: ArmSpec
-    mode: str  # "thompson", "explore", "escalate"
+    mode: str  # "thompson", "explore"; historical records may contain "escalate"
     sampled_score: float
     scarcity_penalty: float
 
@@ -781,6 +780,7 @@ class BanditRouter:
         self._rng = rng or random.Random()
         self._lock = threading.RLock()
         self._cooled_models: set[str] = set()
+        self.trial_items: dict[str, set[str]] = {}
         self.posteriors: dict[str, ArmPosterior] = {
             arm.arm_key: ArmPosterior(
                 arm=arm,
@@ -842,7 +842,7 @@ class BanditRouter:
             passes = int(row.get("passes") or 0)
             failures = int(row.get("failures") or 0)
             obs = passes + failures
-            if obs <= 0:
+            if obs <= 0 and not row.get("avg_cost_usd"):
                 continue
 
             key = f"{norm_cls}:{model}:{effort}:{pool}"
@@ -870,6 +870,11 @@ class BanditRouter:
             if avg_c is not None and float(avg_c) > 0.0:
                 post.ewma_cost_usd = max(0.005, float(avg_c))
                 post.has_measured_cost = True
+
+    def set_trial_items(self, trials: dict[str, set[str]]) -> None:
+        """Distinct items attempted, including active runs, independently of reward."""
+        with self._lock:
+            self.trial_items = trials
 
     def set_model_cooldowns(self, cooled: set[str] | frozenset[str]) -> None:
         with self._lock:
@@ -968,19 +973,19 @@ class BanditRouter:
                 f"(resolved={effective_class!r})"
             )
 
-        # Round >= 2 automatic strength escalation: prefer highest available tier in this class.
-        if round_number >= 2:
-            max_tier = max(c.arm.tier for c in candidates)
-            escalated = [c for c in candidates if c.arm.tier == max_tier]
-            return self._score_and_pick(escalated, quotas, mode="escalate")
+        # Choose models before efforts; retries retain all eligible candidates.
+        if self._rng.random() < self.explore_rate:
+            families: dict[tuple[str, str], list[ArmPosterior]] = {}
+            for post in candidates:
+                families.setdefault((post.arm.pool, post.arm.model), []).append(post)
+            def coverage(posts: list[ArmPosterior]) -> int:
+                return len(set().union(*(self.trial_items.get(p.arm.arm_key, set()) for p in posts)))
+            least = min(coverage(posts) for posts in families.values())
+            family = self._rng.choice([posts for posts in families.values() if coverage(posts) == least])
+            least_arm = min(len(self.trial_items.get(p.arm.arm_key, set())) for p in family)
+            post = self._rng.choice([p for p in family if len(self.trial_items.get(p.arm.arm_key, set())) == least_arm])
+            return RoutingChoice(post.arm, "explore", post.alpha / (post.alpha + post.beta), 0.0)
 
-        # Round 1 discovery (~10-15%): prioritize under-sampled (<3 runs) or tier=1 combinations.
-        exploratory = [c for c in candidates if c.observations < 3 or c.arm.tier == 1]
-        if exploratory and self._rng.random() < self.explore_rate:
-            return self._score_and_pick(exploratory, quotas, mode="explore")
-
-        # Normal Round-1 Thompson sampling across all model-card-eligible arms (tier >= 1);
-        # upward pruning already excludes under-powered models from high-tier classes.
         return self._score_and_pick(candidates, quotas, mode="thompson")
 
     def _score_and_pick(

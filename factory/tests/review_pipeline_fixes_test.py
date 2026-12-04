@@ -87,7 +87,7 @@ class ReviewPipelineFixesTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_reviewer_selection_escalates_to_tier3_on_round2(self) -> None:
+    def test_reviewer_selection_preserves_cross_vendor_eligibility_on_round2(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg, store = self._make_cfg_and_store(Path(tmp))
             try:
@@ -97,7 +97,7 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                     "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),
                     "agy": PoolQuotaSnapshot("agy", 90.0, 4.0),
                 }
-                # Worker was codex; on round_number=2, cross-vendor design_review MUST escalate to tier 3 (claude:fable:xhigh)!
+                # Retry routing must remain cross-vendor without forcing one model tier.
                 picked = select_cross_vendor_reviewer(
                     cfg,
                     worker_pool="codex",
@@ -108,8 +108,8 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                 )
                 assert picked is not None
                 pool, model, _cli, effort, _argv = picked
-                self.assertEqual((pool, effort), ("claude", "xhigh"))
-                self.assertIn(model, {"opus", "fable"})
+                self.assertNotEqual(pool, "codex")
+                self.assertTrue(any(a.task_class == "design_review" and (a.pool, a.model, a.effort) == (pool, model, effort) for a in cfg.arms))
             finally:
                 store.close()
 

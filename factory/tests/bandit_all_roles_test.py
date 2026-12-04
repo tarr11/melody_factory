@@ -148,7 +148,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             sel = select_chair_reviewer(cfg, router=router, round_number=2)
             assert sel is not None
             self.assertIn(sel[0], {"claude", "codex"})
-            self.assertEqual(sel[3], "xhigh")
+            self.assertTrue(any(a.task_class == "review_chair" and (a.pool, a.model, a.effort) == (sel[0], sel[1], sel[3]) for a in cfg.arms))
 
             # Verify Chair overruling a weed-only CLI reviewer records a failure in role_arm_outcomes & router
             fake_claude = root / "fake_claude.py"

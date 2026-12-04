@@ -146,6 +146,7 @@ class Dispatcher:
             else:
                 for saved_arm, saved_stats in self.store.load_bandit_posteriors():
                     self.router.load_posterior(saved_arm, **saved_stats)
+        self.router.set_trial_items(self.store.query_arm_trial_items())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns())
         self.metrics = metrics or MetricsLedger(
             first_pass_min=config.first_pass_budget_min,
@@ -466,6 +467,7 @@ class Dispatcher:
                     "--- END APPROVED DESIGN ---\n"
                 )
 
+        self.router.set_trial_items(self.store.query_arm_trial_items())
         saturated = self._saturated_pools(self._active_pool_counts())
         routing = self.router.select_arm(
             row.task_class,
@@ -1028,7 +1030,7 @@ class Dispatcher:
                 )
                 post = self.router.record_outcome(
                     arm_key,
-                    clean_land=(row.round_count == 1),
+                    clean_land=True,
                     zero_penalty=False,
                     quota_delta_pct=quota_delta_pct,
                     wall_minutes=wall_minutes,
@@ -1076,7 +1078,7 @@ class Dispatcher:
             )
             post = self.router.record_outcome(
                 arm_key,
-                clean_land=(row.round_count == 1),
+                clean_land=True,
                 zero_penalty=False,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,

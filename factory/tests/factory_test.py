@@ -245,8 +245,7 @@ class DispatcherStateMachineTests(unittest.TestCase):
 
         # Round 2 failure -> triggers exception agent -> typed RerunAction records diagnosis & escalates round 3
         r2 = disp.dispatch_one("R6-10.01", base_sha="1" * 40, quotas=quotas, launcher=lambda *_: (602, 602))
-        self.assertEqual(r2.routing.mode, "escalate")
-        self.assertEqual(r2.routing.arm.tier, 3)
+        self.assertIn(r2.routing.mode, ("explore", "thompson"))
         self.assertEqual(disp.complete_run(r2.run_id, exit_code=1, failure_signature="E0425"), "queued")
         self.assertIn("missing import", self.store.get_item("R6-10.01").diagnosis_note or "")
 
@@ -416,10 +415,9 @@ class BanditAndConfigTests(unittest.TestCase):
         # Cancelling pool (0 scarcity) strongly preferred over 95%-used scarce pool
         self.assertGreater(expiring_vs_scarce["codex-expiring"], expiring_vs_scarce["codex-main"] * 3)
 
-        # Round 2 always escalates to tier 3 (fable)
+        # Retry routing keeps the full eligible candidate set.
         r2 = router.select_arm("score_app", quotas, round_number=2)
-        self.assertEqual(r2.mode, "escalate")
-        self.assertEqual(r2.arm.model, "fable")
+        self.assertIn(r2.mode, ("explore", "thompson"))
 
     def test_external_toml_config_and_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -465,7 +465,7 @@ def select_dual_red_team_reviewers(
     review_stage: str = "design_review",
     round_number: int = 1,
 ) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
-    """Select up to 2 independent reviewer pools (Round 1 uses normal Thompson sampling; Round 2+ escalates)."""
+    """Select up to 2 independent reviewer pools using learned routing on every round."""
     first = select_cross_vendor_reviewer(
         config,
         worker_pool,
@@ -482,6 +482,8 @@ def select_dual_red_team_reviewers(
         p for p in config.reviewer_commands.keys()
         if p != first_pool and not (quotas and p in quotas and quotas[p].exhausted)
     }
+    if remaining_pools - {worker_pool}:
+        remaining_pools.discard(worker_pool)
     if not remaining_pools:
         return chosen
     # First reviewer is already strictly cross-vendor from `worker_pool`; second red-teamer

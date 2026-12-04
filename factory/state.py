@@ -2593,6 +2593,30 @@ class FactoryStore:
             )
         return out
 
+    def query_arm_trial_items(self) -> dict[str, set[str]]:
+        """Exposure counts distinct tasks, including in-flight worker attempts."""
+        rows = self._conn.execute("""
+            SELECT CASE WHEN COALESCE(r.stage, 'build') = 'build'
+                        THEN COALESCE(NULLIF(w.task_class, ''), r.task_class)
+                        ELSE COALESCE(NULLIF(r.task_class, ''), r.stage) END AS cls,
+                   r.pool, r.model, COALESCE(NULLIF(r.effort, ''), 'high') AS effort, r.item
+            FROM runs r LEFT JOIN work_items w ON w.item = r.item
+            UNION
+            SELECT stage, reviewer_pool, reviewer_model, reviewer_effort, item FROM reviews
+            UNION
+            SELECT melody_class, pool, model, effort, item FROM role_arm_outcomes
+            UNION
+            SELECT 'review_chair', chair_pool, chair_model, chair_effort, item FROM chair_rulings
+            UNION
+            SELECT 'diagnosis', steward_pool, steward_model, steward_effort, item FROM steward_actions
+        """).fetchall()
+        trials: dict[str, set[str]] = {}
+        for row in rows:
+            if row['cls'] and row['model'] and row['pool']:
+                key = f"{normalize_melody_class(row['cls'])}:{row['model']}:{row['effort'] or 'high'}:{row['pool']}"
+                trials.setdefault(key, set()).add(row['item'])
+        return trials
+
     def query_live_arm_stats(self) -> list[dict[str, Any]]:
         """Live `<1ms` SQLite aggregation over `runs` + `reviews` grouped by `(melody_class, pool, model, effort)`.
 
@@ -2720,7 +2744,42 @@ class FactoryStore:
                 SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
             FROM role_arm_outcomes
             WHERE pool NOT IN ('mechanical', 'injected', 'injected-chair')
+              AND melody_class != 'diagnosis'
             GROUP BY melody_class, pool, model, raw_effort
+            """
+        ).fetchall()
+
+        # Repeated diagnoses cannot all claim the same recovery. Legacy role
+        # rewards are ignored; only the next run after a rerun action is evidence.
+        diagnosis_rows = self._conn.execute(
+            """
+            WITH evidence AS (
+                SELECT sa.*, (
+                    SELECT r.run_id FROM runs r
+                    WHERE r.item = sa.item AND r.started_at > sa.created_at
+                    ORDER BY r.started_at, r.run_id LIMIT 1
+                ) AS successor
+                FROM steward_actions sa
+                WHERE sa.steward_pool NOT IN ('mechanical', 'injected-steward')
+            ), graded AS (
+                SELECT e.*, r.status AS result_status, r.exit_code AS result_exit,
+                    (e.action = 'rerun' AND NOT EXISTS (
+                        SELECT 1 FROM steward_actions later
+                        WHERE later.item = e.item AND later.id > e.id
+                          AND later.created_at < r.started_at
+                    )) AS attributable
+                FROM evidence e LEFT JOIN runs r ON r.run_id = e.successor
+            )
+            SELECT 'diagnosis' AS melody_class, steward_pool AS pool,
+                steward_model AS model, steward_effort AS raw_effort,
+                SUM(CASE WHEN attributable AND result_status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
+                SUM(CASE WHEN attributable AND result_status = 'failed'
+                    AND COALESCE(result_exit, -1) NOT IN (42, 137, -15, -2) THEN 1 ELSE 0 END) AS failures,
+                0.0 AS quota_sum, 0 AS quota_cnt,
+                SUM(duration_sec / 60.0) AS wall_sum, COUNT(*) AS wall_cnt,
+                SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0 END) AS cost_sum,
+                SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+            FROM graded GROUP BY steward_pool, steward_model, steward_effort
             """
         ).fetchall()
 
@@ -2780,7 +2839,7 @@ class FactoryStore:
             "gemini-4-carbon-high": ("carbon", "high"),
         }
         merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-        for raw in [*run_rows, *rev_rows, *role_rows, *chair_rows]:
+        for raw in [*run_rows, *rev_rows, *role_rows, *chair_rows, *diagnosis_rows]:
             cls_name = normalize_melody_class(str(raw["melody_class"]))
             pool = str(raw["pool"])
             raw_m = str(raw["model"])
