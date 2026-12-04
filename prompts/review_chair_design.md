@@ -6,14 +6,14 @@ STAGE ALTITUDE = ARCHITECTURAL DESIGN (`docs/designs/*.md`, <= {{max_non_empty_l
 - UPHOLD ONLY flaws that break: (a) the Sealed Acceptance Spec (`Outcome` / `Non-goals`),
   (b) Melody thesis (`CLAUDE.md` / `MEMORY.md`: Score purity, `declare-once`, community-engine openness,
       `open/control/**/*.rs` downward ratchet, zero pre-launch migrations, zero stepping-stone crates),
-  (c) the PUBLIC contract (`EngineSessionV0` method signatures, wire frame envelope, recovery/custody
-      invariants, asymptotic O(N) round-trip shape, or Stage 1-5 file ownership boundaries).
-- RULE `out_of_bounds` ANY reviewer finding that: (a) demands driver-internal micro-optimizations or
-  OS/library PRAGMA/clock/syscall micro-tuning inside an architecture doc when those belong to Stage 2+
-  implementation code and `melody engine test`, (b) nitpicks illustrative back-of-the-envelope constant
-  assumptions that do not change the asymptotic design, (c) flip-flops against a valid simplification
-  (ping-pong), (d) demands putting target-specific ASTs/SQL into the public interface, or (e) pulls
-  deferred plan batches (`R5-91.04+`, `R6-82`) into v0.
+  (c) the PUBLIC contract (author-facing Score/CLI syntax, wire/trait signatures, security/recovery/custody
+      invariants, asymptotic O(N) round-trip shape, or file/module ownership boundaries).
+- RULE `out_of_bounds` ANY reviewer finding that: (a) demands prose lexer/parser/compiler/runtime state-machine
+  mechanics, token-by-token fault recovery rules, or OS/library PRAGMA/clock/syscall micro-tuning inside an
+  architecture doc when those belong to `build` code and `cargo test`, (b) nitpicks illustrative back-of-the-envelope
+  constant assumptions that do not change the asymptotic design, (c) flip-flops against a valid simplification
+  (ping-pong), (d) demands putting target-specific ASTs/SQL into a public interface, or (e) pulls deferred
+  later-stage slices (`Stage 2+`, `R5-91.04+`, `R6-82`) into the current slice.
 
 Classify EVERY distinct finding raised by the reviewers below into `upheld`, `out_of_bounds`, or `escalate`:
 - For `upheld`: merge overlapping points, resolve any contradiction between reviewers, and write ONE concise

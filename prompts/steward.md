@@ -5,6 +5,10 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
   by recorded PGID and re-queues the item with your `diagnosis` + `fix_scope` note.
 - `rerun`: When `incident.kind == 'paused_diagnosis'` or `'reviewer_error_loop'` and the root cause is a fixable
   code/doc defect in the worktree. Supply a concise, subtractive `diagnosis` and `fix_scope`.
+- `promote_to_build`: When `stage == 'design'`, `round >= 3`, `allowed_languages` includes code (`rust`/`score`/`python`/`shell`/`web`),
+  the author-facing syntax/API and module owners are settled, and remaining review findings are `cargo test`-verifiable
+  implementation edge cases rather than architecture flaws. Promotes the worktree's `docs/designs/*.md` straight into `build`
+  and turns `fix_scope` into mandatory `build` acceptance tests instead of looping in Markdown prose.
 - `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature
   slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.
 - `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.
@@ -15,7 +19,7 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
 NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).
 
 JSON schema:
-{"action": "rerun" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", "diagnosis": "...", "fix_scope": "...", "atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], "park_reason": "", "queue_compiler_item": null, "question_for_doug": "", "recommendation": ""}
+{"action": "rerun" | "promote_to_build" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", "diagnosis": "...", "fix_scope": "...", "atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], "park_reason": "", "queue_compiler_item": null, "question_for_doug": "", "recommendation": ""}
 
 Incident kind: {{incident_kind}}
 Incident summary: {{incident_summary}}

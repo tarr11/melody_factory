@@ -31,7 +31,7 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 _FORBIDDEN_SHELL_RE = re.compile(r"\b(?:killall|pkill|pgrep|rm\s+-rf)\b")
 VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
-    {"rerun", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
+    {"rerun", "promote_to_build", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
 )
 
 
@@ -674,6 +674,40 @@ def run_steward_sweep(
                 diagnosis_note=note_str,
                 now=now,
             )
+        elif decision.action == "promote_to_build":
+            code_langs = set(row.allowed_languages) - {"docs"}
+            doc_chunks: list[str] = []
+            if (wt_path / "docs" / "designs").is_dir():
+                for dp in sorted((wt_path / "docs" / "designs").glob(f"*{slug}*.md")):
+                    try:
+                        doc_chunks.append(dp.read_text(encoding="utf-8", errors="replace").strip())
+                    except OSError:
+                        pass
+            combined_doc = "\n\n---\n\n".join(c for c in doc_chunks if c) or (row.design_text or "").strip()
+            if row.pipeline_stage == "design" and code_langs and combined_doc:
+                store.attach_design(
+                    row.item,
+                    combined_doc,
+                    approved_by="steward:promote_to_build",
+                    reset_for_build=True,
+                    now=now,
+                )
+                store.update_item_state(
+                    row.item,
+                    status="queued",
+                    consecutive_failures=0,
+                    park_reason=None,
+                    diagnosis_note=f"[Steward -> Build Test Requirements] {decision.diagnosis} | Mandatory tests: {decision.fix_scope}",
+                    now=now,
+                )
+            else:
+                store.update_item_state(
+                    row.item,
+                    status="queued",
+                    consecutive_failures=0,
+                    diagnosis_note=note_str,
+                    now=now,
+                )
         elif decision.action == "group_coupled_items":
             grp = decision.atomic_group or f"batch-{row.group_id or row.item}"
             targets = decision.coupled_items or inc.sibling_items or (row.item,)

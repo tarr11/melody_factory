@@ -400,6 +400,74 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_promote_to_build_graduates_stalled_design_with_mandatory_test_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("ui-step1", "UI Step 1", pipeline_stage="design", requires_spec=True)
+                spec_txt = (
+                    "item: ui-step1\n"
+                    "allowed_languages: rust, docs\n"
+                    "## Outcome\nChecked HTML5 in Score pages.\n"
+                    "## Non-goals\n- No JS bundler.\n"
+                    "## Sketch\n```score\npage Home() at \"/\" { <h1>Hi</h1> }\n```\n"
+                )
+                from factory.spec import validate_acceptance_spec
+
+                store.attach_spec(validate_acceptance_spec(spec_txt, approved_by="Doug"), now=100.0)
+                wt_des = root / "wts" / "ui-step1" / "docs" / "designs"
+                wt_des.mkdir(parents=True)
+                (wt_des / "ui-step1.md").write_text("# UI Step 1 Design\n\nSyntax and module owners settled.\n", encoding="utf-8")
+
+                store.record_run_start(
+                    run_id="run-ui-r3",
+                    item="ui-step1",
+                    worktree_slug="ui-step1",
+                    round_number=3,
+                    arm_key="architectural_design:astra:xhigh:codex",
+                    pid=88888,
+                    pgid=88888,
+                    stage="design",
+                    model="astra",
+                    effort="xhigh",
+                    pool="codex",
+                    now=200.0,
+                )
+                store.finish_run_record("run-ui-r3", status="failed", exit_code=1, now=250.0)
+                store.update_item_state("ui-step1", status="paused_diagnosis", consecutive_failures=2, round_count=3, now=250.0)
+
+                disp = Dispatcher(cfg, store)
+                actions = run_steward_sweep(
+                    disp,
+                    steward_fn=lambda _inc, _p: json.dumps(
+                        {
+                            "action": "promote_to_build",
+                            "diagnosis": "Syntax and owners settled; remaining lexer findings belong in cargo test.",
+                            "fix_scope": "Test 6px stylesheet pass-through and <pre>pattern guide</pre>.",
+                        }
+                    ),
+                    now=300.0,
+                )
+                self.assertEqual(len(actions), 1)
+                self.assertEqual(actions[0]["action"], "promote_to_build")
+                promoted = store.get_item("ui-step1")
+                assert promoted is not None
+                self.assertEqual(promoted.pipeline_stage, "build")
+                self.assertEqual(promoted.status, "queued")
+                self.assertEqual(promoted.round_count, 0)
+                self.assertIn("UI Step 1 Design", promoted.design_text or "")
+                self.assertIn("Mandatory tests: Test 6px", promoted.diagnosis_note or "")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -31,8 +31,8 @@ SCORE_INCOMPATIBLE_LANGUAGES: frozenset[str] = frozenset(
 )
 MIN_SPEC_LINES = 6
 MAX_SPEC_LINES = 60
-DESIGN_MAX_NON_EMPTY_LINES = 450
-DESIGN_MAX_BYTES = 64_000
+DESIGN_MAX_NON_EMPTY_LINES = 160
+DESIGN_MAX_BYTES = 24_000
 
 _ITEM_RE = re.compile(r"^item:\s*([A-Za-z0-9._-]+)\s*$", re.MULTILINE)
 _LANG_RE = re.compile(r"^allowed_languages:\s*(.+)$", re.MULTILINE)
