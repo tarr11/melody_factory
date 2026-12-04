@@ -382,17 +382,21 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     ]
     subtractive_findings = [*math_flaws, *traps, *redundant, *conflicts]
 
-    # Mechanical anti-rubber-stamp rule: non-empty first-principles findings CANNOT pass as 'approve'!
-    if subtractive_findings and verdict == "approve":
-        verdict = "reject"
-        if redundant or math_flaws:
-            reason = "overengineering" if redundant else "bug"
-        elif conflicts:
-            reason = "workaround"
-        else:
-            reason = "bug"
-        joined = "; ".join(subtractive_findings)
-        notes = f"{joined} | {notes}".strip(" |") if notes else joined
+    # Mechanical anti-rubber-stamp + holistic finding preservation:
+    # NEVER drop structured finding arrays when `verdict == 'reject'` and `notes` is a 1-line summary!
+    if subtractive_findings:
+        if verdict == "approve":
+            verdict = "reject"
+            if redundant or math_flaws:
+                reason = "overengineering" if redundant else "bug"
+            elif conflicts:
+                reason = "workaround"
+            else:
+                reason = "bug"
+        extra_findings = [f for f in subtractive_findings if f not in notes]
+        if extra_findings:
+            joined = "; ".join(f"({idx}) {f}" for idx, f in enumerate(extra_findings, 1))
+            notes = f"{notes} | Structured findings: {joined}".strip(" |") if notes else joined
 
     if verdict == "approve":
         reason = "none"

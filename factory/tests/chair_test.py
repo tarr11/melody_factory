@@ -235,5 +235,79 @@ class ReviewChairTests(unittest.TestCase):
                 store.close()
 
 
+
+    def test_reject_preserves_all_structured_findings_into_chair_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base_sha, head_sha = _init_repo(root)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                repo_root=repo,
+                pools={"codex": PoolConfig("codex"), "claude": PoolConfig("claude")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("eng", "Engine v0", pipeline_stage="design")
+                spec = validate_acceptance_spec(_spec_text(), approved_by="Doug")
+                store.attach_spec(spec)
+                row = store.get_item("eng")
+                assert row is not None
+
+                seen_chair_prompts: list[str] = []
+
+                def capture_chair(prompt_txt: str, _it: object) -> str:
+                    seen_chair_prompts.append(prompt_txt)
+                    return json.dumps(
+                        {
+                            "upheld": [
+                                {"finding": "Finding B", "directive": "Fix B"},
+                                {"finding": "Finding C", "directive": "Fix C"},
+                            ],
+                            "out_of_bounds": [
+                                {"topic": "finding-a-oob", "finding": "Finding A", "why_out_of_bounds": "Stage 2 detail"}
+                            ],
+                            "escalate": None,
+                            "rejection_reason": "bug",
+                            "summary": "Ruled on all 3 structured findings in one pass.",
+                        }
+                    )
+
+                out = review_completed_run(
+                    config=cfg,
+                    store=store,
+                    run_id="run-eng-holistic",
+                    item=row,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    worktree_path=repo,
+                    worker_pool="codex",
+                    review_stage="design_review",
+                    reviewer_fn=lambda *_: json.dumps(
+                        {
+                            "multiply_n_and_rtt_flaws": ["Finding A: N+1 query inside loop."],
+                            "concurrency_and_crash_bugs": ["Finding B: Proof consumed before fallible render."],
+                            "redundant_layers_or_stepping_stones": [],
+                            "spec_or_thesis_conflicts": ["Finding C: <web-markdown> blocked by hyphen rule."],
+                            "verdict": "reject",
+                            "rejection_reason": "bug",
+                            "notes": "Summary headline only.",
+                        }
+                    ),
+                    chair_fn=capture_chair,
+                )
+                self.assertEqual(len(seen_chair_prompts), 1)
+                self.assertIn("Finding A: N+1 query inside loop.", seen_chair_prompts[0])
+                self.assertIn("Finding B: Proof consumed before fallible render.", seen_chair_prompts[0])
+                self.assertIn("Finding C: <web-markdown> blocked by hyphen rule.", seen_chair_prompts[0])
+                self.assertFalse(out.approved)
+                self.assertIn("Fix B", out.notes)
+                self.assertIn("Fix C", out.notes)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()
