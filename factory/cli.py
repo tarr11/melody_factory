@@ -130,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
 
     if args.command == "check-citations":
-        from .reviewer import check_markdown_citations_and_links
+        from .reviewer import verify_changed_markdown_citations
 
         wt = Path(args.worktree).resolve()
         diff_p = subprocess.run(
@@ -140,16 +140,9 @@ def main(argv: list[str] | None = None) -> int:
             check=True,
         )
         changed = tuple(ln.strip() for ln in diff_p.stdout.splitlines() if ln.strip())
-        udiff = subprocess.run(
-            ["git", "-C", str(wt), "diff", "--no-renames", args.base, "HEAD"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-        errs = check_markdown_citations_and_links(
+        errs = verify_changed_markdown_citations(
             worktree_path=wt,
             changed_paths=changed,
-            unified_diff=udiff,
         )
         if errs:
             for e in errs:

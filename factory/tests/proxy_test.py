@@ -179,6 +179,34 @@ class DougProxyTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_cli_check_citations_invokes_verify_changed_markdown_citations(self) -> None:
+        import subprocess
+        from factory.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_file = root / "factory.toml"
+            wt = root / "repo"
+            wt.mkdir()
+            subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(wt), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(wt), "config", "user.name", "Test"], check=True)
+            (wt / "README.md").write_text("# Root\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "add", "README.md"], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (wt / "NOTE.md").write_text("See [Root](README.md).\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(wt), "add", "NOTE.md"], check=True)
+            subprocess.run(["git", "-C", str(wt), "commit", "-q", "-m", "head"], check=True)
+            cfg_file.write_text(
+                f'repo_root = "{wt}"\nstate_db_path = "{root / "s.db"}"\nworktrees_root = "{root / "wt"}"\nscore_gaps_dir = "{root / "gaps"}"\n',
+                encoding="utf-8",
+            )
+            rc = cli_main(["--config", str(cfg_file), "check-citations", "--worktree", str(wt), "--base", base_sha])
+            self.assertEqual(rc, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
