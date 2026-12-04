@@ -2391,7 +2391,7 @@ class FactoryStore:
             for e in self.list_inbox_events(unresolved_only=True)
             if e["category"] in {"needs_you", "budget_trip"}
         ]
-        all_items = self.list_items()
+        all_items = [it for it in self.list_items() if it.status not in {"cancelled", "abandoned"}]
         groups: dict[str, dict[str, Any]] = {}
         for r_it in all_items:
             gid, gtitle = derive_item_group(r_it.item, r_it.group_id, r_it.group_title)

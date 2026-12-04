@@ -292,6 +292,32 @@ class DougProxyTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_cancelled_and_abandoned_items_excluded_from_home_queued_and_specs(self) -> None:
+        from factory.web import build_status_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "state.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("retired-parent", "Retired Parent", requires_spec=False, on_milestone=True)
+                store.update_item_state("retired-parent", status="cancelled")
+                store.upsert_item("live-child", "Live Child", requires_spec=False, on_milestone=True)
+                payload = build_status_payload(cfg, store)
+                qp_ids = [x["item"] for x in payload["inbox"]["queued_or_paused"]]
+                ms_ids = [x["item"] for x in payload["inbox"]["left_to_milestone"]]
+                self.assertNotIn("retired-parent", qp_ids)
+                self.assertNotIn("retired-parent", ms_ids)
+                self.assertIn("live-child", qp_ids)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

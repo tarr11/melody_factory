@@ -464,7 +464,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
     est_by_item = store.compute_item_clock_estimates(now=now_ts)
     specs_list = []
     for row in store.list_items():
-        if row.spec_text or row.design_text:
+        if (row.spec_text or row.design_text) and row.status not in {"cancelled", "abandoned"}:
             gid, gtitle = derive_item_group(row.item, row.group_id, row.group_title)
             specs_list.append(
                 {
