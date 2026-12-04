@@ -487,6 +487,16 @@ class Dispatcher:
             selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
             if selected_hosts:
                 worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
+                legacy_codex_dir = self.config.state_db_path.parent.parent / "codex"
+                if legacy_codex_dir.is_dir():
+                    marker = legacy_codex_dir / f"build-host.{slug}"
+                    try:
+                        if Path(selected_hosts).name.startswith("hosts-pc2"):
+                            marker.write_text("pc2\n", encoding="utf-8")
+                        else:
+                            marker.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -1351,6 +1361,23 @@ class Dispatcher:
                 now=ts,
             )
             return
+        gate_tail = ""
+        runs_dir = self.config.effective_runs_dir
+        if runs_dir.is_dir():
+            cand_logs = sorted(
+                runs_dir.glob(f"land-{item.item}-*.log"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if cand_logs:
+                try:
+                    lines = cand_logs[0].read_text(encoding="utf-8", errors="replace").strip().splitlines()
+                    gate_tail = "\n".join(lines[-25:])[-2200:]
+                except OSError:
+                    gate_tail = ""
+        diag_note = f"[push-gate failed (rc={rc})]\n{gate_tail}" if gate_tail else item.diagnosis_note
+        new_fails = item.consecutive_failures + 1
+        next_status = "paused_diagnosis" if new_fails >= self.config.diagnosis_pause_failures else "queued"
         self.store.mark_latest_succeeded_run_failed(
             item.item,
             f"gate_rc:{rc}",
@@ -1358,9 +1385,10 @@ class Dispatcher:
         )
         self.store.update_item_state(
             item.item,
-            status="queued",
-            consecutive_failures=item.consecutive_failures + 1,
+            status=next_status,
+            consecutive_failures=new_fails,
             last_failure_sig=f"gate_rc:{rc}",
+            diagnosis_note=diag_note,
             now=ts,
         )
 
