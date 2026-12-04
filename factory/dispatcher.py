@@ -595,6 +595,7 @@ class Dispatcher:
             round_number=next_round,
             stage=row.pipeline_stage,
             task_class=routing.arm.task_class,
+            routing_mode=routing.mode,
             arm_key=routing.arm.arm_key,
             pid=pid,
             pgid=pgid,

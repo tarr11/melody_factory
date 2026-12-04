@@ -50,7 +50,7 @@ flowchart LR
    - Creates online WAL-safe snapshots via `sqlite3.Connection.backup()`, verifies `PRAGMA integrity_check`, deduplicates by `SHA-256`, and uploads/verifies compressed snapshots on **Cloudflare R2** (via Cloudflare v4 Bearer API token or S3 SigV4, zero external CLI dependencies).
 8. **Strictly Read-Only Tailscale Web UI (`factory/web.py`, `factory/web_detail.py`, `factory/web_builds.py`):**
    - Binds exclusively to loopback (`127.0.0.1`) or Tailscale CGNAT/ULA addresses (`100.64.0.0/10`) and rejects all `POST` requests (`405 Method Not Allowed`).
-   - Surfaces live Moving lanes, GFM-rendered Sealed Specs, Release Plan (`/plan`), Debt Register (`/debt`), Proxy Decisions (`/decisions`), Build Host CPU/RAM/Disk timelines (`/builds`), Bandit ROI tables (`/telemetry`), and per-item **first-pass vs. failure/gate-scaled clock-hour estimates**.
+   - Surfaces live Moving lanes, GFM-rendered Sealed Specs, Release Plan (`/plan`), Debt Register (`/debt`), Proxy Decisions (`/decisions`), Build Host CPU/RAM/Disk timelines (`/builds`), Model learning (`/telemetry`: evidence-based findings, comparison gaps, recent worker choices with recorded reasons, and expandable detailed results), and per-item **first-pass vs. failure/gate-scaled clock-hour estimates**.
 
 ---
 

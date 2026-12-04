@@ -269,9 +269,9 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         self.assertGreater(rows[0].clean_passes_per_usd, rows[1].clean_passes_per_usd)
         html_out = render_telemetry_tab({"telemetry": asdict(telem), "recent_reviews": [], "pool_quotas": {}})
         self.assertIn('class="roi-table"', html_out)
-        self.assertIn('<th class="num">API $</th>', html_out)
-        self.assertIn('<th class="num">Avg Min</th>', html_out)
-        self.assertIn('<th class="num">Passes / $1</th>', html_out)
+        self.assertIn('<th class="num">Avg estimated cost</th>', html_out)
+        self.assertIn('<th class="num">Avg time</th>', html_out)
+        self.assertIn('<th class="num">Successes / $1</th>', html_out)
         self.assertNotIn("Quota / Min", html_out)
 
         # Verify per-item first-pass & scaled clock-hour estimates

@@ -33,6 +33,7 @@ from .dispatcher import Dispatcher
 from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore
 from .web_builds import build_builds_payload, render_builds_tab
+from .web_bandit import build_bandit_payload, render_bandit_story, task_name, model_name
 from .markdown_render import render_markdown
 from .plan_registry import build_debt_view_payload, build_plan_view_payload
 from .state import derive_item_group
@@ -91,7 +92,18 @@ pre {
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
 th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--border); }
 th.num, td.num { text-align: right; white-space: nowrap; }
-table.roi-table { table-layout: fixed; }
+table.roi-table { min-width: 740px; }
+.bandit-story p { margin: 8px 0; }
+.bandit-story h2 { font-size: 18px; }
+.bandit-note, .bandit-choice { border-top: 1px solid var(--border); padding: 14px 0 6px; }
+.bandit-note h3, .bandit-choice h3 { line-height: 1.5; }
+.bandit-story ul { padding-left: 20px; }
+.bandit-story li { margin: 8px 0; }
+.bandit-details > summary { cursor: pointer; padding: 14px; margin-bottom: 12px;
+  border: 1px solid var(--border); border-radius: 10px; color: var(--accent); font-weight: 600; }
+.bandit-details > summary:focus-visible { outline: 2px solid var(--accent); }
+.bandit-method summary { cursor: pointer; color: var(--accent); font-size: 13px; padding: 10px 0; }
+.bandit-table-scroll { overflow-x: auto; }
 th { color: var(--muted); font-weight: 600; font-size: 12px; }
 .btn {
   display: inline-block; min-height: 44px; padding: 10px 16px; border-radius: 8px; border: none;
@@ -508,6 +520,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore) -> dict[str
         "budget": asdict(budget),
         "metrics": asdict(snap),
         "telemetry": asdict(telem),
+        "bandit": build_bandit_payload(config, store),
         "pool_quotas": pool_quotas,
         "inbox": inbox,
         "last_tick_age_sec": last_tick_age_sec,
@@ -543,7 +556,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
         ("/debt", "debt", debt_lbl),
         ("/decisions", "decisions", f"Proxy ({proxy_cnt})"),
         ("/builds", "builds", "Builds"),
-        ("/telemetry", "telemetry", "Telemetry"),
+        ("/telemetry", "telemetry", "Models"),
         ("/milestone", "milestone", f"Milestone ({ms_cnt})"),
     ]
     nav_links = "".join(
@@ -1045,56 +1058,37 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
         ph_card = '<div class="card"><h2>Wall-Clock Bottleneck Split</h2><p class="muted">No phase spans recorded yet.</p></div>'
 
     roi_by_class = t.get("roi_by_class", {})
-    untested = t.get("untested_candidates_by_class", {})
-    if roi_by_class:
-        roi_rows_html: list[str] = []
-        for cls_name, crows in sorted(roi_by_class.items()):
-            u_cnt = int(untested.get(cls_name, 0))
-            sub_note = f"+{u_cnt} untested card candidates" if u_cnt else ""
+    bandit = payload.get("bandit", {})
+    evidence = {r['arm_key']: r for r in bandit.get('evidence', [])}
+    roi_rows_html = []
+    for cls_name, crows in sorted(roi_by_class.items()):
+        roi_rows_html.append(
+            f"<tr class='group-row'><td colspan='7'><span class='group-title'>{_esc(task_name(cls_name))}</span></td></tr>"
+        )
+        for r in crows:
+            actual = evidence.get(r['arm_key'])
+            successes = str(actual['passes']) if actual else str(round(r['measured_pass_rate'] * r['observations']))
+            tasks = str(actual['distinct_tasks']) if actual else '—'
+            cost = (f"${r['ewma_cost_usd']:.2f}" if r.get('has_measured_cost')
+                    else f"~${r['ewma_cost_usd']:.2f} (estimated prior)")
             roi_rows_html.append(
-                f"<tr class='group-row'><td colspan='6'><span class='group-title'>{_esc(cls_name)}</span>"
-                f"<span class='muted' style='float:right;'>{_esc(sub_note)}</span></td></tr>"
+                f"<tr><td>{_esc(model_name(r))}<br><span class='muted'>{_esc(r['pool'])}</span></td>"
+                f"<td class='num'>{successes} / {r['observations']}</td><td class='num'>{tasks}</td>"
+                f"<td class='num'>{r['measured_pass_rate']*100:.0f}%</td><td class='num'>{_esc(cost)}</td>"
+                f"<td class='num'>{r['ewma_wall_min']:.1f}m</td>"
+                f"<td class='num'>{float(r.get('clean_passes_per_usd', 0)):.2f}</td></tr>"
             )
-            for r in crows:
-                usd_val = float(r.get("ewma_cost_usd", 0.25))
-                cost_cell = (
-                    f"${usd_val:.2f}"
-                    if r.get("has_measured_cost")
-                    else f"~${usd_val:.2f} <span class='muted' style='font-size:11px;'>(prior)</span>"
-                )
-                roi_rows_html.append(
-                    f"<tr><td style='padding-left:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'>"
-                    f"{_esc(r['pool'])}:<strong>{_esc(r['model'])}+{_esc(r['effort'])}</strong></td>"
-                    f"<td class='num'>{r['observations']}</td>"
-                    f"<td class='num'>{r['measured_pass_rate']*100:.0f}%</td>"
-                    f"<td class='num'>{cost_cell}</td>"
-                    f"<td class='num'>{r['ewma_wall_min']:.1f}m</td>"
-                    f"<td class='num'><strong>{float(r.get('clean_passes_per_usd', 0.0)):.2f}</strong></td></tr>"
-                )
-        other_untested = [f"{k} ({v})" for k, v in sorted(untested.items()) if k not in roi_by_class]
-        footer = (
-            f"<p class='muted' style='margin-top:10px;'>Untested classes with eligible model-card arms: {_esc(', '.join(other_untested))}</p>"
-            if other_untested
-            else ""
-        )
-        roi_card = (
-            '<div class="card"><h2>Model + Strength ROI by Melody Class (Measured Runs)</h2>'
-            '<table class="roi-table">'
-            '<colgroup><col style="width:32%;"><col style="width:10%;"><col style="width:12%;">'
-            '<col style="width:19%;"><col style="width:13%;"><col style="width:14%;"></colgroup>'
-            '<thead><tr><th>Model + Strength</th><th class="num">Runs</th><th class="num">Pass</th>'
-            '<th class="num">API $</th><th class="num">Avg Min</th><th class="num">Passes / $1</th></tr></thead>'
-            f"<tbody>{''.join(roi_rows_html)}</tbody></table>"
-            + footer
-            + "</div>"
-        )
-    else:
-        total_untested = sum(int(v) for v in untested.values())
-        roi_card = (
-            '<div class="card"><h2>Model + Strength ROI by Melody Class</h2>'
-            f'<p class="muted">No completed runs yet across {len(untested)} Melody classes '
-            f'({total_untested} model-card combinations eligible).</p></div>'
-        )
+    roi_card = (
+        '<div class="card"><h2>Results by kind of work</h2>'
+        '<p class="muted">Successful outcomes / evaluated attempts excludes unresolved outcomes. '
+        'Distinct tasks counts tasks tried, including those still running. Costs are API-equivalent estimates, '
+        'not subscription bills. Some costs still use a prior estimate.</p>'
+        '<div class="bandit-table-scroll"><table class="roi-table"><thead><tr><th>Model and reasoning</th>'
+        '<th class="num">Successes / evaluated</th><th class="num">Distinct tasks</th><th class="num">Success rate</th>'
+        '<th class="num">Avg estimated cost</th><th class="num">Avg time</th><th class="num">Successes / $1</th>'
+        '</tr></thead><tbody>' + ''.join(roi_rows_html) + '</tbody></table></div></div>'
+        if roi_rows_html else '<div class="card"><h2>Results by kind of work</h2><p>No evaluated results yet.</p></div>'
+    )
 
     calib = t.get("class_calibration", [])
     calib_card = ""
@@ -1122,7 +1116,11 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
         )
         rev_list = f'<div class="card"><h2>Latest Cold Diff Reviews — tap for full notes</h2><table><tr><th>Item</th><th>Reviewer</th><th>Verdict</th><th>Notes</th></tr>{r_rows}</table></div>'
 
-    return eta_card + q_card + rej_card + ph_card + roi_card + calib_card + rev_list
+    return (
+        render_bandit_story(bandit)
+        + '<details class="bandit-details"><summary>Detailed results and factory health</summary>'
+        + roi_card + eta_card + q_card + rej_card + ph_card + calib_card + rev_list + '</details>'
+    )
 
 
 def render_milestone_tab(payload: dict[str, Any]) -> str:
@@ -1374,7 +1372,7 @@ def create_web_server(
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/telemetry":
-                    html_bytes = _layout("Telemetry", "telemetry", payload, render_telemetry_tab(payload), flash)
+                    html_bytes = _layout("Model learning", "telemetry", payload, render_telemetry_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/milestone":

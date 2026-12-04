@@ -495,6 +495,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "atomic_group", "TEXT"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
+    ("runs", "routing_mode", "TEXT"),
     ("runs", "model", "TEXT"),
     ("runs", "effort", "TEXT"),
     ("runs", "pool", "TEXT"),
@@ -1201,6 +1202,7 @@ class FactoryStore:
         proc_start_ticks: int | None = None,
         stage: str = "build",
         task_class: str | None = None,
+        routing_mode: str | None = None,
         model: str | None = None,
         effort: str | None = None,
         pool: str | None = None,
@@ -1218,9 +1220,9 @@ class FactoryStore:
                     run_id, item, worktree_slug, round_number, stage, task_class, arm_key,
                     model, effort, pool, base_sha,
                     pid, pgid, proc_start_ticks, status, current_phase,
-                    last_heartbeat_at, log_path, quota_before_pct, started_at
+                    last_heartbeat_at, log_path, quota_before_pct, started_at, routing_mode
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'worker_exec', ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'worker_exec', ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1241,6 +1243,7 @@ class FactoryStore:
                     log_path,
                     quota_before_pct,
                     ts,
+                    routing_mode,
                 ),
             )
             self._conn.execute(

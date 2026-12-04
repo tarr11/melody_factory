@@ -891,8 +891,9 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 self.assertTrue(telem_after.class_calibration[0]["scope_drift_flagged"])
 
                 html_tab = render_telemetry_tab(build_status_payload(cfg, store))
-                self.assertIn("Model + Strength ROI by Melody Class", html_tab)
-                self.assertIn("fable+low", html_tab)
+                self.assertIn("What we’ve learned", html_tab)
+                self.assertIn("Results by kind of work", html_tab)
+                self.assertIn("Fable · low reasoning", html_tab)
                 self.assertIn("Classifier vs Landed Diff Calibration", html_tab)
             finally:
                 store.close()
