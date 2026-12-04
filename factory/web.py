@@ -59,7 +59,9 @@ header {
   position: sticky; top: 0; z-index: 10; background: #0b1120; border-bottom: 1px solid var(--border);
   padding: 10px 14px;
 }
-.brand { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+.brand { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.badge-neutral { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+.ms-hours { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .brand h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: 0.2px; }
 .badge { font-size: 12px; padding: 3px 8px; border-radius: 999px; font-weight: 600; }
 .badge-ok { background: rgba(34,197,94,0.18); color: #86efac; }
@@ -932,30 +934,47 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     qp_html = ""
     if queued_paused:
         grouped_qp = _group_items_for_table(queued_paused, group_rollups)
-        qp_rows_list: list[str] = []
+        qp_blocks: list[str] = []
         for gid, gtitle, rollup, items in grouped_qp:
             if gid != "standalone" or len(grouped_qp) > 1:
                 stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
-                qp_rows_list.append(
-                    f"<tr class='group-row'><td colspan='5'><span class='group-title'>{_esc(gtitle)}</span>"
-                    f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
+                qp_blocks.append(
+                    f"<div class='epic-bar'><span class='group-title'>{_esc(gtitle)}</span>"
+                    f"<span class='muted' style='font-size:12px;'>{_esc(stat_txt)}</span></div>"
                 )
             for idx, q in enumerate(items):
                 branch_chr = ("└─ " if idx == len(items) - 1 else "├─ ") if gid != "standalone" else ""
                 q_fp = float(q.get("first_pass_hours") or 0.4)
                 q_sc = float(q.get("scaled_hours") or 0.7)
-                qp_rows_list.append(
-                    f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
-                    f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
+                st_raw = str(q.get("status") or "queued")
+                b_cls = "badge-bad" if "paused" in st_raw or "parked" in st_raw else "badge-neutral"
+                wait_note = (
+                    f"Waiting on {', '.join(q['waiting_on'])}"
+                    if q.get("waiting_on")
+                    else (str(q.get("last_failure_sig") or ""))
+                )
+                indent = "18px" if gid != "standalone" else "0"
+                note_div = (
+                    f"<div class='muted' style='margin-top:3px;font-size:12px;padding-left:{indent};'>{_esc(wait_note)}</div>"
+                    if wait_note
+                    else ""
+                )
+                qp_blocks.append(
+                    f"<div class='lane-block' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
+                    f"<div class='lane-top'>"
+                    f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap;'>"
                     f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
                     f"<a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
-                    f"<br><span class='muted'>{_esc(q.get('task_class') or '')} · {_esc(q['title'])}</span></td>"
-                    f"<td><code>{_esc(q['status'])}</code></td>"
-                    f"<td class='num'>{q_fp:.1f}h / <strong>{q_sc:.1f}h</strong></td>"
-                    f"<td class='num'>#{q['round']}</td>"
-                    f"<td class='muted'>{_esc(('waiting on ' + ', '.join(q['waiting_on'])) if q.get('waiting_on') else (q.get('last_failure_sig') or '-'))}</td></tr>"
+                    f"<span class='badge {b_cls}'>{_esc(st_raw.replace('_', ' '))}</span>"
+                    f"<span class='muted' style='font-size:12px;'>#{int(q.get('round') or 0)} &middot; {_esc(q.get('task_class') or '')}</span>"
+                    f"</div>"
+                    f"<div class='ms-hours'><span><strong>{q_sc:.1f}h</strong> scaled</span>"
+                    f"<span class='muted'>&middot; {q_fp:.1f}h 1st</span></div>"
+                    f"</div>"
+                    f"<div style='margin-top:4px;font-size:13.5px;color:#e2e8f0;padding-left:{indent};'>{_esc(q['title'])}</div>"
+                    f"{note_div}</div>"
                 )
-        qp_html = f'<div class="card"><h2>Queued &amp; Paused Items</h2><table><tr><th>Epic / Item</th><th>Status</th><th class="num">Est (1st / Scaled)</th><th class="num">Tries</th><th>Last Note</th></tr>{"".join(qp_rows_list)}</table></div>'
+        qp_html = f"<div class='card'><h2>Queued &amp; Paused Items</h2>{''.join(qp_blocks)}</div>"
 
     now_render = time.time()
     actual_landings = [l for l in landings if int(l.get("gate_exit_code", 1)) == 0]
@@ -1121,32 +1140,62 @@ def render_milestone_tab(payload: dict[str, Any]) -> str:
     if not items:
         return header + '<div class="card"><p class="muted">No unlanded milestone items queued.</p></div>'
     grouped = _group_items_for_table(items, group_rollups)
-    t_rows: list[str] = []
+    blocks: list[str] = []
     for gid, gtitle, rollup, gitems in grouped:
+        grp_sc = sum(
+            float(x.get("remaining_scaled_hours") or x.get("scaled_hours") or x.get("estimated_hours", 1.0))
+            for x in gitems
+        )
         if gid != "standalone" or len(grouped) > 1:
-            stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
-            t_rows.append(
-                f"<tr class='group-row'><td colspan='7'><span class='group-title'>{_esc(gtitle)}</span>"
-                f"<span class='muted' style='float:right;'>{_esc(stat_txt)}</span></td></tr>"
+            stat_parts = []
+            if rollup:
+                stat_parts.append(f"{rollup['landed']}/{rollup['total']} landed")
+            stat_parts.append(f"{grp_sc:.1f}h rem")
+            blocks.append(
+                f"<div class='epic-bar'>"
+                f"<span class='group-title'>{_esc(gtitle)}</span>"
+                f"<span class='muted' style='font-size:12px;'>{_esc(' · '.join(stat_parts))}</span>"
+                f"</div>"
             )
         for idx, m in enumerate(gitems):
             branch_chr = ("└─ " if idx == len(gitems) - 1 else "├─ ") if gid != "standalone" else ""
             fp_h = float(m.get("first_pass_hours") or m.get("estimated_hours", 0.4))
             sc_h = float(m.get("scaled_hours") or (fp_h / 0.7 + 0.08))
             el_h = float(m.get("elapsed_hours") or 0.0)
-            t_rows.append(
-                f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
-                f"<td style='padding-left:{'16px' if gid != 'standalone' else '6px'};'>"
-                f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
-                f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a></td>"
-                f"<td>T{m['tier']}</td>"
-                f"<td>{_esc(m['status'])}</td>"
-                f"<td class='num'>{fp_h:.1f}h</td>"
-                f"<td class='num'><strong>{sc_h:.1f}h</strong></td>"
-                f"<td class='num muted'>{el_h:.1f}h</td>"
-                f"<td>{_esc(m['title'])}</td></tr>"
+            st_raw = str(m.get("status") or "queued")
+            if st_raw == "ready_to_land":
+                b_cls = "badge-ok"
+            elif st_raw == "running":
+                b_cls = "badge-warn"
+            elif "paused" in st_raw or "parked" in st_raw:
+                b_cls = "badge-bad"
+            else:
+                b_cls = "badge-neutral"
+            indent = "18px" if gid != "standalone" else "0"
+            wait_list = m.get("waiting_on") or []
+            sub_meta = (
+                f"<div class='muted' style='margin-top:3px;font-size:12px;padding-left:{indent};'>"
+                f"Waiting on {_esc(', '.join(str(w) for w in wait_list))}</div>"
+                if wait_list
+                else ""
             )
-    return header + f'<div class="card"><table><tr><th>Epic / Item</th><th>Tier</th><th>Status</th><th class="num">1st-Pass</th><th class="num">Scaled</th><th class="num">Elapsed</th><th>Title</th></tr>{"".join(t_rows)}</table></div>'
+            blocks.append(
+                f"<div class='lane-block' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
+                f"<div class='lane-top'>"
+                f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap;'>"
+                f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
+                f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a>"
+                f"<span class='lane-chip'>T{m['tier']}</span>"
+                f"<span class='badge {b_cls}'>{_esc(st_raw.replace('_', ' '))}</span>"
+                f"</div>"
+                f"<div class='ms-hours'>"
+                f"<span class='lane-chip'><strong>{sc_h:.1f}h</strong> scaled</span>"
+                f"<span class='muted'>{fp_h:.1f}h 1st &middot; {el_h:.1f}h elapsed</span>"
+                f"</div></div>"
+                f"<div style='margin-top:5px;font-size:13.5px;color:#e2e8f0;padding-left:{indent};'>{_esc(m['title'])}</div>"
+                f"{sub_meta}</div>"
+            )
+    return header + f"<div class='card'>{''.join(blocks)}</div>"
 
 
 def _sanitize_return_to(raw_ret: str) -> str:

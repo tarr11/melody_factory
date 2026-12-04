@@ -104,5 +104,41 @@ class MarkdownRenderTests(unittest.TestCase):
                 store.close()
 
 
+
+    def test_milestone_tab_renders_mobile_responsive_cards_without_clipping_table(self) -> None:
+        from factory.web import render_milestone_tab
+
+        payload = {
+            "telemetry": {"scaled_milestone_eta_hours": 12.4, "effective_pass_rate": 0.70},
+            "inbox": {
+                "groups": {
+                    "liveview": {"group_id": "liveview", "group_title": "Score LiveView & Copy-Pasteable HTML Components", "landed": 0, "total": 1}
+                },
+                "left_to_milestone": [
+                    {
+                        "item": "score-liveview-html",
+                        "title": "Design & build Enhance-style Light-DOM <slot> components and copy-pasteable HTML5 LiveView",
+                        "tier": 1,
+                        "status": "running",
+                        "group_id": "liveview",
+                        "group_title": "Score LiveView & Copy-Pasteable HTML Components",
+                        "first_pass_hours": 2.0,
+                        "scaled_hours": 6.8,
+                        "remaining_scaled_hours": 6.8,
+                        "elapsed_hours": 2.3,
+                        "waiting_on": [],
+                    }
+                ],
+            },
+        }
+        rendered = render_milestone_tab(payload)
+        self.assertNotIn("<table", rendered)
+        self.assertIn("epic-bar", rendered)
+        self.assertIn("lane-block", rendered)
+        self.assertIn("Score LiveView &amp; Copy-Pasteable HTML Components", rendered)
+        self.assertIn("Design &amp; build Enhance-style Light-DOM &lt;slot&gt; components", rendered)
+        self.assertIn("<strong>6.8h</strong> scaled", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
