@@ -1038,7 +1038,7 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
         for pid, q in sorted(pool_quotas.items())
     )
     q_card = (
-        f'<div class="card"><h2>Live Pool Quotas</h2><table><tr><th>Pool</th><th>5h Rem</th><th>Weekly Rem</th></tr>{q_rows}</table></div>'
+        f'<div class="card"><h2>Remaining capacity</h2><table><tr><th>Pool</th><th>5-hour remaining</th><th>Weekly remaining</th></tr>{q_rows}</table></div>'
         if q_rows
         else ""
     )
@@ -1127,9 +1127,9 @@ def render_telemetry_tab(payload: dict[str, Any]) -> str:
         rev_list = f'<div class="card"><h2>Latest Cold Diff Reviews — tap for full notes</h2><table><tr><th>Item</th><th>Reviewer</th><th>Verdict</th><th>Notes</th></tr>{r_rows}</table></div>'
 
     return (
-        render_bandit_story(bandit)
+        q_card + render_bandit_story(bandit)
         + '<details class="bandit-details"><summary>Detailed results and factory health</summary>'
-        + roi_card + '<h2>Factory health across periods</h2>' + eta_card + q_card + rej_card + ph_card + calib_card + rev_list + '</details>'
+        + roi_card + '<h2>Factory health across periods</h2>' + eta_card + rej_card + ph_card + calib_card + rev_list + '</details>'
     )
 
 
