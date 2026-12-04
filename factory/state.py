@@ -2972,6 +2972,20 @@ class FactoryStore:
             )
         return out
 
+    def learning_progress_records(self) -> dict[str, list[dict[str, Any]]]:
+        """Raw durable observations for descriptive, cross-period task cohorts."""
+        return {
+            "runs": [dict(r) for r in self._conn.execute(
+                "SELECT r.*, w.status AS item_status FROM runs r "
+                "LEFT JOIN work_items w ON w.item = r.item "
+                "WHERE COALESCE(r.stage, 'build') = 'build' ORDER BY r.started_at, r.run_id"
+            )],
+            "landings": [dict(r) for r in self._conn.execute(
+                "SELECT items_json, created_at FROM landings "
+                "WHERE gate_exit_code = 0 AND landed_sha IS NOT NULL ORDER BY created_at"
+            )],
+        }
+
     def query_class_diff_calibration(self) -> list[dict[str, Any]]:
         """Compare pre-run sealed `melody_class` against actual post-run diff files/crates."""
         rows = self._conn.execute(

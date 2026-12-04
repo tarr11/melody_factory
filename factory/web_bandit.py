@@ -9,6 +9,7 @@ from .bandit import normalize_melody_class
 from .config import FactoryConfig
 from .state import FactoryStore
 from .web_detail import run_href
+from .web_progress import build_progress, render_progress
 
 TASK_NAMES = {
     "compiler_k3_core": "Compiler work",
@@ -66,7 +67,8 @@ def build_bandit_payload(config: FactoryConfig, store: FactoryStore, *, period_i
                        "mode": run.get('routing_mode'), "status": run['status'],
                        "phase": run.get('current_phase'), "exit_code": run.get('exit_code')})
     return {"period": period, "periods": store.list_learning_periods(), "evidence": evidence, "coverage": coverage, "recent": recent,
-            "explore_rate": config.explore_rate}
+            "explore_rate": config.explore_rate,
+            "progress": build_progress(store.list_learning_periods(), store.learning_progress_records())}
 
 
 def _evidence_text(row: dict[str, Any]) -> str:
@@ -197,4 +199,4 @@ def render_bandit_story(data: dict[str, Any]) -> str:
     recent = ('<section class="card bandit-story"><h2>Recent model choices</h2>'
               '<p class="muted">Latest worker attempts, newest first. Open a task for its full record.</p>'
               + (''.join(choices) or '<p>No worker attempts recorded yet.</p>') + '</section>')
-    return banner + learned + doing + recent
+    return banner + render_progress(data.get('progress', []), TASK_NAMES) + learned + doing + recent
