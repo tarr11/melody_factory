@@ -1,0 +1,404 @@
+"""Whole-Factory Duty Officer — periodic open-ended shipping & health audit.
+
+Unlike per-item Steward triggers that only fire on pre-programmed `if` conditions,
+the Duty Officer wakes periodically (or when landings stall / master goes red with
+no repair) on a frontier reasoning model with read-only investigation access and
+asks the open-ended question: "Are we actually shipping cleanly, and if not, why?"
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import time
+from typing import Any, Callable
+
+from .bandit import BanditRouter, PoolQuotaSnapshot
+from .config import FactoryConfig
+from .reviewer import _invoke_one_cli_reviewer
+from .spec import validate_acceptance_spec
+from .state import FactoryStore
+from .usage import UsageMetrics, unwrap_cli_output_and_usage
+
+PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
+FACTORY_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# Frontier reasoning models only — never route whole-factory audits to weak/cheap models.
+FRONTIER_DUTY_MODELS: frozenset[str] = frozenset({"opus", "fable", "astra", "carbon"})
+
+VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
+    {
+        "healthy",
+        "enqueue_master_fix",
+        "pause_and_flag_item",
+        "flag_factory_bug",
+        "escalate_to_doug",
+    }
+)
+
+PERIODIC_INTERVAL_SEC: float = 5400.0        # 90 minutes
+STALL_LANDING_WINDOW_SEC: float = 10800.0    # 3 hours with 0 landings
+STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
+RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
+IN_FLIGHT_GUARD_SEC: float = 600.0           # 10 minutes overlap guard
+
+
+@dataclass(frozen=True)
+class DutyDecision:
+    action: str
+    diagnosis: str
+    evidence: str
+    fix_scope: str = ""
+    item: str = ""
+    title: str = ""
+    task_class: str = "single_module_rust"
+    spec_text: str = ""
+    question_for_doug: str = ""
+    recommendation: str = ""
+    duty_pool: str = "injected-duty"
+    duty_model: str = "duty"
+    duty_effort: str = "high"
+
+
+def select_frontier_duty_arm(
+    config: FactoryConfig,
+    *,
+    store: FactoryStore,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    exclude_pools: set[str] | None = None,
+    now: float | None = None,
+) -> tuple[str, str, str] | None:
+    """Pick the healthiest available frontier reasoning model (opus/fable/astra/carbon only)."""
+    ts = time.time() if now is None else now
+    excluded = exclude_pools or set()
+    cooldowns = store.active_model_cooldowns(now=ts)
+    candidates: list[tuple[float, int, str, str, str]] = []
+
+    seen: set[tuple[str, str]] = set()
+    for arm in config.arms:
+        if arm.pool in excluded or arm.pool not in config.reviewer_commands:
+            continue
+        if arm.model not in FRONTIER_DUTY_MODELS:
+            continue
+        if (arm.pool, arm.model) in seen:
+            continue
+        seen.add((arm.pool, arm.model))
+        if f"{arm.pool}:{arm.model}" in cooldowns:
+            continue
+        if quotas and arm.pool in quotas:
+            q = quotas[arm.pool]
+            if q.cancelling or q.remaining_pct <= q.reserve_pct or q.weekly_remaining_pct <= q.reserve_pct:
+                continue
+            headroom = min(float(q.remaining_pct), float(q.weekly_remaining_pct))
+        else:
+            headroom = 50.0
+        # Prefer pools whose read-only sandbox allows full shell/sqlite inspection (codex, agy, then claude).
+        shell_pref = 2 if arm.pool in {"codex", "agy"} else 1
+        effort = "high"
+        candidates.append((headroom, shell_pref, arm.pool, arm.model, effort))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    _, _, pool, model, effort = candidates[0]
+    return (pool, model, effort)
+
+
+def should_run_duty_audit(
+    config: FactoryConfig,
+    store: FactoryStore,
+    *,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Decide whether a whole-factory Duty Officer audit should run on this tick."""
+    ts = time.time() if now is None else now
+
+    started_raw = store.get_flag("last_duty_audit_started_at")
+    if started_raw:
+        try:
+            if (ts - float(started_raw)) < IN_FLIGHT_GUARD_SEC:
+                return (False, "in_flight_guard")
+        except ValueError:
+            pass
+
+    last_raw = store.get_flag("last_duty_audit_at")
+    since_last = float("inf")
+    if last_raw:
+        try:
+            since_last = max(0.0, ts - float(last_raw))
+        except ValueError:
+            since_last = float("inf")
+
+    items = store.list_items()
+    active_items = [
+        it for it in items if it.status in {"queued", "running", "reviewing", "ready_to_land"}
+    ]
+    if not active_items:
+        return (False, "no_active_work")
+
+    # 1. Master is red and no MASTER-* repair item is active
+    master_failed = store.get_flag("master_deferred_failed") == "1"
+    if master_failed:
+        has_master_repair = any(
+            it.item.upper().startswith("MASTER-")
+            for it in active_items
+        )
+        if not has_master_repair and since_last >= RED_MASTER_RECHECK_SEC:
+            return (True, "master_deferred_failed_without_repair")
+
+    # 2. Zero landings in the last 3 hours while work is active
+    landed_recently = any(
+        it.status == "landed" and (ts - float(it.updated_at or 0.0)) < STALL_LANDING_WINDOW_SEC
+        for it in items
+    )
+    if not landed_recently and since_last >= STALL_MIN_RECHECK_SEC:
+        return (True, "zero_landings_in_3h")
+
+    # 3. Regular periodic audit (every 90 minutes)
+    if since_last >= PERIODIC_INTERVAL_SEC:
+        return (True, "periodic_90m_audit")
+
+    return (False, "not_due")
+
+
+def build_duty_prompt(config: FactoryConfig, *, trigger_reason: str) -> str:
+    template = PROMPT_PATH.read_text(encoding="utf-8")
+    deferred = str(config.deferred_failed_file) if config.deferred_failed_file else "(none)"
+    return (
+        template.replace("{{state_db_path}}", str(config.state_db_path))
+        .replace("{{repo_root}}", str(config.repo_root))
+        .replace("{{runs_dir}}", str(config.effective_runs_dir))
+        .replace("{{deferred_failed_file}}", deferred)
+        .replace("{{factory_repo_root}}", str(FACTORY_REPO_ROOT))
+        .replace("{{trigger_reason}}", trigger_reason)
+    )
+
+
+def parse_duty_json(
+    raw_text: str,
+    *,
+    duty_pool: str = "injected-duty",
+    duty_model: str = "duty",
+    duty_effort: str = "high",
+) -> DutyDecision:
+    text = raw_text.strip()
+    decoder = json.JSONDecoder(strict=False)
+    parsed: dict[str, Any] | None = None
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx] == "{":
+            try:
+                obj, _ = decoder.raw_decode(text, idx)
+                if isinstance(obj, dict) and "action" in obj:
+                    parsed = obj
+                    break
+            except json.JSONDecodeError:
+                continue
+    if parsed is None:
+        raise ValueError(f"Duty Officer output did not contain valid JSON action: {text[:240]!r}")
+
+    action = str(parsed.get("action") or "").strip()
+    if action not in VALID_DUTY_ACTIONS:
+        raise ValueError(f"invalid Duty Officer action {action!r}; expected {sorted(VALID_DUTY_ACTIONS)}")
+
+    diagnosis = str(parsed.get("diagnosis") or "").strip()
+    evidence = str(parsed.get("evidence") or "").strip()
+    fix_scope = str(parsed.get("fix_scope") or "").strip()
+    item = str(parsed.get("item") or "").strip()
+    title = str(parsed.get("title") or "").strip()
+    task_class = str(parsed.get("task_class") or "single_module_rust").strip()
+    spec_text = str(parsed.get("spec_text") or "").strip()
+    q_doug = str(parsed.get("question_for_doug") or "").strip()
+    rec = str(parsed.get("recommendation") or "").strip()
+
+    if action == "pause_and_flag_item" and not item:
+        raise ValueError("pause_and_flag_item requires non-empty 'item'")
+    if action == "enqueue_master_fix" and (not item or not spec_text):
+        raise ValueError("enqueue_master_fix requires 'item' and 'spec_text'")
+    if action == "escalate_to_doug" and not q_doug:
+        q_doug = diagnosis or "Factory Duty Officer escalation"
+
+    return DutyDecision(
+        action=action,
+        diagnosis=diagnosis or action,
+        evidence=evidence,
+        fix_scope=fix_scope,
+        item=item,
+        title=title,
+        task_class=task_class,
+        spec_text=spec_text,
+        question_for_doug=q_doug,
+        recommendation=rec,
+        duty_pool=duty_pool,
+        duty_model=duty_model,
+        duty_effort=duty_effort,
+    )
+
+
+def run_duty_audit(
+    dispatcher: Any,
+    *,
+    force: bool = False,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    audit_fn: Callable[[str, str], str] | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Run a whole-factory Duty Officer audit if due (or forced), and apply its typed action."""
+    cfg: FactoryConfig = dispatcher.config
+    store: FactoryStore = dispatcher.store
+    router: BanditRouter = dispatcher.router
+    ts = time.time() if now is None else now
+
+    if audit_fn is None and not cfg.reviewer_commands:
+        return None
+
+    due, trigger_reason = (True, "manual_force") if force else should_run_duty_audit(cfg, store, now=ts)
+    if not due:
+        return None
+
+    store.set_flag("last_duty_audit_started_at", str(ts))
+    prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason)
+    t0 = time.time()
+    usage = UsageMetrics()
+
+    try:
+        if audit_fn is not None:
+            raw_out = audit_fn(trigger_reason, prompt)
+            unwrapped, usage = unwrap_cli_output_and_usage(
+                raw_out,
+                pool="injected-duty",
+                model="duty",
+                cards=cfg.model_cards,
+            )
+            decision = parse_duty_json(unwrapped)
+        else:
+            sel = select_frontier_duty_arm(cfg, store=store, quotas=quotas, now=ts)
+            if sel is None:
+                return None
+            d_dir = cfg.effective_runs_dir / f"duty-audit-{int(ts)}"
+            d_dir.mkdir(parents=True, exist_ok=True)
+            p_path = d_dir / "duty_prompt.md"
+            p_path.write_text(prompt, encoding="utf-8")
+            git_common = str(cfg.repo_root / ".git")
+            d_pool, d_model, d_eff, raw_out = _invoke_one_cli_reviewer(
+                selected=sel,
+                run_dir=d_dir,
+                prompt_path=p_path,
+                worktree_path=cfg.repo_root,
+                git_common=git_common,
+                run_id=f"duty-audit-{int(ts)}",
+                item_id="_fleet",
+                suffix="_duty",
+                config=cfg,
+                store=store,
+                router=router,
+                quotas=quotas,
+                now=ts,
+            )
+            codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
+            unwrapped, usage = unwrap_cli_output_and_usage(
+                raw_out,
+                pool=d_pool,
+                model=d_model,
+                cards=cfg.model_cards,
+                codex_session_dir=codex_sdir,
+                started_at=t0,
+            )
+            decision = parse_duty_json(
+                unwrapped,
+                duty_pool=d_pool,
+                duty_model=d_model,
+                duty_effort=d_eff,
+            )
+    except Exception as exc:
+        store.set_flag("last_duty_audit_at", str(ts))
+        err_payload = {
+            "at": ts,
+            "trigger": trigger_reason,
+            "action": "audit_error",
+            "diagnosis": f"Duty Officer audit failed: {exc}",
+            "evidence": "",
+        }
+        store.set_flag("last_duty_audit_json", json.dumps(err_payload, sort_keys=True))
+        return err_payload
+
+    dur = max(0.1, time.time() - t0)
+    applied_note = ""
+
+    if decision.action == "enqueue_master_fix":
+        existing = store.get_item(decision.item)
+        if existing is None:
+            spec = validate_acceptance_spec(decision.spec_text, approved_by="duty-officer")
+            store.upsert_item(
+                decision.item,
+                decision.title or f"Master repair: {decision.item}",
+                tier=1,
+                task_class=decision.task_class,
+                pipeline_stage="build",
+                requires_spec=True,
+                on_milestone=False,
+                max_rounds=cfg.max_rounds_off_milestone,
+                now=ts,
+            )
+            store.attach_spec(spec, now=ts)
+            applied_note = f"Enqueued Tier-1 repair {decision.item}"
+        else:
+            applied_note = f"Repair item {decision.item} already exists (status={existing.status})"
+
+    elif decision.action == "pause_and_flag_item":
+        target = store.get_item(decision.item)
+        if target is not None:
+            for r in store.list_active_runs():
+                if str(r.get("item")) == decision.item:
+                    dispatcher.stop_run_by_session_id(str(r["run_id"]), now=ts)
+            store.update_item_state(
+                decision.item,
+                status="paused_diagnosis",
+                diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}",
+                now=ts,
+            )
+            applied_note = f"Paused {decision.item} for intervention"
+
+    elif decision.action == "flag_factory_bug":
+        applied_note = f"[Factory Bug] {decision.diagnosis}"
+
+    elif decision.action == "escalate_to_doug":
+        applied_note = f"[Needs Doug] {decision.question_for_doug}"
+
+    else:
+        applied_note = "Factory healthy"
+
+    store.record_steward_action(
+        item=decision.item if decision.action == "pause_and_flag_item" and decision.item else "_fleet",
+        run_id=None,
+        incident_kind="duty_audit",
+        steward_pool=decision.duty_pool,
+        steward_model=decision.duty_model,
+        steward_effort=decision.duty_effort,
+        action=decision.action,
+        diagnosis=decision.diagnosis,
+        fix_scope=decision.fix_scope or decision.recommendation or applied_note,
+        duration_sec=dur,
+        input_tokens=usage.uncached_input_tokens,
+        cached_tokens=usage.cached_tokens,
+        output_tokens=usage.output_tokens,
+        est_cost_usd=usage.est_cost_usd,
+        now=ts,
+    )
+
+    result_payload = {
+        "at": ts,
+        "trigger": trigger_reason,
+        "action": decision.action,
+        "model": f"{decision.duty_pool}:{decision.duty_model}",
+        "diagnosis": decision.diagnosis,
+        "evidence": decision.evidence,
+        "fix_scope": decision.fix_scope,
+        "item": decision.item,
+        "question_for_doug": decision.question_for_doug,
+        "recommendation": decision.recommendation,
+        "applied_note": applied_note,
+    }
+    store.set_flag("last_duty_audit_at", str(ts))
+    store.set_flag("last_duty_audit_json", json.dumps(result_payload, sort_keys=True))
+    return result_payload

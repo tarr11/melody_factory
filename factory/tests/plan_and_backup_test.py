@@ -249,7 +249,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
     def test_all_extracted_prompt_templates_render_cleanly(self) -> None:
         from factory.prompts import list_prompt_files, render_prompt
         files = list_prompt_files()
-        self.assertEqual(len(files), 12)
+        self.assertEqual(len(files), 13)
         sample_vars = {
             "repair_item": "GAP-app-1", "gap": "gap", "parent_spec": "parent",
             "parent_diagnosis": "diagnosis", "feedback": "feedback", "authority_specs": "specs",
@@ -305,6 +305,12 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "question": "Which default?",
             "recommendation": "Option A",
             "product_context": "Principles",
+            "state_db_path": "/tmp/factory.sqlite3",
+            "repo_root": "/tmp/repo",
+            "runs_dir": "/tmp/runs",
+            "deferred_failed_file": "/tmp/post-landing.failed",
+            "factory_repo_root": "/tmp/factory",
+            "trigger_reason": "periodic_90m_audit",
         }
         for p in files:
             rendered = render_prompt(p.stem, **sample_vars)

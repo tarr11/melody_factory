@@ -128,6 +128,9 @@ def build_parser() -> argparse.ArgumentParser:
     web_p.add_argument("--host", default=None, help="Bind address (127.0.0.1 or Tailscale IPv4)")
     web_p.add_argument("--port", type=int, default=None, help="TCP port (default from config: 8780)")
 
+    duty_p = sub.add_parser("duty-audit", help="Run Whole-Factory Duty Officer shipping & health audit")
+    duty_p.add_argument("--force", action="store_true", help="Run immediately regardless of periodic interval")
+
     return parser
 
 
@@ -407,6 +410,14 @@ def main(argv: list[str] | None = None) -> int:
                 config_path=resolved_cfg_path,
             )
             print(json.dumps(asdict(summary), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "duty-audit":
+            from .duty_officer import run_duty_audit
+
+            quotas = collect_live_quotas(cfg, store)
+            res = run_duty_audit(dispatcher, force=bool(args.force), quotas=quotas)
+            print(json.dumps(res or {"skipped": True}, indent=2, sort_keys=True))
             return 0
 
         return 2

@@ -811,6 +811,32 @@ class Dispatcher:
             now=now,
         )
 
+        if config_path is not None and self.config.reviewer_commands:
+            from .duty_officer import should_run_duty_audit
+
+            duty_due, _duty_reason = should_run_duty_audit(self.config, self.store, now=now)
+            if duty_due:
+                ts_d = time.time() if now is None else now
+                self.store.set_flag("last_duty_audit_started_at", str(ts_d), now=ts_d)
+                d_log = self.config.effective_runs_dir / f"duty-audit-{int(ts_d)}.log"
+                d_log.parent.mkdir(parents=True, exist_ok=True)
+                with d_log.open("ab") as lf:
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "factory.cli",
+                            "--config",
+                            str(config_path),
+                            "duty-audit",
+                        ],
+                        cwd=str(Path(__file__).resolve().parent.parent),
+                        stdout=lf,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+
         from .gap_recovery import advance_gap_recovery
         advance_gap_recovery(self, quotas=effective_quotas, now=now)
 
