@@ -754,6 +754,9 @@ class Dispatcher:
             is_red = failed_marker.is_file() and failed_marker.stat().st_size > 0
             self.set_master_deferred_failed(is_red, sync_marker_file=False)
 
+        from .score_gaps import reconcile_gap_prerequisites
+
+        reconcile_gap_prerequisites(self.store, now=now)
         self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         if quotas is None and self.config.worker_commands:

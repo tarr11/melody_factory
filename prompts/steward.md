@@ -16,10 +16,16 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
   NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to `escalate` / `needs_you`!
 - `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only the product owner can decide
   (plain product English, zero internal Factory/git jargon).
+For `score_gap` incidents, use ONLY these actions:
+- `reject_gap`: The receipt is mistaken. `evidence` must cite an executed passing check and its artifact/log path that exercises the claimed gap; `fix_scope` gives the worker the verified method. Merely naming an API is insufficient. Ordinary worker review still applies.
+- `wait_for_prerequisites`: Name existing approved items in `depends_on`. Cite their exact sealed scope and why it repairs this gap in `evidence`. Never link a successor that already depends on this item. The dispatcher waits for landing before resuming.
+- `request_gap_spec`: No approved prerequisite covers the verified gap. Supply a concrete proposed acceptance spec (outcome, non-goals, allowed languages, minimal repro, owner, executable acceptance) in `fix_scope` and verification in `evidence`. This requests scope review; it does not approve or dispatch new code.
+The receipt is a worker hypothesis, not proof. Inspect the current owner, existing test hosts, and approved scope before accepting it. Test-only native input seeding is distinct from native production implementation. Do not solve a test fixture limitation by inventing a language feature. Never use generic rerun/park/promotion to bypass gap diagnosis.
+
 NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).
 
 JSON schema:
-{"action": "rerun" | "promote_to_build" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", "diagnosis": "...", "fix_scope": "...", "atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], "park_reason": "", "queue_compiler_item": null, "question_for_doug": "", "recommendation": ""}
+{"action": "reject_gap" | "wait_for_prerequisites" | "request_gap_spec" | "rerun" | "promote_to_build" | "stop_and_requeue" | "group_coupled_items" | "park" | "flag_factory_bug" | "escalate", "diagnosis": "...", "evidence": "...", "fix_scope": "...", "atomic_group": null | "<slug>", "coupled_items": [], "depends_on": [], "park_reason": "", "queue_compiler_item": null, "question_for_doug": "", "recommendation": ""}
 
 Incident kind: {{incident_kind}}
 Incident summary: {{incident_summary}}

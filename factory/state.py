@@ -300,6 +300,18 @@ CREATE TABLE IF NOT EXISTS score_gaps (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS score_gap_resolutions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    gap_id INTEGER NOT NULL REFERENCES score_gaps(id),
+    context_json TEXT NOT NULL,
+    added_edges_json TEXT NOT NULL DEFAULT '[]',
+    spec_sha256 TEXT,
+    kind TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL DEFAULT '[]',
+    evidence TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS inbox_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     category TEXT NOT NULL,
@@ -2045,6 +2057,18 @@ class FactoryStore:
                 """,
                 (extra_rounds, ts, item),
             )
+
+    def latest_score_gap(self, item: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM score_gaps WHERE app_item = ? ORDER BY id DESC LIMIT 1", (item,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def score_gap_resolution(self, gap_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM score_gap_resolutions WHERE gap_id = ? ORDER BY id DESC LIMIT 1", (gap_id,)
+        ).fetchone()
+        return dict(row) if row else None
 
     def record_score_gap(
         self,

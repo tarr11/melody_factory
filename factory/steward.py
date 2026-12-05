@@ -31,7 +31,7 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 _FORBIDDEN_SHELL_RE = re.compile(r"\b(?:killall|pkill|pgrep|rm\s+-rf)\b")
 VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
-    {"rerun", "promote_to_build", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
+    {"wait_for_prerequisites", "reject_gap", "request_gap_spec", "rerun", "promote_to_build", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
 )
 
 
@@ -50,6 +50,7 @@ class StewardIncident:
 class StewardDecision:
     action: str
     diagnosis: str
+    evidence: str = ""
     fix_scope: str = ""
     atomic_group: str | None = None
     coupled_items: tuple[str, ...] = ()
@@ -132,6 +133,19 @@ def detect_steward_incidents(
 
     for row in all_items:
         if row.item in seen_items:
+            continue
+
+        if row.status == "parked_score_gap":
+            gap = store.latest_score_gap(row.item)
+            resolution = store.score_gap_resolution(gap["id"]) if gap else None
+            from .score_gaps import resolution_current
+            if gap and (resolution is None or not resolution_current(store, row.item, resolution)) and (row.item, "score_gap") not in recently_handled_items:
+                latest = store.list_runs_for_item(row.item, limit=1)
+                incidents.append(StewardIncident(
+                    kind="score_gap", item=row.item,
+                    run_id=str(latest[0]["run_id"]) if latest else None,
+                    summary="Verify Score gap before retry or prerequisite assignment: " + json.dumps(gap),
+                    severity_round=max(2, row.round_count)))
             continue
 
         # 2. Paused whole-path diagnosis (2nd+ consecutive failure)
@@ -380,6 +394,12 @@ def build_steward_prompt(
             except OSError:
                 wlog_tail = ""
 
+    if incident.kind == "score_gap":
+        related = [{"item": it.item, "title": it.title, "status": it.status,
+                    "depends_on": it.depends_on, "spec_sha256": it.spec_sha256,
+                    "approved": bool(it.spec_approved_by)} for it in store.list_items()]
+        wlog_tail += "\nPrerequisite candidates (read their sealed specs before linking):\n" + json.dumps(related)
+
     runs_summary = "\n".join(
         f"- {r['run_id']}: status={r['status']} pool={r.get('pool')}:{r.get('model')} fail={r.get('failure_class')}"
         for r in runs
@@ -452,6 +472,16 @@ def parse_steward_json(
     action = str(parsed.get("action") or "").strip()
     if action not in VALID_STEWARD_ACTIONS:
         raise ValueError(f"invalid Steward action {action!r}; expected {sorted(VALID_STEWARD_ACTIONS)}")
+    gap_actions = {"wait_for_prerequisites", "reject_gap", "request_gap_spec"}
+    if incident.kind == "score_gap" and action not in gap_actions:
+        raise ValueError("Score gaps require an explicit gap resolution")
+    if incident.kind != "score_gap" and action in gap_actions:
+        raise ValueError("Gap resolutions require a Score gap incident")
+    evidence = str(parsed.get("evidence") or "").strip()
+    if action in {"reject_gap", "request_gap_spec"} and not str(parsed.get("fix_scope") or "").strip():
+        raise ValueError("Gap rejection/spec request requires an explicit fix_scope")
+    if action in gap_actions and not evidence:
+        raise ValueError("Gap resolution requires concrete verification evidence")
     if action == "stop_and_requeue" and not incident.run_id:
         action = "rerun"
 
@@ -470,6 +500,7 @@ def parse_steward_json(
 
     return StewardDecision(
         action=action,
+        evidence=evidence,
         diagnosis=diagnosis,
         fix_scope=fix_scope,
         atomic_group=atomic_group,
@@ -537,6 +568,13 @@ def run_steward_sweep(
             row = store.get_item(inc.item)
             if row is None:
                 continue
+        gap_snapshot = store.latest_score_gap(row.item) if inc.kind == "score_gap" else None
+        from .score_gaps import gap_context
+        prior_resolution = store.score_gap_resolution(gap_snapshot["id"]) if gap_snapshot else None
+        context_snapshot = gap_context(store, row.item,
+            prior_resolution["kind"] if prior_resolution else "needs_spec",
+            json.loads(prior_resolution["depends_on_json"]) if prior_resolution else ()) if gap_snapshot else None
+        prerequisite_snapshot = {it.item: it.spec_sha256 for it in store.list_items()} if gap_snapshot else None
         slug = row.item.lower().replace(".", "-")
         wt_path = cfg.worktrees_root / slug
         prompt = build_steward_prompt(
@@ -657,6 +695,22 @@ def run_steward_sweep(
                 push_notify=False,
                 now=now,
             )
+        elif inc.kind == "score_gap":
+            from .score_gaps import resolve_gap
+            if gap_snapshot is None:
+                continue
+            try:
+                resolve_gap(store, row.item, gap_id=gap_snapshot["id"],
+                    spec_sha256=row.spec_sha256,
+                    kind={"wait_for_prerequisites": "wait", "reject_gap": "false_gap",
+                          "request_gap_spec": "needs_spec"}[decision.action],
+                    dependencies=decision.depends_on, expected_context=context_snapshot,
+                    expected_prerequisites=prerequisite_snapshot,
+                    evidence=note_str + " | Evidence: " + decision.evidence, now=now)
+            except ValueError as error:
+                store.add_inbox_event(category="factory_plumbing", item=row.item,
+                    summary="Rejected unsafe or stale gap resolution", detail=str(error), now=now)
+                continue
         elif decision.action == "stop_and_requeue" and inc.run_id:
             dispatcher.stop_run_by_session_id(inc.run_id, now=now)
             store.update_item_state(

@@ -88,6 +88,18 @@ earlier periods. Viewing history never changes active routing. Factory health,
 release estimates, and error-budget gates continue to use their existing evidence
 windows; they are not reset along with model learning.
 
+## Score gap recovery
+
+A SCORE_GAP receipt triggers independent Steward diagnosis. A resolution cites
+a passing check that disproves the gap, links approved prerequisites, or requests
+review of a concrete new prerequisite spec. New scope is never autoapproved.
+
+Resolutions retain the receipt, parent spec and prerequisite spec revisions.
+Each tick resumes waiting work only after all prerequisites land. Scope changes,
+cancelled dependencies, and newly approved compiler specs reopen diagnosis.
+Unchanged resolutions survive restarts without repeated model calls.
+Existing dependencies, admission, review, quota and landing gates remain in force.
+
 ## Agent Prompts (`prompts/`)
 
 Every prompt used by the Factory lives as a standalone Markdown template in [`prompts/`](prompts/README.md) (rendered fail-closed via `factory/prompts.py`):
