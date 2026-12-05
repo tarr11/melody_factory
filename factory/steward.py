@@ -1,7 +1,7 @@
 """Autonomous Factory Steward (Duty Officer) for the Melody Software Factory.
 
 Dormant (zero tokens, zero latency) on healthy ticks. Wakes ONLY on anomalies:
-  1. `runaway_lane`: Running worker exceeds stage wall-clock budget (`design`: 25m, `build`: 40m).
+  1. `runaway_lane`: Running worker exceeds stage wall-clock budget (`design`: 25m, `build`: 60m).
   2. `paused_diagnosis`: Item hit `>= diagnosis_pause_failures` consecutive failures without diagnosis.
   3. `reviewer_error_loop`: Item hit `>= 2` consecutive `reviewer_error` runs without advancing.
   4. `coupled_gate_failure`: Item failed `push-gate.sh` while sibling items in the same `group_id`
@@ -70,7 +70,7 @@ def detect_steward_incidents(
     *,
     now: float | None = None,
     design_max_min: float = 25.0,
-    build_max_min: float = 40.0,
+    build_max_min: float = 60.0,
 ) -> list[StewardIncident]:
     """Scan SQLite in <1ms for anomalies requiring Steward intervention."""
     ts = time.time() if now is None else now
@@ -317,6 +317,29 @@ def detect_steward_incidents(
                         severity_round=2,
                     )
                 )
+
+    # 5d. Systemic wall-limit churn (>= 4 runaway_lane stops in 6h across the fleet)
+    if "wall_limit_churn" not in recently_handled_fleet:
+        recent_runaways = [
+            a for a in recent_actions
+            if str(a.get("incident_kind") or "") == "runaway_lane"
+            and (ts - float(a.get("created_at") or 0.0)) < 21600.0
+        ]
+        if len(recent_runaways) >= 4:
+            by_item: dict[str, int] = {}
+            for a in recent_runaways:
+                it_name = str(a.get("item") or "?")
+                by_item[it_name] = by_item.get(it_name, 0) + 1
+            breakdown = ", ".join(f"{k}={v}" for k, v in sorted(by_item.items(), key=lambda kv: (-kv[1], kv[0]))[:5])
+            incidents.append(
+                StewardIncident(
+                    kind="wall_limit_churn",
+                    item="_fleet",
+                    run_id=None,
+                    summary=f"{len(recent_runaways)} runaway_lane wall-limit stops in last 6h ({breakdown}) — systemic build/test duration or wall-limit bottleneck",
+                    severity_round=2,
+                )
+            )
 
     return incidents
 

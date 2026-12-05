@@ -468,6 +468,42 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_fleet_wall_limit_churn_triggers_after_four_runaway_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                now = 10000.0
+                for idx in range(4):
+                    store.record_steward_action(
+                        item=f"item-{idx % 2}",
+                        run_id=f"run-{idx}",
+                        incident_kind="runaway_lane",
+                        action="stop_and_requeue",
+                        diagnosis="Hit build wall limit",
+                        fix_scope="",
+                        steward_model="opus",
+                        steward_pool="claude",
+                        steward_effort="high",
+                        now=now - 600.0 * (idx + 1),
+                    )
+                incs = detect_steward_incidents(cfg, store, now=now)
+                kinds = [i.kind for i in incs]
+                self.assertIn("wall_limit_churn", kinds)
+                churn = [i for i in incs if i.kind == "wall_limit_churn"][0]
+                self.assertEqual(churn.item, "_fleet")
+                self.assertIn("4 runaway_lane", churn.summary)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

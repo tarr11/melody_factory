@@ -12,7 +12,7 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
 - `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature
   slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.
 - `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.
-- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package, OR when `item == '_fleet'` (`build_host_unreachable`, `build_host_starvation`, `local_cargo_bleed`) reveals a build-host routing/SSH/offload misconfiguration.
+- `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package, OR when `item == '_fleet'` (`build_host_unreachable`, `build_host_starvation`, `local_cargo_bleed`, `wall_limit_churn`) reveals a build-host routing/SSH/offload misconfiguration or systemic wall-limit/test-duration churn.
   NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to `escalate` / `needs_you`!
 - `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only the product owner can decide
   (plain product English, zero internal Factory/git jargon).
