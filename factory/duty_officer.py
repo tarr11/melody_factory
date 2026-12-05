@@ -24,8 +24,8 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
 FACTORY_REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Frontier reasoning models only — never route whole-factory audits to weak/cheap models.
-FRONTIER_DUTY_MODELS: frozenset[str] = frozenset({"opus", "fable", "astra", "carbon"})
+# Frontier reasoning models only — never route whole-factory audits to weak/mid-tier models.
+FRONTIER_DUTY_MODELS: frozenset[str] = frozenset({"fable", "astra", "carbon"})
 
 VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
     {
@@ -69,7 +69,7 @@ def select_frontier_duty_arm(
     exclude_pools: set[str] | None = None,
     now: float | None = None,
 ) -> tuple[str, str, str] | None:
-    """Pick the healthiest available frontier reasoning model (opus/fable/astra/carbon only)."""
+    """Pick the healthiest available frontier reasoning model (fable/astra/carbon only)."""
     ts = time.time() if now is None else now
     excluded = exclude_pools or set()
     cooldowns = store.active_model_cooldowns(now=ts)

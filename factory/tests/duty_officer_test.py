@@ -66,6 +66,7 @@ class DutyOfficerTests(unittest.TestCase):
                 self.assertIsNotNone(sel2)
                 assert sel2 is not None
                 self.assertEqual((sel2[0], sel2[1]), ("codex", "astra"))
+                self.assertNotIn("opus", FRONTIER_DUTY_MODELS)
             finally:
                 store.close()
 
