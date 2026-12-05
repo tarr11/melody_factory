@@ -336,6 +336,11 @@ class Dispatcher:
             if len(selected) >= available_slots:
                 break
             if row.depends_on:
+                if row.requires_landed_dependencies and any(
+                    all_by_id.get(dep) is None or all_by_id[dep].status != "landed"
+                    for dep in row.depends_on
+                ):
+                    continue
                 if any(not self._is_dep_satisfied_for_start(all_by_id.get(dep)) for dep in row.depends_on):
                     continue
                 if self.resolve_item_base_sha(row, all_by_id, "HEAD") is None:
@@ -427,6 +432,11 @@ class Dispatcher:
         ):
             raise ValueError(f"item {item_id!r} is paused awaiting whole-path diagnosis")
 
+        if row.requires_landed_dependencies and any(
+            (dep_row := self.store.get_item(dep)) is None or dep_row.status != "landed"
+            for dep in row.depends_on
+        ):
+            raise ValueError("contract prerequisites must land before dispatch")
         next_round = row.round_count + 1
         slug = item_id.lower().replace(".", "-")
         worktree_path = self.config.worktrees_root / slug
@@ -801,6 +811,9 @@ class Dispatcher:
             now=now,
         )
 
+        from .gap_recovery import advance_gap_recovery
+        advance_gap_recovery(self, quotas=effective_quotas, now=now)
+
         # Pass 3: Dispatch into newly freed slots & pipeline `depends_on` successors onto newly `ready_to_land` items.
         dispatched_ids.extend(
             self._dispatch_eligible_batch(
@@ -938,7 +951,7 @@ class Dispatcher:
                 item_id, score_gap_receipt_path, head_sha or "unknown"
             )
             compiler_item = f"GAP-{item_id}"
-            self.store.record_score_gap(
+            compiler_item = self.store.record_score_gap(
                 app_item=item_id,
                 compiler_item=compiler_item,
                 construct=construct,
@@ -1340,6 +1353,10 @@ class Dispatcher:
             ready_ids = {r.item for r in eligible}
             filtered: list[WorkItemRow] = []
             for r in eligible:
+                if r.requires_landed_dependencies and any(
+                    by_id.get(dep) is None or by_id[dep].status != "landed" for dep in r.depends_on
+                ):
+                    continue
                 if r.depends_on and any(
                     by_id.get(dep) is None or (by_id[dep].status != "landed" and dep not in ready_ids)
                     for dep in r.depends_on
@@ -1381,12 +1398,19 @@ class Dispatcher:
                 key=lambda p: p.stat().st_mtime,
                 reverse=True,
             )
-            if cand_logs:
+            if cand_logs and cand_logs[0].stat().st_mtime >= ts:
                 try:
                     lines = cand_logs[0].read_text(encoding="utf-8", errors="replace").strip().splitlines()
                     gate_tail = "\n".join(lines[-25:])[-2200:]
                 except OSError:
                     gate_tail = ""
+        if rc == 1 and "DISK GUARD: only " in gate_tail:
+            self.store.update_item_state(
+                item.item, status="ready_to_land",
+                diagnosis_note="[Landing waits for disk capacity; reviewed candidate retained]\n" + gate_tail,
+                now=ts,
+            )
+            return
         diag_note = f"[push-gate failed (rc={rc})]\n{gate_tail}" if gate_tail else item.diagnosis_note
         new_fails = item.consecutive_failures + 1
         next_status = "paused_diagnosis" if new_fails >= self.config.diagnosis_pause_failures else "queued"

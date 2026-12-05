@@ -26,6 +26,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-db", help="Override SQLite state DB path")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    recovery_p = sub.add_parser("retry-gap-recovery", help="Resume diagnosed repair preparation with fresh approvals")
+    recovery_p.add_argument("--gap-id", type=int, required=True)
+    recovery_p.add_argument("--note", required=True)
+
     sub.add_parser("status", help="Print live factory status, telemetry, and mobile inbox JSON")
     sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %, and ROI JSON")
 
@@ -202,6 +206,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             payload = build_status_payload(cfg, store)
             print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "retry-gap-recovery":
+            from .gap_recovery_state import restart
+            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                restart(store, args.gap_id, args.note)
+            print(f"recovery {args.gap_id} returned to drafting; fresh approvals required")
             return 0
 
         if args.command == "telemetry":

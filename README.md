@@ -90,15 +90,25 @@ windows; they are not reset along with model learning.
 
 ## Score gap recovery
 
-A SCORE_GAP receipt triggers independent Steward diagnosis. A resolution cites
-a passing check that disproves the gap, links approved prerequisites, or requests
-review of a concrete new prerequisite spec. New scope is never autoapproved.
+A SCORE_GAP receipt triggers independent Steward diagnosis: disprove it with a
+passing check, wait for an approved prerequisite, or request a repair spec.
+The last option now advances through a durable draft → Product Proxy → independent
+cross-vendor spec review → repair worker → normal review and landing workflow.
+Proxy must cite an exact clause in existing approved scope; dependency reachability
+alone grants no authority. Reserved product decisions still go to Doug.
 
-Resolutions retain the receipt, parent spec and prerequisite spec revisions.
-Each tick resumes waiting work only after all prerequisites land. Scope changes,
-cancelled dependencies, and newly approved compiler specs reopen diagnosis.
-Unchanged resolutions survive restarts without repeated model calls.
-Existing dependencies, admission, review, quota and landing gates remain in force.
+Each repair has a distinct identity and exact spec/authority hashes. Materialization
+atomically records both approvals, creates runnable work, and makes the parent wait.
+Changed authority, cancellation, newer diagnoses and process restarts cannot reuse
+stale approval. Model failures retry with backoff without erasing diagnostic evidence.
+Repeated spec rejection pauses after the configured off-milestone round limit.
+After a new diagnosis, use `retry-gap-recovery --gap-id N --note "..."` to redraft;
+this command grants no approval and never revives a cancelled repair.
+
+The parent and its downstream contract consumers require landed dependencies.
+A disk-capacity-only landing refusal retains the reviewed candidate for a later
+gate attempt. Existing admission, quota, code review and landing gates still apply.
+Item details show the recovery stage and latest execution error.
 
 ## Agent Prompts (`prompts/`)
 

@@ -569,6 +569,7 @@ def _invoke_one_cli_reviewer(
     worker_pool: str | None = None,
     now: float | None = None,
     _tried: set[str] | None = None,
+    require_success: bool = False,
 ) -> tuple[str, str, str, str]:
     reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
     tried = set(_tried) if _tried is not None else set()
@@ -647,6 +648,7 @@ def _invoke_one_cli_reviewer(
                 worker_pool=worker_pool,
                 now=now,
                 _tried=tried,
+                require_success=require_success,
             )
         if reviewer_pool == "claude" and reviewer_model != "opus" and "claude:opus" not in tried:
             return _invoke_one_cli_reviewer(
@@ -665,10 +667,13 @@ def _invoke_one_cli_reviewer(
                 worker_pool=worker_pool,
                 now=now,
                 _tried=tried,
+                require_success=require_success,
             )
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
         )
+    if require_success and proc.returncode != 0:
+        raise RuntimeError(f"recovery role process failed with exit {proc.returncode}")
     if proc.returncode != 0 and not raw_reply.strip():
         stderr_tail = stderr_text[-300:]
         raise RuntimeError(

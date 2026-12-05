@@ -15,3 +15,6 @@ Literal JSON braces (`{ ... }`) in output schemas are preserved verbatim; `rende
 | [`review_chair_diff.md`](review_chair_diff.md) | Review Chair scope & altitude arbiter (`diff_review`) | `factory/chair.py` (`build_chair_prompt`) | Strict JSON (`upheld`, `out_of_bounds`, `escalate`, `rejection_reason`, `summary`) |
 | [`steward.md`](steward.md) | Factory Steward (Duty Officer) whole-path exception diagnosis | `factory/steward.py` (`build_steward_prompt`) | Strict JSON (`rerun`, `stop_and_requeue`, `group_coupled_items`, `park`, `flag_factory_bug`, `escalate`) |
 | [`product_proxy.md`](product_proxy.md) | Product Proxy (`product_proxy`) decide-by-default vs. 5 reserved red-lines | `factory/proxy.py` (`build_proxy_prompt`) | Strict JSON (`decide_and_continue` or `park_for_doug`) |
+| [`gap_repair_draft.md`](gap_repair_draft.md) | Gap repair draft | `factory/gap_recovery.py` | Exact repair spec and quoted approved authority |
+| [`gap_repair_proxy.md`](gap_repair_proxy.md) | Gap repair proxy | `factory/gap_recovery.py` | Explicit delegated authorization bound to exact hashes |
+| [`gap_repair_review.md`](gap_repair_review.md) | Gap repair review | `factory/gap_recovery.py` | Independent verdict bound to exact hashes |

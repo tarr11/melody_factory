@@ -58,7 +58,7 @@ class ScoreGapLifecycleTests(unittest.TestCase):
         self.assertEqual(self.store.get_item("app").status, "queued")
 
     def test_missing_cancelled_unapproved_and_cycles_fail_closed(self):
-        for dep in ("missing", "GAP-app", "app"):
+        for dep in ("missing", self.gap["compiler_item"], "app"):
             with self.subTest(dep=dep), self.assertRaises(ValueError):
                 self.resolve(kind="wait", dependencies=(dep,))
         self.store.update_item_state("compiler", status="cancelled")
@@ -86,7 +86,7 @@ class ScoreGapLifecycleTests(unittest.TestCase):
         self.store._conn.execute("UPDATE work_items SET spec_sha256='new' WHERE item='app'")
         self.store._conn.commit()
         self.assertEqual(reconcile_gap_prerequisites(self.store), [])
-        self.store.record_score_gap(app_item="app", compiler_item="GAP-app", construct="different",
+        self.store.record_score_gap(app_item="app", compiler_item=self.gap["compiler_item"], construct="different",
                                     why="new", repro="minimal", head_sha="new-head")
         self.assertEqual(reconcile_gap_prerequisites(self.store), [])
         with self.assertRaises(ValueError):
@@ -95,7 +95,7 @@ class ScoreGapLifecycleTests(unittest.TestCase):
     def test_needs_spec_is_visible_and_never_approves_placeholder(self):
         self.resolve(kind="needs_spec")
         self.assertEqual(self.store.get_item("app").status, "parked_score_gap")
-        self.assertIsNone(self.store.get_item("GAP-app").spec_approved_by)
+        self.assertIsNone(self.store.get_item(self.gap["compiler_item"]).spec_approved_by)
         events = self.store._conn.execute("SELECT summary FROM inbox_events WHERE item='app'").fetchall()
         self.assertTrue(any("prerequisite scope" in e[0] for e in events))
         self.assertEqual(detect_steward_incidents(self.cfg, self.store), [])
@@ -103,10 +103,10 @@ class ScoreGapLifecycleTests(unittest.TestCase):
     def test_approval_after_spec_request_reopens_once_and_keeps_history(self):
         self.resolve(kind="needs_spec")
         self.assertEqual(detect_steward_incidents(self.cfg, self.store), [])
-        self.store._conn.execute("UPDATE work_items SET spec_sha256='new-scope', spec_approved_by='Doug' WHERE item='GAP-app'")
+        self.store._conn.execute("UPDATE work_items SET spec_sha256='new-scope', spec_approved_by='Doug' WHERE item=?", (self.gap["compiler_item"],))
         self.store._conn.commit()
         self.assertEqual(len(detect_steward_incidents(self.cfg, self.store)), 1)
-        self.resolve(kind="wait", dependencies=("GAP-app",))
+        self.resolve(kind="wait", dependencies=(self.gap["compiler_item"],))
         self.assertEqual(detect_steward_incidents(self.cfg, self.store), [])
         self.assertEqual(self.store._conn.execute("SELECT count(*) FROM score_gap_resolutions").fetchone()[0], 2)
 
@@ -152,11 +152,11 @@ class ScoreGapLifecycleTests(unittest.TestCase):
     def test_cancelled_prerequisite_can_be_replaced_preserving_original_edges(self):
         self.resolve(kind="wait", dependencies=("compiler",))
         self.store.update_item_state("compiler", status="cancelled")
-        self.store._conn.execute("UPDATE work_items SET spec_sha256='replacement', spec_approved_by='Doug' WHERE item='GAP-app'")
+        self.store._conn.execute("UPDATE work_items SET spec_sha256='replacement', spec_approved_by='Doug' WHERE item=?", (self.gap["compiler_item"],))
         self.store._conn.commit()
-        self.resolve(kind="wait", dependencies=("GAP-app",))
-        self.assertEqual(self.store.get_item("app").depends_on, ("original", "GAP-app"))
-        self.store.update_item_state("GAP-app", status="landed")
+        self.resolve(kind="wait", dependencies=(self.gap["compiler_item"],))
+        self.assertEqual(self.store.get_item("app").depends_on, ("original", self.gap["compiler_item"]))
+        self.store.update_item_state(self.gap["compiler_item"], status="landed")
         self.assertEqual(reconcile_gap_prerequisites(self.store), ["app"])
 
     def test_false_gap_removes_only_gap_added_edges(self):

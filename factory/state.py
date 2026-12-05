@@ -312,6 +312,42 @@ CREATE TABLE IF NOT EXISTS score_gap_resolutions (
     created_at REAL NOT NULL
 );
 
+
+CREATE TABLE IF NOT EXISTS gap_recoveries (
+    gap_id INTEGER PRIMARY KEY REFERENCES score_gaps(id),
+    repair_item TEXT NOT NULL UNIQUE,
+    parent_item TEXT NOT NULL,
+    parent_sha TEXT,
+    resolution_id INTEGER NOT NULL,
+    context_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'draft',
+    revision INTEGER NOT NULL DEFAULT 0,
+    spec_text TEXT,
+    spec_sha TEXT,
+    authority_item TEXT,
+    authority_sha TEXT,
+    authority_clause TEXT,
+    draft_pool TEXT,
+    proxy_receipt TEXT,
+    review_receipt TEXT,
+    feedback TEXT NOT NULL DEFAULT '',
+    lease_token TEXT,
+    lease_until REAL NOT NULL DEFAULT 0,
+    retry_at REAL NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    review_rejections INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS gap_recovery_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    gap_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS inbox_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     category TEXT NOT NULL,
@@ -512,6 +548,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "group_title", "TEXT"),
     ("work_items", "human_summary", "TEXT"),
     ("work_items", "hold_landing", "INTEGER NOT NULL DEFAULT 0"),
+    ("work_items", "requires_landed_dependencies", "INTEGER NOT NULL DEFAULT 0"),
     ("work_items", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("work_items", "atomic_group", "TEXT"),
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
@@ -585,6 +622,7 @@ class WorkItemRow:
     group_title: str | None = None
     human_summary: str | None = None
     hold_landing: bool = False
+    requires_landed_dependencies: bool = False
     depends_on: tuple[str, ...] = ()
     atomic_group: str | None = None
     updated_at: float = 0.0
@@ -1119,6 +1157,7 @@ class FactoryStore:
             group_title=row["group_title"],
             human_summary=row["human_summary"],
             hold_landing=bool(row["hold_landing"]) if "hold_landing" in row.keys() else False,
+            requires_landed_dependencies=bool(row["requires_landed_dependencies"]),
             depends_on=tuple(json.loads(row["depends_on_json"] or "[]")) if "depends_on_json" in row.keys() else (),
             atomic_group=row["atomic_group"] if "atomic_group" in row.keys() else None,
             updated_at=float(row["updated_at"] or 0.0),
@@ -1899,6 +1938,18 @@ class FactoryStore:
                 detail="overridden_by_doug",
                 now=ts,
             )
+        if rec["source_role"] == "gap_recovery":
+            with self._conn:
+                recovery = self._conn.execute(
+                    "SELECT * FROM gap_recoveries WHERE ('gap-recovery-' || gap_id || '-r' || revision) = ?",
+                    (rec.get("run_id"),)).fetchone()
+                if recovery and recovery["status"] == "parked_for_doug":
+                    self._conn.execute(
+                        """UPDATE gap_recoveries SET status='draft', feedback=?, proxy_receipt=NULL,
+                           review_receipt=NULL, lease_token=NULL, lease_until=0, retry_at=0, updated_at=?
+                           WHERE gap_id=?""",
+                        (f"Doug's recorded direction: {doug_direction.strip()}", ts, recovery["gap_id"]))
+            return rec
         self.update_item_state(
             str(rec["item"]),
             status="queued",
@@ -2080,16 +2131,19 @@ class FactoryStore:
         repro: str,
         head_sha: str,
         now: float | None = None,
-    ) -> None:
+    ) -> str:
         ts = time.time() if now is None else now
         with self._conn:
-            self._conn.execute(
+            receipt = self._conn.execute(
                 """
                 INSERT INTO score_gaps (app_item, compiler_item, construct, why, repro, head_sha, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (app_item, compiler_item, construct, why, repro, head_sha, ts),
             )
+            compiler_item = f"{compiler_item}-{receipt.lastrowid}"
+            self._conn.execute("UPDATE score_gaps SET compiler_item = ? WHERE id = ?",
+                               (compiler_item, receipt.lastrowid))
             self._conn.execute(
                 """
                 INSERT INTO work_items (
@@ -2105,6 +2159,7 @@ class FactoryStore:
                     ts,
                 ),
             )
+        return compiler_item
 
     def _add_inbox_event_tx(
         self,

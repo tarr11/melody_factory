@@ -217,7 +217,7 @@ class DispatcherStateMachineTests(unittest.TestCase):
         app_row = self.store.get_item("R5-50.01")
         self.assertEqual(app_row.round_count, 0)
         self.assertEqual(app_row.consecutive_failures, 0)
-        gap_compiler = self.store.get_item("GAP-R5-50.01")
+        gap_compiler = self.store.get_item(self.store.latest_score_gap("R5-50.01")["compiler_item"])
         self.assertIsNotNone(gap_compiler)
         self.assertEqual(gap_compiler.tier, 1)
         # Zero bandit penalty!

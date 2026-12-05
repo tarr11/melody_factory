@@ -302,7 +302,11 @@ def build_item_detail_payload(
                         "status": other.status,
                     }
                 )
+    recovery = store._conn.execute(
+        "SELECT * FROM gap_recoveries WHERE parent_item=? ORDER BY gap_id DESC LIMIT 1",
+        (item_id,)).fetchone()
     return {
+        "recovery": dict(recovery) if recovery else None,
         "now": now,
         "item": item_dict,
         "dependencies": dependencies,
@@ -498,7 +502,22 @@ def _build_human_card_bullets(
         note = str(it.get("diagnosis_note") or it.get("park_reason") or "hit repeated failures")
         right_now = f"Paused and waiting on your direction ({note}). Leave a note below to resume."
     elif status == "parked_score_gap":
-        right_now = "Parked waiting on a Score compiler capability before resuming."
+        recovery = detail.get("recovery") or {}
+        stage = recovery.get("status")
+        messages = {
+            "draft": "Preparing a repair spec from the diagnosed compiler gap.",
+            "proxy": "Your Proxy is checking whether the repair fits existing authorization.",
+            "review": "An independent reviewer is checking the exact repair spec.",
+            "materialize": "Repair authorization and review passed; queueing the prerequisite.",
+            "dispatched": f"Waiting for repair {recovery.get('repair_item')} to land; then this task resumes automatically.",
+            "parked_for_doug": "The repair crosses a reserved decision; your Proxy has requested your direction.",
+            "paused_diagnosis": "Repair spec review reached its retry limit and needs whole-path diagnosis.",
+            "cancelled": "The repair was cancelled; an explicit diagnosed restart is required.",
+            "superseded": "The gap or its resolution changed; recovery is being reconciled.",
+        }
+        right_now = messages.get(stage, "The factory is diagnosing the missing compiler capability.")
+        if recovery.get("last_error"):
+            right_now += " Latest preparation error: " + str(recovery["last_error"])
     elif status == "queued":
         blockers = [d for d in (detail.get("dependencies") or []) if not d.get("satisfied_for_start")]
         if blockers:
