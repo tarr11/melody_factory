@@ -131,6 +131,8 @@ def build_parser() -> argparse.ArgumentParser:
     duty_p = sub.add_parser("duty-audit", help="Run Whole-Factory Duty Officer shipping & health audit")
     duty_p.add_argument("--force", action="store_true", help="Run immediately regardless of periodic interval")
 
+    sub.add_parser("gap-recovery", help="Advance one pending Score gap recovery stage (draft/proxy/review)")
+
     return parser
 
 
@@ -418,6 +420,15 @@ def main(argv: list[str] | None = None) -> int:
             quotas = collect_live_quotas(cfg, store)
             res = run_duty_audit(dispatcher, force=bool(args.force), quotas=quotas)
             print(json.dumps(res or {"skipped": True}, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "gap-recovery":
+            from .gap_recovery import advance_gap_recovery
+
+            quotas = collect_live_quotas(cfg, store)
+            res = advance_gap_recovery(dispatcher, quotas=quotas)
+            store.set_flag("last_gap_recovery_started_at", "0")
+            print(json.dumps({"stage_result": res}, indent=2, sort_keys=True))
             return 0
 
         return 2

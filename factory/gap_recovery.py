@@ -82,6 +82,22 @@ def _bound_result(text, row, key):
     return data
 
 
+def has_pending_gap_recovery(store, now=None) -> bool:
+    """Fast <1ms check whether any Score gap needs a draft/proxy/review step."""
+    ts = time.time() if now is None else now
+    state.discover(store, ts)
+    row = store._conn.execute(
+        """
+        SELECT 1 FROM gap_recoveries
+        WHERE status IN ('draft', 'proxy', 'review')
+          AND (lease_until IS NULL OR lease_until <= ?)
+        LIMIT 1
+        """,
+        (ts,),
+    ).fetchone()
+    return row is not None
+
+
 def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
     """One persisted stage per tick; all model calls occur outside write transactions."""
     ts = time.time() if now is None else now
@@ -96,11 +112,22 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
         gap = store.latest_score_gap(parent.item)
         candidates = state.authority_candidates(store, parent.item)
         if stage == "draft":
+            fb_parts = [str(row["feedback"] or "").strip()]
+            if row.get("last_error"):
+                fb_parts.append(f"Previous draft error (must fix): {row['last_error']}")
+            combined_feedback = "\n".join(p for p in fb_parts if p)
             prompt = render_prompt("gap_repair_draft", repair_item=row["repair_item"],
                 gap=json.dumps(gap), parent_spec=parent.spec_text or "",
-                parent_diagnosis=parent.diagnosis_note or "", feedback=row["feedback"],
-                authority_specs=json.dumps([{"item": r.item, "sha256": r.spec_sha256, "spec": r.spec_text}
-                                            for r in candidates.values()]),
+                parent_diagnosis=parent.diagnosis_note or "", feedback=combined_feedback,
+                authority_specs=json.dumps([
+                    {
+                        "item": r.item,
+                        "sha256": r.spec_sha256,
+                        "allowed_languages": list(r.allowed_languages),
+                        "spec": r.spec_text,
+                    }
+                    for r in candidates.values()
+                ]),
                 worktree=cfg.worktrees_root / parent.item.lower().replace(".", "-"))
             raw, pool = invoke_role(dispatcher, row, stage, prompt, quotas, role_fn)
             draft = _object(raw, "spec")

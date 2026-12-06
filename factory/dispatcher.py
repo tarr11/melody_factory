@@ -848,8 +848,39 @@ class Dispatcher:
                         start_new_session=True,
                     )
 
-        from .gap_recovery import advance_gap_recovery
-        advance_gap_recovery(self, quotas=effective_quotas, now=now)
+        from .gap_recovery import advance_gap_recovery, has_pending_gap_recovery
+
+        if config_path is not None and self.config.reviewer_commands:
+            ts_g = time.time() if now is None else now
+            g_started_raw = self.store.get_flag("last_gap_recovery_started_at")
+            g_in_flight = False
+            if g_started_raw:
+                try:
+                    g_in_flight = (ts_g - float(g_started_raw)) < 600.0
+                except ValueError:
+                    g_in_flight = False
+            if not g_in_flight and has_pending_gap_recovery(self.store, now=ts_g):
+                self.store.set_flag("last_gap_recovery_started_at", str(ts_g), now=ts_g)
+                g_log = self.config.effective_runs_dir / f"gap-recovery-{int(ts_g)}.log"
+                g_log.parent.mkdir(parents=True, exist_ok=True)
+                with g_log.open("ab") as gf:
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "factory.cli",
+                            "--config",
+                            str(config_path),
+                            "gap-recovery",
+                        ],
+                        cwd=str(Path(__file__).resolve().parent.parent),
+                        stdout=gf,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+        else:
+            advance_gap_recovery(self, quotas=effective_quotas, now=now)
 
         # Pass 3: Dispatch into newly freed slots & pipeline `depends_on` successors onto newly `ready_to_land` items.
         dispatched_ids.extend(
