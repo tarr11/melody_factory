@@ -68,7 +68,7 @@ def select_frontier_duty_arm(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     exclude_pools: set[str] | None = None,
     now: float | None = None,
-) -> tuple[str, str, str] | None:
+) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     """Pick the healthiest available frontier reasoning model (fable/astra/carbon only)."""
     ts = time.time() if now is None else now
     excluded = exclude_pools or set()
@@ -102,7 +102,8 @@ def select_frontier_duty_arm(
         return None
     candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
     _, _, pool, model, effort = candidates[0]
-    return (pool, model, effort)
+    cli_model = config.resolve_cli_model(model, effort)
+    return (pool, model, cli_model, effort, config.reviewer_commands[pool])
 
 
 def should_run_duty_audit(
