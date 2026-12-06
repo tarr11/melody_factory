@@ -938,6 +938,7 @@ class BanditRouter:
         round_number: int = 1,
         exclude_pools: set[str] | frozenset[str] | None = None,
         allowed_pools: set[str] | frozenset[str] | None = None,
+        avoid_arm_keys: set[str] | frozenset[str] | None = None,
     ) -> RoutingChoice:
         with self._lock:
             return self._select_arm_unlocked(
@@ -946,6 +947,7 @@ class BanditRouter:
                 round_number=round_number,
                 exclude_pools=exclude_pools,
                 allowed_pools=allowed_pools,
+                avoid_arm_keys=avoid_arm_keys,
             )
 
     def _select_arm_unlocked(
@@ -956,6 +958,7 @@ class BanditRouter:
         round_number: int = 1,
         exclude_pools: set[str] | frozenset[str] | None = None,
         allowed_pools: set[str] | frozenset[str] | None = None,
+        avoid_arm_keys: set[str] | frozenset[str] | None = None,
     ) -> RoutingChoice:
         blocked = exclude_pools or frozenset()
         has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
@@ -978,6 +981,10 @@ class BanditRouter:
                 f"no non-exhausted bandit arms available for task_class={task_class!r} "
                 f"(resolved={effective_class!r})"
             )
+        if avoid_arm_keys:
+            filtered = [p for p in candidates if p.arm.arm_key not in avoid_arm_keys]
+            if filtered:
+                candidates = filtered
 
         # Choose models before efforts; retries retain all eligible candidates.
         if self._rng.random() < self.explore_rate:
@@ -1003,6 +1010,10 @@ class BanditRouter:
     ) -> RoutingChoice:
         best_choice: RoutingChoice | None = None
         best_utility = float("-inf")
+        measured_costs = sorted(
+            p.ewma_cost_usd for p in pool_candidates if p.has_measured_cost and p.ewma_cost_usd > 0.0
+        )
+        peer_median_cost = measured_costs[len(measured_costs) // 2] if measured_costs else 0.0
         for post in pool_candidates:
             snap = quotas.get(
                 post.arm.pool,
@@ -1010,8 +1021,14 @@ class BanditRouter:
             )
             sampled_prob = self._rng.betavariate(post.alpha, post.beta)
             # Remaining % only gates the 1% reserve (`exhausted`); cost uses pure API-equivalent USD ($1 = $1 across pools).
+            # Arms without measured token cost cannot undercut measured peers via cheap priors.
+            effective_cost_usd = (
+                post.ewma_cost_usd
+                if post.has_measured_cost
+                else max(post.ewma_cost_usd, peer_median_cost)
+            )
             quota_penalty = (self.cost_scale * snap.scarcity_weight() * post.ewma_quota_pct) if self.cost_scale > 0.0 else 0.0
-            token_penalty = 0.0 if snap.cancelling else (self.token_cost_scale * math.log1p(max(0.0, post.ewma_cost_usd)))
+            token_penalty = 0.0 if snap.cancelling else (self.token_cost_scale * math.log1p(max(0.0, effective_cost_usd)))
             cancelling_bonus = 0.12 if snap.cancelling else 0.0
             penalty = quota_penalty + token_penalty
             speed_penalty = 0.002 * min(post.ewma_wall_min, 60.0)

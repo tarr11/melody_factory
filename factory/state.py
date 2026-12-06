@@ -2788,7 +2788,19 @@ class FactoryStore:
                 r.model AS model,
                 NULLIF(r.effort, '') AS raw_effort,
                 SUM(CASE WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
-                SUM(CASE WHEN r.status = 'failed' THEN 1 ELSE 0 END) AS failures,
+                SUM(
+                    CASE
+                        WHEN r.status = 'failed' THEN 1
+                        WHEN r.status = 'stopped'
+                             AND EXISTS (
+                                 SELECT 1 FROM steward_actions sa
+                                 WHERE sa.run_id = r.run_id
+                                   AND sa.incident_kind = 'runaway_lane'
+                             )
+                        THEN 1
+                        ELSE 0
+                    END
+                ) AS failures,
                 SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN r.quota_delta_pct ELSE 0.0 END) AS quota_sum,
                 SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
                 SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 60.0 ELSE 0.0 END) AS wall_sum,
@@ -2797,8 +2809,16 @@ class FactoryStore:
                 SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
             FROM learning_runs r
             LEFT JOIN work_items w ON w.item = r.item
-            WHERE r.status IN ('succeeded', 'plumbing_ready', 'failed')
-              AND COALESCE(r.exit_code, -1) NOT IN (42, 137, -15, -2)
+            WHERE (
+                (r.status IN ('succeeded', 'plumbing_ready', 'failed')
+                 AND COALESCE(r.exit_code, -1) NOT IN (42, 137, -15, -2))
+                OR (r.status = 'stopped'
+                    AND EXISTS (
+                        SELECT 1 FROM steward_actions sa
+                        WHERE sa.run_id = r.run_id
+                          AND sa.incident_kind = 'runaway_lane'
+                    ))
+            )
               AND r.pool IS NOT NULL AND r.model IS NOT NULL
             GROUP BY melody_class, r.pool, r.model, raw_effort
             """, bounds

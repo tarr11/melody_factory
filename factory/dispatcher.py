@@ -479,11 +479,18 @@ class Dispatcher:
             self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
         self.router.set_trial_items(self.store.query_arm_trial_items())
         saturated = self._saturated_pools(self._active_pool_counts())
+        avoid_arms: set[str] = set()
+        recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
+        if recent_item_runs:
+            last_r = recent_item_runs[0]
+            if str(last_r.get("status") or "") in {"failed", "stopped"} and last_r.get("arm_key"):
+                avoid_arms.add(str(last_r["arm_key"]))
         routing = self.router.select_arm(
             row.task_class,
             quotas,
             round_number=next_round,
             exclude_pools=saturated,
+            avoid_arm_keys=avoid_arms or None,
         )
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
@@ -830,6 +837,7 @@ class Dispatcher:
                             "--config",
                             str(config_path),
                             "duty-audit",
+                            "--force",
                         ],
                         cwd=str(Path(__file__).resolve().parent.parent),
                         stdout=lf,
