@@ -81,6 +81,25 @@ def format_atomic_group_context(item: WorkItemRow, siblings: list[WorkItemRow] |
     return "\n".join(lines) + "\n"
 
 
+def format_downstream_dag_context(
+    item: WorkItemRow,
+    downstream: list[WorkItemRow] | tuple[WorkItemRow, ...],
+) -> str:
+    """Format downstream `depends_on` slices so Reviewers/Chair rule later-slice work out_of_bounds."""
+    if not downstream:
+        return ""
+    lines = [
+        f"--- BEGIN DOWNSTREAM SEQUENTIAL DAG SLICES (blocked on `{item.item}`) ---",
+        "The following follow-up work items depend on this item and own later integration/activation slices.",
+        "NEVER reject this item (and Review Chair MUST rule `out_of_bounds`) for keeping refusals or leaving unimplemented behavior that belongs to a downstream slice below:",
+    ]
+    for s in downstream[:10]:
+        s_langs = ",".join(s.allowed_languages) if s.allowed_languages else "any"
+        lines.append(f"- `{s.item}` (`allowed_languages={s_langs}`, status=`{s.status}`): {s.title}")
+    lines.append("--- END DOWNSTREAM SEQUENTIAL DAG SLICES ---\n")
+    return "\n".join(lines) + "\n"
+
+
 def format_out_of_bounds_ledger(topics: list[dict[str, str]] | tuple[dict[str, str], ...]) -> str:
     """Format settled Chair out-of-bounds rulings for injection into worker & reviewer prompts."""
     if not topics:
@@ -162,6 +181,7 @@ def build_chair_prompt(
     settled_out_of_bounds: list[dict[str, str]],
     reviewer_rejections: list[tuple[str, str, str, str]],
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
+    downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> str:
     """Build prompt for Review Chair. `reviewer_rejections` has `(pool, model, reason, notes)`."""
@@ -174,7 +194,9 @@ def build_chair_prompt(
             "--- END APPROVED DESIGN ---\n\n"
         )
     oob_section = format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds)
-    atomic_section = format_atomic_group_context(item, atomic_siblings)
+    atomic_section = format_atomic_group_context(item, atomic_siblings) + format_downstream_dag_context(
+        item, downstream_slices
+    )
     rev_blocks = []
     for idx, (r_pool, r_model, r_reason, r_notes) in enumerate(reviewer_rejections, 1):
         rev_blocks.append(f"[Reviewer #{idx}: {r_pool}:{r_model} (reason={r_reason})]\n{r_notes.strip()}")

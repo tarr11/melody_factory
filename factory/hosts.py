@@ -374,7 +374,7 @@ def is_any_build_host_overloaded(
         disk_tot = float(s.get("disk_total_gib") or 0.0)
         disk_free = float(s.get("disk_free_gib") or 0.0)
         disk_pct = float(s.get("disk_pct") or 0.0)
-        if disk_tot > 0.0 and (disk_free < 12.0 or disk_pct >= 95.0):
+        if disk_tot > 0.0 and (disk_free < 20.0 or (disk_pct >= 95.0 and disk_free < 50.0)):
             return True
         cpus = max(1, int(s.get("cpus") or 1))
         load_1m = float(s.get("load_1m") or 0.0)

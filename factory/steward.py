@@ -96,6 +96,8 @@ def detect_steward_incidents(
         item_id = str(run["item"])
         if rid in recently_handled_runs:
             continue
+        if (config.effective_runs_dir / rid / "exit.json").is_file():
+            continue
         started = float(run.get("started_at") or ts)
         elapsed_m = max(0.0, (ts - started) / 60.0)
         stage = str(run.get("stage") or "build")
@@ -827,6 +829,22 @@ def run_steward_sweep(
                 diagnosis_note=note_str,
                 now=now,
             )
+            blocked_downstream = [
+                it.item
+                for it in store.list_items()
+                if it.status in {"queued", "running", "reviewing", "ready_to_land"}
+                and row.item in it.depends_on
+            ]
+            if row.on_milestone or blocked_downstream:
+                dep_note = f" (blocking downstream: {', '.join(blocked_downstream[:5])})" if blocked_downstream else ""
+                store.add_inbox_event(
+                    category="needs_you",
+                    item=row.item,
+                    summary=f"Milestone/blocker item parked: {row.item}{dep_note}",
+                    detail=f"Reason: {decision.park_reason}\n{note_str}",
+                    push_notify=True,
+                    now=now,
+                )
         elif decision.action == "flag_factory_bug":
             store.update_item_state(
                 row.item,

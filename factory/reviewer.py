@@ -26,6 +26,7 @@ from .chair import (
     ChairDecision,
     build_chair_prompt,
     format_atomic_group_context,
+    format_downstream_dag_context,
     format_out_of_bounds_ledger,
     format_proxy_decisions_context,
     parse_chair_json,
@@ -703,6 +704,7 @@ def build_cold_review_prompt(
     changed_paths: tuple[str, ...] = (),
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
+    downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
@@ -756,7 +758,8 @@ def build_cold_review_prompt(
         allowed_languages=allowed,
         spec_sha256=item.spec_sha256 or "none",
         spec_block=spec_block.strip(),
-        atomic_group_context=format_atomic_group_context(item, atomic_siblings),
+        atomic_group_context=format_atomic_group_context(item, atomic_siblings)
+        + format_downstream_dag_context(item, downstream_slices),
         out_of_bounds_ledger=format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds or []),
         design_section=design_section,
         claude_md_text=claude_md_text.strip(),
@@ -1081,11 +1084,27 @@ def review_completed_run(
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
     proxy_decs = store.list_proxy_decisions(item=item.item)
+    all_items = store.list_items()
     atomic_sibs = (
-        [s for s in store.list_items() if s.atomic_group == item.atomic_group and s.item != item.item]
+        [s for s in all_items if s.atomic_group == item.atomic_group and s.item != item.item]
         if item.atomic_group
         else []
     )
+    downstream_slices: list[WorkItemRow] = []
+    frontier = {item.item}
+    seen_down: set[str] = {item.item}
+    while frontier and len(downstream_slices) < 10:
+        next_frontier: set[str] = set()
+        for cand in all_items:
+            if cand.item in seen_down or cand.status in {"cancelled", "abandoned", "landed"}:
+                continue
+            if any(dep in frontier for dep in cand.depends_on):
+                seen_down.add(cand.item)
+                downstream_slices.append(cand)
+                next_frontier.add(cand.item)
+                if len(downstream_slices) >= 10:
+                    break
+        frontier = next_frontier
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
@@ -1098,6 +1117,7 @@ def review_completed_run(
         changed_paths=changed_paths,
         settled_out_of_bounds=settled_oob,
         atomic_siblings=atomic_sibs,
+        downstream_slices=downstream_slices,
         proxy_decisions=proxy_decs,
     )
 
@@ -1395,6 +1415,7 @@ def review_completed_run(
             settled_out_of_bounds=settled_oob,
             reviewer_rejections=rej_tuples,
             atomic_siblings=atomic_sibs,
+            downstream_slices=downstream_slices,
             proxy_decisions=proxy_decs,
         )
         chair_decision: ChairDecision | None = None

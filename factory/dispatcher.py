@@ -902,6 +902,8 @@ class Dispatcher:
         run = self.store.get_run(run_id)
         if run is None or run["status"] != "running":
             return False
+        if (self.config.effective_runs_dir / run_id / "exit.json").is_file():
+            return False
         pid = int(run["pid"])
         pgid = int(run["pgid"])
         if pgid <= 1 or pgid == os.getpgrp():
@@ -1192,7 +1194,9 @@ class Dispatcher:
         clustered = [
             other.item
             for other in self.store.list_items()
-            if other.item != item_id and other.last_failure_sig == sig
+            if other.item != item_id
+            and other.status in {"queued", "running", "paused_diagnosis"}
+            and other.last_failure_sig == sig
         ]
         cluster_size = 1 + len(clustered)
 
