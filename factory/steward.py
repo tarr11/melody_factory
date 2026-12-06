@@ -735,7 +735,22 @@ def run_steward_sweep(
                     summary="Rejected unsafe or stale gap resolution", detail=str(error), now=now)
                 continue
         elif decision.action == "stop_and_requeue" and inc.run_id:
+            stopped_run = store.get_run(inc.run_id)
             dispatcher.stop_run_by_session_id(inc.run_id, now=now)
+            if stopped_run and stopped_run.get("arm_key"):
+                arm_k = str(stopped_run["arm_key"])
+                try:
+                    post = router.record_outcome(
+                        arm_k,
+                        learning_eligible=store.run_in_active_learning_period(inc.run_id),
+                        clean_land=False,
+                        zero_penalty=False,
+                        quota_delta_pct=max(1.0, float(stopped_run.get("quota_delta_pct") or 2.0)),
+                        wall_minutes=max(1.0, float(inc.elapsed_min or 40.0)),
+                    )
+                    store.save_bandit_posterior(post, now=now)
+                except KeyError:
+                    pass
             store.update_item_state(
                 row.item,
                 status="queued",

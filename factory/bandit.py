@@ -68,7 +68,7 @@ MELODY_CLASS_STAGE: dict[str, str] = {
 # be configured onto tier-2/tier-3 multi-crate, compiler/K3, or adversarial review classes.
 MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "scoped_spec_draft": 1,
-    "architectural_design": 3,
+    "architectural_design": 2,
     "design_review": 2,
     "review_chair": 2,
     "product_proxy": 2,
@@ -77,7 +77,7 @@ MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "score_workflow": 2,
     "single_module_rust": 1,
     "cross_crate_plumbing": 2,
-    "compiler_k3_core": 3,
+    "compiler_k3_core": 2,
     "diff_review": 2,
     "diagnosis": 1,
 }
@@ -291,6 +291,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "claude:fable:high:3",
     ),
     "architectural_design": (
+        "codex:sol:high:1",
+        "claude:sonnet:high:1",
+        "agy:neon:high:1",
         "codex:astra:medium:1",
         "claude:opus:medium:1",
         "claude:fable:medium:1",
@@ -415,6 +418,9 @@ DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
         "codex:astra:high:3",
     ),
     "compiler_k3_core": (
+        "codex:sol:high:1",
+        "claude:sonnet:high:1",
+        "agy:neon:high:1",
         "codex:astra:medium:1",
         "claude:opus:medium:1",
         "claude:fable:medium:1",

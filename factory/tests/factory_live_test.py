@@ -702,7 +702,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         self.assertIn("mechanical_sync:astra:low:codex", mech_keys)
         self.assertIn("mechanical_sync:fable:low:claude", mech_keys)
         k3_models = {a.model for a in compiled_arms if a.task_class == "compiler_k3_core"}
-        self.assertEqual(k3_models, {"astra", "opus", "fable", "carbon"})
+        self.assertEqual(k3_models, {"sol", "sonnet", "neon", "astra", "opus", "fable", "carbon"})
 
         # 2. Design routing & design-resolved build demotion
         self.assertEqual(
