@@ -89,7 +89,7 @@ def has_pending_gap_recovery(store, now=None) -> bool:
     row = store._conn.execute(
         """
         SELECT 1 FROM gap_recoveries
-        WHERE status IN ('draft', 'proxy', 'review')
+        WHERE status IN ('draft', 'proxy', 'review', 'materialize')
           AND (lease_until IS NULL OR lease_until <= ?)
         LIMIT 1
         """,
