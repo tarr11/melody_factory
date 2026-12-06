@@ -529,10 +529,12 @@ class Dispatcher:
                 )
             t_wt0 = time.time()
             branch_name = f"factory/{slug}"
-            had_stopped_prior = bool(
-                recent_item_runs and str(recent_item_runs[0].get("status") or "") == "stopped"
+            had_resumable_prior = bool(
+                recent_item_runs
+                and str(recent_item_runs[0].get("status") or "")
+                in {"stopped", "score_gap", "quota_exhausted"}
             )
-            preserve_commits = (next_round >= 2 or had_stopped_prior) and row.last_failure_sig not in {
+            preserve_commits = (next_round >= 2 or had_resumable_prior) and row.last_failure_sig not in {
                 "review_reject:language_violation",
                 "review_reject:workaround",
             }
