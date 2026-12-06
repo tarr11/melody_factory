@@ -1402,7 +1402,10 @@ class Dispatcher:
         by_id = {m.item: m for m in all_items}
         ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
         if not self.is_master_green():
-            ready_candidates = [r for r in ready_candidates if r.tier == 1]
+            ready_candidates = [
+                r for r in ready_candidates
+                if r.tier == 1 and (r.item.upper().startswith("MASTER-") or not r.on_milestone)
+            ]
 
         eligible = list(ready_candidates)
         # Fixed-point prune so transitive depends_on / atomic_group constraints hold cleanly.
@@ -1657,3 +1660,15 @@ class Dispatcher:
             push_notify=False,
             now=now,
         )
+        slug = row.item.lower().replace(".", "-")
+        wt_path = self.config.worktrees_root / slug
+        if (wt_path / ".git").exists():
+            try:
+                subprocess.run(
+                    ["git", "-C", str(self.config.repo_root), "worktree", "remove", "--force", str(wt_path)],
+                    capture_output=True,
+                    check=False,
+                    timeout=30,
+                )
+            except Exception:
+                pass

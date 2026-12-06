@@ -361,25 +361,41 @@ def ensure_fresh_host_samples(
     return samples
 
 
+def _is_single_host_overloaded(s: dict[str, Any]) -> bool:
+    if not isinstance(s, dict) or not s.get("reachable"):
+        return False
+    if float(s.get("mem_pct") or 0.0) >= 90.0:
+        return True
+    disk_tot = float(s.get("disk_total_gib") or 0.0)
+    disk_free = float(s.get("disk_free_gib") or 0.0)
+    disk_pct = float(s.get("disk_pct") or 0.0)
+    if disk_tot > 0.0 and (disk_free < 20.0 or (disk_pct >= 95.0 and disk_free < 50.0)):
+        return True
+    cpus = max(1, int(s.get("cpus") or 1))
+    load_1m = float(s.get("load_1m") or 0.0)
+    if load_1m > max(8.0, float(cpus) * 2.0):
+        return True
+    return False
+
+
 def is_any_build_host_overloaded(
     samples: dict[str, dict[str, Any]] | list[dict[str, Any]],
 ) -> bool:
-    """Return True if any reachable sampled build host exceeds RAM, disk, or load safety thresholds."""
-    iterable = samples.values() if isinstance(samples, dict) else samples
-    for s in iterable:
-        if not isinstance(s, dict) or not s.get("reachable"):
-            continue
-        if float(s.get("mem_pct") or 0.0) >= 90.0:
-            return True
-        disk_tot = float(s.get("disk_total_gib") or 0.0)
-        disk_free = float(s.get("disk_free_gib") or 0.0)
-        disk_pct = float(s.get("disk_pct") or 0.0)
-        if disk_tot > 0.0 and (disk_free < 20.0 or (disk_pct >= 95.0 and disk_free < 50.0)):
-            return True
-        cpus = max(1, int(s.get("cpus") or 1))
-        load_1m = float(s.get("load_1m") or 0.0)
-        if load_1m > max(8.0, float(cpus) * 2.0):
-            return True
+    """Return True if local host is overloaded OR all reachable SSH offload hosts are overloaded.
+
+    When passed a single host sample `[s]`, checks that host directly so per-host routing
+    can isolate an overloaded SSH host without freezing dispatch while other SSH hosts are healthy.
+    """
+    items = list(samples.values()) if isinstance(samples, dict) else list(samples)
+    reachable = [s for s in items if isinstance(s, dict) and s.get("reachable")]
+    if not reachable:
+        return False
+    local_hosts = [s for s in reachable if str(s.get("host_id") or "") == "local"]
+    ssh_hosts = [s for s in reachable if str(s.get("host_id") or "") != "local"]
+    if any(_is_single_host_overloaded(s) for s in local_hosts):
+        return True
+    if ssh_hosts and all(_is_single_host_overloaded(s) for s in ssh_hosts):
+        return True
     return False
 
 

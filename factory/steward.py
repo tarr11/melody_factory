@@ -320,14 +320,23 @@ def detect_steward_incidents(
                     )
                 )
 
-    # 5d. Systemic wall-limit churn (>= 4 runaway_lane stops in 6h across the fleet)
+    # 5d. Systemic wall-limit churn (>= 4 runaway_lane stops in 6h across the fleet, with >=1 new since last churn)
     if "wall_limit_churn" not in recently_handled_fleet:
+        last_churn_ts = max(
+            (
+                float(a.get("created_at") or 0.0)
+                for a in recent_actions
+                if str(a.get("incident_kind") or "") == "wall_limit_churn"
+            ),
+            default=0.0,
+        )
         recent_runaways = [
             a for a in recent_actions
             if str(a.get("incident_kind") or "") == "runaway_lane"
             and (ts - float(a.get("created_at") or 0.0)) < 21600.0
         ]
-        if len(recent_runaways) >= 4:
+        has_new_runaway = any(float(a.get("created_at") or 0.0) > last_churn_ts for a in recent_runaways)
+        if len(recent_runaways) >= 4 and has_new_runaway:
             by_item: dict[str, int] = {}
             for a in recent_runaways:
                 it_name = str(a.get("item") or "?")
