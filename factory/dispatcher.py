@@ -529,7 +529,10 @@ class Dispatcher:
                 )
             t_wt0 = time.time()
             branch_name = f"factory/{slug}"
-            preserve_commits = next_round >= 2 and row.last_failure_sig not in {
+            had_stopped_prior = bool(
+                recent_item_runs and str(recent_item_runs[0].get("status") or "") == "stopped"
+            )
+            preserve_commits = (next_round >= 2 or had_stopped_prior) and row.last_failure_sig not in {
                 "review_reject:language_violation",
                 "review_reject:workaround",
             }
@@ -913,6 +916,17 @@ class Dispatcher:
             try:
                 self._killpg(pgid, sig)
             except ProcessLookupError:
+                pass
+        wt_path = self.config.worktrees_root / str(run["worktree_slug"])
+        if (wt_path / ".git").exists():
+            try:
+                from .worker import commit_all_changes
+
+                commit_all_changes(
+                    wt_path,
+                    f"WIP({run['item']}): checkpoint uncommitted edits before stop",
+                )
+            except Exception:
                 pass
         self.store.finish_run_record(run_id, status="stopped", exit_code=-int(sig), now=now)
         self.store.release_worktree_lock(str(run["worktree_slug"]), run_id=run_id)

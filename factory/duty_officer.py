@@ -364,7 +364,67 @@ def run_duty_audit(
         applied_note = f"[Factory Bug] {decision.diagnosis}"
 
     elif decision.action == "escalate_to_doug":
-        applied_note = f"[Needs Doug] {decision.question_for_doug}"
+        from .proxy import adjudicate_escalation_via_proxy
+        from .state import WorkItemRow
+
+        target_row = store.get_item(decision.item) if decision.item else None
+        if target_row is None:
+            target_row = WorkItemRow(
+                item="_fleet",
+                title="Factory Duty Officer Audit",
+                tier=1,
+                task_class="diagnosis",
+                requires_spec=False,
+                on_milestone=False,
+                status="running",
+                spec_text="Whole-factory shipping and health audit.",
+                spec_sha256=None,
+                allowed_languages=(),
+                spec_approved_by="system",
+                spec_approved_at=None,
+                round_count=1,
+                max_rounds=4,
+                cap_lifted=False,
+                consecutive_failures=1,
+                last_failure_sig="duty_audit",
+                diagnosis_note=decision.diagnosis,
+                park_reason=None,
+                branch_ref=None,
+                head_sha=None,
+            )
+        p_dec = adjudicate_escalation_via_proxy(
+            config=cfg,
+            store=store,
+            router=router,
+            quotas=quotas,
+            item=target_row,
+            run_id=None,
+            source_role="duty_officer",
+            question=decision.question_for_doug,
+            recommendation=decision.recommendation or decision.diagnosis,
+            now=ts,
+        )
+        if p_dec.action == "decide_and_continue":
+            applied_note = f"[Product Proxy decided]: {p_dec.decision_made} (Why: {p_dec.why})"
+            if decision.item and store.get_item(decision.item) is not None:
+                store.update_item_state(
+                    decision.item,
+                    status="queued",
+                    consecutive_failures=0,
+                    park_reason=None,
+                    diagnosis_note=f"[Duty Officer -> Proxy]: {p_dec.decision_made}",
+                    now=ts,
+                )
+        else:
+            applied_note = f"[Proxy escalated to Owner ({p_dec.reserved_reason})]: {p_dec.decision_made}"
+            if decision.item and store.get_item(decision.item) is not None:
+                store.update_item_state(
+                    decision.item,
+                    status="parked_for_doug",
+                    park_reason=p_dec.decision_made,
+                    diagnosis_note=f"[Duty Officer -> Proxy reserved ({p_dec.reserved_reason})]: {p_dec.decision_made}",
+                    now=ts,
+                )
 
     else:
         applied_note = "Factory healthy"

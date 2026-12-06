@@ -18,7 +18,7 @@ Respond with ONLY a single JSON object matching one of these actions:
 - `enqueue_master_fix`: `master` is red with no active repair item. Provide `item` (e.g. `MASTER-...`), `title`, `task_class`, and a concise `spec_text` containing `item:`, `allowed_languages:`, `Outcome:`, `Evidence:`, `Sketch:`, and `Non-goals:`.
 - `pause_and_flag_item`: A specific work item is churning without converging and needs human/split intervention. Provide `item`, `diagnosis`, and `evidence`.
 - `flag_factory_bug`: The bottleneck is in factory orchestration, review/gate loops, or build infrastructure. Provide `diagnosis`, `evidence`, and `fix_scope`.
-- `escalate_to_doug`: A genuine product, scope, or gate-policy decision is needed. Provide `question_for_doug`, `recommendation`, and `evidence`.
+- `escalate_to_doug`: A genuine product, scope, or gate-policy decision is needed (routed to the owner's Product Proxy first, and escalated to the owner only if reserved). Provide `question_for_doug`, `recommendation`, and `evidence`.
 
 JSON schema:
 {"action": "healthy" | "enqueue_master_fix" | "pause_and_flag_item" | "flag_factory_bug" | "escalate_to_doug", "diagnosis": "...", "evidence": "...", "fix_scope": "", "item": "", "title": "", "task_class": "single_module_rust", "spec_text": "", "question_for_doug": "", "recommendation": ""}
