@@ -32,6 +32,7 @@ VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
         "healthy",
         "enqueue_master_fix",
         "pause_and_flag_item",
+        "retry_gap_recovery",
         "flag_factory_bug",
         "escalate_to_doug",
     }
@@ -51,6 +52,7 @@ class DutyDecision:
     evidence: str
     fix_scope: str = ""
     item: str = ""
+    gap_id: int | None = None
     title: str = ""
     task_class: str = "single_module_rust"
     spec_text: str = ""
@@ -148,6 +150,16 @@ def should_run_duty_audit(
         if not has_master_repair and since_last >= RED_MASTER_RECHECK_SEC:
             return (True, "master_deferred_failed_without_repair")
 
+    # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock)
+    try:
+        paused_gap = store._conn.execute(
+            "SELECT gap_id FROM gap_recoveries WHERE status='paused_diagnosis' LIMIT 1"
+        ).fetchone()
+    except Exception:
+        paused_gap = None
+    if paused_gap is not None and since_last >= RED_MASTER_RECHECK_SEC:
+        return (True, f"gap_recovery_paused_diagnosis:gap_id={paused_gap[0]}")
+
     # 2. Zero landings in the last 3 hours while work is active
     landed_recently = any(
         it.status == "landed" and (ts - float(it.updated_at or 0.0)) < STALL_LANDING_WINDOW_SEC
@@ -206,6 +218,13 @@ def parse_duty_json(
     evidence = str(parsed.get("evidence") or "").strip()
     fix_scope = str(parsed.get("fix_scope") or "").strip()
     item = str(parsed.get("item") or "").strip()
+    raw_gap_id = parsed.get("gap_id")
+    gap_id: int | None = None
+    if raw_gap_id is not None and str(raw_gap_id).strip() != "":
+        try:
+            gap_id = int(raw_gap_id)
+        except (TypeError, ValueError):
+            raise ValueError(f"invalid gap_id {raw_gap_id!r}")
     title = str(parsed.get("title") or "").strip()
     task_class = str(parsed.get("task_class") or "single_module_rust").strip()
     spec_text = str(parsed.get("spec_text") or "").strip()
@@ -214,6 +233,8 @@ def parse_duty_json(
 
     if action == "pause_and_flag_item" and not item:
         raise ValueError("pause_and_flag_item requires non-empty 'item'")
+    if action == "retry_gap_recovery" and gap_id is None:
+        raise ValueError("retry_gap_recovery requires integer 'gap_id'")
     if action == "enqueue_master_fix" and (not item or not spec_text):
         raise ValueError("enqueue_master_fix requires 'item' and 'spec_text'")
     if action == "escalate_to_doug" and not q_doug:
@@ -225,6 +246,7 @@ def parse_duty_json(
         evidence=evidence,
         fix_scope=fix_scope,
         item=item,
+        gap_id=gap_id,
         title=title,
         task_class=task_class,
         spec_text=spec_text,
@@ -359,6 +381,13 @@ def run_duty_audit(
                 now=ts,
             )
             applied_note = f"Paused {decision.item} for intervention"
+
+    elif decision.action == "retry_gap_recovery" and decision.gap_id is not None:
+        from . import gap_recovery_state
+
+        note = (decision.fix_scope or decision.diagnosis or "Duty Officer diagnosed restart").strip()
+        gap_recovery_state.restart(store, decision.gap_id, note, now=ts)
+        applied_note = f"Restarted gap_id={decision.gap_id} recovery into drafting"
 
     elif decision.action == "flag_factory_bug":
         applied_note = f"[Factory Bug] {decision.diagnosis}"
