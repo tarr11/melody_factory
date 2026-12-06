@@ -1,7 +1,7 @@
 """Autonomous Factory Steward (Duty Officer) for the Melody Software Factory.
 
 Dormant (zero tokens, zero latency) on healthy ticks. Wakes ONLY on anomalies:
-  1. `runaway_lane`: Running worker exceeds stage wall-clock budget (`design`: 25m, `build`: 60m).
+  1. `runaway_lane`: Running worker is idle with no progress (`build` idle >= 20m) or exceeds hard ceiling (`design`: 25m, `build`: 180m).
   2. `paused_diagnosis`: Item hit `>= diagnosis_pause_failures` consecutive failures without diagnosis.
   3. `reviewer_error_loop`: Item hit `>= 2` consecutive `reviewer_error` runs without advancing.
   4. `coupled_gate_failure`: Item failed `push-gate.sh` while sibling items in the same `group_id`
@@ -64,13 +64,99 @@ class StewardDecision:
     steward_effort: str = "high"
 
 
+def _latest_worker_activity_ts(
+    config: FactoryConfig,
+    run: dict[str, Any],
+    *,
+    started_at: float,
+) -> float:
+    """Return latest observed progress timestamp (log write, worktree edit/commit, or Cargo offload job)."""
+    latest = float(started_at)
+
+    log_path_raw = run.get("log_path")
+    if log_path_raw:
+        lp = Path(str(log_path_raw))
+        try:
+            st = lp.stat()
+            if st.st_size > 0 and st.st_mtime > latest:
+                latest = st.st_mtime
+        except OSError:
+            pass
+
+    slug = str(run.get("worktree_slug") or "").strip()
+    wt = (config.worktrees_root / slug) if slug else None
+    if wt is not None and wt.is_dir():
+        if (wt / ".git").exists():
+            try:
+                ct = subprocess.run(
+                    ["git", "-C", str(wt), "log", "-n", "1", "--format=%ct"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if ct.returncode == 0 and ct.stdout.strip():
+                    latest = max(latest, float(ct.stdout.strip()))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            try:
+                st_proc = subprocess.run(
+                    ["git", "-C", str(wt), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if st_proc.returncode == 0:
+                    for ln in st_proc.stdout.splitlines()[:40]:
+                        rel = ln[3:].strip().split(" -> ")[-1].strip('"')
+                        if not rel:
+                            continue
+                        try:
+                            mt = (wt / rel).stat().st_mtime
+                            if mt > latest:
+                                latest = mt
+                        except OSError:
+                            continue
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        offload_dir = getattr(config, "cargo_offload_dir", None) or (Path.home() / ".cache" / "melody-cargo-offload")
+        req_root = Path(offload_dir) / "requests"
+        if req_root.is_dir():
+            wt_str = str(wt)
+            try:
+                for rj in req_root.glob("*/*/request.json"):
+                    try:
+                        st_r = rj.stat()
+                        if st_r.st_mtime <= latest:
+                            continue
+                        rec = json.loads(rj.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(rec, dict) and str(rec.get("repo") or "") == wt_str:
+                            latest = max(latest, st_r.st_mtime)
+                            for child in rj.parent.iterdir():
+                                try:
+                                    cm = child.stat().st_mtime
+                                    if cm > latest:
+                                        latest = cm
+                                except OSError:
+                                    continue
+                    except (OSError, json.JSONDecodeError):
+                        continue
+            except OSError:
+                pass
+
+    return latest
+
+
 def detect_steward_incidents(
     config: FactoryConfig,
     store: FactoryStore,
     *,
     now: float | None = None,
     design_max_min: float = 25.0,
-    build_max_min: float = 60.0,
+    build_max_min: float = 180.0,
+    build_idle_max_min: float = 20.0,
 ) -> list[StewardIncident]:
     """Scan SQLite in <1ms for anomalies requiring Steward intervention."""
     ts = time.time() if now is None else now
@@ -90,7 +176,7 @@ def detect_steward_incidents(
         if (ts - float(a.get("created_at") or 0.0)) < 120.0
     }
 
-    # 1. Runaway / wedged active lanes
+    # 1. Runaway / wedged active lanes (inactivity-based for build + hard ceiling backstop)
     for run in store.list_active_runs():
         rid = str(run["run_id"])
         item_id = str(run["item"])
@@ -101,14 +187,42 @@ def detect_steward_incidents(
         started = float(run.get("started_at") or ts)
         elapsed_m = max(0.0, (ts - started) / 60.0)
         stage = str(run.get("stage") or "build")
-        limit_m = design_max_min if stage == "design" else build_max_min
-        if elapsed_m >= limit_m:
+        if stage == "design":
+            if elapsed_m >= design_max_min:
+                incidents.append(
+                    StewardIncident(
+                        kind="runaway_lane",
+                        item=item_id,
+                        run_id=rid,
+                        summary=f"Run {rid} ({run.get('pool')}:{run.get('model')}) exceeded design wall limit ({elapsed_m:.1f}m >= {design_max_min:.0f}m)",
+                        severity_round=2,
+                        elapsed_min=elapsed_m,
+                    )
+                )
+                seen_items.add(item_id)
+            continue
+
+        last_act = _latest_worker_activity_ts(config, run, started_at=started)
+        idle_m = max(0.0, (ts - last_act) / 60.0)
+        if elapsed_m >= build_max_min:
             incidents.append(
                 StewardIncident(
                     kind="runaway_lane",
                     item=item_id,
                     run_id=rid,
-                    summary=f"Run {rid} ({run.get('pool')}:{run.get('model')}) exceeded {stage} wall limit ({elapsed_m:.1f}m >= {limit_m:.0f}m)",
+                    summary=f"Run {rid} ({run.get('pool')}:{run.get('model')}) exceeded build hard ceiling ({elapsed_m:.1f}m >= {build_max_min:.0f}m; idle {idle_m:.1f}m)",
+                    severity_round=2,
+                    elapsed_min=elapsed_m,
+                )
+            )
+            seen_items.add(item_id)
+        elif elapsed_m >= build_idle_max_min and idle_m >= build_idle_max_min:
+            incidents.append(
+                StewardIncident(
+                    kind="runaway_lane",
+                    item=item_id,
+                    run_id=rid,
+                    summary=f"Run {rid} ({run.get('pool')}:{run.get('model')}) stalled with no worktree/Cargo/log activity for {idle_m:.1f}m >= {build_idle_max_min:.0f}m (elapsed {elapsed_m:.1f}m)",
                     severity_round=2,
                     elapsed_min=elapsed_m,
                 )

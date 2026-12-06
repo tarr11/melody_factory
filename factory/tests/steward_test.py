@@ -504,6 +504,61 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_build_runaway_uses_inactivity_not_short_wall_clock(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = FactoryConfig(
+                state_db_path=root / "factory.sqlite3",
+                worktrees_root=root / "wts",
+                score_gaps_dir=root / "gaps",
+                runs_dir=root / "runs",
+                repo_root=root,
+                pools={"codex": PoolConfig("codex")},
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                log_p = cfg.effective_runs_dir / "run-active" / "worker.log"
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                log_p.write_text("compiling...\n", encoding="utf-8")
+
+                t0 = 10000.0
+                store.upsert_item("big-build", "Big build", pipeline_stage="build", requires_spec=False, now=t0)
+                store.update_item_state("big-build", status="running", round_count=1, now=t0)
+                store.record_run_start(
+                    run_id="run-active",
+                    item="big-build",
+                    worktree_slug="big-build",
+                    round_number=1,
+                    arm_key="compiler_k3_core:sol:high:codex",
+                    pid=55555,
+                    pgid=55555,
+                    stage="build",
+                    model="sol",
+                    effort="high",
+                    pool="codex",
+                    log_path=str(log_p),
+                    now=t0,
+                )
+                # At t0 + 75m, log was updated 2m ago -> NOT runaway (old 60m wall would have killed it!)
+                os.utime(log_p, (t0 + 73 * 60.0, t0 + 73 * 60.0))
+                self.assertEqual(detect_steward_incidents(cfg, store, now=t0 + 75 * 60.0), [])
+
+                # At t0 + 95m (22m since last activity >= 20m idle limit) -> flagged as stalled!
+                incs = detect_steward_incidents(cfg, store, now=t0 + 95 * 60.0)
+                self.assertEqual(len(incs), 1)
+                self.assertEqual(incs[0].kind, "runaway_lane")
+                self.assertIn("stalled", incs[0].summary)
+
+                # Even with fresh activity at t0 + 185m -> flagged at 180m hard ceiling!
+                os.utime(log_p, (t0 + 184 * 60.0, t0 + 184 * 60.0))
+                incs_hard = detect_steward_incidents(cfg, store, now=t0 + 185 * 60.0)
+                self.assertEqual(len(incs_hard), 1)
+                self.assertIn("hard ceiling", incs_hard[0].summary)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
