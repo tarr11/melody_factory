@@ -135,12 +135,27 @@ def unwrap_cli_output_and_usage(
     out_tok = 0
     reported_usd: float | None = None
 
-    # 1. Single JSON object envelope (`claude -p --output-format json` or `agy -p --output-format json`)
-    if stripped.startswith("{") and stripped.endswith("}"):
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError:
-            obj = None
+    # 1. Single JSON object envelope (`claude -p --output-format json` or `agy -p --output-format json`),
+    #    allowing leading status lines such as `root agent idle; waiting for 1 background task(s) to finish`.
+    obj: dict[str, Any] | None = None
+    if stripped.endswith("}"):
+        if stripped.startswith("{"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except json.JSONDecodeError:
+                obj = None
+        if obj is None:
+            idx = stripped.rfind("\n{")
+            while idx != -1:
+                try:
+                    parsed = json.loads(stripped[idx + 1 :])
+                    if isinstance(parsed, dict):
+                        obj = parsed
+                        break
+                except json.JSONDecodeError:
+                    idx = stripped.rfind("\n{", 0, idx)
         if isinstance(obj, dict) and ("usage" in obj or "total_cost_usd" in obj or "stats" in obj):
             if isinstance(obj.get("result"), str):
                 unwrapped = obj["result"]
@@ -153,17 +168,28 @@ def unwrap_cli_output_and_usage(
                     reported_usd = None
             u = obj.get("usage") or obj.get("stats") or {}
             if isinstance(u, dict):
-                # Claude separates input_tokens (uncached), cache_creation_input_tokens, cache_read_input_tokens
+                # Claude and AGY separate uncached input_tokens from cache_read[_input]_tokens
                 in_base = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
                 cache_create = int(u.get("cache_creation_input_tokens") or 0)
-                cache_read = int(u.get("cache_read_input_tokens") or u.get("cached_tokens") or u.get("cached_input_tokens") or 0)
-                if "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+                cache_read = int(
+                    u.get("cache_read_input_tokens")
+                    or u.get("cache_read_tokens")
+                    or u.get("cached_tokens")
+                    or u.get("cached_input_tokens")
+                    or 0
+                )
+                if (
+                    "cache_read_input_tokens" in u
+                    or "cache_creation_input_tokens" in u
+                    or "cache_read_tokens" in u
+                ):
                     uncached_in = in_base + cache_create
                     cached_in = cache_read
                 else:
                     cached_in = cache_read
                     uncached_in = max(0, in_base - cached_in)
-                out_tok = int(u.get("output_tokens") or u.get("candidates_token_count") or u.get("completion_tokens") or 0)
+                thinking_tok = int(u.get("thinking_tokens") or 0)
+                out_tok = int(u.get("output_tokens") or u.get("candidates_token_count") or u.get("completion_tokens") or 0) + thinking_tok
 
     # 2. Codex `--json` NDJSON stream (`turn.completed` + `item.completed`)
     if uncached_in + cached_in + out_tok == 0 and "\n" in stripped and '"turn.completed"' in stripped:
