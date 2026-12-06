@@ -920,9 +920,14 @@ class Dispatcher:
         wt_path = self.config.worktrees_root / str(run["worktree_slug"])
         if (wt_path / ".git").exists():
             try:
-                from .worker import commit_all_changes
+                from .worker import _git_commit_checked
 
-                commit_all_changes(
+                subprocess.run(
+                    ["git", "-C", str(wt_path), "add", "-A"],
+                    capture_output=True,
+                    check=False,
+                )
+                _git_commit_checked(
                     wt_path,
                     f"WIP({run['item']}): checkpoint uncommitted edits before stop",
                 )

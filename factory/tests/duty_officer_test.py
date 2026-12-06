@@ -177,6 +177,51 @@ class DutyOfficerTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_stop_run_checkpoints_uncommitted_worktree_edits(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, store, disp = self._make_env(root)
+            try:
+                wt = cfg.worktrees_root / "wip-item"
+                wt.mkdir(parents=True)
+                subprocess.run(["git", "-C", str(wt), "init", "-q"], check=True)
+                (wt / "a.txt").write_text("base\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(wt), "add", "a.txt"], check=True)
+                subprocess.run(
+                    ["git", "-C", str(wt), "-c", "user.name=Test", "-c", "user.email=t@t", "commit", "-q", "-m", "base"],
+                    check=True,
+                )
+                (wt / "a.txt").write_text("edited\n", encoding="utf-8")
+
+                store.upsert_item("wip-item", "WIP item", pipeline_stage="build", requires_spec=False)
+                store.update_item_state("wip-item", status="running", round_count=1)
+                store.record_run_start(
+                    run_id="run-wip-1",
+                    item="wip-item",
+                    worktree_slug="wip-item",
+                    round_number=1,
+                    arm_key="single_module_rust:sol:medium:codex",
+                    pid=999999,
+                    pgid=999999,
+                    stage="build",
+                    model="sol",
+                    effort="medium",
+                    pool="codex",
+                )
+                disp._killpg = lambda _pgid, _sig: None  # type: ignore[method-assign]
+                self.assertTrue(disp.stop_run_by_session_id("run-wip-1"))
+                msg = subprocess.run(
+                    ["git", "-C", str(wt), "log", "-n", "1", "--pretty=%s"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.strip()
+                self.assertIn("WIP(wip-item)", msg)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
