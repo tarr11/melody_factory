@@ -64,21 +64,21 @@ MELODY_CLASS_STAGE: dict[str, str] = {
 }
 
 # Minimum model-card ceiling_tier required to be eligible for each Melody task class.
-# Enforces upward pruning: tier-1 mini/fast models (terra, haiku, hydrogen) can never
-# be configured onto tier-2/tier-3 multi-crate, compiler/K3, or adversarial review classes.
+# Open by default (tier 1 across all classes) so the bandit explores all models and
+# effort strengths and filters weak/expensive arms empirically rather than by static guesses.
 MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
     "scoped_spec_draft": 1,
-    "architectural_design": 2,
-    "design_review": 2,
-    "review_chair": 2,
-    "product_proxy": 2,
+    "architectural_design": 1,
+    "design_review": 1,
+    "review_chair": 1,
+    "product_proxy": 1,
     "mechanical_sync": 1,
     "score_ui": 1,
-    "score_workflow": 2,
+    "score_workflow": 1,
     "single_module_rust": 1,
-    "cross_crate_plumbing": 2,
-    "compiler_k3_core": 2,
-    "diff_review": 2,
+    "cross_crate_plumbing": 1,
+    "compiler_k3_core": 1,
+    "diff_review": 1,
     "diagnosis": 1,
 }
 
@@ -172,9 +172,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ModelCardSpec(
         pool="codex",
         model="sol",
-        supported_efforts=("low", "medium", "high", "xhigh"),
+        supported_efforts=("low", "medium", "high", "xhigh", "max"),
         ceiling_tier=2,
-        effort_quota_priors={"low": 0.6, "medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        effort_quota_priors={"low": 0.6, "medium": 1.2, "high": 2.0, "xhigh": 3.2, "max": 4.5},
         input_usd_per_mtok=1.50,
         cached_input_usd_per_mtok=0.375,
         output_usd_per_mtok=6.00,
@@ -206,9 +206,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ModelCardSpec(
         pool="claude",
         model="sonnet",
-        supported_efforts=("low", "medium", "high"),
+        supported_efforts=("low", "medium", "high", "xhigh"),
         ceiling_tier=2,
-        effort_quota_priors={"low": 0.8, "medium": 1.4, "high": 2.4},
+        effort_quota_priors={"low": 0.8, "medium": 1.4, "high": 2.4, "xhigh": 3.6},
         input_usd_per_mtok=3.00,
         cached_input_usd_per_mtok=0.30,
         output_usd_per_mtok=15.00,
@@ -275,191 +275,12 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
 # Canonical Melody class -> eligible `pool:model:effort` candidates (with optional `:tier` override).
 # Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = frontier candidate (not a retry restriction).
 DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
-    "scoped_spec_draft": (
-        "codex:terra:low:1",
-        "claude:haiku:medium:1",
-        "agy:hydrogen:high:1",
-        "codex:sol:low:1",
-        "codex:astra:low:1",
-        "claude:opus:low:1",
-        "codex:sol:medium:2",
-        "claude:sonnet:medium:2",
-        "claude:opus:medium:2",
-        "agy:neon:medium:2",
-        "codex:astra:high:3",
-        "claude:opus:high:3",
-        "claude:fable:high:3",
-    ),
-    "architectural_design": (
-        "codex:sol:high:1",
-        "claude:sonnet:high:1",
-        "agy:neon:high:1",
-        "codex:astra:medium:1",
-        "claude:opus:medium:1",
-        "claude:fable:medium:1",
-        "agy:carbon:medium:1",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "design_review": (
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "agy:neon:high:2",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "review_chair": (
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "agy:neon:high:2",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "product_proxy": (
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "agy:neon:high:2",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "mechanical_sync": (
-        "codex:terra:low:1",
-        "codex:terra:medium:1",
-        "claude:haiku:medium:1",
-        "agy:hydrogen:high:1",
-        "codex:sol:low:2",
-        "codex:astra:low:2",
-        "claude:opus:low:2",
-        "claude:fable:low:2",
-        "codex:sol:medium:3",
-        "claude:sonnet:medium:3",
-        "claude:opus:medium:3",
-    ),
-    "score_ui": (
-        "codex:terra:low:1",
-        "claude:haiku:medium:1",
-        "agy:hydrogen:high:1",
-        "codex:sol:low:1",
-        "codex:astra:low:1",
-        "claude:opus:low:1",
-        "claude:fable:low:1",
-        "codex:sol:medium:2",
-        "claude:sonnet:medium:2",
-        "claude:opus:medium:2",
-        "agy:neon:high:2",
-        "claude:opus:high:3",
-        "claude:fable:high:3",
-        "codex:astra:high:3",
-    ),
-    "score_workflow": (
-        "codex:sol:medium:1",
-        "claude:sonnet:medium:1",
-        "claude:opus:low:1",
-        "codex:astra:low:1",
-        "claude:fable:low:1",
-        "agy:neon:high:2",
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "claude:opus:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:high:3",
-        "codex:astra:high:3",
-    ),
-    "single_module_rust": (
-        "codex:terra:low:1",
-        "codex:terra:medium:1",
-        "claude:haiku:medium:1",
-        "agy:hydrogen:high:1",
-        "codex:sol:low:1",
-        "codex:astra:low:1",
-        "claude:opus:low:1",
-        "claude:fable:low:1",
-        "codex:sol:medium:2",
-        "claude:sonnet:medium:2",
-        "claude:opus:medium:2",
-        "agy:neon:medium:2",
-        "codex:astra:medium:2",
-        "claude:opus:high:3",
-        "claude:fable:high:3",
-        "codex:astra:high:3",
-    ),
-    "cross_crate_plumbing": (
-        "codex:sol:medium:1",
-        "claude:sonnet:medium:1",
-        "claude:opus:medium:1",
-        "codex:astra:medium:1",
-        "claude:fable:medium:1",
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "claude:opus:high:2",
-        "agy:neon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:high:3",
-        "codex:astra:high:3",
-    ),
-    "compiler_k3_core": (
-        "codex:sol:high:1",
-        "claude:sonnet:high:1",
-        "agy:neon:high:1",
-        "codex:astra:medium:1",
-        "claude:opus:medium:1",
-        "claude:fable:medium:1",
-        "agy:carbon:medium:1",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "diff_review": (
-        "codex:sol:high:2",
-        "claude:sonnet:high:2",
-        "agy:neon:high:2",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:carbon:high:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
-    "diagnosis": (
-        "codex:terra:medium:1",
-        "claude:haiku:high:1",
-        "agy:hydrogen:high:1",
-        "codex:astra:low:1",
-        "claude:opus:low:1",
-        "claude:fable:low:1",
-        "claude:opus:high:2",
-        "claude:fable:high:2",
-        "codex:astra:high:2",
-        "agy:neon:xhigh:2",
-        "claude:opus:xhigh:3",
-        "claude:fable:xhigh:3",
-        "codex:astra:xhigh:3",
-    ),
+    cls: tuple(
+        f"{card.pool}:{card.model}:{effort}"
+        for card in DEFAULT_MODEL_CARDS
+        for effort in card.supported_efforts
+    )
+    for cls in MELODY_CLASS_MIN_MODEL_TIER
 }
 
 
@@ -845,9 +666,9 @@ class BanditRouter:
             model = str(row["model"])
             effort = str(row.get("effort") or "high")
             pool = str(row["pool"])
-            passes = int(row.get("passes") or 0)
-            failures = int(row.get("failures") or 0)
-            obs = passes + failures
+            passes = float(row.get("passes") or 0.0)
+            failures = float(row.get("failures") or 0.0)
+            obs = int(math.ceil(passes + failures))
             if obs <= 0 and not row.get("avg_cost_usd"):
                 continue
 

@@ -208,7 +208,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 )
                 self.assertTrue(out.approved)
                 live = store.query_live_arm_stats()
-                claude_stats = [r for r in live if r["melody_class"] == "design_review" and r["model"] in {"opus", "fable"}]
+                claude_stats = [r for r in live if r["melody_class"] == "design_review" and r["pool"] == "claude"]
                 self.assertEqual(len(claude_stats), 1)
                 self.assertEqual(claude_stats[0]["failures"], 1)
                 self.assertAlmostEqual(claude_stats[0]["avg_cost_usd"], 0.22, places=3)
@@ -294,10 +294,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         opus_classes = {a.task_class for a in arms if a.pool == "claude" and a.model == "opus"}
         terra_classes = {a.task_class for a in arms if a.pool == "codex" and a.model == "terra"}
         self.assertGreaterEqual(len(opus_classes), 12)
-        self.assertEqual(
-            terra_classes,
-            {"scoped_spec_draft", "mechanical_sync", "score_ui", "single_module_rust", "diagnosis"},
-        )
+        self.assertGreaterEqual(len(terra_classes), 12)
         # Verify opus is 3x cheaper than fable per MTok on card priors
         cards = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
         self.assertLess(cards["claude:opus"].cost_prior_usd_for("high"), cards["claude:fable"].cost_prior_usd_for("high"))

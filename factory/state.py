@@ -2354,7 +2354,23 @@ class FactoryStore:
             """
             SELECT
                 COALESCE(NULLIF(w.task_class, ''), NULLIF(r.task_class, ''), 'single_module_rust') AS raw_cls,
-                SUM(CASE WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
+                SUM(
+                    CASE
+                        WHEN r.status IN ('succeeded', 'plumbing_ready')
+                             AND EXISTS (
+                                 SELECT 1 FROM runs prev
+                                 WHERE prev.item = r.item
+                                   AND prev.run_id != r.run_id
+                                   AND prev.arm_key != r.arm_key
+                                   AND prev.started_at < r.started_at
+                                   AND prev.status IN ('stopped', 'failed')
+                                   AND COALESCE(prev.exit_code, -1) NOT IN (42, 137, -2)
+                             )
+                        THEN 0.5
+                        WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1.0
+                        ELSE 0.0
+                    END
+                ) AS passes,
                 SUM(CASE WHEN r.status = 'failed' THEN 1 ELSE 0 END) AS failures,
                 AVG(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 3600.0 END) AS avg_worker_hr,
                 COUNT(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 END) AS dur_cnt
@@ -2787,7 +2803,23 @@ class FactoryStore:
                 r.pool AS pool,
                 r.model AS model,
                 NULLIF(r.effort, '') AS raw_effort,
-                SUM(CASE WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1 ELSE 0 END) AS passes,
+                SUM(
+                    CASE
+                        WHEN r.status IN ('succeeded', 'plumbing_ready')
+                             AND EXISTS (
+                                 SELECT 1 FROM runs prev
+                                 WHERE prev.item = r.item
+                                   AND prev.run_id != r.run_id
+                                   AND prev.arm_key != r.arm_key
+                                   AND prev.started_at < r.started_at
+                                   AND prev.status IN ('stopped', 'failed')
+                                   AND COALESCE(prev.exit_code, -1) NOT IN (42, 137, -2)
+                             )
+                        THEN 0.5
+                        WHEN r.status IN ('succeeded', 'plumbing_ready') THEN 1.0
+                        ELSE 0.0
+                    END
+                ) AS passes,
                 SUM(
                     CASE
                         WHEN r.status = 'failed' THEN 1
@@ -3018,8 +3050,8 @@ class FactoryStore:
             model, implied_effort = alias_models.get(raw_m, (raw_m, None))
             effort = str(raw["raw_effort"] or implied_effort or "high")
             key = (cls_name, pool, model, effort)
-            passes = int(raw["passes"] or 0)
-            failures = int(raw["failures"] or 0)
+            passes = float(raw["passes"] or 0.0)
+            failures = float(raw["failures"] or 0.0)
             c_sum = float(raw["cost_sum"] or 0.0)
             c_cnt = int(raw["cost_cnt"] or 0)
             if passes + failures <= 0 and c_cnt <= 0:

@@ -686,11 +686,7 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         self.assertEqual(opus_card.card_key, "claude:opus")
         opus_arm = ArmSpec("single_module_rust", "opus", "high", "claude", tier=3)
         self.assertEqual(opus_arm.model, "opus")
-        with self.assertRaises(ValueError):
-            build_arms_from_model_cards(
-                DEFAULT_MODEL_CARDS,
-                {"compiler_k3_core": ("codex:terra:low",)},
-            )
+        # Unsupported effort on a model card must still be rejected
         with self.assertRaises(ValueError):
             build_arms_from_model_cards(
                 DEFAULT_MODEL_CARDS,
@@ -702,7 +698,10 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         self.assertIn("mechanical_sync:astra:low:codex", mech_keys)
         self.assertIn("mechanical_sync:fable:low:claude", mech_keys)
         k3_models = {a.model for a in compiled_arms if a.task_class == "compiler_k3_core"}
-        self.assertEqual(k3_models, {"sol", "sonnet", "neon", "astra", "opus", "fable", "carbon"})
+        self.assertEqual(
+            k3_models,
+            {"terra", "haiku", "hydrogen", "sol", "sonnet", "neon", "astra", "opus", "fable", "carbon"},
+        )
 
         # 2. Design routing & design-resolved build demotion
         self.assertEqual(
@@ -943,13 +942,13 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # 2. Explicit `[[arms]]` still enforces model-card upward ceiling!
+            # 2. Explicit `[[arms]]` still enforces model-card supported_efforts!
             with self.assertRaises(ValueError):
                 FactoryConfig(
                     state_db_path=root / "bad.sqlite3",
                     worktrees_root=root / "wt",
                     score_gaps_dir=root / "gaps",
-                    arms=(ArmSpec("compiler_k3_core", "terra", "low", "codex", tier=1),),
+                    arms=(ArmSpec("compiler_k3_core", "hydrogen", "low", "agy", tier=1),),
                 )
 
             # 3. Full `pipeline_stage="design"` -> `design_review` -> `build` (gated on requires_spec!)
