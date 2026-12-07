@@ -555,6 +555,7 @@ class Dispatcher:
                 worker_packet=worker_packet,
                 worktree_path=worktree_path,
                 branch_name=branch_name,
+                base_sha=base_sha,
                 prior_review=self.store.latest_review_for_item(item_id),
                 settled_out_of_bounds=self.store.settled_out_of_bounds_topics(
                     item_id,
@@ -779,8 +780,9 @@ class Dispatcher:
         from .score_gaps import reconcile_gap_prerequisites
 
         reconcile_gap_prerequisites(self.store, now=now)
-        self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
+        self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
+        self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         if quotas is None and self.config.worker_commands:
             ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)
 
@@ -843,6 +845,8 @@ class Dispatcher:
                             str(config_path),
                             "duty-audit",
                             "--force",
+                            "--trigger-reason",
+                            _duty_reason,
                         ],
                         cwd=str(Path(__file__).resolve().parent.parent),
                         stdout=lf,

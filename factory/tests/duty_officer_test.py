@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -219,6 +220,144 @@ class DutyOfficerTests(unittest.TestCase):
                     check=True,
                 ).stdout.strip()
                 self.assertIn("WIP(wip-item)", msg)
+            finally:
+                store.close()
+
+    def test_flag_factory_bug_emits_deduped_inbox_event_and_preserves_trigger(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _cfg, store, disp = self._make_env(root)
+            try:
+
+                def _bug_audit(reason: str, _prompt: str) -> str:
+                    self.assertEqual(reason, "zero_landings_in_3h")
+                    return json.dumps({
+                        "action": "flag_factory_bug",
+                        "diagnosis": "Extended quality gate missing before cold review",
+                        "evidence": "landings #133 and #134",
+                        "fix_scope": "Run check-extended-quality.py in reviewer.py",
+                    })
+
+                res1 = run_duty_audit(
+                    disp,
+                    force=True,
+                    trigger_reason_override="zero_landings_in_3h",
+                    audit_fn=_bug_audit,
+                    now=10_000.0,
+                )
+                self.assertIsNotNone(res1)
+                self.assertEqual(res1["trigger"], "zero_landings_in_3h")
+                # Running again within 3h should deduplicate the inbox event
+                run_duty_audit(
+                    disp,
+                    force=True,
+                    trigger_reason_override="zero_landings_in_3h",
+                    audit_fn=_bug_audit,
+                    now=10_300.0,
+                )
+                evs = [
+                    e for e in store.list_inbox_events(unresolved_only=True)
+                    if e.get("category") == "factory_plumbing" and e.get("item") == "_fleet"
+                ]
+                self.assertEqual(len(evs), 1)
+                self.assertIn("zero_landings_in_3h", evs[0]["summary"])
+            finally:
+                store.close()
+
+    def test_prune_refilled_pool_cooldowns_clears_stale_multi_hour_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _cfg, store, _disp = self._make_env(root)
+            try:
+                now = 50_000.0
+                # Multi-hour stale cooldown on claude:fable + short 10m transient cooldown on claude:sonnet
+                store.record_model_cooldown("claude", "fable", cooldown_sec=72_000.0, now=now)
+                store.record_model_cooldown("claude", "sonnet", cooldown_sec=600.0, now=now)
+                quotas = {
+                    "claude": PoolQuotaSnapshot(
+                        pool_id="claude",
+                        remaining_pct=100.0,
+                        hours_until_reset=5.0,
+                        weekly_remaining_pct=31.0,
+                    ),
+                }
+                cleared = store.prune_refilled_pool_cooldowns(quotas, now=now + 60.0)
+                self.assertEqual(cleared, ["claude:fable"])
+                active = store.active_model_cooldowns(now=now + 60.0)
+                self.assertNotIn("claude:fable", active)
+                self.assertIn("claude:sonnet", active)
+            finally:
+                store.close()
+
+    def test_extended_quality_gate_rejects_before_llm_review(self) -> None:
+        from factory.reviewer import review_completed_run
+        from factory.spec import validate_acceptance_spec
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo = root / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            scripts = repo / "dev" / "scripts"
+            scripts.mkdir(parents=True)
+            eq = scripts / "check-extended-quality.py"
+            eq.write_text(
+                "import sys\nprint('extended-quality: REFUSED: emit_mode is 506 lines (>500)', file=sys.stderr)\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            (repo / "lib.rs").write_text("fn a() {}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (repo / "lib.rs").write_text("fn a() { let _x = 1; }\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-am", "edit"], check=True)
+            head_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+
+            cfg, store, _disp = self._make_env(root)
+            try:
+                store.upsert_item("EQ-1", "Quality gate test", tier=2, requires_spec=False)
+                store.record_run_start(
+                    run_id="run-eq-1",
+                    item="EQ-1",
+                    round_number=1,
+                    worktree_slug="factory-eq-1",
+                    pid=10,
+                    pgid=10,
+                    arm_key="rust:sonnet:high:claude",
+                    model="sonnet",
+                    effort="high",
+                    pool="claude",
+                )
+                item_row = store.get_item("EQ-1")
+                assert item_row is not None
+                called = []
+
+                def _should_not_run(_prompt: str, _item: object, _stage: str) -> str:
+                    called.append(True)
+                    return json.dumps({"verdict": "approve", "rejection_reason": "none", "notes": "ok"})
+
+                outcome = review_completed_run(
+                    config=cfg,
+                    store=store,
+                    item=item_row,
+                    run_id="run-eq-1",
+                    worktree_path=repo,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    worker_pool="claude",
+                    review_stage="diff_review",
+                    reviewer_fn=_should_not_run,
+                )
+                self.assertEqual(outcome.verdict, "reject")
+                self.assertEqual(outcome.reviewer_model, "extended-quality-gate")
+                self.assertIn("506 lines", outcome.notes)
+                self.assertEqual(called, [])
             finally:
                 store.close()
 

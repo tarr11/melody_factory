@@ -720,6 +720,50 @@ class FactoryStore:
             if isinstance(v, (int, float)) and float(v) > ts
         }
 
+    def prune_refilled_pool_cooldowns(
+        self,
+        quotas: dict[str, Any],
+        *,
+        min_remaining_sec: float = 3600.0,
+        min_5h_pct: float = 25.0,
+        min_weekly_pct: float = 15.0,
+        now: float | None = None,
+    ) -> list[str]:
+        """Clear stale multi-hour quota cooldowns once live pool quota has refilled above reserve."""
+        ts = time.time() if now is None else float(now)
+        raw = self.get_flag("model_cooldowns", "{}")
+        try:
+            parsed = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, dict) or not parsed:
+            return []
+        kept: dict[str, float] = {}
+        cleared: list[str] = []
+        changed = False
+        for k, v in parsed.items():
+            if not isinstance(v, (int, float)) or float(v) <= ts:
+                changed = True
+                continue
+            exp = float(v)
+            pool = str(k).split(":", 1)[0]
+            q = quotas.get(pool)
+            rem_5h = getattr(q, "remaining_pct", None) if q is not None else None
+            rem_wk = getattr(q, "weekly_remaining_pct", None) if q is not None else None
+            if (
+                (exp - ts) > min_remaining_sec
+                and rem_5h is not None
+                and float(rem_5h) >= min_5h_pct
+                and (rem_wk is None or float(rem_wk) >= min_weekly_pct)
+            ):
+                cleared.append(str(k))
+                changed = True
+                continue
+            kept[str(k)] = exp
+        if changed:
+            self.set_flag("model_cooldowns", json.dumps(kept, sort_keys=True), now=ts)
+        return cleared
+
     def upsert_item(
         self,
         item: str,

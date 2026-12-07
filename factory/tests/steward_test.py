@@ -264,7 +264,7 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             # Simulate 6 recent Cargo jobs ALL hitting hosts.json while hosts-pc2.json got 0!
             now = 5000.0
             for idx in range(6):
-                rdir = offload / "requests" / "slug-a" / f"job-{idx}"
+                rdir = offload / "requests" / f"slug-{idx % 2}" / f"job-{idx}"
                 rdir.mkdir(parents=True, exist_ok=True)
                 (rdir / "request.json").write_text(
                     json.dumps({"job": f"job-{idx}", "hosts_config": str(h1), "captured_at": now - 300.0, "phase": "terminal"}),

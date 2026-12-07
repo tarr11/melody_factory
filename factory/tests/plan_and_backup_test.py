@@ -311,6 +311,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "deferred_failed_file": "/tmp/post-landing.failed",
             "factory_repo_root": "/tmp/factory",
             "trigger_reason": "periodic_90m_audit",
+            "base_sha": "deadbeef",
         }
         for p in files:
             rendered = render_prompt(p.stem, **sample_vars)

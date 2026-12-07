@@ -262,6 +262,7 @@ def run_duty_audit(
     dispatcher: Any,
     *,
     force: bool = False,
+    trigger_reason_override: str | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     audit_fn: Callable[[str, str], str] | None = None,
     now: float | None = None,
@@ -275,7 +276,11 @@ def run_duty_audit(
     if audit_fn is None and not cfg.reviewer_commands:
         return None
 
-    due, trigger_reason = (True, "manual_force") if force else should_run_duty_audit(cfg, store, now=ts)
+    if force:
+        due = True
+        trigger_reason = (trigger_reason_override or "").strip() or "manual_force"
+    else:
+        due, trigger_reason = should_run_duty_audit(cfg, store, now=ts)
     if not due:
         return None
 
@@ -391,6 +396,25 @@ def run_duty_audit(
 
     elif decision.action == "flag_factory_bug":
         applied_note = f"[Factory Bug] {decision.diagnosis}"
+        summary_txt = f"Duty Officer flagged Factory bug ({trigger_reason}): {decision.diagnosis[:140]}"
+        detail_txt = f"{decision.diagnosis}\n\nFix scope: {decision.fix_scope}\n\nEvidence: {decision.evidence}".strip()
+        recent_events = store.list_inbox_events(unresolved_only=True)
+        already_flagged = any(
+            str(ev.get("category") or "") == "factory_plumbing"
+            and str(ev.get("item") or "") == "_fleet"
+            and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
+            and (ts - float(ev.get("created_at") or 0.0)) < 10800.0
+            for ev in recent_events
+        )
+        if not already_flagged:
+            store.add_inbox_event(
+                category="factory_plumbing",
+                item="_fleet",
+                summary=summary_txt,
+                detail=detail_txt,
+                push_notify=False,
+                now=ts,
+            )
 
     elif decision.action == "escalate_to_doug":
         from .proxy import adjudicate_escalation_via_proxy

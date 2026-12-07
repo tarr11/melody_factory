@@ -520,6 +520,15 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     pool_quotas = load_persisted_quotas(store)
     if not pool_quotas:
         pool_quotas = {pid: asdict(s) for pid, s in collect_live_quotas(config, None).items()}
+    raw_duty = store.get_flag("last_duty_audit_json", "")
+    duty_audit: dict[str, Any] | None = None
+    if raw_duty:
+        try:
+            parsed_duty = json.loads(raw_duty)
+            if isinstance(parsed_duty, dict):
+                duty_audit = parsed_duty
+        except json.JSONDecodeError:
+            duty_audit = None
     return {
         "budget": asdict(budget),
         "metrics": asdict(snap),
@@ -531,6 +540,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
         "recent_reviews": recent_reviews,
         "recent_landings": recent_landings,
         "proxy_decisions": proxy_decisions,
+        "duty_audit": duty_audit,
         "plan_counts": store.plan_registry_counts(),
         "latest_backup": _read_latest_backup_manifest(config),
         "specs": specs_list,

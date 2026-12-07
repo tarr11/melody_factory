@@ -18,6 +18,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import time
 from typing import Any, Callable
 
@@ -1066,6 +1067,69 @@ def review_completed_run(
             changed_paths=changed_paths,
             duration_sec=t_cit1 - t0,
         )
+
+    ext_quality_script = worktree_path / "dev" / "scripts" / "check-extended-quality.py"
+    if review_stage == "diff_review" and ext_quality_script.is_file():
+        t_eq0 = time.time()
+        try:
+            eq_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ext_quality_script),
+                    "--repo",
+                    str(worktree_path),
+                    "--base",
+                    base_sha,
+                    "--head",
+                    head_sha,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            eq_rc = eq_proc.returncode
+            eq_out = (eq_proc.stderr or eq_proc.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            eq_rc = 0
+            eq_out = f"skipped:{exc}"
+        t_eq1 = time.time()
+        store.record_phase_span(
+            run_id=run_id,
+            item=item.item,
+            phase="extended_quality_gate",
+            started_at=t_eq0,
+            ended_at=t_eq1,
+            detail=f"rejected:rc={eq_rc}" if eq_rc != 0 else "pass",
+        )
+        if eq_rc != 0:
+            err_lines = [ln.strip() for ln in eq_out.splitlines() if ln.strip()][:8]
+            notes = "Extended quality ratchet refused diff before cold review: " + "; ".join(err_lines)
+            store.record_review(
+                run_id=run_id,
+                item=item.item,
+                stage=review_stage,
+                reviewer_pool="mechanical",
+                reviewer_model="extended-quality-gate",
+                spec_sha256=spec_sha,
+                diff_sha256=diff_sha256,
+                verdict="reject",
+                rejection_reason="overengineering",
+                notes=notes,
+                duration_sec=t_eq1 - t0,
+                now=now,
+            )
+            return ReviewOutcome(
+                verdict="reject",
+                rejection_reason="overengineering",
+                notes=notes,
+                reviewer_pool="mechanical",
+                reviewer_model="extended-quality-gate",
+                diff_sha256=diff_sha256,
+                changed_paths=changed_paths,
+                duration_sec=t_eq1 - t0,
+            )
 
     # Layer 3: Cold cross-vendor subtractive & runtime pre-screen
     rev_start = time.time()

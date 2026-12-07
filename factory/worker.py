@@ -309,6 +309,7 @@ def write_worker_brief(
     worker_packet: str,
     worktree_path: Path,
     branch_name: str,
+    base_sha: str = "origin/master",
     prior_review: dict[str, Any] | None = None,
     settled_out_of_bounds: list[dict[str, str]] | None = None,
 ) -> Path:
@@ -352,6 +353,7 @@ def write_worker_brief(
             "worker_build",
             worktree_path=worktree_path,
             branch_name=branch_name,
+            base_sha=base_sha,
             memory_bullet=memory_bullet,
             allowed_languages=allowed,
             item_id=row.item,

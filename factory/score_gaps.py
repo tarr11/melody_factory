@@ -89,6 +89,21 @@ def resolve_gap_tx(store: FactoryStore, item: str, *, gap_id: int,
         "UPDATE work_items SET status = ?, diagnosis_note = ?, park_reason = ?, updated_at = ? WHERE item = ?",
         ("queued" if kind == "false_gap" else "parked_score_gap", evidence,
          None if kind == "false_gap" else row.park_reason, ts, item))
+    if kind == "false_gap":
+        gap_row = store._conn.execute(
+            "SELECT compiler_item FROM score_gaps WHERE id = ?",
+            (gap_id,),
+        ).fetchone()
+        c_item = str(gap_row["compiler_item"] or "").strip() if gap_row else ""
+        if c_item:
+            store._conn.execute(
+                """
+                UPDATE work_items
+                SET status = 'cancelled', park_reason = 'false_gap_placeholder', updated_at = ?
+                WHERE item = ? AND status = 'queued' AND spec_sha256 IS NULL AND spec_approved_by IS NULL
+                """,
+                (ts, c_item),
+            )
     if kind == "needs_spec":
         store._add_inbox_event_tx(category="factory_plumbing", item=item,
             summary=f"Preparing reviewed compiler prerequisite scope for {item}", detail=evidence,

@@ -146,6 +146,44 @@ def _latest_worker_activity_ts(
             except OSError:
                 pass
 
+    # JSON-buffered CLI pools (claude / agy) hold stdout until exit, so worker.log can stay 0B
+    # while the agent is actively streaming tool calls to its local JSONL transcript.
+    pool = str(run.get("pool") or "").strip().lower()
+    run_id = str(run.get("run_id") or "").strip()
+    if pool == "claude" and slug:
+        claude_projects = Path.home() / ".claude" / "projects"
+        if claude_projects.is_dir():
+            try:
+                for proj_dir in claude_projects.iterdir():
+                    if slug not in proj_dir.name or not proj_dir.is_dir():
+                        continue
+                    for tf in proj_dir.glob("*.jsonl"):
+                        try:
+                            mt = tf.stat().st_mtime
+                            if mt > latest:
+                                latest = mt
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+    elif pool == "agy" and (slug or run_id):
+        agy_brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        if agy_brain.is_dir():
+            try:
+                for tf in agy_brain.glob("*/.system_generated/logs/transcript.jsonl"):
+                    try:
+                        mt = tf.stat().st_mtime
+                        if mt <= latest:
+                            continue
+                        with tf.open("r", encoding="utf-8", errors="replace") as fh:
+                            head_txt = fh.read(8192)
+                        if (run_id and run_id in head_txt) or (slug and slug in head_txt):
+                            latest = mt
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
     return latest
 
 
@@ -376,6 +414,7 @@ def detect_steward_incidents(
             off_dir = eff_offload or (Path.home() / ".cache" / "melody-cargo-offload")
             req_root = off_dir / "requests"
             counts_by_file = {s.hosts_file: 0 for s in reachable_ssh}
+            distinct_repos: set[str] = set()
             if req_root.is_dir():
                 default_hfile = str(off_dir / "hosts.json")
                 for rj in req_root.glob("*/*/request.json"):
@@ -393,9 +432,12 @@ def detect_steward_incidents(
                     hcfg = str(rec.get("hosts_config") or default_hfile)
                     if hcfg in counts_by_file:
                         counts_by_file[hcfg] += 1
+                        wt_key = str(rec.get("repo") or rj.parent.parent.name or "").strip()
+                        if wt_key:
+                            distinct_repos.add(wt_key)
             total_jobs = sum(counts_by_file.values())
             starved = [s for s in reachable_ssh if counts_by_file.get(s.hosts_file, 0) == 0]
-            if total_jobs >= 6 and starved:
+            if total_jobs >= 6 and len(distinct_repos) >= 2 and starved:
                 dist_str = ", ".join(f"{Path(k).name}={v}" for k, v in sorted(counts_by_file.items()))
                 starved_names = ", ".join(f"{s.host_id} ({Path(s.hosts_file).name})" for s in starved)
                 incidents.append(

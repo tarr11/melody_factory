@@ -130,6 +130,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     duty_p = sub.add_parser("duty-audit", help="Run Whole-Factory Duty Officer shipping & health audit")
     duty_p.add_argument("--force", action="store_true", help="Run immediately regardless of periodic interval")
+    duty_p.add_argument("--trigger-reason", default=None, help="Preserve the trigger reason when spawned by tick()")
 
     sub.add_parser("gap-recovery", help="Advance one pending Score gap recovery stage (draft/proxy/review)")
 
@@ -418,7 +419,12 @@ def main(argv: list[str] | None = None) -> int:
             from .duty_officer import run_duty_audit
 
             quotas = collect_live_quotas(cfg, store)
-            res = run_duty_audit(dispatcher, force=bool(args.force), quotas=quotas)
+            res = run_duty_audit(
+                dispatcher,
+                force=bool(args.force),
+                trigger_reason_override=args.trigger_reason,
+                quotas=quotas,
+            )
             print(json.dumps(res or {"skipped": True}, indent=2, sort_keys=True))
             return 0
 
