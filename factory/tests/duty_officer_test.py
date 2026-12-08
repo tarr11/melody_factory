@@ -361,6 +361,35 @@ class DutyOfficerTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_prune_disallowed_paths_keeps_valid_work_and_reverts_disallowed(self) -> None:
+        from factory.worker import prune_disallowed_paths_in_worktree
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+            (repo / "lib.rs").write_text("fn a() {}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True)
+            base_sha = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            (repo / "lib.rs").write_text("fn a() { let x = 1; let _ = x; }\n", encoding="utf-8")
+            (repo / "stray.score").write_text("app Bad {}\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "work"], check=True)
+
+            pruned = prune_disallowed_paths_in_worktree(
+                worktree_path=repo,
+                base_sha=base_sha,
+                allowed_languages=("rust",),
+            )
+            self.assertEqual(pruned, ["stray.score"])
+            self.assertFalse((repo / "stray.score").exists())
+            self.assertIn("let x = 1", (repo / "lib.rs").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

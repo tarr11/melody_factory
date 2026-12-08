@@ -47,6 +47,7 @@ from .worker import (
     build_real_merge_and_gate_fn,
     poll_and_advance_runs,
     prepare_git_worktree,
+    prune_disallowed_paths_in_worktree,
     resolve_base_sha,
     write_worker_brief,
 )
@@ -407,6 +408,22 @@ class Dispatcher:
 
         return selected
 
+    def _apply_offload_host_env(self, worker_env: dict[str, str], slug: str) -> str | None:
+        selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
+        if selected_hosts:
+            worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
+            legacy_codex_dir = self.config.state_db_path.parent.parent / "codex"
+            if legacy_codex_dir.is_dir():
+                marker = legacy_codex_dir / f"build-host.{slug}"
+                try:
+                    if Path(selected_hosts).name.startswith("hosts-pc2"):
+                        marker.write_text("pc2\n", encoding="utf-8")
+                    else:
+                        marker.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return selected_hosts
+
     def dispatch_one(
         self,
         item_id: str,
@@ -504,19 +521,7 @@ class Dispatcher:
             worktree_path.mkdir(parents=True, exist_ok=True)
             cmd = cmd_builder(row, routing, worktree_path)
             worker_env = dict(os.environ)
-            selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
-            if selected_hosts:
-                worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
-                legacy_codex_dir = self.config.state_db_path.parent.parent / "codex"
-                if legacy_codex_dir.is_dir():
-                    marker = legacy_codex_dir / f"build-host.{slug}"
-                    try:
-                        if Path(selected_hosts).name.startswith("hosts-pc2"):
-                            marker.write_text("pc2\n", encoding="utf-8")
-                        else:
-                            marker.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            self._apply_offload_host_env(worker_env, slug)
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -534,10 +539,7 @@ class Dispatcher:
                 and str(recent_item_runs[0].get("status") or "")
                 in {"stopped", "score_gap", "quota_exhausted"}
             )
-            preserve_commits = (next_round >= 2 or had_resumable_prior) and row.last_failure_sig not in {
-                "review_reject:language_violation",
-                "review_reject:workaround",
-            }
+            preserve_commits = next_round >= 2 or had_resumable_prior
             prepare_git_worktree(
                 repo_root=self.config.repo_root,
                 worktree_path=worktree_path,
@@ -546,6 +548,12 @@ class Dispatcher:
                 fetch_origin=self.config.fetch_origin_on_worktree_setup,
                 preserve_ahead_commits=preserve_commits,
             )
+            if preserve_commits and row.allowed_languages:
+                prune_disallowed_paths_in_worktree(
+                    worktree_path=worktree_path,
+                    base_sha=base_sha,
+                    allowed_languages=row.allowed_languages,
+                )
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
             brief_path = write_worker_brief(
@@ -571,9 +579,7 @@ class Dispatcher:
                 brief_path=brief_path,
             )
             worker_env = dict(os.environ)
-            selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
-            if selected_hosts:
-                worker_env["MELODY_CARGO_HOSTS"] = selected_hosts
+            self._apply_offload_host_env(worker_env, slug)
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid

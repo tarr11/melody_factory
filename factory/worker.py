@@ -213,6 +213,75 @@ def prepare_git_worktree(
     return max(0.0, time.time() - t0)
 
 
+def prune_disallowed_paths_in_worktree(
+    *,
+    worktree_path: Path,
+    base_sha: str,
+    allowed_languages: tuple[str, ...],
+) -> list[str]:
+    """Revert only paths outside `allowed_languages` (or `docs/plan-reviews/`) back to `base_sha`."""
+    if not allowed_languages or not (worktree_path / ".git").exists():
+        return []
+    from .spec import check_diff_against_sealed_languages
+
+    names_proc = subprocess.run(
+        ["git", "-C", str(worktree_path), "diff", "--name-only", "--no-renames", base_sha, "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if names_proc.returncode != 0:
+        return []
+    changed = [p.strip() for p in names_proc.stdout.splitlines() if p.strip()]
+    if not changed:
+        return []
+    bad: list[str] = []
+    for p in changed:
+        lang_errs, _lang_reason = check_diff_against_sealed_languages([p], allowed_languages)
+        if p.startswith("docs/plan-reviews/") or lang_errs:
+            bad.append(p)
+    if not bad:
+        return []
+    for p in bad:
+        in_base = subprocess.run(
+            ["git", "-C", str(worktree_path), "cat-file", "-e", f"{base_sha}:{p}"],
+            capture_output=True,
+            check=False,
+        )
+        if in_base.returncode == 0:
+            subprocess.run(
+                ["git", "-C", str(worktree_path), "checkout", base_sha, "--", p],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            subprocess.run(
+                ["git", "-C", str(worktree_path), "rm", "-f", "--ignore-unmatch", "--", p],
+                capture_output=True,
+                check=False,
+            )
+    st = subprocess.run(
+        ["git", "-C", str(worktree_path), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if st.returncode == 0 and st.stdout.strip():
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(worktree_path),
+                "commit",
+                "-m",
+                f"Factory: prune {len(bad)} disallowed path(s) outside sealed allowed_languages",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    return bad
+
+
 _NON_GOALS_SECTION_RE = re.compile(
     r"^##\s+Non-goals\s*\n([\s\S]*?)(?=^##\s+|\Z)",
     re.IGNORECASE | re.MULTILINE,

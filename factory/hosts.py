@@ -420,6 +420,7 @@ def select_offload_hosts_file(
 
     eff_offload = offload_root or getattr(config, "cargo_offload_dir", None) or (Path.home() / ".cache" / "melody-cargo-offload")
     active_by_file: dict[str, int] = {}
+    seen_slugs: set[str] = set()
     req_root = eff_offload / "requests"
     if req_root.is_dir():
         now_ts = time.time()
@@ -434,6 +435,23 @@ def select_offload_hosts_file(
                 continue
             hcfg = str(rec.get("hosts_config") or (eff_offload / "hosts.json"))
             active_by_file[hcfg] = active_by_file.get(hcfg, 0) + 1
+            seen_slugs.add(req_json.parent.parent.name)
+
+    # Also count currently active runs (even before their first Cargo job starts) so fan-out balances immediately.
+    legacy_codex_dir = config.state_db_path.parent.parent / "codex"
+    for r in store.list_active_runs():
+        r_slug = str(r.get("worktree_slug") or "").strip()
+        if not r_slug or r_slug == worktree_slug or r_slug in seen_slugs:
+            continue
+        marker = legacy_codex_dir / f"build-host.{r_slug}"
+        if marker.is_file():
+            for sp in ssh_specs:
+                if Path(sp.hosts_file).name.startswith("hosts-pc2"):
+                    active_by_file[sp.hosts_file] = active_by_file.get(sp.hosts_file, 0) + 1
+                    break
+        else:
+            default_spec = ssh_specs[zlib.crc32(r_slug.encode("utf-8")) % len(ssh_specs)]
+            active_by_file[default_spec.hosts_file] = active_by_file.get(default_spec.hosts_file, 0) + 1
 
     samples = store.latest_host_samples()
     scored: list[tuple[float, BuildHostSpec]] = []
