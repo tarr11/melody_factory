@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -389,6 +390,32 @@ class DutyOfficerTests(unittest.TestCase):
             self.assertEqual(pruned, ["stray.score"])
             self.assertFalse((repo / "stray.score").exists())
             self.assertIn("let x = 1", (repo / "lib.rs").read_text(encoding="utf-8"))
+
+    def test_pc_cargo_enforces_post_compile_test_limit_only_after_running_line(self) -> None:
+        from factory.pc_cargo import run_bounded_cargo
+
+        # Compile phase sleeps 0.4s (> 0.3s limit), then fast test finishes -> must succeed (rc=0)
+        rc_ok = run_bounded_cargo(
+            [
+                "-c",
+                "import time; print('Compiling demo v0.1', flush=True); time.sleep(0.4); "
+                "print('Running unittests src/lib.rs', flush=True); print('test result: ok', flush=True)",
+            ],
+            runner=[sys.executable, "-u"],
+            test_limit_sec=0.3,
+        )
+        self.assertEqual(rc_ok, 0)
+
+        # Test phase hangs past 0.3s after 'Running ' -> must abort with rc=124
+        rc_timeout = run_bounded_cargo(
+            [
+                "-c",
+                "import time; print('Running unittests src/lib.rs', flush=True); time.sleep(5.0)",
+            ],
+            runner=[sys.executable, "-u"],
+            test_limit_sec=0.3,
+        )
+        self.assertEqual(rc_timeout, 124)
 
 
 if __name__ == "__main__":

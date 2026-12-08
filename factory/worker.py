@@ -426,6 +426,7 @@ def write_worker_brief(
             memory_bullet=memory_bullet,
             allowed_languages=allowed,
             item_id=row.item,
+            factory_pythonpath=Path(__file__).resolve().parents[1],
         )
     content = worker_packet + "\n" + "\n".join(extra_sections) + execution_contract
     brief_path.write_text(content, encoding="utf-8")
