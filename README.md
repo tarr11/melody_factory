@@ -27,31 +27,38 @@ flowchart LR
     Proxy -->|Red-Line| Human["Human Review"]
 ```
 
-### Core Capabilities
+### Roles & Capabilities (and Why Each Exists)
 
-1. **Sealed Acceptance Specs (`factory/spec.py`):** Concise specs (`Outcome`, `Non-goals`, `Sketch`, `allowed_languages`) are sealed by `SHA-256` in SQLite and passed verbatim to the implementor, cold reviewer, and Review Chair.
-2. **Deterministic Lifecycle, DAG Pipelining & Racing (`factory/dispatcher.py`, `factory/worker.py`, `factory/runner_shim.py`):**
-   - Launches workers in `setsid` process groups with `/proc` starttime-verified SQLite locks (stops strictly by PGID, auto-checkpointing WIP commits before stop).
-   - Pipelines `depends_on` successors onto `ready_to_land` commits, runs `push-gate` asynchronously in detached `land-batch` sessions, and backs off concurrency on host RAM/disk/load pressure or error-budget dips.
-   - **Serial-bottleneck acceleration:** When a single blocking item holds up downstream work with idle slots and healthy quota (`>=20%` weekly), the Factory switches to **wall-time bandit mode** (trading token cost for first-pass speed) and automatically launches a **Best-of-2 parallel racer** in an isolated `<slug>-race2` worktree; the first to pass review lands and cleanly stops its sibling.
-   - **Bounded Cargo offload (`factory/pc_cargo.py`):** Enforces a 15-minute post-compile test execution cap while leaving compilation uncapped.
-3. **Mechanical Gates & Cross-Vendor Adversarial Review (`factory/reviewer.py`):**
-   - Sub-second mechanical gates enforce clean worktrees, sealed `allowed_languages`, zero production stubs, design conciseness ceilings, valid Markdown links/anchors/paths, and extended quality ratchets before spending LLM review tokens.
-   - Cold diff/design reviews run on a **different vendor pool** than the author, with transitive downstream DAG context injected so reviewers never demand work scoped to later slices.
-4. **Review Chair (`factory/chair.py`):** Zero cost on clean passes; invoked only on rejections to separate `upheld` in-scope defects from `out_of_bounds` scope creep (persisted so settled topics are never re-litigated).
-5. **Closed-Loop Multi-Role Bandit & Learning Periods (`factory/bandit.py`, `factory/usage.py`):**
-   - Open-pool Thompson sampling across model pools, tiers, and effort levels for every role (`compiler_k3_core`, `score_workflow`, `diff_review`, `review_chair`, `diagnosis`, `product_proxy`, etc.), normalizing cost in API-equivalent USD (`Passes / $1`) alongside wall-clock minutes.
-   - Discounts cross-arm relay wins (`0.5` credit), avoids immediate back-to-back retries on a just-failed arm, and auto-prunes stale multi-hour cooldowns when live quota refills.
-   - **Learning periods:** Start a fresh named period (`start-learning-period`) whenever prompts or routing rules change materially so active routing uses only clean observations while `/telemetry` compares progress across periods.
-6. **Steward, Whole-Factory Duty Officer & Product Proxy (`factory/steward.py`, `factory/duty_officer.py`, `factory/proxy.py`):**
-   - **Steward** (`0` tokens when healthy) wakes on repeated failures or **20-minute inactivity** (checking `worker.log`, git edits/commits, Cargo offload jobs, and live CLI JSONL transcripts).
-   - **Duty Officer** runs periodic read-only frontier audits to catch silent stalls, red `master` without a repair item, or orchestration bugs (`flag_factory_bug`).
-   - **Product Proxy** resolves reversible technical/UX forks immediately (logged with rationale and undo instructions), escalating to a human only on 5 reserved red-lines (product scope, loosening gates/security, raising test timeouts, spending money, or irreversible external actions).
-7. **Autonomous Gap Recovery (`factory/gap_recovery.py`, `factory/score_gaps.py`):**
-   - Missing-construct exits (`SCORE_GAP`, exit `42`) trigger Steward triage and a durable **draft → Product Proxy → independent cross-vendor spec review → materialize** pipeline bound to exact authority hashes, sweeping co-occurring subsystem gaps together when possible.
-8. **SQLite Plan Registry, R2 Backups & Read-Only Web UI (`factory/plan_registry.py`, `factory/backup.py`, `factory/web.py`):**
-   - Stores roadmap plans, debt records, and review history in SQLite; creates online WAL-safe backups verified and uploaded to **Cloudflare R2**.
-   - Serves a strictly read-only (`405` on all `POST`s) loopback/Tailscale UI covering `Moving`, `Specs`, `Plan`, `Debt`, `Proxy`, `Builds`, `Models` (`/telemetry`), and `Milestone`.
+1. **Sealed Acceptance Specs (`factory/spec.py`)**
+   - *Why:* Multi-hop LLM coordinators quietly paraphrase requirements until workers build the wrong thing.
+   - *What:* Concise specs (`Outcome`, `Non-goals`, `Sketch`, `allowed_languages`) are sealed by `SHA-256` in SQLite and passed verbatim to the implementor, cold reviewer, and Review Chair.
+2. **Deterministic Lifecycle, DAG Pipelining & Bounded Cargo Offload (`factory/dispatcher.py`, `factory/worker.py`, `factory/runner_shim.py`, `factory/pc_cargo.py`)**
+   - *Why:* Ad-hoc `pkill` / wall-clock kills left orphan build processes and wiped multi-round WIP, while unfiltered whole-crate test runs crawled for hours on a single core.
+   - *What:* Launches workers in `setsid` process groups with `/proc` starttime-verified locks (auto-checkpointing WIP before stop), pipelines `depends_on` successors onto `ready_to_land` commits, runs `push-gate` asynchronously, backs off concurrency on host pressure, and enforces a 15-minute post-compile test cap while leaving compilation uncapped.
+3. **Serial-Bottleneck Wall-Time Mode & Best-of-2 Racing (`factory/dispatcher.py`, `factory/bandit.py`)**
+   - *Why:* Deep serial dependency chains left most slots idle while cheap-model exploration burned 2+ hours of fleet wall time on a single failed round.
+   - *What:* When one blocking item holds up downstream work with idle slots and healthy quota (`>=20%` weekly), the Factory trades token efficiency for wall-clock speed (`mode="wall_time"`) and launches a 2nd strong racer in an isolated `<slug>-race2` worktree; the first to pass review lands and cleanly stops its sibling.
+4. **Sub-Second Mechanical Gates & Cross-Vendor Cold Review (`factory/reviewer.py`)**
+   - *Why:* Same-vendor reviewers share blind spots, and letting language, stub, link, or function-length violations reach cold review or `push-gate` wasted 60-minute runs and poisoned Bandit stats.
+   - *What:* Sub-second gates check clean worktrees, sealed `allowed_languages`, zero production stubs, design conciseness, Markdown links/anchors/paths, and extended quality ratchets before invoking a cold reviewer on a **different vendor pool** (with transitive downstream DAG context injected so reviewers never demand later-slice work).
+5. **Review Chair (`factory/chair.py`)**
+   - *Why:* Strict adversarial reviewers inevitably flag out-of-scope nitpicks or future-stage work, causing expensive reviewer ping-pong.
+   - *What:* Zero cost on clean passes; invoked only on rejections to separate `upheld` in-scope defects from `out_of_bounds` scope creep, persisting settled rulings in SQLite so topics are never re-litigated.
+6. **Closed-Loop Multi-Role Bandit & Learning Periods (`factory/bandit.py`, `factory/usage.py`)**
+   - *Why:* Hand-curated model tiers go stale as models evolve and waste frontier tokens on cheap roles like Review Chair, while mixing runs across major prompt changes corrupts learned scores.
+   - *What:* Open-pool Thompson sampling across pools, models, and effort levels for every role (`Passes / $1` + wall time), discounting cross-arm relay wins (`0.5`), avoiding immediate retries on a just-failed arm, auto-pruning stale cooldowns when quota refills, and isolating clean observations via named learning periods (`start-learning-period`).
+7. **Steward & Whole-Factory Duty Officer (`factory/steward.py`, `factory/duty_officer.py`)**
+   - *Why:* Per-item retries miss fleet-wide silent stalls (orchestration bugs, red `master` with no repair item, or JSON-buffered `0B` logs fooling naive stall detectors).
+   - *What:* **Steward** (`0` tokens when healthy) wakes on repeated failures or **20-minute inactivity** (checking `worker.log`, git edits/commits, offload jobs, and live CLI JSONL transcripts). **Duty Officer** runs periodic read-only frontier audits to surface systemic stalls or Factory bugs (`flag_factory_bug`).
+8. **Product Proxy (`factory/proxy.py`)**
+   - *Why:* Pausing the fleet for reversible naming or implementation forks turned an autonomous factory back into constant human babysitting.
+   - *What:* Resolves reversible technical/UX forks immediately (logged with rationale and undo steps for milestone review), escalating to a human only on 5 reserved red-lines (product scope, loosening gates/security, raising test timeouts, spending money, or irreversible external actions).
+9. **Autonomous Gap Recovery (`factory/gap_recovery.py`, `factory/score_gaps.py`)**
+   - *Why:* When an item hits a genuinely missing compiler or platform construct, blindly retrying workers only encourages hacks and workarounds.
+   - *What:* A zero-penalty `SCORE_GAP` exit (`42`) triggers Steward triage and a durable **draft → Product Proxy → independent cross-vendor spec review → materialize** pipeline bound to exact authority hashes, sweeping co-occurring subsystem gaps together when possible.
+10. **SQLite Plan Registry, R2 Backups & Read-Only Web UI (`factory/plan_registry.py`, `factory/backup.py`, `factory/web.py`)**
+    - *Why:* Storing sprint tables and review logs in git caused constant merge conflicts and noisy history, while mutable web dashboards created an unaudited control plane.
+    - *What:* Keeps plans, debt, and review history in WAL-safe SQLite (with verified online **Cloudflare R2** snapshots) and serves a strictly read-only (`405` on all `POST`s) loopback/Tailscale UI covering `Moving`, `Specs`, `Plan`, `Debt`, `Proxy`, `Builds`, `Models` (`/telemetry`), and `Milestone`.
 
 ---
 
