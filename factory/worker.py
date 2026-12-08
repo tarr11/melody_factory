@@ -747,14 +747,18 @@ def poll_and_advance_runs(
                     failure_class="worker_quota_429",
                     now=now,
                 )
-                if cur_row is not None:
+                other_active = any(
+                    str(r.get("item")) == item_id and str(r.get("run_id")) != run_id
+                    for r in store.list_active_runs()
+                )
+                if cur_row is not None and not other_active:
                     store.update_item_state(
                         item_id,
                         status="queued",
                         round_count=max(0, cur_row.round_count - 1),
                         now=now,
                     )
-                outcomes.append({"run_id": run_id, "item": item_id, "state": "queued", "quota_429": True})
+                outcomes.append({"run_id": run_id, "item": item_id, "state": "running" if other_active else "queued", "quota_429": True})
                 continue
             new_state = dispatcher.complete_run(
                 run_id,
@@ -872,17 +876,22 @@ def poll_and_advance_runs(
                 failure_class=f"reviewer_error:{type(exc).__name__}",
                 now=now,
             )
-            store.update_item_state(
-                item_id,
-                status="queued",
-                round_count=max(0, row.round_count - 1),
-                now=now,
+            other_active = any(
+                str(r.get("item")) == item_id and str(r.get("run_id")) != run_id
+                for r in store.list_active_runs()
             )
+            if not other_active:
+                store.update_item_state(
+                    item_id,
+                    status="queued",
+                    round_count=max(0, row.round_count - 1),
+                    now=now,
+                )
             outcomes.append(
                 {
                     "run_id": run_id,
                     "item": item_id,
-                    "state": "queued",
+                    "state": "running" if other_active else "queued",
                     "reviewer_error": str(exc)[:200],
                 }
             )

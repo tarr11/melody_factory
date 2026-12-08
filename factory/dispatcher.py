@@ -420,11 +420,11 @@ class Dispatcher:
         # Include any parked_score_gap parent waiting on this compiler repair item
         try:
             gap_parents = self.store._conn.execute(
-                "SELECT item FROM score_gaps WHERE compiler_item = ?",
+                "SELECT app_item FROM score_gaps WHERE compiler_item = ?",
                 (item_id,),
             ).fetchall()
             for r in gap_parents:
-                p_id = str(r["item"] or "").strip()
+                p_id = str(r["app_item"] or "").strip()
                 if p_id and p_id not in seen:
                     seen.add(p_id)
                     frontier.add(p_id)
@@ -800,6 +800,19 @@ class Dispatcher:
             if not self.is_serial_bottleneck(item_id):
                 continue
             primary = item_runs[0]
+            primary_run_id = str(primary.get("run_id") or "")
+            if primary_run_id and (self.config.effective_runs_dir / primary_run_id / "exit.json").is_file():
+                continue  # Primary already exited and is in cold review; wait for verdict before racing.
+            primary_round = int(primary.get("round_number") or row.round_count or 1)
+            race_slug = f"{row.item.lower().replace('.', '-')}-race2"
+            already_raced_round = any(
+                str(r_hist.get("worktree_slug") or "") == race_slug
+                and int(r_hist.get("round_number") or 0) == primary_round
+                and str(r_hist.get("status") or "") != "quota_exhausted"
+                for r_hist in self.store.list_runs_for_item(item_id, limit=10)
+            )
+            if already_raced_round:
+                continue
             primary_pool = str(primary.get("pool") or "")
             primary_arm = str(primary.get("arm_key") or "")
             base_sha = str(primary.get("base_sha") or "").strip()
@@ -823,7 +836,6 @@ class Dispatcher:
             if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=exclude_pools):
                 continue
 
-            race_slug = f"{row.item.lower().replace('.', '-')}-race2"
             if self.store.is_worktree_locked(
                 race_slug,
                 is_pgid_alive=self._is_pgid_alive,
@@ -1204,8 +1216,8 @@ class Dispatcher:
 
         self.store.release_worktree_lock(slug, run_id=run_id)
 
-        # If a Best-of-2 sibling already won and moved the item to ready_to_land/landed, retire this late run cleanly.
-        if row.status in {"ready_to_land", "landed"}:
+        # If a Best-of-2 sibling already reached a terminal/parked state, retire this late run cleanly.
+        if row.status in {"ready_to_land", "landed", "parked_score_gap", "parked_for_doug"}:
             self.store.finish_run_record(
                 run_id,
                 status="stopped",
