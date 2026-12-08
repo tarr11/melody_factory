@@ -294,10 +294,11 @@ def detect_steward_incidents(
             resolution = store.score_gap_resolution(gap["id"]) if gap else None
             from .score_gaps import resolution_current
             if gap and (resolution is None or not resolution_current(store, row.item, resolution)) and (row.item, "score_gap") not in recently_handled_items:
-                latest = store.list_runs_for_item(row.item, limit=1)
+                recent = store.list_runs_for_item(row.item, limit=8)
+                gap_run = next((r for r in recent if str(r.get("status") or "") == "score_gap"), None) or (recent[0] if recent else None)
                 incidents.append(StewardIncident(
                     kind="score_gap", item=row.item,
-                    run_id=str(latest[0]["run_id"]) if latest else None,
+                    run_id=str(gap_run["run_id"]) if gap_run else None,
                     summary="Verify Score gap before retry or prerequisite assignment: " + json.dumps(gap),
                     severity_round=max(2, row.round_count)))
             continue

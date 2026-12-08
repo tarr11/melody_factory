@@ -522,15 +522,31 @@ def find_fresh_score_gap_receipt(
     config: FactoryConfig,
     item_id: str,
     started_at: float,
+    worktree_path: Path | None = None,
+    head_sha: str | None = None,
 ) -> Path | None:
     candidates = [
         config.score_gaps_dir / f"{item_id}.json",
         config.repo_root / ".git" / "melody-score-gaps" / f"{item_id}.json",
     ]
+    wt_resolved = str(worktree_path.resolve()) if worktree_path is not None else None
     for path in candidates:
         try:
-            if path.is_file() and path.stat().st_mtime >= (started_at - 2.0):
-                return path
+            if not (path.is_file() and path.stat().st_mtime >= (started_at - 2.0)):
+                continue
+            if wt_resolved is not None or head_sha is not None:
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    payload = None
+                if isinstance(payload, dict):
+                    rec_wt = str(payload.get("worktree") or "").strip()
+                    rec_sha = str(payload.get("head_sha") or "").strip()
+                    if rec_wt and wt_resolved and str(Path(rec_wt).resolve()) != wt_resolved:
+                        continue
+                    if rec_sha and head_sha and rec_sha != head_sha:
+                        continue
+            return path
         except OSError:
             continue
     return None
@@ -657,10 +673,6 @@ def poll_and_advance_runs(
                 detail=pc_job_id or "",
             )
 
-        gap_receipt = find_fresh_score_gap_receipt(config=cfg, item_id=item_id, started_at=started_at)
-        if gap_receipt is not None:
-            exit_code = 42
-
         head_proc = subprocess.run(
             ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
             capture_output=True,
@@ -675,6 +687,15 @@ def poll_and_advance_runs(
             check=False,
         )
         branch_ref = branch_proc.stdout.strip() if branch_proc.returncode == 0 else f"refs/heads/factory/{slug}"
+        gap_receipt = find_fresh_score_gap_receipt(
+            config=cfg,
+            item_id=item_id,
+            started_at=started_at,
+            worktree_path=wt_path,
+            head_sha=head_sha,
+        )
+        if gap_receipt is not None:
+            exit_code = 42
         base_sha = str(run.get("base_sha") or "")
         wall_minutes = max(0.1, total_exec / 60.0)
 

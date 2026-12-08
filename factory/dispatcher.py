@@ -1253,27 +1253,6 @@ class Dispatcher:
                 est_cost_usd=est_cost_usd,
                 now=ts,
             )
-            construct, why, repro, receipt_sha = self._load_score_gap_receipt(
-                item_id, score_gap_receipt_path, head_sha or "unknown"
-            )
-            compiler_item = f"GAP-{item_id}"
-            compiler_item = self.store.record_score_gap(
-                app_item=item_id,
-                compiler_item=compiler_item,
-                construct=construct,
-                why=why,
-                repro=repro,
-                head_sha=receipt_sha,
-                now=ts,
-            )
-            restored_round = max(0, row.round_count - 1)
-            self.store.update_item_state(
-                item_id,
-                status="parked_score_gap",
-                round_count=restored_round,
-                park_reason=f"SCORE_GAP ({compiler_item}): {construct}",
-                now=ts,
-            )
             post = self.router.record_outcome(
                 arm_key,
                 learning_eligible=self.store.run_in_active_learning_period(run_id),
@@ -1296,6 +1275,31 @@ class Dispatcher:
                     rust_loc_delta=rust_loc_delta,
                     is_score_gap=True,
                 ),
+                now=ts,
+            )
+            # Best-of-2 racing: if a sibling racer is still actively running, let it finish
+            # before parking the item or spawning a compiler-gap child.
+            if other_active_siblings:
+                return "running"
+            construct, why, repro, receipt_sha = self._load_score_gap_receipt(
+                item_id, score_gap_receipt_path, head_sha or "unknown"
+            )
+            compiler_item = f"GAP-{item_id}"
+            compiler_item = self.store.record_score_gap(
+                app_item=item_id,
+                compiler_item=compiler_item,
+                construct=construct,
+                why=why,
+                repro=repro,
+                head_sha=receipt_sha,
+                now=ts,
+            )
+            restored_round = max(0, row.round_count - 1)
+            self.store.update_item_state(
+                item_id,
+                status="parked_score_gap",
+                round_count=restored_round,
+                park_reason=f"SCORE_GAP ({compiler_item}): {construct}",
                 now=ts,
             )
             return "parked_score_gap"
