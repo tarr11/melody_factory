@@ -100,6 +100,18 @@ Design proposals: [Versioned factory strategy experiments](docs/strategy-experim
 
 ---
 
+## Using This for Your Own Projects
+
+Because this factory was built specifically to develop **Melody** and the **Score** language, it includes a few specialized workflows that most projects won't need out of the box:
+
+- **Autonomous `SCORE_GAP` recovery (`factory/gap_recovery.py`, `factory/score_gaps.py`):** Exists because we build a new language (Score) and applications written in it at the same time — when a pure-Score task hits a missing compiler feature, it exits `42` to spawn a compiler prerequisite instead of hacking around it. Standard projects on mature languages can ignore this path.
+- **Strict `allowed_languages` path gating (`factory/spec.py`):** Enforces our rule that `.score` tasks cannot silently fall back to writing Rust. For a typical repo, you can relax or omit language restrictions per spec.
+- **Remote Cargo offload & Melody task classes (`factory/pc_cargo.py`, `factory/bandit.py`, `factory/plan_registry.py`):** Tailored to a large Rust workspace with SSH build boxes and our SQLite release-plan/debt format; adapt the build wrapper, task classes, and `prompts/` templates to match your own toolchain.
+
+The core loop — **sealed specs, isolated git worktrees, cross-vendor cold review + Review Chair, open-pool Bandit routing, Steward / Duty Officer monitoring, Product Proxy, and the read-only Web UI** — is completely project-agnostic.
+
+---
+
 ## Quick Start
 
 Zero private hostnames, IPs, tokens, or account paths are stored in-tree. Copy `config.example.toml` outside the repository and pass `--config` (or set `MELODY_FACTORY_CONFIG`):
