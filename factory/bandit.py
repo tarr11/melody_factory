@@ -760,6 +760,7 @@ class BanditRouter:
         exclude_pools: set[str] | frozenset[str] | None = None,
         allowed_pools: set[str] | frozenset[str] | None = None,
         avoid_arm_keys: set[str] | frozenset[str] | None = None,
+        optimize_wall_time: bool = False,
     ) -> RoutingChoice:
         with self._lock:
             return self._select_arm_unlocked(
@@ -769,6 +770,7 @@ class BanditRouter:
                 exclude_pools=exclude_pools,
                 allowed_pools=allowed_pools,
                 avoid_arm_keys=avoid_arm_keys,
+                optimize_wall_time=optimize_wall_time,
             )
 
     def _select_arm_unlocked(
@@ -780,6 +782,7 @@ class BanditRouter:
         exclude_pools: set[str] | frozenset[str] | None = None,
         allowed_pools: set[str] | frozenset[str] | None = None,
         avoid_arm_keys: set[str] | frozenset[str] | None = None,
+        optimize_wall_time: bool = False,
     ) -> RoutingChoice:
         blocked = exclude_pools or frozenset()
         has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
@@ -807,6 +810,14 @@ class BanditRouter:
             if filtered:
                 candidates = filtered
 
+        # On serial critical-path bottlenecks, trade token efficiency for wall-clock speed & first-pass probability:
+        # skip cheap low-effort exploration and focus on tier>=2 non-low arms when available.
+        if optimize_wall_time:
+            strong = [p for p in candidates if p.arm.tier >= 2 and p.arm.effort != "low"]
+            if strong:
+                candidates = strong
+            return self._score_and_pick(candidates, quotas, mode="wall_time", optimize_wall_time=True)
+
         # Choose models before efforts; retries retain all eligible candidates.
         if self._rng.random() < self.explore_rate:
             families: dict[tuple[str, str], list[ArmPosterior]] = {}
@@ -820,7 +831,7 @@ class BanditRouter:
             post = self._rng.choice([p for p in family if len(self.trial_items.get(p.arm.arm_key, set())) == least_arm])
             return RoutingChoice(post.arm, "explore", post.alpha / (post.alpha + post.beta), 0.0)
 
-        return self._score_and_pick(candidates, quotas, mode="thompson")
+        return self._score_and_pick(candidates, quotas, mode="thompson", optimize_wall_time=False)
 
     def _score_and_pick(
         self,
@@ -828,6 +839,7 @@ class BanditRouter:
         quotas: dict[str, PoolQuotaSnapshot],
         *,
         mode: str,
+        optimize_wall_time: bool = False,
     ) -> RoutingChoice:
         best_choice: RoutingChoice | None = None
         best_utility = float("-inf")
@@ -849,10 +861,15 @@ class BanditRouter:
                 else max(post.ewma_cost_usd, peer_median_cost)
             )
             quota_penalty = (self.cost_scale * snap.scarcity_weight() * post.ewma_quota_pct) if self.cost_scale > 0.0 else 0.0
-            token_penalty = 0.0 if snap.cancelling else (self.token_cost_scale * math.log1p(max(0.0, effective_cost_usd)))
+            token_penalty = (
+                0.0
+                if (snap.cancelling or optimize_wall_time)
+                else (self.token_cost_scale * math.log1p(max(0.0, effective_cost_usd)))
+            )
             cancelling_bonus = 0.12 if snap.cancelling else 0.0
             penalty = quota_penalty + token_penalty
-            speed_penalty = 0.002 * min(post.ewma_wall_min, 60.0)
+            speed_weight = 0.004 if optimize_wall_time else 0.002
+            speed_penalty = speed_weight * min(post.ewma_wall_min, 60.0)
             utility = sampled_prob + cancelling_bonus - penalty - speed_penalty
             if utility > best_utility:
                 best_utility = utility

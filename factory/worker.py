@@ -1189,7 +1189,12 @@ def build_real_merge_and_gate_fn(
             if not row.head_sha:
                 return (1, None, [], 0, 0)
             slug = row.item.lower().replace(".", "-")
-            item_wt = config.worktrees_root / slug
+            winning_slug = slug
+            for r_rec in store.list_runs(item=row.item, limit=5):
+                if r_rec.get("status") in {"succeeded", "plumbing_ready"} and r_rec.get("worktree_slug"):
+                    winning_slug = str(r_rec["worktree_slug"]).strip() or slug
+                    break
+            item_wt = config.worktrees_root / winning_slug
             src_git_dir = item_wt if (item_wt / ".git").exists() else config.repo_root
             mb_proc = subprocess.run(
                 ["git", "-C", str(src_git_dir), "merge-base", base_sha, row.head_sha],

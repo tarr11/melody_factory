@@ -408,6 +408,57 @@ class Dispatcher:
 
         return selected
 
+    def count_downstream_dependents(self, item_id: str) -> int:
+        """Count non-landed/non-cancelled items transitively blocked by `item_id`."""
+        all_items = self.store.list_items()
+        active_items = [
+            it for it in all_items
+            if it.status not in {"landed", "cancelled", "abandoned", "parked"}
+        ]
+        frontier = {item_id}
+        seen = {item_id}
+        # Include any parked_score_gap parent waiting on this compiler repair item
+        try:
+            gap_parents = self.store._conn.execute(
+                "SELECT item FROM score_gaps WHERE compiler_item = ?",
+                (item_id,),
+            ).fetchall()
+            for r in gap_parents:
+                p_id = str(r["item"] or "").strip()
+                if p_id and p_id not in seen:
+                    seen.add(p_id)
+                    frontier.add(p_id)
+        except Exception:
+            pass
+        while frontier:
+            nxt: set[str] = set()
+            for cand in active_items:
+                if cand.item in seen:
+                    continue
+                if any(dep in frontier for dep in cand.depends_on):
+                    seen.add(cand.item)
+                    nxt.add(cand.item)
+            frontier = nxt
+        return max(0, len(seen) - 1)
+
+    def is_serial_bottleneck(self, item_id: str) -> bool:
+        """True when `item_id` blocks downstream work and no other unblocked queued items compete for slots."""
+        if self.count_downstream_dependents(item_id) < 1:
+            return False
+        all_by_id = {it.item: it for it in self.store.list_items()}
+        for cand in all_by_id.values():
+            if cand.item == item_id or cand.status != "queued":
+                continue
+            if cand.requires_spec and (not cand.spec_text or not cand.spec_approved_by):
+                continue
+            deps_ok = all(
+                (d := all_by_id.get(dep)) is not None and d.status in {"landed", "ready_to_land"}
+                for dep in cand.depends_on
+            )
+            if deps_ok:
+                return False
+        return True
+
     def _apply_offload_host_env(self, worker_env: dict[str, str], slug: str) -> str | None:
         selected_hosts = select_offload_hosts_file(self.config, self.store, slug)
         if selected_hosts:
@@ -432,6 +483,11 @@ class Dispatcher:
         quotas: dict[str, PoolQuotaSnapshot],
         launcher: Callable[[list[str], Path, str], tuple[int, int]] | None = None,
         cmd_builder: Callable[[WorkItemRow, RoutingChoice, Path], list[str]] | None = None,
+        worktree_slug_override: str | None = None,
+        allow_concurrent_race: bool = False,
+        optimize_wall_time: bool | None = None,
+        extra_exclude_pools: set[str] | frozenset[str] | None = None,
+        extra_avoid_arm_keys: set[str] | frozenset[str] | None = None,
         now: float | None = None,
     ) -> DispatchedRun:
         if self.is_global_hold():
@@ -439,7 +495,7 @@ class Dispatcher:
         row = self.store.get_item(item_id)
         if row is None:
             raise KeyError(f"unknown item {item_id!r}")
-        if row.status != "queued":
+        if row.status != "queued" and not (allow_concurrent_race and row.status == "running"):
             raise ValueError(f"item {item_id!r} is {row.status!r}, expected 'queued'")
         if not row.on_milestone and row.round_count >= row.max_rounds:
             raise ValueError(f"item {item_id!r} reached max_rounds ({row.max_rounds})")
@@ -454,8 +510,8 @@ class Dispatcher:
             for dep in row.depends_on
         ):
             raise ValueError("contract prerequisites must land before dispatch")
-        next_round = row.round_count + 1
-        slug = item_id.lower().replace(".", "-")
+        next_round = max(1, row.round_count) if allow_concurrent_race else (row.round_count + 1)
+        slug = worktree_slug_override or item_id.lower().replace(".", "-")
         worktree_path = self.config.worktrees_root / slug
         if row.pipeline_stage == "design":
             worker_packet = (
@@ -495,19 +551,23 @@ class Dispatcher:
         if not self._custom_router:
             self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
         self.router.set_trial_items(self.store.query_arm_trial_items())
-        saturated = self._saturated_pools(self._active_pool_counts())
-        avoid_arms: set[str] = set()
+        saturated = set(self._saturated_pools(self._active_pool_counts()))
+        if extra_exclude_pools:
+            saturated.update(extra_exclude_pools)
+        avoid_arms: set[str] = set(extra_avoid_arm_keys or ())
         recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
         if recent_item_runs:
             last_r = recent_item_runs[0]
             if str(last_r.get("status") or "") in {"failed", "stopped"} and last_r.get("arm_key"):
                 avoid_arms.add(str(last_r["arm_key"]))
+        eff_wall_time = self.is_serial_bottleneck(item_id) if optimize_wall_time is None else bool(optimize_wall_time)
         routing = self.router.select_arm(
             row.task_class,
             quotas,
             round_number=next_round,
             exclude_pools=saturated,
             avoid_arm_keys=avoid_arms or None,
+            optimize_wall_time=eff_wall_time,
         )
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
@@ -693,6 +753,101 @@ class Dispatcher:
                 all_by_id[row.item] = updated
         return dispatched_ids
 
+    def _dispatch_serial_races(
+        self,
+        *,
+        quotas: dict[str, PoolQuotaSnapshot],
+        host_overloaded: bool,
+        explicit_base_sha: str | None,
+        cached_default_base: list[str],
+        now: float | None,
+        min_weekly_quota_pct: float = 20.0,
+        min_5h_quota_pct: float = 25.0,
+    ) -> list[str]:
+        """Spawn a 2nd strong racer on a serial bottleneck when slots are idle and quota is healthy."""
+        if host_overloaded or self.is_global_hold() or not self.config.worker_commands:
+            return []
+        active_runs = self.store.list_active_runs()
+        budget = self.current_budget()
+        if (budget.total_slots - len(active_runs)) < 1:
+            return []
+        if self.select_dispatchable_items(quotas=quotas, host_overloaded=host_overloaded):
+            return []
+
+        runs_by_item: dict[str, list[dict[str, Any]]] = {}
+        for r in active_runs:
+            runs_by_item.setdefault(str(r["item"]), []).append(r)
+
+        healthy_pools = {
+            pid
+            for pid, q in quotas.items()
+            if pid in self.config.worker_commands
+            and not q.exhausted
+            and q.remaining_pct >= min_5h_quota_pct
+            and (q.weekly_remaining_pct is None or q.weekly_remaining_pct >= min_weekly_quota_pct)
+        }
+        if not healthy_pools:
+            return []
+
+        saturated = self._saturated_pools(self._active_pool_counts())
+        dispatched: list[str] = []
+        for item_id, item_runs in runs_by_item.items():
+            if len(item_runs) != 1:
+                continue
+            row = self.store.get_item(item_id)
+            if row is None or row.status != "running" or row.pipeline_stage != "build":
+                continue
+            if not self.is_serial_bottleneck(item_id):
+                continue
+            primary = item_runs[0]
+            primary_pool = str(primary.get("pool") or "")
+            primary_arm = str(primary.get("arm_key") or "")
+            base_sha = str(primary.get("base_sha") or "").strip()
+            if not base_sha:
+                if not cached_default_base:
+                    cached_default_base.append(
+                        explicit_base_sha
+                        or resolve_base_sha(
+                            self.config.repo_root,
+                            fetch_origin=self.config.fetch_origin_on_worktree_setup,
+                        )
+                    )
+                base_sha = cached_default_base[0]
+
+            # Prefer a different healthy pool first; fall back to a different strong arm on a healthy pool.
+            other_healthy = healthy_pools - {primary_pool} - saturated
+            candidate_pools = other_healthy if other_healthy else (healthy_pools - saturated)
+            if not candidate_pools:
+                continue
+            exclude_pools = (set(self.config.worker_commands.keys()) - candidate_pools) | saturated
+            if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=exclude_pools):
+                continue
+
+            race_slug = f"{row.item.lower().replace('.', '-')}-race2"
+            if self.store.is_worktree_locked(
+                race_slug,
+                is_pgid_alive=self._is_pgid_alive,
+                read_proc_ticks=self._read_proc_ticks,
+            ):
+                continue
+            try:
+                run = self.dispatch_one(
+                    item_id,
+                    base_sha=base_sha,
+                    quotas=quotas,
+                    worktree_slug_override=race_slug,
+                    allow_concurrent_race=True,
+                    optimize_wall_time=True,
+                    extra_exclude_pools=exclude_pools,
+                    extra_avoid_arm_keys={primary_arm} if primary_arm else None,
+                    now=now,
+                )
+                dispatched.append(run.run_id)
+                break  # At most one race launch per tick
+            except Exception:
+                continue
+        return dispatched
+
     def _spawn_async_land_batch(
         self,
         ready: list[WorkItemRow],
@@ -807,6 +962,17 @@ class Dispatcher:
         # Pass 1: Immediately fill any already-open worker slots (<1s) so queued items never wait behind slow reviews.
         dispatched_ids.extend(
             self._dispatch_eligible_batch(
+                quotas=effective_quotas,
+                host_overloaded=effective_overloaded,
+                explicit_base_sha=base_sha,
+                cached_default_base=cached_base,
+                now=now,
+            )
+        )
+
+        # Pass 1b: Automatic Best-of-2 racing on serial critical-path bottlenecks when slots & quota are idle.
+        dispatched_ids.extend(
+            self._dispatch_serial_races(
                 quotas=effective_quotas,
                 host_overloaded=effective_overloaded,
                 explicit_base_sha=base_sha,
@@ -940,7 +1106,14 @@ class Dispatcher:
 
     # --- Session-ID Only Stop (`never-script-kill-lists.md`) ---
 
-    def stop_run_by_session_id(self, run_id: str, *, sig: int = signal.SIGTERM, now: float | None = None) -> bool:
+    def stop_run_by_session_id(
+        self,
+        run_id: str,
+        *,
+        sig: int = signal.SIGTERM,
+        requeue_item: bool = True,
+        now: float | None = None,
+    ) -> bool:
         """Stop a running lane strictly by its recorded `setsid` PGID — never by pkill/pgrep."""
         run = self.store.get_run(run_id)
         if run is None or run["status"] != "running":
@@ -980,14 +1153,15 @@ class Dispatcher:
                 pass
         self.store.finish_run_record(run_id, status="stopped", exit_code=-int(sig), now=now)
         self.store.release_worktree_lock(str(run["worktree_slug"]), run_id=run_id)
-        row = self.store.get_item(str(run["item"]))
-        restored_round = max(0, row.round_count - 1) if row is not None else None
-        self.store.update_item_state(
-            str(run["item"]),
-            status="queued",
-            round_count=restored_round,
-            now=now,
-        )
+        if requeue_item:
+            row = self.store.get_item(str(run["item"]))
+            restored_round = max(0, row.round_count - 1) if row is not None else None
+            self.store.update_item_state(
+                str(run["item"]),
+                status="queued",
+                round_count=restored_round,
+                now=now,
+            )
         return True
 
     # --- Completion, SCORE_GAP, Plumbing-Not-A-Round & Exception Handling ---
@@ -1029,6 +1203,28 @@ class Dispatcher:
             raise KeyError(f"unknown item {item_id!r}")
 
         self.store.release_worktree_lock(slug, run_id=run_id)
+
+        # If a Best-of-2 sibling already won and moved the item to ready_to_land/landed, retire this late run cleanly.
+        if row.status in {"ready_to_land", "landed"}:
+            self.store.finish_run_record(
+                run_id,
+                status="stopped",
+                exit_code=-int(signal.SIGTERM),
+                head_sha=head_sha,
+                quota_delta_pct=quota_delta_pct,
+                input_tokens=input_tokens,
+                cached_tokens=cached_tokens,
+                output_tokens=output_tokens,
+                est_cost_usd=est_cost_usd,
+                now=ts,
+            )
+            return row.status
+
+        other_active_siblings = [
+            str(r["run_id"])
+            for r in self.store.list_active_runs()
+            if str(r.get("item")) == item_id and str(r.get("run_id")) != run_id
+        ]
 
         # Case 1: Zero-penalty SCORE_GAP exit (exit 42)
         if exit_code == 42:
@@ -1193,6 +1389,8 @@ class Dispatcher:
                 head_sha=head_sha,
                 now=ts,
             )
+            for sib_id in other_active_siblings:
+                self.stop_run_by_session_id(sib_id, requeue_item=False, now=ts)
             post = self.router.record_outcome(
                 arm_key,
                 learning_eligible=self.store.run_in_active_learning_period(run_id),
@@ -1233,6 +1431,9 @@ class Dispatcher:
             cost_usd=est_cost_usd if est_cost_usd > 0 else None,
         )
         self.store.save_bandit_posterior(post, now=ts)
+        # If a Best-of-2 sibling racer is still running for this item, keep the item in 'running' until it finishes.
+        if other_active_siblings:
+            return "running"
         new_failures = row.consecutive_failures + 1
         clustered = [
             other.item

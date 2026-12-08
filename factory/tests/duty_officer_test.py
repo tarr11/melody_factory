@@ -417,6 +417,74 @@ class DutyOfficerTests(unittest.TestCase):
         )
         self.assertEqual(rc_timeout, 124)
 
+    def test_wall_time_bandit_mode_and_serial_bottleneck_racing(self) -> None:
+        from factory.bandit import ArmSpec, BanditRouter
+
+        # 1. Wall-time bandit mode skips low/tier-1 arms and drops token cost penalty
+        arms = (
+            ArmSpec("compiler_k3_core", "haiku", "low", "claude", tier=1, cost_prior_usd=0.05),
+            ArmSpec("compiler_k3_core", "fable", "high", "claude", tier=3, cost_prior_usd=12.0),
+        )
+        router = BanditRouter(arms, explore_rate=0.5, token_cost_scale=0.5)
+        quotas = {
+            "claude": PoolQuotaSnapshot(pool_id="claude", remaining_pct=100.0, hours_until_reset=5.0, weekly_remaining_pct=40.0),
+        }
+        for _ in range(10):
+            choice = router.select_arm("compiler_k3_core", quotas, optimize_wall_time=True)
+            self.assertEqual(choice.mode, "wall_time")
+            self.assertEqual(choice.arm.model, "fable")
+
+        # 2. Serial bottleneck detection & Best-of-2 sibling lifecycle
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _cfg, store, disp = self._make_env(root)
+            try:
+                store.upsert_item("A", "Critical blocker", tier=1, requires_spec=False)
+                store.upsert_item("B", "Blocked child", tier=1, requires_spec=False)
+                store._conn.execute(
+                    "UPDATE work_items SET depends_on_json = ? WHERE item = ?",
+                    (json.dumps(["A"]), "B"),
+                )
+                store._conn.commit()
+                self.assertTrue(disp.is_serial_bottleneck("A"))
+
+                # Adding an unblocked queued sibling means slots are no longer exclusively waiting on A
+                store.upsert_item("C", "Parallel leaf", tier=2, requires_spec=False)
+                self.assertFalse(disp.is_serial_bottleneck("A"))
+                store.update_item_state("C", status="cancelled")
+                self.assertTrue(disp.is_serial_bottleneck("A"))
+
+                # Simulate 2 concurrent racers on A: failure of racer 1 keeps A running; win of racer 2 cancels sibling
+                disp._killpg = lambda _pgid, _sig: None  # type: ignore[method-assign]
+                store.update_item_state("A", status="running", round_count=1)
+                store.record_run_start(
+                    run_id="run-a-1", item="A", round_number=1, worktree_slug="a",
+                    pid=101, pgid=101, arm_key="compiler_k3_core:fable:high:claude",
+                    model="fable", effort="high", pool="claude",
+                )
+                store.record_run_start(
+                    run_id="run-a-2", item="A", round_number=1, worktree_slug="a-race2",
+                    pid=102, pgid=102, arm_key="compiler_k3_core:carbon:high:agy",
+                    model="carbon", effort="high", pool="agy",
+                )
+                # Racer 1 fails -> A stays 'running' because Racer 2 is still alive
+                st1 = disp.complete_run("run-a-1", exit_code=1, failure_signature="test_fail")
+                self.assertEqual(st1, "running")
+                self.assertEqual(store.get_item("A").status, "running")
+
+                # Add a 3rd active sibling to verify winning cancels active siblings cleanly
+                store.record_run_start(
+                    run_id="run-a-3", item="A", round_number=1, worktree_slug="a-race3",
+                    pid=103, pgid=103, arm_key="compiler_k3_core:sonnet:high:claude",
+                    model="sonnet", effort="high", pool="claude",
+                )
+                st2 = disp.complete_run("run-a-2", exit_code=0, branch_ref="factory/a-race2", head_sha="deadbeef")
+                self.assertEqual(st2, "ready_to_land")
+                self.assertEqual(store.get_item("A").status, "ready_to_land")
+                self.assertEqual(store.get_run("run-a-3")["status"], "stopped")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
