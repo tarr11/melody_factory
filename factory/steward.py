@@ -767,6 +767,10 @@ def run_steward_sweep(
             json.loads(prior_resolution["depends_on_json"]) if prior_resolution else ()) if gap_snapshot else None
         prerequisite_snapshot = {it.item: it.spec_sha256 for it in store.list_items()} if gap_snapshot else None
         slug = row.item.lower().replace(".", "-")
+        if inc.run_id:
+            inc_run = store.get_run(inc.run_id)
+            if inc_run and inc_run.get("worktree_slug"):
+                slug = str(inc_run["worktree_slug"])
         wt_path = cfg.worktrees_root / slug
         prompt = build_steward_prompt(
             config=cfg,
