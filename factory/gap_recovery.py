@@ -48,8 +48,13 @@ def invoke_role(dispatcher, row, stage, prompt, quotas, role_fn=None):
             router=router, quotas=quotas, review_stage=role, round_number=row["revision"] + 1)
     if selected is None or (stage == "review" and selected[0] == row["draft_pool"]):
         raise RuntimeError("independent repair reviewer is unavailable")
-    if quotas and selected[0] in quotas and quotas[selected[0]].exhausted:
-        raise RuntimeError("recovery role quota exhausted")
+    if quotas and selected[0] in quotas:
+        q_sel = quotas[selected[0]]
+        strictly_empty = q_sel.remaining_pct <= 0.0 or (
+            q_sel.weekly_remaining_pct is not None and q_sel.weekly_remaining_pct <= 0.0
+        )
+        if strictly_empty or (stage == "draft" and q_sel.exhausted):
+            raise RuntimeError("recovery role quota exhausted")
     run_id = f"gap-recovery-{row['gap_id']}-r{row['revision']}-{row['lease_token']}"
     run_dir = cfg.effective_runs_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -91,9 +96,10 @@ def has_pending_gap_recovery(store, now=None) -> bool:
         SELECT 1 FROM gap_recoveries
         WHERE status IN ('draft', 'proxy', 'review', 'materialize')
           AND (lease_until IS NULL OR lease_until <= ?)
+          AND (retry_at IS NULL OR retry_at <= ?)
         LIMIT 1
         """,
-        (ts,),
+        (ts, ts),
     ).fetchone()
     return row is not None
 

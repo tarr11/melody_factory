@@ -141,13 +141,22 @@ def should_run_duty_audit(
         return (False, "no_active_work")
 
     # 1. Master is red and no MASTER-* repair item is active
+    # Throttle 15m re-audits back to 90m when an unresolved Duty Officer factory_plumbing bug is already open
+    # so a latched plumbing bug never drains frontier quota every 15m overnight.
+    open_factory_bug = any(
+        str(ev.get("category") or "") == "factory_plumbing"
+        and str(ev.get("item") or "") == "_fleet"
+        and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
+        for ev in store.list_inbox_events(unresolved_only=True)
+    )
+    red_recheck_sec = PERIODIC_INTERVAL_SEC if open_factory_bug else RED_MASTER_RECHECK_SEC
     master_failed = store.get_flag("master_deferred_failed") == "1"
     if master_failed:
         has_master_repair = any(
             it.item.upper().startswith("MASTER-")
             for it in active_items
         )
-        if not has_master_repair and since_last >= RED_MASTER_RECHECK_SEC:
+        if not has_master_repair and since_last >= red_recheck_sec:
             return (True, "master_deferred_failed_without_repair")
 
     # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock)

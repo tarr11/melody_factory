@@ -440,12 +440,49 @@ def select_cross_vendor_reviewer(
             cli_model = config.resolve_cli_model(canonical_model, effort)
             return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
         except RuntimeError:
-            pass
+            # For single-turn read-only reviews, relax the multi-turn worker reserve_pct floor
+            # (allowing pools with >0% remaining 5h & weekly quota) to preserve vendor independence.
+            if quotas:
+                from dataclasses import replace
+
+                relaxed = {
+                    pid: (
+                        replace(q, reserve_pct=0.0)
+                        if q.remaining_pct > 0.0
+                        and (q.weekly_remaining_pct is None or q.weekly_remaining_pct > 0.0)
+                        else q
+                    )
+                    for pid, q in quotas.items()
+                }
+                try:
+                    choice = router.select_arm(
+                        review_stage,
+                        relaxed,
+                        round_number=max(1, int(round_number)),
+                        exclude_pools=blocked,
+                        allowed_pools=avail_pools,
+                    )
+                    chosen_pool = choice.arm.pool
+                    canonical_model = choice.arm.model
+                    effort = choice.arm.effort
+                    cli_model = config.resolve_cli_model(canonical_model, effort)
+                    return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
+                except RuntimeError:
+                    pass
 
     non_exhausted = [
         p for p in config.reviewer_commands
         if not (quotas and p in quotas and quotas[p].exhausted)
     ]
+    if worker_pool and not any(p != worker_pool for p in non_exhausted) and quotas:
+        non_exhausted = [
+            p for p in config.reviewer_commands
+            if p not in quotas
+            or (
+                quotas[p].remaining_pct > 0.0
+                and (quotas[p].weekly_remaining_pct is None or quotas[p].weekly_remaining_pct > 0.0)
+            )
+        ]
     pool_source = non_exhausted if non_exhausted else list(config.reviewer_commands)
     preferred_pools = [p for p in pool_source if p != worker_pool]
     chosen_pool = preferred_pools[0] if preferred_pools else pool_source[0]
