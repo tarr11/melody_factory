@@ -596,8 +596,16 @@ class Dispatcher:
             branch_name = f"factory/{slug}"
             had_resumable_prior = bool(
                 recent_item_runs
-                and str(recent_item_runs[0].get("status") or "")
-                in {"stopped", "score_gap", "quota_exhausted"}
+                and (
+                    str(recent_item_runs[0].get("status") or "")
+                    in {"stopped", "score_gap", "quota_exhausted"}
+                    or (
+                        row.pipeline_stage == "build"
+                        and str(recent_item_runs[0].get("status") or "") == "reviewer_error"
+                        and bool(recent_item_runs[0].get("head_sha"))
+                        and str(recent_item_runs[0].get("head_sha")) != base_sha
+                    )
+                )
             )
             preserve_commits = next_round >= 2 or had_resumable_prior
             prepare_git_worktree(
