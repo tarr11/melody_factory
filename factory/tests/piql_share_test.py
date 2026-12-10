@@ -144,6 +144,82 @@ class PiqlShareTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_claude_model_usage_overrides_truncated_compaction_usage_and_separates_cache_writes(self) -> None:
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            piql_cfg = PiqlConfig(
+                enabled=True,
+                mcp_url="https://example.test/mcp",
+                model_ids={"claude:haiku": "anthropic/claude-haiku-5-5"},
+                harness_versions={"claude": "2.1.340"},
+            )
+            cfg = FactoryConfig(
+                state_db_path=root / "state.sqlite3",
+                worktrees_root=root / "wt",
+                score_gaps_dir=root / "gaps",
+                repo_root=root,
+                piql=piql_cfg,
+            )
+            run_dir = cfg.effective_runs_dir / "run-compacted-1"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "worker.log").write_text(
+                json.dumps(
+                    {
+                        "type": "result",
+                        "result": "Done",
+                        "total_cost_usd": 1.96614943,
+                        "usage": {
+                            "input_tokens": 12,
+                            "cache_creation_input_tokens": 6696,
+                            "cache_read_input_tokens": 1433138,
+                            "output_tokens": 1633,
+                        },
+                        "modelUsage": {
+                            "claude-haiku-5-5": {
+                                "inputTokens": 380,
+                                "cacheCreationInputTokens": 279154,
+                                "cacheReadInputTokens": 31509525,
+                                "outputTokens": 136861,
+                                "costUSD": 1.96614943,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run = {
+                "run_id": "run-compacted-1",
+                "item": "ITEM-1",
+                "pool": "claude",
+                "model": "haiku",
+                "effort": "medium",
+                "task_class": "single_module_rust",
+                "status": "failed",
+                "input_tokens": 6708,
+                "cached_tokens": 1433138,
+                "output_tokens": 1633,
+                "est_cost_usd": 1.966149,
+                "started_at": 1000.0,
+                "ended_at": 6388.0,
+            }
+            payload = build_piql_share_payload(
+                run=run,
+                item=None,
+                latest_review=None,
+                config=cfg,
+                piql_cfg=piql_cfg,
+                replaces="res_" + "1" * 32,
+            )
+            assert payload is not None
+            self.assertEqual(payload["replaces"], "res_" + "1" * 32)
+            self.assertEqual(payload["outcome"]["tokens_in"], 380)
+            self.assertEqual(payload["outcome"]["cache_write_tokens"], 279154)
+            self.assertEqual(payload["outcome"]["cache_read_tokens"], 31509525)
+            self.assertEqual(payload["outcome"]["tokens_out"], 136861)
+            self.assertEqual(payload["outcome"]["cost_usd_per_task"], 1.966149)
+
 
 if __name__ == "__main__":
     unittest.main()

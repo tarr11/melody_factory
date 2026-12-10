@@ -24,6 +24,7 @@ from urllib import request as urllib_request
 
 from .config import FactoryConfig, PiqlConfig
 from .state import FactoryStore, WorkItemRow
+from .usage import unwrap_cli_output_and_usage
 
 _POOL_HARNESS_HOST: dict[str, tuple[str, str]] = {
     "claude": ("claude-code", "anthropic"),
@@ -172,6 +173,7 @@ def build_piql_share_payload(
     latest_review: dict[str, Any] | None,
     config: FactoryConfig,
     piql_cfg: PiqlConfig,
+    replaces: str | None = None,
 ) -> dict[str, Any] | None:
     """Build an anonymized `piql` `share` payload from one terminal run, or `None` if ineligible."""
     status = str(run.get("status") or "").strip().lower()
@@ -180,19 +182,55 @@ def build_piql_share_payload(
 
     in_tok = int(run.get("input_tokens") or 0)
     cached_tok = int(run.get("cached_tokens") or 0)
+    cache_write_tok = int(run.get("cache_write_tokens") or 0)
     out_tok = int(run.get("output_tokens") or 0)
-    if in_tok + out_tok <= 0:
+    cost_usd = round(max(0.0, float(run.get("est_cost_usd") or 0.0)), 6)
+
+    pool = str(run.get("pool") or "").strip().lower()
+    model = str(run.get("model") or "").strip()
+    if not pool or not model:
+        return None
+
+    # Prefer full-session usage directly from the run log when present on disk
+    # (captures full `modelUsage` across compactions and separates `cache_write_tokens`).
+    run_id = str(run.get("run_id") or "").strip()
+    if run_id:
+        run_dir = config.effective_runs_dir / run_id
+        w_res = run_dir / "worker_result.txt"
+        w_log = run_dir / "worker.log"
+        raw_log = ""
+        try:
+            if w_res.is_file() and w_res.stat().st_size > 0:
+                raw_log = w_res.read_text(encoding="utf-8", errors="replace")
+            elif w_log.is_file() and w_log.stat().st_size > 0:
+                raw_log = w_log.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            raw_log = ""
+        if raw_log.strip():
+            _u_txt, parsed_u = unwrap_cli_output_and_usage(
+                raw_log,
+                log_text=raw_log[-16_000:],
+                pool=pool,
+                model=model,
+                cards=config.model_cards,
+                codex_session_dir=config.pools["codex"].session_dir if "codex" in config.pools else None,
+                started_at=float(run.get("started_at") or 0.0) or None,
+            )
+            if parsed_u.total_tokens > 0:
+                in_tok = parsed_u.uncached_input_tokens
+                cached_tok = parsed_u.cached_tokens
+                cache_write_tok = parsed_u.cache_write_tokens
+                out_tok = parsed_u.output_tokens
+                if parsed_u.est_cost_usd > 0.0:
+                    cost_usd = round(parsed_u.est_cost_usd, 6)
+
+    if in_tok + cache_write_tok + out_tok <= 0:
         return None
 
     started_at = float(run.get("started_at") or 0.0)
     ended_at = float(run.get("ended_at") or 0.0)
     wall_ms = int(round(max(0.0, ended_at - started_at) * 1000.0))
     if wall_ms <= 0:
-        return None
-
-    pool = str(run.get("pool") or "").strip().lower()
-    model = str(run.get("model") or "").strip()
-    if not pool or not model:
         return None
     effort = str(run.get("effort") or "default").strip().lower()
     if effort not in _VALID_EFFORTS:
@@ -251,7 +289,6 @@ def build_piql_share_payload(
             signal = "tests"
             review_text = "Run did not pass automated verification and required a follow-up retry."
 
-    cost_usd = round(max(0.0, float(run.get("est_cost_usd") or 0.0)), 6)
     task_obj: dict[str, Any] = {
         "title": title,
         "description": desc,
@@ -273,8 +310,10 @@ def build_piql_share_payload(
     }
     if cached_tok > 0:
         outcome_obj["cache_read_tokens"] = cached_tok
+    if cache_write_tok > 0:
+        outcome_obj["cache_write_tokens"] = cache_write_tok
 
-    return {
+    payload: dict[str, Any] = {
         "project_id": compute_project_id(config.repo_root, piql_cfg.project_id),
         "task": task_obj,
         "config": {
@@ -287,6 +326,9 @@ def build_piql_share_payload(
         "outcome": outcome_obj,
         "review": review_text,
     }
+    if replaces and replaces.strip():
+        payload["replaces"] = replaces.strip()
+    return payload
 
 
 def _load_or_refresh_oauth_token(credentials_path: Path, mcp_url: str, *, now: float | None = None) -> str:

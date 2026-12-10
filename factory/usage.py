@@ -17,12 +17,13 @@ _CODEX_TOKENS_RE = re.compile(r"tokens\s+used\s*\n\s*([0-9][0-9,]*)", re.IGNOREC
 class UsageMetrics:
     uncached_input_tokens: int = 0
     cached_tokens: int = 0
+    cache_write_tokens: int = 0
     output_tokens: int = 0
     est_cost_usd: float = 0.0
 
     @property
     def total_tokens(self) -> int:
-        return self.uncached_input_tokens + self.cached_tokens + self.output_tokens
+        return self.uncached_input_tokens + self.cached_tokens + self.cache_write_tokens + self.output_tokens
 
 
 def find_model_card(
@@ -48,22 +49,24 @@ def price_tokens_usd(
     model: str,
     uncached_input_tokens: int,
     cached_tokens: int,
+    cache_write_tokens: int = 0,
     output_tokens: int,
     reported_cost_usd: float | None = None,
     cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
 ) -> float:
     if reported_cost_usd is not None and reported_cost_usd > 0.0:
         return round(float(reported_cost_usd), 6)
+    eff_in = max(0, uncached_input_tokens) + int(round(max(0, cache_write_tokens) * 1.25))
     card = find_model_card(pool, model, cards)
     if card is not None:
         return card.compute_cost_usd(
-            uncached_input_tokens=uncached_input_tokens,
+            uncached_input_tokens=eff_in,
             cached_tokens=cached_tokens,
             output_tokens=output_tokens,
         )
     # Conservative default ($2.50 / $0.25 / $12.00 per MTok)
     cost = (
-        max(0, uncached_input_tokens) * 2.50
+        eff_in * 2.50
         + max(0, cached_tokens) * 0.25
         + max(0, output_tokens) * 12.00
     ) / 1_000_000.0
@@ -132,6 +135,7 @@ def unwrap_cli_output_and_usage(
     unwrapped = raw_text
     uncached_in = 0
     cached_in = 0
+    cache_write = 0
     out_tok = 0
     reported_usd: float | None = None
 
@@ -156,7 +160,9 @@ def unwrap_cli_output_and_usage(
                         break
                 except json.JSONDecodeError:
                     idx = stripped.rfind("\n{", 0, idx)
-        if isinstance(obj, dict) and ("usage" in obj or "total_cost_usd" in obj or "stats" in obj):
+        if isinstance(obj, dict) and (
+            "modelUsage" in obj or "usage" in obj or "total_cost_usd" in obj or "stats" in obj
+        ):
             if isinstance(obj.get("result"), str):
                 unwrapped = obj["result"]
             elif isinstance(obj.get("response"), str):
@@ -166,30 +172,57 @@ def unwrap_cli_output_and_usage(
                     reported_usd = float(obj["total_cost_usd"])
                 except (TypeError, ValueError):
                     reported_usd = None
-            u = obj.get("usage") or obj.get("stats") or {}
-            if isinstance(u, dict):
-                # Claude and AGY separate uncached input_tokens from cache_read[_input]_tokens
-                in_base = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
-                cache_create = int(u.get("cache_creation_input_tokens") or 0)
-                cache_read = int(
-                    u.get("cache_read_input_tokens")
-                    or u.get("cache_read_tokens")
-                    or u.get("cached_tokens")
-                    or u.get("cached_input_tokens")
-                    or 0
-                )
-                if (
-                    "cache_read_input_tokens" in u
-                    or "cache_creation_input_tokens" in u
-                    or "cache_read_tokens" in u
-                ):
-                    uncached_in = in_base + cache_create
-                    cached_in = cache_read
-                else:
-                    cached_in = cache_read
-                    uncached_in = max(0, in_base - cached_in)
-                thinking_tok = int(u.get("thinking_tokens") or 0)
-                out_tok = int(u.get("output_tokens") or u.get("candidates_token_count") or u.get("completion_tokens") or 0) + thinking_tok
+            mu = obj.get("modelUsage")
+            if isinstance(mu, dict) and mu:
+                # Claude Code `modelUsage` accumulates across the entire session (including compactions),
+                # whereas top-level `usage` resets on compaction and only reflects the final segment.
+                mu_in = mu_cw = mu_cr = mu_out = 0
+                mu_cost = 0.0
+                for entry in mu.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    mu_in += int(entry.get("inputTokens") or 0)
+                    mu_cw += int(entry.get("cacheCreationInputTokens") or 0)
+                    mu_cr += int(entry.get("cacheReadInputTokens") or 0)
+                    mu_out += int(entry.get("outputTokens") or 0)
+                    if entry.get("costUSD") is not None:
+                        try:
+                            mu_cost += float(entry["costUSD"])
+                        except (TypeError, ValueError):
+                            pass
+                if mu_in + mu_cw + mu_cr + mu_out > 0:
+                    uncached_in = mu_in
+                    cache_write = mu_cw
+                    cached_in = mu_cr
+                    out_tok = mu_out
+                    if reported_usd is None and mu_cost > 0.0:
+                        reported_usd = mu_cost
+            if uncached_in + cache_write + cached_in + out_tok == 0:
+                u = obj.get("usage") or obj.get("stats") or {}
+                if isinstance(u, dict):
+                    # Claude and AGY separate uncached input_tokens from cache_read[_input]_tokens & cache_creation
+                    in_base = int(u.get("input_tokens") or u.get("prompt_tokens") or 0)
+                    cache_create = int(u.get("cache_creation_input_tokens") or 0)
+                    cache_read = int(
+                        u.get("cache_read_input_tokens")
+                        or u.get("cache_read_tokens")
+                        or u.get("cached_tokens")
+                        or u.get("cached_input_tokens")
+                        or 0
+                    )
+                    if (
+                        "cache_read_input_tokens" in u
+                        or "cache_creation_input_tokens" in u
+                        or "cache_read_tokens" in u
+                    ):
+                        uncached_in = in_base
+                        cache_write = cache_create
+                        cached_in = cache_read
+                    else:
+                        cached_in = cache_read
+                        uncached_in = max(0, in_base - cached_in)
+                    thinking_tok = int(u.get("thinking_tokens") or 0)
+                    out_tok = int(u.get("output_tokens") or u.get("candidates_token_count") or u.get("completion_tokens") or 0) + thinking_tok
 
     # 2. Codex `--json` NDJSON stream (`turn.completed` + `item.completed`)
     if uncached_in + cached_in + out_tok == 0 and "\n" in stripped and '"turn.completed"' in stripped:
@@ -243,7 +276,8 @@ def unwrap_cli_output_and_usage(
                     continue
                 u = msg.get("usage")
                 if isinstance(u, dict):
-                    uncached_in += int(u.get("input") or 0) + int(u.get("cacheWrite") or 0)
+                    uncached_in += int(u.get("input") or 0)
+                    cache_write += int(u.get("cacheWrite") or 0)
                     cached_in += int(u.get("cacheRead") or 0)
                     out_tok += int(u.get("output") or 0) + int(u.get("reasoning") or 0)
                     c = u.get("cost")
@@ -287,6 +321,7 @@ def unwrap_cli_output_and_usage(
         model=model,
         uncached_input_tokens=uncached_in,
         cached_tokens=cached_in,
+        cache_write_tokens=cache_write,
         output_tokens=out_tok,
         reported_cost_usd=reported_usd,
         cards=cards,
@@ -294,6 +329,7 @@ def unwrap_cli_output_and_usage(
     return unwrapped, UsageMetrics(
         uncached_input_tokens=uncached_in,
         cached_tokens=cached_in,
+        cache_write_tokens=cache_write,
         output_tokens=out_tok,
         est_cost_usd=cost_usd,
     )
