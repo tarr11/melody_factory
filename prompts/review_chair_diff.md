@@ -6,7 +6,9 @@ STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):
 - UPHOLD genuine correctness, concurrency/crash, security, test-coverage, language-gate, or stub/workaround
   defects within this item's Sealed Acceptance Spec.
 - RULE `out_of_bounds` demands to implement later stages/items, refactor unrelated modules outside the
-  Sealed Spec, or violate a Spec Non-goal.
+  Sealed Spec, or violate a Spec Non-goal. Do NOT uphold scope rejections against a genuine owning-layer fix in a
+  directly-blocking sibling file within `allowed_languages` solely because `Owner:` listed only the primary file,
+  provided it is required for the spec's `Outcome` and is not a workaround.
 
 Classify EVERY distinct finding raised by the reviewers below into `upheld`, `out_of_bounds`, or `escalate`:
 - For `upheld`: merge overlapping points, resolve any contradiction between reviewers, and write ONE concise
