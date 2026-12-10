@@ -134,6 +134,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("gap-recovery", help="Advance one pending Score gap recovery stage (draft/proxy/review)")
 
+    piql_p = sub.add_parser("share-piql", help="Share pending terminal runs to configured Piql MCP endpoint")
+    piql_p.add_argument("--limit", type=int, default=5, help="Maximum unshared runs to post")
+
     return parser
 
 
@@ -412,7 +415,32 @@ def main(argv: list[str] | None = None) -> int:
                 async_land=not args.sync_land,
                 config_path=resolved_cfg_path,
             )
+            if cfg.piql is not None and cfg.piql.enabled:
+                try:
+                    from .piql_share import share_pending_runs_to_piql
+
+                    share_pending_runs_to_piql(
+                        cfg,
+                        store,
+                        max_per_tick=3,
+                        min_ended_at=cfg.piql.min_ended_at,
+                    )
+                except Exception as p_exc:
+                    print(f"warning: piql share failed: {p_exc}", file=sys.stderr)
             print(json.dumps(asdict(summary), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "share-piql":
+            from .piql_share import share_pending_runs_to_piql
+
+            min_end = cfg.piql.min_ended_at if cfg.piql is not None else None
+            res = share_pending_runs_to_piql(
+                cfg,
+                store,
+                max_per_tick=max(1, int(args.limit)),
+                min_ended_at=min_end,
+            )
+            print(json.dumps([asdict(r) for r in res], indent=2, sort_keys=True))
             return 0
 
         if args.command == "duty-audit":

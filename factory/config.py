@@ -48,6 +48,17 @@ class PoolConfig:
 
 
 @dataclass(frozen=True)
+class PiqlConfig:
+    enabled: bool = False
+    mcp_url: str = ""
+    credentials_path: Path | None = None
+    project_id: str = ""
+    min_ended_at: float | None = None
+    model_ids: dict[str, str] = field(default_factory=dict)
+    harness_versions: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class FactoryConfig:
     state_db_path: Path
     worktrees_root: Path
@@ -81,6 +92,7 @@ class FactoryConfig:
     worker_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
     reviewer_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
     reviewer_models: dict[str, tuple[str, str]] = field(default_factory=dict)
+    piql: PiqlConfig | None = None
 
     def __post_init__(self) -> None:
         for k, v in self.model_cli_ids.items():
@@ -353,6 +365,27 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
     class_routing = _parse_class_routing(data.get("class_routing"))
     arms = _parse_arms(data.get("arms"), model_cards, class_routing, set(pools.keys()))
 
+    piql_cfg: PiqlConfig | None = None
+    raw_piql = data.get("piql")
+    if isinstance(raw_piql, dict):
+        creds_raw = raw_piql.get("credentials_path")
+        creds_path = None
+        if creds_raw:
+            cp = Path(str(creds_raw)).expanduser()
+            creds_path = cp if cp.is_absolute() else (base_dir / cp).resolve()
+        raw_mids = raw_piql.get("model_ids") or {}
+        raw_hvers = raw_piql.get("harness_versions") or {}
+        min_end_raw = raw_piql.get("min_ended_at")
+        piql_cfg = PiqlConfig(
+            enabled=bool(raw_piql.get("enabled", False)),
+            mcp_url=str(raw_piql.get("mcp_url") or "").strip(),
+            credentials_path=creds_path,
+            project_id=str(raw_piql.get("project_id") or "").strip(),
+            min_ended_at=float(min_end_raw) if min_end_raw is not None else None,
+            model_ids={str(k): str(v) for k, v in raw_mids.items()} if isinstance(raw_mids, dict) else {},
+            harness_versions={str(k): str(v) for k, v in raw_hvers.items()} if isinstance(raw_hvers, dict) else {},
+        )
+
     return FactoryConfig(
         state_db_path=resolve_path("state_db_path", "state/factory.sqlite3"),
         worktrees_root=resolve_path("worktrees_root", "worktrees"),
@@ -383,4 +416,5 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         worker_commands=_parse_command_map(data.get("worker_commands"), "worker_commands"),
         reviewer_commands=_parse_command_map(data.get("reviewer_commands"), "reviewer_commands"),
         reviewer_models=_parse_reviewer_models(data.get("reviewer_models")),
+        piql=piql_cfg,
     )

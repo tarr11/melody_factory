@@ -361,6 +361,15 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     resolved_at REAL
 );
 
+CREATE TABLE IF NOT EXISTS piql_shares (
+    run_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    result_id TEXT,
+    page_url TEXT,
+    error TEXT,
+    shared_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS metrics_ledger (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -3570,6 +3579,61 @@ class FactoryStore:
             "debt_open": d_open,
             "debt_total": d_tot,
         }
+
+    def record_piql_share(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        result_id: str | None = None,
+        page_url: str | None = None,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> None:
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO piql_shares(run_id, status, result_id, page_url, error, shared_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    status = excluded.status,
+                    result_id = excluded.result_id,
+                    page_url = excluded.page_url,
+                    error = excluded.error,
+                    shared_at = excluded.shared_at
+                """,
+                (run_id, status, result_id, page_url, error, ts),
+            )
+
+    def list_unshared_terminal_runs(
+        self,
+        *,
+        limit: int = 10,
+        min_ended_at: float | None = None,
+    ) -> list[dict[str, Any]]:
+        params: list[Any] = []
+        where_extra = ""
+        if min_ended_at is not None:
+            where_extra = " AND r.ended_at >= ?"
+            params.append(float(min_ended_at))
+        params.append(max(1, int(limit)))
+        rows = self._conn.execute(
+            f"""
+            SELECT r.*
+            FROM runs r
+            LEFT JOIN piql_shares p ON p.run_id = r.run_id
+            WHERE p.run_id IS NULL
+              AND r.ended_at IS NOT NULL
+              AND r.status IN ('succeeded', 'failed')
+              AND (COALESCE(r.input_tokens, 0) + COALESCE(r.output_tokens, 0)) > 0
+              {where_extra}
+            ORDER BY r.ended_at DESC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def export_json(self) -> str:
         return json.dumps(self.export_mobile_snapshot(), indent=2, sort_keys=True)
