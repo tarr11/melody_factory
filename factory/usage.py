@@ -218,6 +218,53 @@ def unwrap_cli_output_and_usage(
         if msgs and unwrapped == raw_text:
             unwrapped = msgs[-1]
 
+    # 2b. Pi `--mode json` NDJSON stream (`turn_end` / `agent_end`)
+    if (
+        uncached_in + cached_in + out_tok == 0
+        and "\n" in stripped
+        and ('"turn_end"' in stripped or '"agent_end"' in stripped)
+    ):
+        pi_msgs: list[str] = []
+        pi_cost_usd = 0.0
+        saw_provider_cost = False
+        for ln in stripped.splitlines():
+            ln_s = ln.strip()
+            if not ln_s.startswith("{"):
+                continue
+            try:
+                ev = json.loads(ln_s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if ev.get("type") == "turn_end" and isinstance(ev.get("message"), dict):
+                msg = ev["message"]
+                if msg.get("role") != "assistant":
+                    continue
+                u = msg.get("usage")
+                if isinstance(u, dict):
+                    uncached_in += int(u.get("input") or 0) + int(u.get("cacheWrite") or 0)
+                    cached_in += int(u.get("cacheRead") or 0)
+                    out_tok += int(u.get("output") or 0) + int(u.get("reasoning") or 0)
+                    c = u.get("cost")
+                    if isinstance(c, dict) and c.get("totalFromProvider") and float(c.get("total") or 0.0) > 0.0:
+                        pi_cost_usd += float(c["total"])
+                        saw_provider_cost = True
+                content = msg.get("content")
+                if isinstance(content, list):
+                    txt_parts = [
+                        str(block.get("text") or "")
+                        for block in content
+                        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+                    ]
+                    joined = "\n".join(p for p in txt_parts if p).strip()
+                    if joined:
+                        pi_msgs.append(joined)
+        if saw_provider_cost and pi_cost_usd > 0.0:
+            reported_usd = pi_cost_usd
+        if pi_msgs and unwrapped == raw_text:
+            unwrapped = pi_msgs[-1]
+
     # 3. Codex rollout session `.jsonl` (exact input/cached/output breakdown)
     if uncached_in + cached_in + out_tok == 0 and pool == "codex" and started_at is not None:
         sess_toks = parse_codex_session_tokens_since(codex_session_dir, started_at=started_at)

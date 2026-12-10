@@ -410,6 +410,15 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
     return verdict, reason, notes
 
 
+def _vendor_family_pools(pool: str | None) -> set[str]:
+    """Pools backed by the same underlying model vendor (kept distinct in cross-vendor review)."""
+    if not pool:
+        return set()
+    if pool in {"agy", "pi"}:
+        return {"agy", "pi"}
+    return {pool}
+
+
 def select_cross_vendor_reviewer(
     config: FactoryConfig,
     worker_pool: str | None,
@@ -423,7 +432,10 @@ def select_cross_vendor_reviewer(
     if not config.reviewer_commands:
         return None
     avail_pools = set(config.reviewer_commands.keys())
-    blocked = {worker_pool} if (worker_pool and len(avail_pools - {worker_pool}) > 0) else set()
+    same_vendor = _vendor_family_pools(worker_pool)
+    blocked = same_vendor if (same_vendor and len(avail_pools - same_vendor) > 0) else (
+        {worker_pool} if (worker_pool and len(avail_pools - {worker_pool}) > 0) else set()
+    )
 
     if router is not None:
         try:
@@ -437,7 +449,7 @@ def select_cross_vendor_reviewer(
             chosen_pool = choice.arm.pool
             canonical_model = choice.arm.model
             effort = choice.arm.effort
-            cli_model = config.resolve_cli_model(canonical_model, effort)
+            cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
             return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
         except RuntimeError:
             # For single-turn read-only reviews, relax the multi-turn worker reserve_pct floor
@@ -465,7 +477,7 @@ def select_cross_vendor_reviewer(
                     chosen_pool = choice.arm.pool
                     canonical_model = choice.arm.model
                     effort = choice.arm.effort
-                    cli_model = config.resolve_cli_model(canonical_model, effort)
+                    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
                     return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
                 except RuntimeError:
                     pass
@@ -474,7 +486,7 @@ def select_cross_vendor_reviewer(
         p for p in config.reviewer_commands
         if not (quotas and p in quotas and quotas[p].exhausted)
     ]
-    if worker_pool and not any(p != worker_pool for p in non_exhausted) and quotas:
+    if worker_pool and not any(p not in blocked for p in non_exhausted) and quotas:
         non_exhausted = [
             p for p in config.reviewer_commands
             if p not in quotas
@@ -484,14 +496,14 @@ def select_cross_vendor_reviewer(
             )
         ]
     pool_source = non_exhausted if non_exhausted else list(config.reviewer_commands)
-    preferred_pools = [p for p in pool_source if p != worker_pool]
+    preferred_pools = [p for p in pool_source if p not in blocked]
     chosen_pool = preferred_pools[0] if preferred_pools else pool_source[0]
     template = config.reviewer_commands[chosen_pool]
     if chosen_pool in config.reviewer_models:
         canonical_model, effort = config.reviewer_models[chosen_pool]
     else:
         canonical_model, effort = ("default-reviewer", "high")
-    cli_model = config.resolve_cli_model(canonical_model, effort)
+    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
     return chosen_pool, canonical_model, cli_model, effort, template
 
 
@@ -539,7 +551,7 @@ def select_dual_red_team_reviewers(
             p2 = choice2.arm.pool
             m2 = choice2.arm.model
             e2 = choice2.arm.effort
-            cli2 = config.resolve_cli_model(m2, e2)
+            cli2 = config.resolve_cli_model(m2, e2, pool=p2)
             chosen.append((p2, m2, cli2, e2, config.reviewer_commands[p2]))
             return chosen
         except RuntimeError:
@@ -547,7 +559,7 @@ def select_dual_red_team_reviewers(
 
     p2 = sorted(remaining_pools)[0]
     m2, e2 = config.reviewer_models.get(p2, ("default-reviewer", "high"))
-    chosen.append((p2, m2, config.resolve_cli_model(m2, e2), e2, config.reviewer_commands[p2]))
+    chosen.append((p2, m2, config.resolve_cli_model(m2, e2, pool=p2), e2, config.reviewer_commands[p2]))
     return chosen
 
 
@@ -587,7 +599,7 @@ def _next_429_failover_reviewer(
             key = f"{p}:{m}"
             if key in tried or key in cooled:
                 continue
-            return p, m, config.resolve_cli_model(m, eff_use), eff_use, config.reviewer_commands[p]
+            return p, m, config.resolve_cli_model(m, eff_use, pool=p), eff_use, config.reviewer_commands[p]
     return None
 
 

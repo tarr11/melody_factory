@@ -82,6 +82,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             "codex": PoolQuotaSnapshot("codex", remaining_pct=98.0, hours_until_reset=4.5),
             "claude": PoolQuotaSnapshot("claude", remaining_pct=98.0, hours_until_reset=4.5),
             "agy": PoolQuotaSnapshot("agy", remaining_pct=0.0, hours_until_reset=4.5),
+            "pi": PoolQuotaSnapshot("pi", remaining_pct=0.0, hours_until_reset=4.5),
         }
         wins = {"codex": 0, "claude": 0}
         for _ in range(100):
@@ -229,6 +230,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             "codex": PoolQuotaSnapshot("codex", remaining_pct=95.0, hours_until_reset=4.5, reserve_pct=1.0),
             "claude": PoolQuotaSnapshot("claude", remaining_pct=5.0, hours_until_reset=4.5, reserve_pct=1.0),
             "agy": PoolQuotaSnapshot("agy", remaining_pct=0.0, hours_until_reset=4.5, reserve_pct=1.0),
+            "pi": PoolQuotaSnapshot("pi", remaining_pct=0.0, hours_until_reset=4.5, reserve_pct=1.0),
         }
         picks = {"codex": 0, "claude": 0}
         for _ in range(200):
@@ -242,6 +244,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             "codex": PoolQuotaSnapshot("codex", remaining_pct=95.0, hours_until_reset=4.5, reserve_pct=1.0),
             "claude": PoolQuotaSnapshot("claude", remaining_pct=1.0, hours_until_reset=4.5, reserve_pct=1.0),
             "agy": PoolQuotaSnapshot("agy", remaining_pct=0.5, hours_until_reset=4.5, reserve_pct=1.0),
+            "pi": PoolQuotaSnapshot("pi", remaining_pct=0.0, hours_until_reset=4.5, reserve_pct=1.0),
         }
         for _ in range(20):
             ch = router.select_arm("review_chair", quotas_at_reserve, round_number=2)
@@ -370,6 +373,75 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         prx = select_proxy_arm(cfg, router=router, quotas=quotas)
         assert prx is not None
         self.assertIn(prx[0], {"claude", "codex"})
+
+    def test_pi_ndjson_usage_pool_cli_resolution_and_cross_vendor_family(self) -> None:
+        from factory.config import FactoryConfig, PoolConfig
+        from factory.reviewer import select_cross_vendor_reviewer
+        from factory.usage import unwrap_cli_output_and_usage
+
+        ndjson = "\n".join([
+            json.dumps({"type": "session", "version": 3, "id": "s1"}),
+            json.dumps({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "inspecting files..."}],
+                    "usage": {"input": 1000, "output": 50, "cacheRead": 200, "cacheWrite": 100, "reasoning": 20, "cost": {"total": 0, "totalFromProvider": False}},
+                },
+            }),
+            json.dumps({
+                "type": "turn_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "done"}, {"type": "text", "text": '{"verdict":"approve"}'}],
+                    "usage": {"input": 500, "output": 10, "cacheRead": 800, "cacheWrite": 0, "reasoning": 5, "cost": {"total": 0, "totalFromProvider": False}},
+                },
+            }),
+            json.dumps({"type": "agent_settled", "aborted": False}),
+        ])
+        unwrapped, usage = unwrap_cli_output_and_usage(ndjson, pool="pi", model="carbon")
+        self.assertEqual(unwrapped, '{"verdict":"approve"}')
+        self.assertEqual(usage.uncached_input_tokens, 1600)
+        self.assertEqual(usage.cached_tokens, 1000)
+        self.assertEqual(usage.output_tokens, 85)
+        self.assertGreater(usage.est_cost_usd, 0.0)
+
+        cfg = FactoryConfig(
+            state_db_path=Path("/tmp/test-pi.sqlite3"),
+            worktrees_root=Path("/tmp/test-pi-wt"),
+            score_gaps_dir=Path("/tmp/test-pi-gaps"),
+            pools={
+                "agy": PoolConfig(pool_id="agy"),
+                "pi": PoolConfig(pool_id="pi"),
+                "claude": PoolConfig(pool_id="claude"),
+            },
+            model_cli_ids={
+                "carbon:high": "gemini-4-carbon-high",
+                "pi:carbon:high": "google-ai-ultra/gemini-4-carbon:high",
+                "pi:neon:high": "google-ai-ultra/gemini-4-neon:high",
+                "pi:hydrogen:high": "google-ai-ultra/gemini-4-hydrogen:high",
+            },
+            reviewer_commands={
+                "agy": ("agy", "{model}"),
+                "pi": ("pi", "{model}"),
+                "claude": ("claude", "{model}"),
+            },
+            reviewer_models={"agy": ("carbon", "high"), "pi": ("carbon", "high"), "claude": ("opus", "high")},
+        )
+        self.assertEqual(cfg.resolve_cli_model("carbon", "high", pool="agy"), "gemini-4-carbon-high")
+        self.assertEqual(cfg.resolve_cli_model("carbon", "high", pool="pi"), "google-ai-ultra/gemini-4-carbon:high")
+
+        router = BanditRouter(cfg.arms)
+        quotas = {
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=90.0, hours_until_reset=5.0, weekly_remaining_pct=90.0),
+            "pi": PoolQuotaSnapshot("pi", remaining_pct=100.0, hours_until_reset=5.0, weekly_remaining_pct=100.0),
+            "claude": PoolQuotaSnapshot("claude", remaining_pct=90.0, hours_until_reset=5.0, weekly_remaining_pct=90.0),
+        }
+        # Pi and AGY share Google Gemini vendor family -> Pi worker is reviewed by Claude, never AGY
+        for _ in range(15):
+            rev = select_cross_vendor_reviewer(cfg, "pi", router=router, quotas=quotas)
+            assert rev is not None
+            self.assertEqual(rev[0], "claude")
 
 
 if __name__ == "__main__":

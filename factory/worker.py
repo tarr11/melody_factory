@@ -465,7 +465,7 @@ def build_configured_worker_command(
         if git_common_proc.returncode == 0 and git_common_proc.stdout.strip()
         else str(config.repo_root / ".git")
     )
-    cli_model = config.resolve_cli_model(routing.arm.model, routing.arm.effort)
+    cli_model = config.resolve_cli_model(routing.arm.model, routing.arm.effort, pool=pool_id)
     substitutions = {
         "worktree": str(worktree_path),
         "brief_path": str(brief_path),

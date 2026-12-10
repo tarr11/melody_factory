@@ -270,6 +270,40 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         output_usd_per_mtok=15.00,
         summary="Deep multi-file architectural analysis, invariants, and gating review",
     ),
+    # Google / Gemini via Pi (`pi` CLI / Google AI Ultra)
+    ModelCardSpec(
+        pool="pi",
+        model="hydrogen",
+        supported_efforts=("high",),
+        ceiling_tier=1,
+        effort_quota_priors={"high": 0.6},
+        input_usd_per_mtok=0.30,
+        cached_input_usd_per_mtok=0.075,
+        output_usd_per_mtok=2.50,
+        summary="Flash workhorse via Pi for scoped plan drafts, first-pass diagnosis, unit tests, and UI scaffolding",
+    ),
+    ModelCardSpec(
+        pool="pi",
+        model="neon",
+        supported_efforts=("medium", "high", "xhigh"),
+        ceiling_tier=2,
+        effort_quota_priors={"medium": 1.2, "high": 2.0, "xhigh": 3.2},
+        input_usd_per_mtok=1.25,
+        cached_input_usd_per_mtok=0.31,
+        output_usd_per_mtok=10.00,
+        summary="Standard multi-step feature and cross-module implementation via Pi",
+    ),
+    ModelCardSpec(
+        pool="pi",
+        model="carbon",
+        supported_efforts=("medium", "high"),
+        ceiling_tier=3,
+        effort_quota_priors={"medium": 1.8, "high": 3.0},
+        input_usd_per_mtok=2.50,
+        cached_input_usd_per_mtok=0.625,
+        output_usd_per_mtok=15.00,
+        summary="Deep multi-file architectural analysis, invariants, and gating review via Pi",
+    ),
 )
 
 # Canonical Melody class -> eligible `pool:model:effort` candidates (with optional `:tier` override).

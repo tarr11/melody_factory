@@ -117,14 +117,14 @@ def select_proxy_arm(
                     allowed_pools=avail_pools,
                 )
                 p = choice.arm.pool
-                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort)
+                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort, pool=p)
                 return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
             except RuntimeError:
                 continue
     non_ex = [p for p in avail_pools if not (quotas and p in quotas and quotas[p].exhausted)]
     p0 = non_ex[0] if non_ex else next(iter(avail_pools))
     m0, e0 = config.reviewer_models.get(p0, ("default-proxy", "high"))
-    return p0, m0, config.resolve_cli_model(m0, e0), e0, config.reviewer_commands[p0]
+    return p0, m0, config.resolve_cli_model(m0, e0, pool=p0), e0, config.reviewer_commands[p0]
 
 
 def build_proxy_prompt(

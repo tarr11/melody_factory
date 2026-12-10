@@ -95,8 +95,8 @@ def select_frontier_duty_arm(
             headroom = min(float(q.remaining_pct), float(q.weekly_remaining_pct))
         else:
             headroom = 50.0
-        # Prefer pools whose read-only sandbox allows full shell/sqlite inspection (codex, agy, then claude).
-        shell_pref = 2 if arm.pool in {"codex", "agy"} else 1
+        # Prefer pools whose read-only sandbox allows full shell/sqlite inspection (codex, agy, pi, then claude).
+        shell_pref = 2 if arm.pool in {"codex", "agy", "pi"} else 1
         effort = "high"
         candidates.append((headroom, shell_pref, arm.pool, arm.model, effort))
 
@@ -104,7 +104,7 @@ def select_frontier_duty_arm(
         return None
     candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
     _, _, pool, model, effort = candidates[0]
-    cli_model = config.resolve_cli_model(model, effort)
+    cli_model = config.resolve_cli_model(model, effort, pool=pool)
     return (pool, model, cli_model, effort, config.reviewer_commands[pool])
 
 

@@ -119,17 +119,29 @@ class FactoryConfig:
                 return cand
         return None
 
-    def resolve_cli_model(self, model_name: str, effort: str | None = None) -> str:
+    def resolve_cli_model(
+        self,
+        model_name: str,
+        effort: str | None = None,
+        *,
+        pool: str | None = None,
+    ) -> str:
         _reject_forbidden_model(model_name, "resolve_cli_model")
+        candidates: list[str] = []
+        if pool:
+            if effort:
+                candidates.append(f"{pool}:{model_name}:{effort}")
+            candidates.append(f"{pool}:{model_name}")
         if effort:
-            combo = f"{model_name}:{effort}"
-            if combo in self.model_cli_ids:
-                resolved = self.model_cli_ids[combo]
+            candidates.append(f"{model_name}:{effort}")
+        candidates.append(model_name)
+        for key in candidates:
+            if key in self.model_cli_ids:
+                resolved = self.model_cli_ids[key]
                 _reject_forbidden_model(resolved, "model_cli_ids")
                 return resolved
-        resolved = self.model_cli_ids.get(model_name, model_name)
-        _reject_forbidden_model(resolved, "model_cli_ids")
-        return resolved
+        _reject_forbidden_model(model_name, "model_cli_ids")
+        return model_name
 
     @classmethod
     def default_for_root(cls, root: Path, *, repo_root: Path | None = None) -> "FactoryConfig":
