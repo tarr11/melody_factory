@@ -42,7 +42,7 @@ PERIODIC_INTERVAL_SEC: float = 5400.0        # 90 minutes
 STALL_LANDING_WINDOW_SEC: float = 10800.0    # 3 hours with 0 landings
 STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
-IN_FLIGHT_GUARD_SEC: float = 600.0           # 10 minutes overlap guard
+IN_FLIGHT_GUARD_SEC: float = 1020.0          # 17 minutes overlap guard (> 900s CLI timeout)
 
 
 @dataclass(frozen=True)
