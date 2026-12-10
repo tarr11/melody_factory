@@ -70,6 +70,7 @@ class FactoryConfig:
     web_bind_host: str = "127.0.0.1"
     web_bind_port: int = 8780
     fetch_origin_on_worktree_setup: bool = True
+    enable_serial_racing: bool = False
     pools: dict[str, PoolConfig] = field(default_factory=dict)
     model_cards: tuple[ModelCardSpec, ...] = DEFAULT_MODEL_CARDS
     class_routing: dict[str, tuple[str, ...]] = field(
@@ -361,6 +362,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         web_bind_host=str(data.get("web_bind_host", "127.0.0.1")),
         web_bind_port=int(data.get("web_bind_port", 8780)),
         fetch_origin_on_worktree_setup=bool(data.get("fetch_origin_on_worktree_setup", True)),
+        enable_serial_racing=bool(data.get("enable_serial_racing", False)),
         pools=pools,
         model_cards=model_cards,
         class_routing=class_routing,

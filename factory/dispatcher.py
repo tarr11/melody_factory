@@ -982,16 +982,17 @@ class Dispatcher:
             )
         )
 
-        # Pass 1b: Automatic Best-of-2 racing on serial critical-path bottlenecks when slots & quota are idle.
-        dispatched_ids.extend(
-            self._dispatch_serial_races(
-                quotas=effective_quotas,
-                host_overloaded=effective_overloaded,
-                explicit_base_sha=base_sha,
-                cached_default_base=cached_base,
-                now=now,
+        # Pass 1b: Optional Best-of-2 racing on serial critical-path bottlenecks (opt-in via enable_serial_racing).
+        if self.config.enable_serial_racing:
+            dispatched_ids.extend(
+                self._dispatch_serial_races(
+                    quotas=effective_quotas,
+                    host_overloaded=effective_overloaded,
+                    explicit_base_sha=base_sha,
+                    cached_default_base=cached_base,
+                    now=now,
+                )
             )
-        )
 
         # Pass 2: Reap exited runs and run cold reviews (concurrently when >= 2 runs finished together).
         reaped = poll_and_advance_runs(
