@@ -741,8 +741,11 @@ class Dispatcher:
             )
         default_base = cached_default_base[0]
         all_by_id = {it.item: it for it in self.store.list_items()}
+        active_items = {str(r.get("item") or "") for r in self.store.list_active_runs()}
         dispatched_ids: list[str] = []
         for row in eligible:
+            if row.item in active_items:
+                continue
             item_base = self.resolve_item_base_sha(row, all_by_id, default_base)
             if item_base is None:
                 continue
