@@ -276,7 +276,7 @@ class ReviewPipelineFixesTests(unittest.TestCase):
                     item=row,
                     claude_md_text="# CLAUDE",
                     diff_stat="docs/designs/d-mem.md | 120 +++",
-                    unified_diff="+" + ("x" * 190_000),
+                    unified_diff="+" + ("x" * 410_000),
                     review_stage="design_review",
                     shared_memory_dir=mem_dir,
                     memory_index_text=(mem_dir / "MEMORY.md").read_text(encoding="utf-8"),

@@ -51,6 +51,9 @@ _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("production raise NotImplementedError", re.compile(r"\braise\s+NotImplementedError\b")),
 )
 _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
+MAX_REVIEW_DIFF_CHARS: int = 400_000
+LARGE_REVIEW_FLAG_CHARS: int = 200_000
+LARGE_REVIEW_FLAG_FILES: int = 25
 
 
 @dataclass(frozen=True)
@@ -747,7 +750,7 @@ def build_cold_review_prompt(
     diff_stat: str,
     unified_diff: str,
     review_stage: str = "diff_review",
-    max_diff_chars: int = 180_000,
+    max_diff_chars: int = MAX_REVIEW_DIFF_CHARS,
     shared_memory_dir: Path | None = None,
     memory_index_text: str = "",
     worktree_path: Path | None = None,
@@ -1218,6 +1221,29 @@ def review_completed_run(
                 if len(downstream_slices) >= 10:
                     break
         frontier = next_frontier
+    if len(unified_diff) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
+        truncated = len(unified_diff) > MAX_REVIEW_DIFF_CHARS
+        tag = f"large_diff:{item.item}:{diff_sha256[:12]}"
+        existing_ev = any(
+            tag in str(ev.get("detail") or "")
+            for ev in store.list_inbox_events(unresolved_only=True)
+        )
+        if not existing_ev:
+            store.add_inbox_event(
+                category="factory_plumbing",
+                item=item.item,
+                summary=(
+                    f"Large review diff ({len(changed_paths)} files, {len(unified_diff):,} chars"
+                    + (", TRUNCATED" if truncated else "")
+                    + ") — risk of missed defects; consider splitting"
+                ),
+                detail=(
+                    f"{tag} run={run_id} stage={review_stage} files={len(changed_paths)} "
+                    f"diff_chars={len(unified_diff)} cap={MAX_REVIEW_DIFF_CHARS} truncated={truncated}"
+                ),
+                push_notify=False,
+                now=now,
+            )
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
