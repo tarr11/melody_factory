@@ -412,19 +412,20 @@ def run_duty_audit(
         detail_txt = f"{decision.diagnosis}\n\nFix scope: {decision.fix_scope}\n\nEvidence: {decision.evidence}".strip()
         recent_events = store.list_inbox_events(unresolved_only=True)
         already_flagged = any(
-            str(ev.get("category") or "") == "factory_plumbing"
+            str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
             and str(ev.get("item") or "") == "_fleet"
             and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
             and (ts - float(ev.get("created_at") or 0.0)) < 10800.0
             for ev in recent_events
         )
         if not already_flagged:
+            # Only a person can change Factory code, so a flagged Factory bug blocks on Doug: put it in his inbox and push it.
             store.add_inbox_event(
-                category="factory_plumbing",
+                category="needs_you",
                 item="_fleet",
                 summary=summary_txt,
                 detail=detail_txt,
-                push_notify=False,
+                push_notify=True,
                 now=ts,
             )
 
