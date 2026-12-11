@@ -2099,14 +2099,30 @@ class FactoryStore:
             out.append(d)
         return out
 
-    def list_successful_landings_after(self, landing_id: int, *, limit: int) -> list[dict[str, Any]]:
+    def _successful_landings(self, where: str, order: str, params: tuple[int, ...]) -> list[dict[str, Any]]:
+        """Landings that reached master (gate passed, landed sha recorded): what the push and the feed report."""
         rows = self._conn.execute(
-            "SELECT id, landed_sha, items_json FROM landings "
-            "WHERE id > ? AND gate_exit_code = 0 AND landed_sha IS NOT NULL AND landed_sha != '' "
-            "ORDER BY id ASC LIMIT ?",
-            (int(landing_id), int(limit)),
+            "SELECT id, landed_sha, items_json, created_at FROM landings "
+            f"WHERE {where} AND gate_exit_code = 0 AND landed_sha IS NOT NULL AND landed_sha != '' "
+            f"ORDER BY id {order} LIMIT ?",
+            params,
         ).fetchall()
-        return [{"id": int(r["id"]), "landed_sha": str(r["landed_sha"]), "items": json.loads(r["items_json"])} for r in rows]
+        return [
+            {
+                "id": int(r["id"]),
+                "landed_sha": str(r["landed_sha"]),
+                "items": json.loads(r["items_json"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def list_successful_landings_after(self, landing_id: int, *, limit: int) -> list[dict[str, Any]]:
+        return self._successful_landings("id > ?", "ASC", (int(landing_id), int(limit)))
+
+    def list_recent_successful_landings(self, *, limit: int) -> list[dict[str, Any]]:
+        """Newest first."""
+        return self._successful_landings("1 = 1", "DESC", (int(limit),))
 
     def upsert_push_subscription(self, *, endpoint: str, p256dh: str, auth: str, max_subscriptions: int, now: float | None = None) -> bool:
         """Store one Web Push subscription; a new one starts after the newest landing so history is never replayed.

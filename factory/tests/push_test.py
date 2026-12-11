@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, redirect_stderr
 from dataclasses import replace
+import html as html_lib
 import http.client
 import io
 import json
@@ -187,6 +188,7 @@ class PushSubscribeEndpointTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b"showNotification", worker)
         self.assertIn(b"notificationclick", worker)
+        self.assertIn(b"skipWaiting", worker)  # an edited worker must replace the installed one
         # The page hands the browser the same VAPID public key the sender signs with.
         key = push.load_or_create_vapid_key(self.cfg.state_db_path.parent)
         self.assertEqual(self.push_config["public_key"], push.vapid_public_key_b64(key))
@@ -241,9 +243,41 @@ class PushSubscribeEndpointTest(unittest.TestCase):
         self.assertEqual(len(self._stored()), 1)
 
     def test_every_other_post_is_still_refused(self) -> None:
-        for path in ("/", "/action/approve", "/push", "/push/subscribe/extra", "/push/config", "/api/status"):
+        for path in ("/", "/feed", "/action/approve", "/push", "/push/subscribe/extra", "/push/config", "/api/status"):
             with self.subTest(path):
                 self.assertEqual(self._post_json(path, {"item": "x"})[0], 405)
+
+    def test_feed_lists_landings_newest_first_with_exactly_the_pushed_text(self) -> None:
+        pushed: list[dict] = []
+        store = FactoryStore(self.cfg.state_db_path)
+        try:
+            store.upsert_item("R1-01.01", "Internal title", human_summary="Readers can <b>comment</b> & reply")
+            store.upsert_item("R1-01.02", "Faster page loads")
+            endpoint, p256dh, auth = push.validate_subscription(_browser_subscription()[0])
+            store.upsert_push_subscription(endpoint=endpoint, p256dh=p256dh, auth=auth, max_subscriptions=4)
+            landings = (
+                (["R1-01.01", "unknown-item"], "a" * 40, 0),
+                (["R1-01.01"], None, 1),  # failed gate: not a landing
+                (["R1-01.02"], "b" * 40, 0),
+            )
+            for items, sha, rc in landings:
+                store.record_landing(candidate_sha=sha or "c" * 40, landed_sha=sha, items=items, gate_exit_code=rc, duration_sec=1.0)
+            push.notify_landings(self.cfg, store, sender=lambda _sub, message: pushed.append(message) or 201)
+        finally:
+            store.close()
+        bodies = [message["body"] for message in pushed]
+        self.assertEqual(bodies, ["Readers can <b>comment</b> & reply; unknown-item (aaaaaaa)", "Faster page loads (bbbbbbb)"])
+        self.assertEqual({message["url"] for message in pushed}, {"/feed"})
+
+        status, raw = self._request("GET", "/feed")
+        self.assertEqual(status, 200)
+        page = raw.decode("utf-8")
+        self.assertIn('<a href="/feed" class="active">Feed</a>', page)
+        feed = page.split("<h2>Landed on Master</h2>", 1)[1].split('id="push-btn"', 1)[0]
+        self.assertNotIn("<b>", feed)  # item text is escaped, never markup
+        entries = [html_lib.unescape(chunk.split("</div>", 1)[0].rsplit(">", 1)[1]) for chunk in feed.split("overflow-wrap:anywhere;")[1:]]
+        self.assertEqual(entries, bodies[::-1])  # newest first, the failed gate absent, text identical to the push
+        self.assertNotIn("ccccccc", feed)
 
     def test_subscription_count_is_capped(self) -> None:
         for n in range(push.MAX_SUBSCRIPTIONS):
@@ -306,7 +340,7 @@ class LandingNotificationTest(unittest.TestCase):
                         "title": "Landed on master",
                         "body": "Readers can comment on blog posts; Faster page loads; unknown-item (0123456)",
                         "tag": f"landing-{landing_id}",
-                        "url": "/moving",
+                        "url": "/feed",
                     },
                 )
             ],

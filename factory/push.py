@@ -47,6 +47,8 @@ MAX_SEND_ATTEMPTS = 3
 MAX_LANDINGS_PER_TICK = 3
 NOTIFY_BUDGET_SEC = 20.0
 MAX_BODY_CHARS = 240
+# Where a tapped notification lands: the web UI page that lists these same messages.
+FEED_PATH = "/feed"
 
 Sender = Callable[[dict[str, Any], dict[str, Any]], int]
 
@@ -228,6 +230,7 @@ def send_push(
 
 
 def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, Any]:
+    """The one owner of a landing's notification text; the web UI feed renders this same `body`."""
     summaries: list[str] = []
     for item_id in landing["items"]:
         row = store.get_item(str(item_id))
@@ -240,7 +243,7 @@ def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, A
         "title": "Landed on master",
         "body": f"{body} ({landing['landed_sha'][:7]})",
         "tag": f"landing-{landing['id']}",
-        "url": "/moving",
+        "url": FEED_PATH,
     }
 
 

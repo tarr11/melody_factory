@@ -2,6 +2,7 @@
 
 Provides four fast, touch-friendly mobile views plus JSON APIs:
   - `/`           : Needs you (one-tap Approve Spec + Send Feedback)
+  - `/feed`       : Feed (landings on master, same text as the landing push notifications)
   - `/moving`     : Moving / Landed (Error Budget banner, live runs + PC job IDs, recent landings)
   - `/telemetry`  : Quantified Telemetry & ROI (scaled ETA, rejection reasons, phase %, bandit ROI)
   - `/milestone`  : Left to milestone (remaining milestone items + failure-scaled clock hours)
@@ -15,6 +16,7 @@ so deployments stay strictly on loopback (`127.0.0.1`) or Tailscale IPv4.
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime
 import hmac
 import html
 from http import HTTPStatus
@@ -184,6 +186,8 @@ details.fold > summary:hover { color: var(--accent); }
 }
 .lane-block:last-child { border-bottom: none; padding-bottom: 4px; }
 .lane-block:hover { background: rgba(56,189,248,0.08); }
+.feed-entry { padding: 10px 2px; border-bottom: 1px solid var(--border); }
+.feed-entry:last-child { border-bottom: none; padding-bottom: 2px; }
 .lane-top {
   display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
 }
@@ -317,7 +321,11 @@ _PWA_MANIFEST = json.dumps(
     }
 ).encode("utf-8")
 
-_SERVICE_WORKER_JS = b"""self.addEventListener('push', (event) => {
+# `skipWaiting` + `clients.claim` make an edited worker replace the installed one on the next page load
+# (/sw.js is served `no-store`, so the browser's update check always sees the current bytes).
+_SERVICE_WORKER_JS = b"""self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('push', (event) => {
   let data = {};
   try { data = event.data.json(); } catch (_) {}
   event.waitUntil(self.registration.showNotification(data.title || 'Melody Factory', {
@@ -328,8 +336,10 @@ self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const url = (event.notification.data && event.notification.data.url) || '/';
   event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
-    for (const win of wins) { if ('focus' in win) return win.focus(); }
-    return self.clients.openWindow(url);
+    const win = wins.find((w) => 'focus' in w);
+    if (!win) return self.clients.openWindow(url);
+    // Bring the already-open app to the notification's page; if it cannot be navigated, still focus it.
+    return win.navigate(url).then((moved) => (moved || win).focus(), () => win.focus());
   }));
 });
 """
@@ -669,6 +679,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     debt_lbl = f"Debt ({p_counts['debt_open']})" if p_counts.get("debt_total") else "Debt"
     tabs = [
         ("/", "moving", f"Moving ({moving_cnt})"),
+        (push.FEED_PATH, "feed", "Feed"),
         ("/specs", "specs", f"Specs ({specs_cnt})"),
         ("/plan", "plan", plan_lbl),
         ("/debt", "debt", debt_lbl),
@@ -1144,6 +1155,25 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 
     return kpis + moving_html + qp_html + landed_html
 
+FEED_PAGE_LANDINGS = 100
+
+
+def render_feed_tab(store: FactoryStore) -> str:
+    """Landings on master, newest first, each with exactly the text of its push notification."""
+    rows: list[str] = []
+    for landing in store.list_recent_successful_landings(limit=FEED_PAGE_LANDINGS):
+        when = datetime.fromtimestamp(landing["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        rows.append(
+            f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
+            f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
+            f"{_esc(push.landing_message(store, landing)['body'])}</div></div>"
+        )
+    if not rows:
+        return '<div class="card"><h2>Landed on Master</h2><p class="muted">No completed landings recorded yet.</p></div>'
+    note = f"<p class='muted'>Latest {len(rows)} landings, newest first; the same text as the landing notifications.</p>"
+    return f'<div class="card"><h2>Landed on Master</h2>{note}{"".join(rows)}</div>'
+
+
 def render_telemetry_tab(payload: dict[str, Any]) -> str:
     t = payload["telemetry"]
     reviews = payload["recent_reviews"]
@@ -1492,6 +1522,10 @@ def create_web_server(
                     return
                 if parsed.path in {"/", "/moving"}:
                     html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == push.FEED_PATH:
+                    html_bytes = _layout("Feed", "feed", payload, render_feed_tab(store), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == "/specs":
