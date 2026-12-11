@@ -2000,6 +2000,12 @@ class FactoryStore:
                 "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ? WHERE id = ?",
                 (doug_direction.strip(), decision_id),
             )
+            # Doug has answered: close the needs-you event this park raised (same item, summary = the decision text).
+            self._conn.execute(
+                """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+                   WHERE category = 'needs_you' AND resolved = 0 AND item = ? AND summary = ?""",
+                (f"doug_override:proxy#{decision_id}", ts, rec["item"], rec["decision_made"]),
+            )
         # Penalize the product_proxy arm that guessed wrong so the bandit learns empirically
         if rec["proxy_pool"] not in {"injected-proxy", "mechanical"}:
             self.record_role_arm_outcome(

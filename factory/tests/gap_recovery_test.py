@@ -270,7 +270,10 @@ class GapRecoveryTests(unittest.TestCase):
         advance_gap_recovery(self.disp, role_fn=reserve)
         self.assertEqual(self.recovery()["status"], "parked_for_doug")
         decision = self.store.list_proxy_decisions()[0]
+        asks = lambda: [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
+        self.assertEqual(len(asks()), 1)
         self.store.override_proxy_decision(decision["id"], "Keep existing scope; use the already approved helper.")
+        self.assertEqual(asks(), [])  # Doug's answer closes the question it raised
         self.assertEqual(self.recovery()["status"], "draft")
         self.assertEqual(self.store.get_item("app").status, "parked_score_gap")
         self.assertIsNone(self.store.get_item(self.repair).spec_approved_by)
