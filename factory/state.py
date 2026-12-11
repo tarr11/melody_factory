@@ -523,6 +523,15 @@ CREATE TABLE IF NOT EXISTS plan_source_snapshots (
     content_text TEXT NOT NULL,
     imported_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    last_landing_id INTEGER NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -2089,6 +2098,51 @@ class FactoryStore:
             d["step_timings"] = json.loads(d["step_timings_json"])
             out.append(d)
         return out
+
+    def list_successful_landings_after(self, landing_id: int, *, limit: int) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT id, landed_sha, items_json FROM landings "
+            "WHERE id > ? AND gate_exit_code = 0 AND landed_sha IS NOT NULL AND landed_sha != '' "
+            "ORDER BY id ASC LIMIT ?",
+            (int(landing_id), int(limit)),
+        ).fetchall()
+        return [{"id": int(r["id"]), "landed_sha": str(r["landed_sha"]), "items": json.loads(r["items_json"])} for r in rows]
+
+    def upsert_push_subscription(self, *, endpoint: str, p256dh: str, auth: str, max_subscriptions: int, now: float | None = None) -> bool:
+        """Store one Web Push subscription; a new one starts after the newest landing so history is never replayed.
+
+        Returns False (storing nothing) when the endpoint is new and the table is already full.
+        """
+        ts = time.time() if now is None else now
+        with self._conn:
+            known = self._conn.execute("SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+            count = self._conn.execute("SELECT COUNT(*) AS n FROM push_subscriptions").fetchone()["n"]
+            if known is None and int(count) >= int(max_subscriptions):
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, failures, created_at)
+                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), 0, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth
+                """,
+                (endpoint, p256dh, auth, ts),
+            )
+        return True
+
+    def delete_push_subscription(self, endpoint: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+
+    def list_push_subscriptions(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM push_subscriptions ORDER BY created_at ASC, endpoint ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    def set_push_progress(self, endpoint: str, *, last_landing_id: int, failures: int) -> None:
+        with self._conn:
+            self._conn.execute(
+                "UPDATE push_subscriptions SET last_landing_id = ?, failures = ? WHERE endpoint = ?",
+                (int(last_landing_id), int(failures), endpoint),
+            )
 
     def update_item_state(
         self,

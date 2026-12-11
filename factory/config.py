@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
+import re
 from pathlib import Path
 import tomllib
 from typing import Any
@@ -80,6 +81,7 @@ class FactoryConfig:
     explore_rate: float = 0.125
     web_bind_host: str = "127.0.0.1"
     web_bind_port: int = 8780
+    web_extra_hosts: tuple[str, ...] = ()
     fetch_origin_on_worktree_setup: bool = True
     enable_serial_racing: bool = False
     pools: dict[str, PoolConfig] = field(default_factory=dict)
@@ -198,6 +200,24 @@ def _parse_command_map(raw: Any, label: str) -> dict[str, tuple[str, ...]]:
             raise ValueError(f"{label}.{pool_id} must be a non-empty list of strings")
         out[str(pool_id)] = tuple(argv)
     return out
+
+
+_WEB_HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$")
+
+
+def _parse_web_extra_hosts(raw: Any) -> tuple[str, ...]:
+    """Extra `host[:port]` values the web UI accepts in Host/Origin (an HTTPS reverse proxy in front of it)."""
+    if not raw:
+        return ()
+    if not isinstance(raw, list) or any(not isinstance(x, str) for x in raw):
+        raise ValueError("web_extra_hosts must be a list of host[:port] strings")
+    out: list[str] = []
+    for entry in raw:
+        cleaned = entry.strip().lower()
+        if not _WEB_HOST_RE.match(cleaned):
+            raise ValueError(f"web_extra_hosts entry {entry!r} must be host[:port] with no scheme or path")
+        out.append(cleaned)
+    return tuple(out)
 
 
 def _parse_model_cards(raw: Any) -> tuple[ModelCardSpec, ...]:
@@ -406,6 +426,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         explore_rate=explore_rate,
         web_bind_host=str(data.get("web_bind_host", "127.0.0.1")),
         web_bind_port=int(data.get("web_bind_port", 8780)),
+        web_extra_hosts=_parse_web_extra_hosts(data.get("web_extra_hosts")),
         fetch_origin_on_worktree_setup=bool(data.get("fetch_origin_on_worktree_setup", True)),
         enable_serial_racing=bool(data.get("enable_serial_racing", False)),
         pools=pools,

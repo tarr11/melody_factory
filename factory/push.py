@@ -1,0 +1,296 @@
+"""Web Push for landing notifications: RFC 8291 (aes128gcm) encryption + RFC 8292 VAPID (ES256).
+
+Uses only `cryptography` and urllib. The dispatcher tick calls `notify_landings` after landings are
+recorded; each subscription carries its own durable cursor (`last_landing_id`) so a landing is pushed
+at most once per device and a push failure can never fail a landing or a tick.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from typing import Any, Callable
+from urllib.error import HTTPError
+from urllib.parse import urlparse
+import urllib.request
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from .config import FactoryConfig
+from .state import FactoryStore
+
+PUSH_SERVICE_HOST_SUFFIXES = (
+    "push.apple.com",
+    "fcm.googleapis.com",
+    "updates.push.services.mozilla.com",
+    "notify.windows.com",
+)
+MAX_SUBSCRIPTION_BODY_BYTES = 4096
+MAX_SUBSCRIPTIONS = 16
+MAX_ENDPOINT_CHARS = 1024
+VAPID_KEY_FILENAME = "web-push-vapid.pem"
+# RFC 8292 `sub`: a contact URL for the push service operator (the project's public site).
+VAPID_CONTACT = "https://runmelody.dev"
+VAPID_TTL_SEC = 12 * 3600
+PUSH_TTL_SEC = 24 * 3600
+SEND_TIMEOUT_SEC = 5.0
+MAX_SEND_ATTEMPTS = 3
+MAX_LANDINGS_PER_TICK = 3
+NOTIFY_BUDGET_SEC = 20.0
+MAX_BODY_CHARS = 240
+
+Sender = Callable[[dict[str, Any], dict[str, Any]], int]
+
+
+def b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _public_point_bytes(public_key: ec.EllipticCurvePublicKey) -> bytes:
+    return public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+
+
+def is_push_service_host(host: str) -> bool:
+    cleaned = host.lower().rstrip(".")
+    return any(cleaned == suffix or cleaned.endswith("." + suffix) for suffix in PUSH_SERVICE_HOST_SUFFIXES)
+
+
+def validate_endpoint(endpoint: Any) -> str:
+    if not isinstance(endpoint, str) or not endpoint or len(endpoint) > MAX_ENDPOINT_CHARS:
+        raise ValueError("endpoint must be a non-empty string")
+    if any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in endpoint):
+        raise ValueError("endpoint must be printable ASCII")
+    parsed = urlparse(endpoint)
+    if parsed.scheme != "https":
+        raise ValueError("endpoint must be https")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("endpoint port is invalid") from exc
+    if parsed.username is not None or parsed.password is not None or port not in (None, 443):
+        raise ValueError("endpoint must not carry credentials or a custom port")
+    if not is_push_service_host(parsed.hostname or ""):
+        raise ValueError("endpoint host is not a known push service")
+    return endpoint
+
+
+def validate_subscription(data: Any) -> tuple[str, str, str]:
+    """Return `(endpoint, p256dh, auth)` from a browser `PushSubscription.toJSON()` or raise ValueError."""
+    if not isinstance(data, dict):
+        raise ValueError("subscription must be a JSON object")
+    endpoint = validate_endpoint(data.get("endpoint"))
+    keys = data.get("keys")
+    if not isinstance(keys, dict):
+        raise ValueError("subscription keys missing")
+    p256dh, auth = keys.get("p256dh"), keys.get("auth")
+    if not isinstance(p256dh, str) or not isinstance(auth, str):
+        raise ValueError("subscription keys must be strings")
+    try:
+        point, secret = b64url_decode(p256dh), b64url_decode(auth)
+        ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), point)
+    except ValueError as exc:
+        raise ValueError("subscription keys are not valid base64url P-256 material") from exc
+    if len(point) != 65 or len(secret) != 16:
+        raise ValueError("subscription keys have the wrong length")
+    return endpoint, b64url_encode(point), b64url_encode(secret)
+
+
+def load_or_create_vapid_key(state_dir: Path) -> ec.EllipticCurvePrivateKey:
+    """Load the VAPID signing key from the state dir, generating it once (0600, never in git)."""
+    key_path = Path(state_dir) / VAPID_KEY_FILENAME
+    if not key_path.is_file():
+        pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+        )
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = key_path.with_name(f"{key_path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(pem)
+            try:
+                os.link(tmp_path, key_path)  # atomic and never overwrites a key another process just wrote
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(tmp_path)
+    key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+    if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+        raise ValueError(f"{key_path} is not a P-256 private key")
+    return key
+
+
+def vapid_public_key_b64(key: ec.EllipticCurvePrivateKey) -> str:
+    return b64url_encode(_public_point_bytes(key.public_key()))
+
+
+def vapid_authorization(key: ec.EllipticCurvePrivateKey, endpoint: str, *, now: float | None = None) -> str:
+    """RFC 8292 `Authorization: vapid t=<ES256 JWT>, k=<public key>` for one push endpoint."""
+    ts = time.time() if now is None else now
+    parsed = urlparse(endpoint)
+    claims = {"aud": f"{parsed.scheme}://{parsed.netloc}", "exp": int(ts) + VAPID_TTL_SEC, "sub": VAPID_CONTACT}
+    signing_input = ".".join(
+        b64url_encode(json.dumps(part, separators=(",", ":")).encode("utf-8"))
+        for part in ({"typ": "JWT", "alg": "ES256"}, claims)
+    )
+    r, s = decode_dss_signature(key.sign(signing_input.encode("ascii"), ec.ECDSA(hashes.SHA256())))
+    signature = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return f"vapid t={signing_input}.{b64url_encode(signature)}, k={vapid_public_key_b64(key)}"
+
+
+def _hmac_sha256(key: bytes, msg: bytes) -> bytes:
+    return hmac.new(key, msg, hashlib.sha256).digest()
+
+
+def derive_content_keys(ecdh_secret: bytes, auth_secret: bytes, ua_public: bytes, as_public: bytes, salt: bytes) -> tuple[bytes, bytes]:
+    """RFC 8291 section 3.4: `(content-encryption key, nonce)`; shared by encryption and the tests' decryption."""
+    prk_key = _hmac_sha256(auth_secret, ecdh_secret)
+    ikm = _hmac_sha256(prk_key, b"WebPush: info\x00" + ua_public + as_public + b"\x01")
+    prk = _hmac_sha256(salt, ikm)
+    cek = _hmac_sha256(prk, b"Content-Encoding: aes128gcm\x00\x01")[:16]
+    nonce = _hmac_sha256(prk, b"Content-Encoding: nonce\x00\x01")[:12]
+    return cek, nonce
+
+
+def encrypt_payload(
+    plaintext: bytes,
+    ua_public: bytes,
+    auth_secret: bytes,
+    *,
+    as_private: ec.EllipticCurvePrivateKey | None = None,
+    salt: bytes | None = None,
+) -> bytes:
+    """Encrypt one message as a single RFC 8188 `aes128gcm` record (key and salt are injectable for test vectors)."""
+    record_size = 4096
+    if len(plaintext) > record_size - 17:
+        raise ValueError("push payload too large for one record")
+    sender_key = as_private or ec.generate_private_key(ec.SECP256R1())
+    salt_bytes = salt or os.urandom(16)
+    as_public = _public_point_bytes(sender_key.public_key())
+    ecdh_secret = sender_key.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public))
+    cek, nonce = derive_content_keys(ecdh_secret, auth_secret, ua_public, as_public, salt_bytes)
+    ciphertext = AESGCM(cek).encrypt(nonce, plaintext + b"\x02", None)
+    return salt_bytes + record_size.to_bytes(4, "big") + bytes([len(as_public)]) + as_public + ciphertext
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def send_push(
+    subscription: dict[str, Any],
+    message: dict[str, Any],
+    vapid_key: ec.EllipticCurvePrivateKey,
+    *,
+    timeout: float = SEND_TIMEOUT_SEC,
+) -> int:
+    """POST one encrypted message to the subscription's push service; returns the HTTP status."""
+    endpoint = validate_endpoint(subscription["endpoint"])
+    body = encrypt_payload(
+        json.dumps(message, separators=(",", ":")).encode("utf-8"),
+        b64url_decode(subscription["p256dh"]),
+        b64url_decode(subscription["auth"]),
+    )
+    request = urllib.request.Request(
+        endpoint,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": vapid_authorization(vapid_key, endpoint),
+            "Content-Encoding": "aes128gcm",
+            "Content-Type": "application/octet-stream",
+            "TTL": str(PUSH_TTL_SEC),
+            "Urgency": "normal",
+        },
+    )
+    try:
+        with _OPENER.open(request, timeout=timeout) as response:
+            return int(response.status)
+    except HTTPError as exc:
+        return int(exc.code)
+
+
+def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, Any]:
+    summaries: list[str] = []
+    for item_id in landing["items"]:
+        row = store.get_item(str(item_id))
+        text = ((row.human_summary or row.title) if row is not None else "") or str(item_id)
+        summaries.append(" ".join(text.split()))
+    body = "; ".join(summaries) or "Factory landing"
+    if len(body) > MAX_BODY_CHARS:
+        body = body[: MAX_BODY_CHARS - 1].rstrip() + "…"
+    return {
+        "title": "Landed on master",
+        "body": f"{body} ({landing['landed_sha'][:7]})",
+        "tag": f"landing-{landing['id']}",
+        "url": "/moving",
+    }
+
+
+def _warn(text: str) -> None:
+    print(f"warning: landing push: {text}", file=sys.stderr, flush=True)
+
+
+def notify_landings(config: FactoryConfig, store: FactoryStore, *, sender: Sender | None = None) -> int:
+    """Push every not-yet-notified successful landing to every subscription; returns pushes delivered.
+
+    Bounded per call (landings per subscription, per-request timeout, overall time budget). A landing
+    that fails `MAX_SEND_ATTEMPTS` times for one subscription is skipped with a warning; 404/410 removes
+    the subscription.
+    """
+    subscriptions = store.list_push_subscriptions()
+    if not subscriptions:
+        return 0
+    deadline = time.monotonic() + NOTIFY_BUDGET_SEC
+    delivered = 0
+    for sub in subscriptions:
+        endpoint = str(sub["endpoint"])
+        host = urlparse(endpoint).hostname
+        failures = int(sub["failures"])
+        for landing in store.list_successful_landings_after(int(sub["last_landing_id"]), limit=MAX_LANDINGS_PER_TICK):
+            if time.monotonic() >= deadline:
+                _warn("time budget used up; remaining landings wait for the next tick")
+                return delivered
+            if sender is None:
+                vapid_key = load_or_create_vapid_key(config.state_db_path.parent)
+                sender = lambda s, m: send_push(s, m, vapid_key)  # noqa: E731
+            try:
+                status = sender(sub, landing_message(store, landing))
+                error = "" if 200 <= status < 300 else f"HTTP {status}"
+            except Exception as exc:  # network, TLS, timeout: recorded and retried, never raised into the tick
+                status, error = 0, f"{type(exc).__name__}: {exc}"
+            if status in (404, 410):
+                store.delete_push_subscription(endpoint)
+                _warn(f"removed expired subscription at {host} (HTTP {status})")
+                break
+            if not error:
+                delivered += 1
+                failures = 0
+                store.set_push_progress(endpoint, last_landing_id=landing["id"], failures=0)
+                continue
+            failures += 1
+            if failures < MAX_SEND_ATTEMPTS:
+                _warn(f"landing {landing['id']} to {host} failed (attempt {failures}/{MAX_SEND_ATTEMPTS}): {error}")
+                store.set_push_progress(endpoint, last_landing_id=int(landing["id"]) - 1, failures=failures)
+                break
+            _warn(f"landing {landing['id']} to {host} dropped after {failures} attempts: {error}")
+            failures = 0
+            store.set_push_progress(endpoint, last_landing_id=landing["id"], failures=0)
+    return delivered
