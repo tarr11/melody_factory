@@ -9,7 +9,7 @@ import subprocess
 from . import gap_recovery_state as state
 from .prompts import render_prompt
 from .proxy import RESERVED_RED_LINES, build_proxy_prompt, load_doug_product_context, parse_proxy_json, select_proxy_arm
-from .reviewer import _invoke_one_cli_reviewer, select_cross_vendor_reviewer
+from .reviewer import _invoke_one_cli_reviewer, _vendor_family_pools, select_cross_vendor_reviewer
 from .spec import validate_acceptance_spec
 from .usage import unwrap_cli_output_and_usage
 
@@ -33,6 +33,22 @@ def _required(data, *names):
             raise ValueError(f"recovery result requires explicit {name}")
 
 
+def _has_cross_vendor_quota(cfg, draft_pool, quotas) -> bool:
+    """Return True when another vendor-family reviewer pool has usable quota (or quotas are unknown)."""
+    if not draft_pool or not quotas:
+        return True
+    blocked = _vendor_family_pools(draft_pool)
+    for pool_id in cfg.reviewer_commands:
+        if pool_id in blocked:
+            continue
+        q = quotas.get(pool_id)
+        if q is None:
+            return True
+        if q.remaining_pct > 0.0 and (q.weekly_remaining_pct is None or q.weekly_remaining_pct > 0.0):
+            return True
+    return False
+
+
 def invoke_role(dispatcher, row, stage, prompt, quotas, role_fn=None):
     """Use existing model routing and execution, with no offline approval fallback."""
     if role_fn:
@@ -41,12 +57,13 @@ def invoke_role(dispatcher, row, stage, prompt, quotas, role_fn=None):
     if not cfg.reviewer_commands:
         raise RuntimeError("recovery requires a configured role runner")
     role = {"draft": "architectural_design", "proxy": "product_proxy", "review": "design_review"}[stage]
+    require_cross_vendor = stage == "review" and _has_cross_vendor_quota(cfg, row["draft_pool"], quotas)
     if stage == "proxy":
         selected = select_proxy_arm(cfg, router=router, quotas=quotas)
     else:
         selected = select_cross_vendor_reviewer(cfg, row["draft_pool"] if stage == "review" else None,
             router=router, quotas=quotas, review_stage=role, round_number=row["revision"] + 1)
-    if selected is None or (stage == "review" and selected[0] == row["draft_pool"]):
+    if selected is None or (require_cross_vendor and selected[0] == row["draft_pool"]):
         raise RuntimeError("independent repair reviewer is unavailable")
     if quotas and selected[0] in quotas:
         q_sel = quotas[selected[0]]
@@ -68,7 +85,7 @@ def invoke_role(dispatcher, row, stage, prompt, quotas, role_fn=None):
         git_common=str(cfg.repo_root / ".git"), run_id=run_id, item_id=row["parent_item"],
         suffix=f"_gap_{stage}", config=cfg, store=store, router=router,
         quotas=quotas, worker_pool=row["draft_pool"] if stage == "review" else None, require_success=True)
-    if stage == "review" and pool == row["draft_pool"]:
+    if require_cross_vendor and pool == row["draft_pool"]:
         raise RuntimeError("review failover lost vendor independence")
     text, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
     store.record_role_arm_outcome(run_id=run_id, item=row["parent_item"], melody_class=role,
@@ -205,9 +222,12 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             raw, pool = invoke_role(dispatcher, row, stage, prompt, quotas, role_fn)
             data = _bound_result(raw, row, "verdict")
             _required(data, "reason")
-            if data["verdict"] not in {"approve", "reject"} or pool == row["draft_pool"]:
+            require_cross_vendor = _has_cross_vendor_quota(cfg, row["draft_pool"], quotas)
+            if data["verdict"] not in {"approve", "reject"} or (require_cross_vendor and pool == row["draft_pool"]):
                 raise ValueError("repair review must be independent and explicit")
             data["reviewer_pool"] = pool
+            if pool == row["draft_pool"]:
+                data["same_vendor_fallback"] = True
             approved = data["verdict"] == "approve"
             updates = dict(status="materialize" if approved else "draft", review_receipt=json.dumps(data))
             if not approved:

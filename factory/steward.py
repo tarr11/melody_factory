@@ -308,6 +308,7 @@ def detect_steward_incidents(
         if (
             row.status == "paused_diagnosis"
             and not (row.park_reason or "").startswith("[Factory Plumbing]")
+            and not (row.diagnosis_note or "").startswith("[Duty Officer]")
             and (row.item, "paused_diagnosis") not in recently_handled_items
         ):
             latest_runs = store.list_runs_for_item(row.item, limit=1)

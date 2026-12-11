@@ -385,16 +385,19 @@ def run_duty_audit(
     elif decision.action == "pause_and_flag_item":
         target = store.get_item(decision.item)
         if target is not None:
-            for r in store.list_active_runs():
-                if str(r.get("item")) == decision.item:
-                    dispatcher.stop_run_by_session_id(str(r["run_id"]), now=ts)
-            store.update_item_state(
-                decision.item,
-                status="paused_diagnosis",
-                diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}",
-                now=ts,
-            )
-            applied_note = f"Paused {decision.item} for intervention"
+            if target.status == "parked_score_gap":
+                applied_note = f"Kept {decision.item} in parked_score_gap (avoided superseding active gap recovery)"
+            else:
+                for r in store.list_active_runs():
+                    if str(r.get("item")) == decision.item:
+                        dispatcher.stop_run_by_session_id(str(r["run_id"]), now=ts)
+                store.update_item_state(
+                    decision.item,
+                    status="paused_diagnosis",
+                    diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}",
+                    now=ts,
+                )
+                applied_note = f"Paused {decision.item} for intervention"
 
     elif decision.action == "retry_gap_recovery" and decision.gap_id is not None:
         from . import gap_recovery_state
