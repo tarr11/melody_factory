@@ -684,6 +684,34 @@ class FactoryStore:
             self._conn.execute(
                 "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
             )
+        self._record_gap_directions()
+
+    def _record_gap_directions(self, *, now: float | None = None) -> None:
+        """Copy each Doug override of a gap-recovery Proxy decision into that gap's append-only
+        'direction' events once (idempotent; also backfills overrides recorded before this existed)."""
+        rows = self._conn.execute(
+            """SELECT id, run_id, doug_override, created_at FROM proxy_decisions
+               WHERE source_role='gap_recovery' AND status='overridden_by_doug'
+               AND COALESCE(doug_override,'') != '' ORDER BY id"""
+        ).fetchall()
+        for row in rows:
+            match = re.fullmatch(r"gap-recovery-(\d+)-r(\d+)", str(row["run_id"] or ""))
+            if not match:
+                continue
+            gap_id, revision = int(match.group(1)), int(match.group(2))
+            seen = self._conn.execute(
+                """SELECT 1 FROM gap_recovery_events WHERE gap_id=? AND stage='direction'
+                   AND json_extract(payload,'$.proxy_decision_id')=?""",
+                (gap_id, row["id"]),
+            ).fetchone()
+            if seen:
+                continue
+            self._conn.execute(
+                "INSERT INTO gap_recovery_events(gap_id,revision,stage,payload,created_at) VALUES(?,?,?,?,?)",
+                (gap_id, revision, "direction",
+                 json.dumps({"source": "doug", "proxy_decision_id": row["id"], "text": row["doug_override"]}),
+                 row["created_at"] if now is None else now),
+            )
 
     def close(self) -> None:
         self._conn.close()
@@ -2022,6 +2050,7 @@ class FactoryStore:
             )
         if rec["source_role"] == "gap_recovery":
             with self._conn:
+                self._record_gap_directions(now=ts)
                 recovery = self._conn.execute(
                     "SELECT * FROM gap_recoveries WHERE ('gap-recovery-' || gap_id || '-r' || revision) = ?",
                     (rec.get("run_id"),)).fetchone()

@@ -143,12 +143,14 @@ def should_run_duty_audit(
     # 1. Master is red and no MASTER-* repair item is active
     # Throttle 15m re-audits back to 90m when an unresolved Duty Officer factory_plumbing bug is already open
     # so a latched plumbing bug never drains frontier quota every 15m overnight.
-    open_factory_bug = any(
-        str(ev.get("category") or "") == "factory_plumbing"
+    open_bug_summaries = [
+        str(ev.get("summary") or "")
+        for ev in store.list_inbox_events(unresolved_only=True)
+        if str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
         and str(ev.get("item") or "") == "_fleet"
         and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
-        for ev in store.list_inbox_events(unresolved_only=True)
-    )
+    ]
+    open_factory_bug = bool(open_bug_summaries)
     red_recheck_sec = PERIODIC_INTERVAL_SEC if open_factory_bug else RED_MASTER_RECHECK_SEC
     master_failed = store.get_flag("master_deferred_failed") == "1"
     if master_failed:
@@ -159,15 +161,20 @@ def should_run_duty_audit(
         if not has_master_repair and since_last >= red_recheck_sec:
             return (True, "master_deferred_failed_without_repair")
 
-    # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock)
+    # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock).
+    # A paused gap that already has an open Duty Officer factory-bug flag waits for that fix, not another audit.
     try:
-        paused_gap = store._conn.execute(
-            "SELECT gap_id FROM gap_recoveries WHERE status='paused_diagnosis' LIMIT 1"
-        ).fetchone()
+        paused_ids = [r[0] for r in store._conn.execute(
+            "SELECT gap_id FROM gap_recoveries WHERE status='paused_diagnosis' ORDER BY gap_id"
+        ).fetchall()]
     except Exception:
-        paused_gap = None
-    if paused_gap is not None and since_last >= RED_MASTER_RECHECK_SEC:
-        return (True, f"gap_recovery_paused_diagnosis:gap_id={paused_gap[0]}")
+        paused_ids = []
+    unflagged = [
+        gid for gid in paused_ids
+        if not any(f"gap_recovery_paused_diagnosis:gap_id={gid})" in s for s in open_bug_summaries)
+    ]
+    if unflagged and since_last >= RED_MASTER_RECHECK_SEC:
+        return (True, f"gap_recovery_paused_diagnosis:gap_id={unflagged[0]}")
 
     # 2. Zero landings in the last 3 hours while work is active
     landed_recently = any(
@@ -403,8 +410,14 @@ def run_duty_audit(
         from . import gap_recovery_state
 
         note = (decision.fix_scope or decision.diagnosis or "Duty Officer diagnosed restart").strip()
-        gap_recovery_state.restart(store, decision.gap_id, note, now=ts)
-        applied_note = f"Restarted gap_id={decision.gap_id} recovery into drafting"
+        try:
+            gap_recovery_state.restart(store, decision.gap_id, note, now=ts, source="duty_officer")
+            applied_note = f"Restarted gap_id={decision.gap_id} recovery into drafting"
+        except (KeyError, ValueError) as exc:
+            applied_note = f"Refused restart of gap_id={decision.gap_id}: {exc}"
+            store.add_inbox_event(category="factory_plumbing", item="_fleet",
+                summary=f"Duty Officer restart of gap {decision.gap_id} refused: {exc}",
+                detail=note, push_notify=False, now=ts)
 
     elif decision.action == "flag_factory_bug":
         applied_note = f"[Factory Bug] {decision.diagnosis}"

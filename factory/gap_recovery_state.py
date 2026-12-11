@@ -9,6 +9,47 @@ from .score_gaps import resolve_gap_tx, gap_context, resolution_current
 from .spec import validate_acceptance_spec
 
 
+def binding_directions(store, gap_id):
+    """Doug's directions and diagnosed-restart steering: append-only events, rendered every round."""
+    lines = []
+    for ev in store._conn.execute(
+            "SELECT stage, payload, created_at FROM gap_recovery_events WHERE gap_id=? "
+            "AND stage IN ('direction','diagnosed_restart') ORDER BY created_at, id", (gap_id,)):
+        data = json.loads(ev["payload"])
+        day = time.strftime("%Y-%m-%d", time.localtime(ev["created_at"]))
+        if ev["stage"] == "direction":
+            ref = f", proxy decision #{data['proxy_decision_id']}" if data.get("proxy_decision_id") else ""
+            lines.append(f"- Doug's recorded direction ({day}{ref}): {data['text']}")
+        else:
+            who = "Duty Officer" if data.get("source") == "duty_officer" else "Diagnosed restart"
+            lines.append(f"- {who} steering ({day}): {data['note']}")
+    return "\n".join(lines) or "(none recorded)"
+
+
+def rejection_history(store, gap_id):
+    """Every cold-review rejection in order, plus the exact spec text the latest one rejected."""
+    drafts = {}
+    reasons, last_spec = [], ""
+    for ev in store._conn.execute(
+            "SELECT revision, stage, payload FROM gap_recovery_events WHERE gap_id=? "
+            "AND stage IN ('draft','review') ORDER BY id", (gap_id,)):
+        data = json.loads(ev["payload"])
+        if ev["stage"] == "draft" and isinstance(data.get("draft"), dict):
+            drafts[data.get("spec_sha256")] = data["draft"].get("spec", "")
+        elif ev["stage"] == "review" and data.get("verdict") == "reject":
+            reasons.append(f"- r{ev['revision']}: {data.get('reason', '')}")
+            last_spec = drafts.get(data.get("spec_sha256"), last_spec)
+    return last_spec, reasons
+
+
+def rejection_limit(store, gap_id, per_lap):
+    """Rejections count over the gap's lifetime; each diagnosed restart grants one more bounded lap."""
+    restarts = store._conn.execute(
+        "SELECT COUNT(*) FROM gap_recovery_events WHERE gap_id=? AND stage='diagnosed_restart'",
+        (gap_id,)).fetchone()[0]
+    return per_lap * (1 + restarts)
+
+
 def contract_descendants(store, parent_item):
     """Find all work whose contract depends on the blocked parent."""
     rows = {r.item: r for r in store.list_items()}
@@ -225,8 +266,11 @@ def materialize(store, expected, now):
             (f"reviewed repair:{spec.item}", now, parent.item))
 
 
-def restart(store, gap_id, note, now=None):
-    """Explicit diagnosed restart; never approve scope or revive a cancelled work item."""
+def restart(store, gap_id, note, now=None, *, source="human", authority_item=None):
+    """Explicit diagnosed restart; never approve scope or revive a cancelled work item.
+
+    Keeps the lifetime rejection count. The Duty Officer may restart a gap once; a further
+    restart needs a human (or a factory fix). authority_item re-pins the authority."""
     if not note.strip():
         raise ValueError("a diagnosed restart requires a note")
     ts = time.time() if now is None else now
@@ -242,6 +286,14 @@ def restart(store, gap_id, note, now=None):
             raise ValueError("recovery no longer owns the current parked gap")
         if row["lease_until"] > ts:
             raise ValueError("recovery inference is still in flight")
+        if source == "duty_officer":
+            last = store._conn.execute(
+                "SELECT payload FROM gap_recovery_events WHERE gap_id=? AND stage='diagnosed_restart' "
+                "ORDER BY id DESC LIMIT 1", (gap_id,)).fetchone()
+            if last and json.loads(last["payload"]).get("source") == "duty_officer":
+                raise ValueError("Duty Officer already restarted this gap; a human restart must clear it")
+        if authority_item and authority_item not in authority_candidates(store, row["parent_item"]):
+            raise ValueError(f"{authority_item} is not an approved authority candidate for this gap")
         child = store.get_item(row["repair_item"])
         if child and child.spec_approved_by and child.status != "cancelled":
             raise ValueError("approved repair is still active; cannot replace it")
@@ -260,10 +312,11 @@ def restart(store, gap_id, note, now=None):
         store._conn.execute(
             """UPDATE gap_recoveries SET status='draft', repair_item=?, parent_sha=?, resolution_id=?,
                context_json=?, spec_text=NULL, spec_sha=NULL, proxy_receipt=NULL, review_receipt=NULL,
-               feedback=?, last_error='', failures=0, review_rejections=0, retry_at=0, lease_token=NULL,
+               feedback=?, last_error='', failures=0, retry_at=0, lease_token=NULL,
+               authority_item=COALESCE(?, authority_item),
                lease_until=0, revision=revision+1, updated_at=? WHERE gap_id=?""",
             (repair_item, parent.spec_sha256, resolution["id"], gap_context(store, parent.item, "needs_spec"),
-             note, ts, gap_id))
+             note, authority_item, ts, gap_id))
         store._conn.execute(
             "INSERT INTO gap_recovery_events(gap_id,revision,stage,payload,created_at) VALUES(?,?,?,?,?)",
-            (gap_id, row["revision"], "diagnosed_restart", json.dumps({"note": note}), ts))
+            (gap_id, row["revision"], "diagnosed_restart", json.dumps({"note": note, "source": source}), ts))
