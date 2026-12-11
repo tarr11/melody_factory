@@ -2,7 +2,7 @@
 
 Provides four fast, touch-friendly mobile views plus JSON APIs:
   - `/`           : Needs you (one-tap Approve Spec + Send Feedback)
-  - `/feed`       : Feed (landings on master, same text as the landing push notifications)
+  - `/feed`       : Feed (open needs-you items, then landings on master; same text as the push notifications)
   - `/moving`     : Moving / Landed (Error Budget banner, live runs + PC job IDs, recent landings)
   - `/telemetry`  : Quantified Telemetry & ROI (scaled ETA, rejection reasons, phase %, bandit ROI)
   - `/milestone`  : Left to milestone (remaining milestone items + failure-scaled clock hours)
@@ -1168,8 +1168,27 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 FEED_PAGE_LANDINGS = 100
 
 
+def render_needs_you_card(store: FactoryStore) -> str:
+    """Open needs-you events (oldest first) with exactly the text of their push notification; empty when none."""
+    rows: list[str] = []
+    for event in store.list_open_needs_you(limit=FEED_PAGE_LANDINGS):
+        when = datetime.fromtimestamp(event["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        rows.append(
+            f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
+            f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
+            f"{_esc(push.needs_you_message(event)['body'])}</div></div>"
+        )
+    if not rows:
+        return ""
+    return f'<div class="card"><h2>Needs Your Decision</h2>{"".join(rows)}</div>'
+
+
 def render_feed_tab(store: FactoryStore) -> str:
-    """Landings on master, newest first, each with exactly the text of its push notification."""
+    """Open needs-you items, then landings on master newest first, each with exactly its push text."""
+    return render_needs_you_card(store) + _render_landings_card(store)
+
+
+def _render_landings_card(store: FactoryStore) -> str:
     rows: list[str] = []
     for landing in store.list_recent_successful_landings(limit=FEED_PAGE_LANDINGS):
         when = datetime.fromtimestamp(landing["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")

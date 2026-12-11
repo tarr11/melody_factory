@@ -1,8 +1,8 @@
-"""Web Push for landing notifications: RFC 8291 (aes128gcm) encryption + RFC 8292 VAPID (ES256).
+"""Web Push for landing and needs-your-decision notifications: RFC 8291 (aes128gcm) + RFC 8292 VAPID (ES256).
 
-Uses only `cryptography` and urllib. The dispatcher tick calls `notify_landings` after landings are
-recorded; each subscription carries its own durable cursor (`last_landing_id`) so a landing is pushed
-at most once per device and a push failure can never fail a landing or a tick.
+Uses only `cryptography` and urllib. The dispatcher tick calls `notify_landings` and `notify_needs_you`;
+each subscription carries a durable cursor per stream (`last_landing_id`, `last_needs_you_id`) so a row
+is pushed at most once per device and a push failure can never fail a landing or a tick.
 """
 
 from __future__ import annotations
@@ -229,6 +229,12 @@ def send_push(
         return int(exc.code)
 
 
+def _truncate(text: str) -> str:
+    if len(text) > MAX_BODY_CHARS:
+        return text[: MAX_BODY_CHARS - 1].rstrip() + "…"
+    return text
+
+
 def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, Any]:
     """The one owner of a landing's notification text; the web UI feed renders this same `body`."""
     summaries: list[str] = []
@@ -236,9 +242,7 @@ def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, A
         row = store.get_item(str(item_id))
         text = ((row.human_summary or row.title) if row is not None else "") or str(item_id)
         summaries.append(" ".join(text.split()))
-    body = "; ".join(summaries) or "Factory landing"
-    if len(body) > MAX_BODY_CHARS:
-        body = body[: MAX_BODY_CHARS - 1].rstrip() + "…"
+    body = _truncate("; ".join(summaries) or "Factory landing")
     return {
         "title": "Landed on master",
         "body": f"{body} ({landing['landed_sha'][:7]})",
@@ -247,35 +251,56 @@ def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, A
     }
 
 
+def needs_you_message(event: dict[str, Any]) -> dict[str, Any]:
+    """The one owner of a needs-you notification's text; the web UI feed renders this same `body`."""
+    item = " ".join(str(event["item"]).split())
+    summary = " ".join(str(event["summary"]).split())
+    body = _truncate(f"{item}: {summary}" if item and summary else (item or summary or "A factory item needs you"))
+    return {
+        "title": "Needs your decision",
+        "body": body,
+        "tag": f"needs-you-{event['id']}",
+        "url": FEED_PATH,
+    }
+
+
 def _warn(text: str) -> None:
-    print(f"warning: landing push: {text}", file=sys.stderr, flush=True)
+    print(f"warning: push: {text}", file=sys.stderr, flush=True)
 
 
-def notify_landings(config: FactoryConfig, store: FactoryStore, *, sender: Sender | None = None) -> int:
-    """Push every not-yet-notified successful landing to every subscription; returns pushes delivered.
+def _notify_stream(
+    config: FactoryConfig,
+    store: FactoryStore,
+    *,
+    stream: str,
+    pending: Callable[[int], list[dict[str, Any]]],
+    message: Callable[[dict[str, Any]], dict[str, Any]],
+    sender: Sender | None,
+) -> int:
+    """Push every not-yet-notified row of one stream to every subscription; returns pushes delivered.
 
-    Bounded per call (landings per subscription, per-request timeout, overall time budget). A landing
-    that fails `MAX_SEND_ATTEMPTS` times for one subscription is skipped with a warning; 404/410 removes
-    the subscription.
+    Bounded per call (rows per subscription, per-request timeout, overall time budget). A row that fails
+    `MAX_SEND_ATTEMPTS` times for one subscription is skipped with a warning; 404/410 removes the subscription.
     """
     subscriptions = store.list_push_subscriptions()
     if not subscriptions:
         return 0
+    cursor_col, failures_col = FactoryStore.PUSH_STREAM_COLUMNS[stream]
     deadline = time.monotonic() + NOTIFY_BUDGET_SEC
     delivered = 0
     for sub in subscriptions:
         endpoint = str(sub["endpoint"])
         host = urlparse(endpoint).hostname
-        failures = int(sub["failures"])
-        for landing in store.list_successful_landings_after(int(sub["last_landing_id"]), limit=MAX_LANDINGS_PER_TICK):
+        failures = int(sub[failures_col])
+        for row in pending(int(sub[cursor_col] or 0)):
             if time.monotonic() >= deadline:
-                _warn("time budget used up; remaining landings wait for the next tick")
+                _warn(f"time budget used up; remaining {stream} pushes wait for the next tick")
                 return delivered
             if sender is None:
                 vapid_key = load_or_create_vapid_key(config.state_db_path.parent)
                 sender = lambda s, m: send_push(s, m, vapid_key)  # noqa: E731
             try:
-                status = sender(sub, landing_message(store, landing))
+                status = sender(sub, message(row))
                 error = "" if 200 <= status < 300 else f"HTTP {status}"
             except Exception as exc:  # network, TLS, timeout: recorded and retried, never raised into the tick
                 status, error = 0, f"{type(exc).__name__}: {exc}"
@@ -286,14 +311,42 @@ def notify_landings(config: FactoryConfig, store: FactoryStore, *, sender: Sende
             if not error:
                 delivered += 1
                 failures = 0
-                store.set_push_progress(endpoint, last_landing_id=landing["id"], failures=0)
+                store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
                 continue
             failures += 1
             if failures < MAX_SEND_ATTEMPTS:
-                _warn(f"landing {landing['id']} to {host} failed (attempt {failures}/{MAX_SEND_ATTEMPTS}): {error}")
-                store.set_push_progress(endpoint, last_landing_id=int(landing["id"]) - 1, failures=failures)
+                _warn(f"{stream} {row['id']} to {host} failed (attempt {failures}/{MAX_SEND_ATTEMPTS}): {error}")
+                store.set_push_progress(endpoint, stream=stream, last_id=int(row["id"]) - 1, failures=failures)
                 break
-            _warn(f"landing {landing['id']} to {host} dropped after {failures} attempts: {error}")
+            _warn(f"{stream} {row['id']} to {host} dropped after {failures} attempts: {error}")
             failures = 0
-            store.set_push_progress(endpoint, last_landing_id=landing["id"], failures=0)
+            store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
     return delivered
+
+
+def notify_landings(config: FactoryConfig, store: FactoryStore, *, sender: Sender | None = None) -> int:
+    """Push every not-yet-notified successful landing to every subscription; returns pushes delivered."""
+    return _notify_stream(
+        config,
+        store,
+        stream="landing",
+        pending=lambda after: store.list_successful_landings_after(after, limit=MAX_LANDINGS_PER_TICK),
+        message=lambda landing: landing_message(store, landing),
+        sender=sender,
+    )
+
+
+def notify_needs_you(config: FactoryConfig, store: FactoryStore, *, sender: Sender | None = None) -> int:
+    """Push every new, still-unresolved needs-you event marked `push_notify` to every subscription.
+
+    An event resolved before the tick sees it is never pushed; the cursor starts at the newest event when a
+    subscription is created (or the column is added), so older open events are never replayed.
+    """
+    return _notify_stream(
+        config,
+        store,
+        stream="needs_you",
+        pending=lambda after: store.list_open_needs_you(after_id=after, notify_only=True, limit=MAX_LANDINGS_PER_TICK),
+        message=needs_you_message,
+        sender=sender,
+    )

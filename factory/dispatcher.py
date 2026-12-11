@@ -1127,6 +1127,12 @@ class Dispatcher:
             notify_landings(self.config, self.store)
         except Exception as push_exc:
             print(f"warning: landing push failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
+        try:
+            from .push import notify_needs_you
+
+            notify_needs_you(self.config, self.store)
+        except Exception as push_exc:
+            print(f"warning: needs-you push failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
 
         return TickSummary(
             reaped=tuple(reaped),

@@ -279,6 +279,25 @@ class PushSubscribeEndpointTest(unittest.TestCase):
         self.assertEqual(entries, bodies[::-1])  # newest first, the failed gate absent, text identical to the push
         self.assertNotIn("ccccccc", feed)
 
+    def test_feed_shows_open_needs_you_items_escaped_above_landings(self) -> None:
+        store = FactoryStore(self.cfg.state_db_path)
+        try:
+            store.add_inbox_event(category="needs_you", item="R5-91.03-S2", summary="Pick <script>x</script> & go", detail="", push_notify=True)
+            done = store.add_inbox_event(category="needs_you", item="FX-01", summary="Already decided", detail="")
+            store.resolve_inbox_event(done, "ok")
+            store.add_inbox_event(category="budget_trip", item="FX-02", summary="Not a decision", detail="")
+            store.record_landing(candidate_sha="a" * 40, landed_sha="a" * 40, items=["L-1"], gate_exit_code=0, duration_sec=1.0)
+        finally:
+            store.close()
+        page = self._request("GET", "/feed")[1].decode("utf-8")
+        card = page.split("<h2>Needs Your Decision</h2>", 1)[1].split("<h2>Landed on Master</h2>", 1)
+        self.assertEqual(len(card), 2)  # needs-you card sits above the landings card
+        self.assertIn("R5-91.03-S2: Pick &lt;script&gt;x&lt;/script&gt; &amp; go", card[0])
+        self.assertNotIn("<script>x", page)
+        self.assertNotIn("Already decided", page)
+        self.assertNotIn("Not a decision", page)
+        self.assertIn("L-1 (aaaaaaa)", card[1])
+
     def test_subscription_count_is_capped(self) -> None:
         for n in range(push.MAX_SUBSCRIPTIONS):
             self.assertEqual(self._post_json("/push/subscribe", _browser_subscription(suffix=f"dev{n}")[0])[0], 200)
@@ -292,7 +311,7 @@ class PushSubscribeEndpointTest(unittest.TestCase):
                 _parse_web_extra_hosts([bad])
 
 
-class LandingNotificationTest(unittest.TestCase):
+class _PushFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -318,6 +337,9 @@ class LandingNotificationTest(unittest.TestCase):
 
     def _land(self, items: list[str], *, sha: str | None = "0123456789abcdef0123456789abcdef01234567", rc: int = 0) -> int:
         return self.store.record_landing(candidate_sha=sha or "f" * 40, landed_sha=sha, items=items, gate_exit_code=rc, duration_sec=1.0)
+
+
+class LandingNotificationTest(_PushFixture):
 
     def _notify(self) -> tuple[int, str]:
         err = io.StringIO()
@@ -420,6 +442,94 @@ class LandingNotificationTest(unittest.TestCase):
         with mock.patch.object(push, "notify_landings", side_effect=RuntimeError("boom")), redirect_stderr(err):
             Dispatcher(self.cfg, self.store).tick(quotas=quotas)
         self.assertIn("landing push failed: RuntimeError: boom", err.getvalue())
+
+
+class NeedsYouNotificationTest(_PushFixture):
+    def _needs(self, item: str = "R5-91.03-S2", summary: str = "Product Proxy parked a gap repair", *, notify: bool = True, category: str = "needs_you") -> int:
+        return self.store.add_inbox_event(category=category, item=item, summary=summary, detail="d", push_notify=notify)
+
+    def _notify_needs(self) -> tuple[int, str]:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            delivered = push.notify_needs_you(self.cfg, self.store, sender=self._sender)
+        return delivered, err.getvalue()
+
+    def test_new_event_is_pushed_once_per_subscription(self) -> None:
+        first, second = self._subscribe("one"), self._subscribe("two")
+        event_id = self._needs(summary="Product   Proxy parked\na gap repair")
+        self.assertEqual(self._notify_needs()[0], 2)
+        expected = {"title": "Needs your decision", "body": "R5-91.03-S2: Product Proxy parked a gap repair", "tag": f"needs-you-{event_id}", "url": "/feed"}
+        self.assertEqual(self.sent, [(first, expected), (second, expected)])
+        self.assertEqual(self._notify_needs(), (0, ""))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_long_summary_is_truncated(self) -> None:
+        self._subscribe()
+        self._needs(summary="x" * 1000)
+        self._notify_needs()
+        body = self.sent[0][1]["body"]
+        self.assertEqual(len(body), push.MAX_BODY_CHARS)
+        self.assertTrue(body.endswith("…"))
+
+    def test_unflagged_other_category_old_and_resolved_events_are_not_pushed(self) -> None:
+        self._needs("FX-00", "old open decision")  # existed before subscribe
+        self._subscribe()
+        self._needs("A", notify=False)
+        self._needs("B", category="budget_trip")
+        self.store.resolve_inbox_event(self._needs("C"), "resolved before the tick")
+        self.assertEqual(self._notify_needs(), (0, ""))
+        self.assertEqual(self.sent, [])
+        self._needs("D")
+        self.assertEqual(self._notify_needs()[0], 1)
+        self.assertEqual([m["body"].split(":")[0] for _, m in self.sent], ["D"])
+
+    def test_existing_subscription_at_deploy_never_replays_old_events(self) -> None:
+        endpoint = self._subscribe()
+        self._needs("FX-00", "weeks-old open decision")
+        # Simulate a pre-deploy row: the migration adds the column as NULL; reopening backfills the cursor.
+        self.store._conn.execute("UPDATE push_subscriptions SET last_needs_you_id = NULL")
+        self.store._conn.commit()
+        self.store.close()
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.addCleanup(self.store.close)
+        self.assertEqual(self._notify_needs(), (0, ""))
+        self._needs("NEW")
+        self.assertEqual(self._notify_needs()[0], 1)
+        self.assertEqual(self.sent[0][0], endpoint)
+
+    def test_sender_failure_is_retried_and_gone_subscription_removed(self) -> None:
+        self._subscribe()
+        self._needs()
+        self.statuses = [OSError("down"), 201]
+        delivered, log = self._notify_needs()
+        self.assertEqual(delivered, 0)
+        self.assertIn("attempt 1/3", log)
+        self.assertEqual(self._notify_needs()[0], 1)
+        self.assertEqual(self._notify_needs(), (0, ""))
+        self._needs("GONE")
+        self.statuses = [410]
+        self.assertIn("removed expired subscription", self._notify_needs()[1])
+        self.assertEqual(self.store.list_push_subscriptions(), [])
+
+    def test_tick_pushes_needs_you_and_landing_and_survives_failure(self) -> None:
+        self._subscribe()
+        self._needs()
+        self._land(["R1-01.01"])
+        quotas = {"codex": PoolQuotaSnapshot("codex", 90.0, 4.0), "agy": PoolQuotaSnapshot("agy", 90.0, 4.0)}
+        calls: list[dict] = []
+
+        def send(sub: dict, message: dict, vapid_key: object, **_: object) -> int:
+            calls.append(message)
+            return 201
+
+        err = io.StringIO()
+        with mock.patch.object(push, "send_push", send), redirect_stderr(err):
+            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
+            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
+        self.assertEqual(sorted(m["title"] for m in calls), ["Landed on master", "Needs your decision"])
+        with mock.patch.object(push, "notify_needs_you", side_effect=RuntimeError("boom")), redirect_stderr(err):
+            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
+        self.assertIn("needs-you push failed: RuntimeError: boom", err.getvalue())
 
 
 if __name__ == "__main__":

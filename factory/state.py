@@ -529,6 +529,8 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
     p256dh TEXT NOT NULL,
     auth TEXT NOT NULL,
     last_landing_id INTEGER NOT NULL,
+    last_needs_you_id INTEGER,
+    needs_you_failures INTEGER NOT NULL DEFAULT 0,
     failures INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
@@ -555,6 +557,8 @@ def derive_item_group(
     return ("standalone", "Standalone Items")
 
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("push_subscriptions", "last_needs_you_id", "INTEGER"),
+    ("push_subscriptions", "needs_you_failures", "INTEGER NOT NULL DEFAULT 0"),
     ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
     ("work_items", "review_verdict", "TEXT"),
     ("work_items", "review_reason", "TEXT"),
@@ -670,6 +674,12 @@ class FactoryStore:
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols.add(col)
+        # A subscription without a needs-you cursor (pre-existing at deploy) starts after the newest event,
+        # so old unresolved needs-you rows are never pushed.
+        self._conn.execute(
+            "UPDATE push_subscriptions SET last_needs_you_id = (SELECT COALESCE(MAX(id), 0) FROM inbox_events) "
+            "WHERE last_needs_you_id IS NULL"
+        )
         if "ewma_cost_usd" in existing_by_table.get("bandit_posteriors", set()):
             self._conn.execute(
                 "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
@@ -2125,7 +2135,7 @@ class FactoryStore:
         return self._successful_landings("1 = 1", "DESC", (int(limit),))
 
     def upsert_push_subscription(self, *, endpoint: str, p256dh: str, auth: str, max_subscriptions: int, now: float | None = None) -> bool:
-        """Store one Web Push subscription; a new one starts after the newest landing so history is never replayed.
+        """Store one Web Push subscription; a new one starts after the newest landing and inbox event so history is never replayed.
 
         Returns False (storing nothing) when the endpoint is new and the table is already full.
         """
@@ -2137,8 +2147,8 @@ class FactoryStore:
                 return False
             self._conn.execute(
                 """
-                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, failures, created_at)
-                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), 0, ?)
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, last_needs_you_id, failures, created_at)
+                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), (SELECT COALESCE(MAX(id), 0) FROM inbox_events), 0, ?)
                 ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth
                 """,
                 (endpoint, p256dh, auth, ts),
@@ -2153,12 +2163,30 @@ class FactoryStore:
         rows = self._conn.execute("SELECT * FROM push_subscriptions ORDER BY created_at ASC, endpoint ASC").fetchall()
         return [dict(r) for r in rows]
 
-    def set_push_progress(self, endpoint: str, *, last_landing_id: int, failures: int) -> None:
+    # Each notification stream's (cursor column, failure-count column) on push_subscriptions.
+    PUSH_STREAM_COLUMNS = {
+        "landing": ("last_landing_id", "failures"),
+        "needs_you": ("last_needs_you_id", "needs_you_failures"),
+    }
+
+    def set_push_progress(self, endpoint: str, *, stream: str, last_id: int, failures: int) -> None:
+        """Advance one subscription's cursor and failure count for one stream (`landing` or `needs_you`)."""
+        cursor, failures_col = self.PUSH_STREAM_COLUMNS[stream]
         with self._conn:
             self._conn.execute(
-                "UPDATE push_subscriptions SET last_landing_id = ?, failures = ? WHERE endpoint = ?",
-                (int(last_landing_id), int(failures), endpoint),
+                f"UPDATE push_subscriptions SET {cursor} = ?, {failures_col} = ? WHERE endpoint = ?",
+                (int(last_id), int(failures), endpoint),
             )
+
+    def list_open_needs_you(self, *, after_id: int = 0, notify_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
+        """Unresolved needs-you inbox events (oldest first): what the decision push and the feed report."""
+        extra = " AND push_notify = 1" if notify_only else ""
+        rows = self._conn.execute(
+            "SELECT id, item, summary, created_at FROM inbox_events "
+            f"WHERE id > ? AND category = 'needs_you' AND resolved = 0{extra} ORDER BY id ASC LIMIT ?",
+            (int(after_id), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def update_item_state(
         self,
