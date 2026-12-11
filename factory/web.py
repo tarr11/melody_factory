@@ -345,6 +345,15 @@ self.addEventListener('notificationclick', (event) => {
 """
 
 # The one page script: registers the service worker and toggles this device's landing-push subscription.
+# An installed iPhone app never reloads on resume and has no pull-to-refresh: reload when back after 2+ minutes away.
+_RESUME_RELOAD_JS = """(() => {
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (hiddenAt && Date.now() - hiddenAt > 120000) location.reload();
+  });
+})();"""
+
 _PUSH_CLIENT_JS = """(async () => {
   const btn = document.getElementById('push-btn'), note = document.getElementById('push-note');
   if (!window.isSecureContext) { note.textContent = 'Landing notifications need the HTTPS address.'; return; }
@@ -723,6 +732,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
       <p id="push-note" class="muted"></p>
     </div>
   </main>
+  <script>{_RESUME_RELOAD_JS}</script>
   <script>{_PUSH_CLIENT_JS}</script>
 </body>
 </html>

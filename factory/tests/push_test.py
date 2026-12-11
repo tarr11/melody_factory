@@ -173,7 +173,7 @@ class PushSubscribeEndpointTest(unittest.TestCase):
         status, page = self._request("GET", "/")
         self.assertEqual(status, 200)
         html = page.decode("utf-8")
-        for needle in ('rel="manifest" href="/manifest.webmanifest"', 'name="theme-color"', 'name="apple-mobile-web-app-capable"', 'id="push-btn"'):
+        for needle in ('rel="manifest" href="/manifest.webmanifest"', 'name="theme-color"', 'name="apple-mobile-web-app-capable"', 'id="push-btn"', "visibilitychange", "location.reload()"):
             self.assertIn(needle, html)
         self.assertNotIn("<form", html)
         status, manifest = self._request("GET", "/manifest.webmanifest")
