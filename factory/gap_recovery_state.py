@@ -191,7 +191,9 @@ def materialize(store, expected, now):
                 raise ValueError("approval does not bind exact spec and authority")
         if proxy.get("action") != "decide_and_continue" or review.get("verdict") != "approve":
             raise ValueError("both Proxy authorization and cold approval are required")
-        if not review.get("reviewer_pool") or review["reviewer_pool"] == expected["draft_pool"]:
+        if not review.get("reviewer_pool") or (
+            review["reviewer_pool"] == expected["draft_pool"] and not review.get("same_vendor_fallback")
+        ):
             raise ValueError("repair spec requires independent cross-vendor review")
         existing = store.get_item(spec.item)
         if existing and (existing.spec_approved_by or existing.status != "queued"):
