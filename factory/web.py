@@ -447,39 +447,8 @@ def _strip_md_inline(text: str) -> str:
 
 
 def _extract_last_action_line(raw_tail: str) -> str:
-    """Pull the latest meaningful command, Cargo step, or status line from worker.log."""
-    skip_prefixes = (
-        "2026-",
-        "succeeded in ",
-        "exited ",
-        "thinking",
-        "tokens used",
-        "---",
-        "+++",
-        "@@",
-        "index ",
-    )
-    candidates: list[str] = []
-    lines = [ln.strip() for ln in raw_tail.splitlines() if ln.strip()]
-    for idx, ln in enumerate(lines):
-        if "failed to record rollout items" in ln:
-            continue
-        if ln == "exec" and idx + 1 < len(lines):
-            nxt = lines[idx + 1]
-            # Strip `/bin/bash -lc "..." in /path` wrapper for readability
-            if nxt.startswith("/bin/bash -lc "):
-                nxt = nxt[len("/bin/bash -lc ") :]
-                if " in /home/" in nxt:
-                    nxt = nxt.split(" in /home/", 1)[0]
-                nxt = nxt.strip().strip('"').strip("'")
-            candidates.append(f"$ {nxt[:110]}")
-            continue
-        if any(k in ln for k in ("Compiling ", "Finished ", "Running ", "test result:", "cargo-on-pc.sh", "push-gate")):
-            candidates.append(ln[:110])
-            continue
-        if not ln.startswith(skip_prefixes) and len(ln) > 8 and not ln.startswith(("+", "-", "{", "}", "[")):
-            candidates.append(ln[:100])
-    return _strip_md_inline(candidates[-1]) if candidates else ""
+    from .activity import last_action
+    return last_action(raw_tail)
 
 
 def _enrich_moving_lane(config: FactoryConfig, m: dict[str, Any], now: float) -> dict[str, Any]:
@@ -504,8 +473,8 @@ def _enrich_moving_lane(config: FactoryConfig, m: dict[str, Any], now: float) ->
             log_age_sec = max(0.0, now - st.st_mtime)
             log_kb = max(1, int(st.st_size // 1024)) if st.st_size > 0 else 0
             with log_p.open("rb") as fh:
-                if st.st_size > 8192:
-                    fh.seek(st.st_size - 8192)
+                if st.st_size > 131072:
+                    fh.seek(st.st_size - 131072)
                 tail = fh.read().decode("utf-8", errors="replace")
             last_action = _extract_last_action_line(tail)
         except OSError:
@@ -1047,16 +1016,22 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 
     activity = []
     for entry in running:
-        if entry.get("worker_exited"):
-            state = "Awaiting review" if "review" not in str(entry.get("phase", "")) else "In review"
-        elif entry.get("log_age_sec") is not None:
-            age = float(entry["log_age_sec"])
-            state = f"Last activity {_fmt_ago(age)}"
-            if age > 300:
-                state += " · check for a stall"
+        last_action = entry.get('last_action') or 'Activity details unavailable'
+        phase = str(entry.get('phase') or '')
+        if entry.get('worker_exited') or phase == 'adversarial_review':
+            state = 'In independent review' if 'review' in phase else 'Worker finished; awaiting review'
+            detail = f"Last worker action: {last_action}"
         else:
-            state = "Worker launched; activity not yet confirmed"
-        activity.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong><p>{_esc(state)}</p></div>")
+            state = f"Last action: {last_action}"
+            detail = ''
+        if entry.get('log_age_sec') is not None:
+            age = float(entry['log_age_sec'])
+            stamp = f"Log updated {_fmt_ago(age)}"
+            if age > 300:
+                stamp += ' · check for a stall'
+            detail = f"{detail} · {stamp}" if detail else stamp
+        activity.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
+                        f"<p>{_esc(state)}</p><p class='muted'>{_esc(detail)}</p></div>")
     for entry in orphaned:
         activity.append(f"<div class='lane-block'>{_overview_link(entry)}<p>No worker is attached. Factory investigation needed.</p></div>")
     parts.append("<div class='card'><h2>Running now</h2>" + ("".join(activity) or "<p>None.</p>") + "</div>")
