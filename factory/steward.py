@@ -187,6 +187,27 @@ def _latest_worker_activity_ts(
     return latest
 
 
+def _current_gate_failure_run(store: FactoryStore, row: WorkItemRow) -> str | None:
+    """Bind coupling evidence to a completed candidate with no replacement admission."""
+    if not row.head_sha or not (row.last_failure_sig or "").startswith("gate_rc:"):
+        return None
+    if any(run["item"] == row.item for run in store.list_active_runs()):
+        return None
+    runs = store.list_runs_for_item(row.item)
+    failed = next((run for run in runs if run["status"] == "failed"
+        and run.get("head_sha") == row.head_sha
+        and run.get("failure_class") == row.last_failure_sig), None)
+    if failed is None or failed.get("ended_at") is None:
+        return None
+    # Landing retains the successful run's completion time. Racers were admitted
+    # before completion; a subsequent worker invalidates this failure's authority,
+    # even when quota/stop recovery preserves the item's old head and signature.
+    if any(run["run_id"] != failed["run_id"]
+           and run["started_at"] >= failed["ended_at"] for run in runs):
+        return None
+    return str(failed["run_id"])
+
+
 def detect_steward_incidents(
     config: FactoryConfig,
     store: FactoryStore,
@@ -344,13 +365,15 @@ def detect_steward_incidents(
                 for s in by_group.get(row.group_id, [])
                 if s.item != row.item and s.status not in {"landed", "parked"}
             ]
-            if sibs:
+            gate_run_id = _current_gate_failure_run(store, row)
+            if sibs and gate_run_id:
                 incidents.append(
                     StewardIncident(
                         kind="coupled_gate_failure",
                         item=row.item,
-                        run_id=None,
-                        summary=f"{row.item} failed push-gate ({row.last_failure_sig}) while siblings {sibs} are unfinished",
+                        run_id=gate_run_id,
+                        summary=(f"{row.item} failed push-gate ({row.last_failure_sig}) in run {gate_run_id} "
+                                 f"at {row.head_sha} while siblings {sibs} are unfinished"),
                         severity_round=2,
                         sibling_items=tuple([row.item, *sibs]),
                     )
@@ -677,7 +700,7 @@ def parse_steward_json(
         raise ValueError("Gap rejection/spec request requires an explicit fix_scope")
     if action in gap_actions and not evidence:
         raise ValueError("Gap resolution requires concrete verification evidence")
-    if action == "stop_and_requeue" and not incident.run_id:
+    if action == "stop_and_requeue" and (not incident.run_id or incident.kind == "coupled_gate_failure"):
         action = "rerun"
 
     diagnosis = str(parsed.get("diagnosis") or incident.summary).strip()
@@ -788,7 +811,7 @@ def run_steward_sweep(
 
         # If a runaway lane wedged on pool P, prefer diagnosing from a different pool
         wedged_pool: set[str] = set()
-        if inc.run_id:
+        if inc.run_id and inc.kind != "coupled_gate_failure":
             r_rec = store.get_run(inc.run_id)
             if r_rec and r_rec.get("pool"):
                 wedged_pool = {str(r_rec["pool"])}
@@ -875,9 +898,11 @@ def run_steward_sweep(
                 )
             continue
 
-        # A Duty pause established while diagnosis ran must not be bypassed by coupling.
+        # Coupling cannot act on a Duty pause, changed candidate, or superseded run.
         fresh = store.get_item(row.item) if not is_fleet_incident else None
-        if inc.kind == "coupled_gate_failure" and (fresh is None or fresh != row):
+        if inc.kind == "coupled_gate_failure" and (
+            fresh is None or fresh != row or _current_gate_failure_run(store, fresh) != inc.run_id
+        ):
             continue
         dur = max(0.01, time.time() - t0)
         note_str = f"[Steward] {decision.diagnosis}" + (f" | fix: {decision.fix_scope}" if decision.fix_scope else "")
