@@ -1028,8 +1028,8 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
         parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
     if inbox.get('needs_you'):
         parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
-            f"<p>{_esc(e['summary'])}</p>" for e in inbox['needs_you'])
-            + "<a href='/feed'>Read the decision and exact changes</a></div>")
+            f"<div><p>{_esc(e['summary'])}</p><a class='item-link' href='{_esc(push.decision_url(e))}'>Read the decision</a></div>"
+            for e in inbox['needs_you']) + "</div>")
     if held:
         cards = []
         for entry in held:

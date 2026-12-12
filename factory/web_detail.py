@@ -308,9 +308,13 @@ def build_item_detail_payload(
         "SELECT * FROM gap_recoveries WHERE parent_item=? ORDER BY gap_id DESC LIMIT 1",
         (item_id,)).fetchone()
     from .development_plans import page_payload as development_plan_payload
+    decisions = [dict(event) for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id]
+    for event in decisions:
+        handoff = store._conn.execute("SELECT id FROM reviewed_handoffs WHERE event_id=?", (event['id'],)).fetchone()
+        event['handoff_id'] = handoff['id'] if handoff else None
     return {
         "development_plan": development_plan_payload(store, config, item_id),
-        "current_decisions": [event for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id],
+        "current_decisions": decisions,
         "recovery": dict(recovery) if recovery else None,
         "now": now,
         "item": item_dict,
@@ -649,8 +653,11 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     if current_decisions:
         now_txt = "Blocked pending your decision."
         attention_html = '<div class="callout"><strong>Needs your decision</strong>' + "".join(
-            f'<p>{_esc(event["summary"])}</p>' for event in current_decisions
-        ) + '<a class="item-link" href="/feed">Read the decision and exact changes</a></div>'
+            f'<p>{_esc(event["summary"])}</p>'
+            + render_markdown(str(event.get("detail") or ""), parse_leading_meta=False)
+            + (f'<a class="item-link" href="/handoff/{_esc(quote(str(event["handoff_id"]), safe=""))}">Read the exact changes</a>' if event.get("handoff_id") else "")
+            for event in current_decisions
+        ) + '</div>'
         proxy_banner = ""  # The current decision is above, not historical context.
     elif it.get("hold_landing") and it.get("status") != "landed":
         attention_html = ('<div class="callout"><strong>Merge hold</strong><p>'

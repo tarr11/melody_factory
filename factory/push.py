@@ -17,7 +17,7 @@ import sys
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 import urllib.request
 
 
@@ -44,7 +44,7 @@ RETRY_BACKOFF_SEC = 15 * 60
 MAX_LANDINGS_PER_TICK = 3
 NOTIFY_BUDGET_SEC = 20.0
 MAX_BODY_CHARS = 240
-# Where a tapped notification lands: the web UI page that lists these same messages.
+# Feed route; item notifications link directly to their item.
 FEED_PATH = "/feed"
 
 Sender = Callable[[dict[str, Any], dict[str, Any]], int]
@@ -253,8 +253,13 @@ def landing_message(store: FactoryStore, landing: dict[str, Any]) -> dict[str, A
         "title": "Landed on master",
         "body": f"{body} ({landing['landed_sha'][:7]})",
         "tag": f"landing-{landing['id']}",
-        "url": FEED_PATH,
+        "url": "/item/" + quote(str(landing["items"][0]), safe="") if landing["items"] else "/",
     }
+
+
+def decision_url(event: dict[str, Any]) -> str:
+    item = str(event.get("item") or "")
+    return "/item/" + quote(item, safe="") if item and item != "_fleet" else "/"
 
 
 def needs_you_message(event: dict[str, Any]) -> dict[str, Any]:
@@ -266,7 +271,7 @@ def needs_you_message(event: dict[str, Any]) -> dict[str, Any]:
         "title": "Needs your decision",
         "body": body,
         "tag": f"needs-you-{event['id']}",
-        "url": FEED_PATH,
+        "url": decision_url(event),
     }
 
 

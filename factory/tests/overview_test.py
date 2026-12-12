@@ -55,3 +55,32 @@ class OverviewTests(unittest.TestCase):
         self.assertIn('reason has not been recorded', page)
         self.assertIn('&lt;unsafe&gt;', page)
         self.assertNotIn('Starting...', page)
+
+    def test_decision_opens_item_with_details_instead_of_feed(self):
+        from factory.web_detail import build_item_detail_payload, render_item_detail_page
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = FactoryConfig.default_for_root(Path(tmp))
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item('choice', 'Choose behavior', requires_spec=False)
+                store.update_item_state('choice', status='parked_for_doug', park_reason='Choose behavior')
+                store.add_inbox_event(category='needs_you', item='choice', summary='Choose behavior',
+                    detail='Use **option A** or option B. <script>bad()</script>', push_notify=True)
+                overview = render_moving_tab(build_status_payload(cfg, store))
+                self.assertIn("href='/item/choice'>Read the decision", overview)
+                detail = render_item_detail_page(build_item_detail_payload(cfg, store, 'choice'), csrf_token='tok')
+                self.assertIn('<strong>option A</strong>', detail)
+                self.assertNotIn('<script>bad()</script>', detail)
+                self.assertNotIn('href="/feed">Read the decision', detail)
+            finally:
+                store.close()
+
+    def test_fleet_decision_stays_on_overview(self):
+        from factory import push
+        event = dict(id=1, item='_fleet', summary='Factory has no running work')
+        payload = dict(budget={}, recent_landings=[], overview_items={}, inbox=dict(
+            queued_or_paused=[], moving=[], needs_you=[event]))
+        self.assertEqual(push.needs_you_message(event)['url'], '/')
+        page = render_moving_tab(payload)
+        self.assertNotIn('/item/_fleet', page)
+        self.assertIn("href='/'>Read the decision", page)

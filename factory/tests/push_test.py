@@ -267,7 +267,7 @@ class PushSubscribeEndpointTest(unittest.TestCase):
             store.close()
         bodies = [message["body"] for message in pushed]
         self.assertEqual(bodies, ["Readers can <b>comment</b> & reply; unknown-item (aaaaaaa)", "Faster page loads (bbbbbbb)"])
-        self.assertEqual({message["url"] for message in pushed}, {"/feed"})
+        self.assertEqual([message["url"] for message in pushed], ["/item/R1-01.01", "/item/R1-01.02"])
 
         status, raw = self._request("GET", "/feed")
         self.assertEqual(status, 200)
@@ -369,7 +369,7 @@ class LandingNotificationTest(_PushFixture):
                         "title": "Landed on master",
                         "body": "Readers can comment on blog posts; Faster page loads; unknown-item (0123456)",
                         "tag": f"landing-{landing_id}",
-                        "url": "/feed",
+                        "url": "/item/R1-01.01",
                     },
                 )
             ],
@@ -484,7 +484,7 @@ class NeedsYouNotificationTest(_PushFixture):
         first, second = self._subscribe("one"), self._subscribe("two")
         event_id = self._needs(summary="Product   Proxy parked\na gap repair")
         self.assertEqual(self._notify_needs()[0], 2)
-        expected = {"title": "Needs your decision", "body": "R5-91.03-S2: Product Proxy parked a gap repair", "tag": f"needs-you-{event_id}", "url": "/feed"}
+        expected = {"title": "Needs your decision", "body": "R5-91.03-S2: Product Proxy parked a gap repair", "tag": f"needs-you-{event_id}", "url": "/item/R5-91.03-S2"}
         self.assertEqual(self.sent, [(first, expected), (second, expected)])
         self.assertEqual(self._notify_needs(), (0, ""))
         self.assertEqual(len(self.sent), 2)
