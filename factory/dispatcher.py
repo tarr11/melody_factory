@@ -333,7 +333,10 @@ class Dispatcher:
         repair_used = 0
         product_used = 0
 
+        from .reviewed_handoffs import admission_allowed
         for row in queued:
+            if not admission_allowed(self.store, row.item, landing=False):
+                continue
             if len(selected) >= available_slots:
                 break
             if row.depends_on:
@@ -482,6 +485,9 @@ class Dispatcher:
         row = self.store.get_item(item_id)
         if row is None:
             raise KeyError(f"unknown item {item_id!r}")
+        from .reviewed_handoffs import admission_allowed
+        if not admission_allowed(self.store, item_id, landing=False):
+            raise ValueError("reviewed handoff has not authorized construction")
         if row.status != "queued" and not (allow_concurrent_race and row.status == "running"):
             raise ValueError(f"item {item_id!r} is {row.status!r}, expected 'queued'")
         if not row.on_milestone and row.round_count >= row.max_rounds:
@@ -969,6 +975,8 @@ class Dispatcher:
 
         from .score_gaps import reconcile_gap_prerequisites
 
+        from .reviewed_handoffs import reconcile
+        reconcile(self.store, now=now)
         reconcile_gap_prerequisites(self.store, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
@@ -1691,7 +1699,9 @@ class Dispatcher:
     def _select_ready_to_land_batch(self) -> list[WorkItemRow]:
         all_items = self.store.list_items()
         by_id = {m.item: m for m in all_items}
-        ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing]
+        from .reviewed_handoffs import admission_allowed
+        ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing
+                            and admission_allowed(self.store, r.item, landing=True)]
         if not self.is_master_green():
             ready_candidates = [
                 r for r in ready_candidates

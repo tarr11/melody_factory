@@ -72,6 +72,27 @@ SCHEMA_SQL = """
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS reviewed_handoffs (
+    id TEXT PRIMARY KEY,
+    payload_json TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL,
+    review_json TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'awaiting_owner',
+    progress INTEGER NOT NULL DEFAULT 0,
+    applied INTEGER NOT NULL DEFAULT 0,
+    approval_json TEXT,
+    event_id INTEGER,
+    error TEXT,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS handoff_transitions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    handoff_id TEXT NOT NULL REFERENCES reviewed_handoffs(id),
+    action TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS factory_flags (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -2262,6 +2283,10 @@ class FactoryStore:
         current = self._conn.execute("SELECT resolved FROM inbox_events WHERE id=?", (event["id"],)).fetchone()
         if not current or current["resolved"]:
             return False
+        from .reviewed_handoffs import decision_is_current
+        handoff_current = decision_is_current(self, event["id"])
+        if handoff_current is not None:
+            return handoff_current
         row = self.get_item(str(event["item"]))
         if row is None or row.status in {"landed", "cancelled", "abandoned", "running", "reviewing"}:
             return False

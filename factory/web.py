@@ -1025,6 +1025,10 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     parts = [f"<div class='card'><h2>{heading}</h2><p>{summary}</p>"
              f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
 
+    if inbox.get('needs_you'):
+        parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
+            f"<p>{_esc(e['summary'])}</p>" for e in inbox['needs_you'])
+            + "<a href='/feed'>Read the decision and exact changes</a></div>")
     if held:
         cards = []
         for entry in held:
@@ -1090,15 +1094,43 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 FEED_PAGE_LANDINGS = 100
 
 
+def render_handoff(store: FactoryStore, identity: str) -> str | None:
+    import difflib
+    row = store._conn.execute("SELECT * FROM reviewed_handoffs WHERE id=?", (identity,)).fetchone()
+    if row is None:
+        return None
+    proposal = json.loads(row['payload_json'])
+    choices = "".join(f"<li>{_esc(choice)}</li>" for choice in proposal['choices'])
+    amendments = []
+    for amendment in proposal['amendments']:
+        diff = ''.join(difflib.unified_diff(amendment['old_text'].splitlines(True),
+            amendment['new_text'].splitlines(True), fromfile='Current spec', tofile='Proposed spec'))
+        amendments.append(f"<details><summary>{_esc(amendment['item'])}: exact changes</summary><pre>{_esc(diff)}</pre></details>")
+    state = {'awaiting_owner': 'Waiting for your decision', 'approved': 'Approved; Factory is continuing',
+             'done': 'Handoff complete; normal Factory work continues', 'rejected': 'Changes requested',
+             'blocked': 'Factory repair needed'}.get(row['state'], row['state'])
+    return ("<!doctype html><html><meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>Reviewed decision</title><style>body{font:17px system-ui;max-width:850px;margin:24px auto;padding:0 16px;}"
+            "pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;}li{margin:12px 0}details{margin:20px 0}</style>"
+            f"<a href='/'>Factory</a><h1>{_esc(proposal['question'])}</h1><p><strong>{_esc(state)}</strong></p>"
+            f"<ul>{choices}</ul><p>Approval lets Factory land the reviewed contracts in order, apply the exact spec changes, "
+            "and resume construction through its existing reviews and checks.</p>"
+            f"<p>{_esc(row['error'] or '')}</p>"
+            + ''.join(amendments) + f"<details><summary>Reviewed proposal and evidence</summary><pre>{_esc(proposal['document'])}</pre></details>"
+            f"<details><summary>Decision identity</summary><pre>{_esc(identity)}\n{_esc(row['payload_sha256'])}</pre></details></html>")
+
+
 def render_needs_you_card(store: FactoryStore) -> str:
     """Open needs-you events (oldest first) with exactly the text of their push notification; empty when none."""
     rows: list[str] = []
     for event in store.list_open_needs_you(limit=FEED_PAGE_LANDINGS):
         when = datetime.fromtimestamp(event["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        handoff = store._conn.execute("SELECT id FROM reviewed_handoffs WHERE event_id=?", (event['id'],)).fetchone()
+        link = f"<p><a href='/handoff/{_esc(handoff['id'])}'>Read the decision and exact changes</a></p>" if handoff else ""
         rows.append(
             f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
             f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
-            f"{_esc(push.needs_you_message(event)['body'])}</div></div>"
+            f"{_esc(push.needs_you_message(event)['body'])}</div>{link}</div>"
         )
     if not rows:
         return '<div class="card"><h2>Needs Your Decision</h2><p>No decisions are blocking active work.</p></div>'
@@ -1397,6 +1429,11 @@ def create_web_server(
                 return
             store = FactoryStore(db_path)
             try:
+                if parsed.path.startswith("/handoff/"):
+                    page = render_handoff(store, unquote(parsed.path[len("/handoff/"):]))
+                    self._send_bytes(HTTPStatus.OK if page else HTTPStatus.NOT_FOUND,
+                        "text/html; charset=utf-8", (page or "Unknown handoff").encode())
+                    return
                 if parsed.path == "/push/config":
                     vapid_key = push.load_or_create_vapid_key(db_path.parent)
                     cfg_pay = {"public_key": push.vapid_public_key_b64(vapid_key), "csrf": ensure_csrf_token(store)}

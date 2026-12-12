@@ -26,6 +26,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-db", help="Override SQLite state DB path")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    handoff_p = sub.add_parser("register-handoff", help="Register an independently reviewed, immutable approval handoff")
+    handoff_p.add_argument("--manifest", required=True)
+    handoff_p.add_argument("--review", required=True)
+    approve_handoff_p = sub.add_parser("decide-handoff", help="Record Doug's explicit decision on the exact reviewed handoff")
+    approve_handoff_p.add_argument("--id", required=True)
+    approve_handoff_p.add_argument("--sha256", required=True)
+    approve_handoff_p.add_argument("--decision", choices=("approve", "reject"), required=True)
+    approve_handoff_p.add_argument("--direction", required=True, help="Doug's actual direction, not a proxy inference")
+
     recovery_p = sub.add_parser("retry-gap-recovery", help="Resume diagnosed repair preparation with fresh approvals")
     recovery_p.add_argument("--gap-id", type=int, required=True)
     recovery_p.add_argument("--note", required=True)
@@ -218,6 +227,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "status":
             payload = build_status_payload(cfg, store)
             print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        if args.command in {"register-handoff", "decide-handoff"}:
+            from .reviewed_handoffs import register, decide
+            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if args.command == "register-handoff":
+                    result = register(store, json.loads(Path(args.manifest).read_text()),
+                                      json.loads(Path(args.review).read_text()))
+                else:
+                    result = decide(store, args.id, args.sha256, args.decision, args.direction)
+            print(json.dumps(result, indent=2))
             return 0
 
         if args.command == "retry-gap-recovery":
