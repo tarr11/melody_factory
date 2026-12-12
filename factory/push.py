@@ -302,14 +302,20 @@ def _notify_stream(
         endpoint = str(sub["endpoint"])
         host = urlparse(endpoint).hostname
         failures = int(sub[failures_col])
-        for row in pending(int(sub[cursor_col] or 0)):
+        rows = (store.list_pending_decision_pushes(endpoint, limit=MAX_LANDINGS_PER_TICK)
+                if stream == "needs_you" else pending(int(sub[cursor_col] or 0)))
+        for row in rows:
+            if stream == "needs_you":
+                if not store._decision_is_blocking(row):
+                    continue
+                failures = int(row["delivery_failures"])
             if time.monotonic() >= deadline:
                 _warn(f"time budget used up; remaining {stream} pushes wait for the next tick")
                 return delivered
             # Persist the next device before I/O so even killed delivery cannot starve it.
             store.set_flag(position_key, str(subscriptions[(sub_index + 1) % len(subscriptions)]["endpoint"]))
             # Failed retries encode their event as cursor+1. Resolved events may leave a gap.
-            if int(row["id"]) != int(sub[cursor_col] or 0) + 1:
+            if stream != "needs_you" and int(row["id"]) != int(sub[cursor_col] or 0) + 1:
                 failures = 0
             if sender is None:
                 vapid_key = load_or_create_vapid_key(config.state_db_path.parent)
@@ -326,16 +332,25 @@ def _notify_stream(
             if not error:
                 delivered += 1
                 failures = 0
-                store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
+                if stream == "needs_you":
+                    store.record_decision_push(endpoint, row["id"], failures=0, completed=True)
+                else:
+                    store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
                 continue
             failures += 1
             if failures < MAX_SEND_ATTEMPTS:
                 _warn(f"{stream} {row['id']} to {host} failed (attempt {failures}/{MAX_SEND_ATTEMPTS}): {error}")
-                store.set_push_progress(endpoint, stream=stream, last_id=int(row["id"]) - 1, failures=failures)
+                if stream == "needs_you":
+                    store.record_decision_push(endpoint, row["id"], failures=failures, completed=False)
+                else:
+                    store.set_push_progress(endpoint, stream=stream, last_id=int(row["id"]) - 1, failures=failures)
                 break
             _warn(f"{stream} {row['id']} to {host} dropped after {failures} attempts: {error}")
             failures = 0
-            store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
+            if stream == "needs_you":
+                store.record_decision_push(endpoint, row["id"], failures=0, completed=True)
+            else:
+                store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
     return delivered
 
 
@@ -352,10 +367,9 @@ def notify_landings(config: FactoryConfig, store: FactoryStore, *, sender: Sende
 
 
 def notify_needs_you(config: FactoryConfig, store: FactoryStore, *, sender: Sender | None = None) -> int:
-    """Push every new, still-unresolved needs-you event marked `push_notify` to every subscription.
+    """Push current blocking decisions once per device, including questions activated out of order.
 
-    An event resolved before the tick sees it is never pushed; the cursor starts at the newest event when a
-    subscription is created (or the column is added), so older open events are never replayed.
+    A fixed subscription baseline excludes old history; per-event receipts prevent duplicates.
     """
     return _notify_stream(
         config,

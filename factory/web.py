@@ -1101,7 +1101,7 @@ def render_needs_you_card(store: FactoryStore) -> str:
             f"{_esc(push.needs_you_message(event)['body'])}</div></div>"
         )
     if not rows:
-        return ""
+        return '<div class="card"><h2>Needs Your Decision</h2><p>No decisions are blocking active work.</p></div>'
     return f'<div class="card"><h2>Needs Your Decision</h2>{"".join(rows)}</div>'
 
 

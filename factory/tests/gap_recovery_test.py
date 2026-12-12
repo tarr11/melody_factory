@@ -116,6 +116,31 @@ class GapRecoveryTests(unittest.TestCase):
             return raw, pool
         return lambda **kw: advance_gap_recovery(self.disp, quotas=self.quotas, role_fn=role, **kw)
 
+    def test_only_current_parked_gap_question_is_actionable(self):
+        self.advance()
+        def reserve(stage, prompt, row):
+            data = json.loads(self.response(stage, prompt, row)[0])
+            data.update(action="park_for_doug", reserved_reason="product_scope_change", decision_made="Ask Doug")
+            return json.dumps(data), "agy"
+        advance_gap_recovery(self.disp, quotas=self.quotas, role_fn=reserve)
+        self.assertEqual(len(self.store.list_open_needs_you()), 1)
+        with self.store._conn:
+            self.store._conn.execute("UPDATE gap_recoveries SET revision=revision+1 WHERE gap_id=?", (self.gap['id'],))
+        self.assertEqual(self.store.list_open_needs_you(), [])
+        with self.store._conn:
+            self.store._conn.execute("UPDATE gap_recoveries SET revision=revision-1 WHERE gap_id=?", (self.gap['id'],))
+        self.assertEqual(len(self.store.list_open_needs_you()), 1)
+        resolution = self.store.score_gap_resolution(self.gap['id'])
+        with self.store._conn:
+            self.store._conn.execute("UPDATE gap_recoveries SET resolution_id=resolution_id+100 WHERE gap_id=?", (self.gap['id'],))
+        self.assertEqual(self.store.list_open_needs_you(), [])
+        with self.store._conn:
+            self.store._conn.execute("UPDATE gap_recoveries SET resolution_id=? WHERE gap_id=?", (resolution['id'],self.gap['id']))
+        self.assertEqual(len(self.store.list_open_needs_you()), 1)
+        self.store.record_score_gap(app_item="app", compiler_item="GAP-app", construct="new gap",
+            why="different path", repro="other repro", head_sha=self.base)
+        self.assertEqual(self.store.list_open_needs_you(), [])
+
     def test_doug_direction_reaches_every_role_after_rejection_overwrites_feedback(self):
         self.advance()
         def reserve(stage, prompt, row):

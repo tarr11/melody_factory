@@ -524,6 +524,14 @@ CREATE TABLE IF NOT EXISTS plan_source_snapshots (
     imported_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS push_decision_deliveries (
+    endpoint TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    failures INTEGER NOT NULL DEFAULT 0,
+    completed INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (endpoint, event_id)
+);
+
 CREATE TABLE IF NOT EXISTS push_subscriptions (
     endpoint TEXT PRIMARY KEY,
     p256dh TEXT NOT NULL,
@@ -559,6 +567,7 @@ def derive_item_group(
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("inbox_events", "proxy_decision_id", "INTEGER"),
     ("push_subscriptions", "last_needs_you_id", "INTEGER"),
+    ("push_subscriptions", "needs_you_start_id", "INTEGER"),
     ("push_subscriptions", "needs_you_failures", "INTEGER NOT NULL DEFAULT 0"),
     ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
     ("work_items", "review_verdict", "TEXT"),
@@ -685,6 +694,10 @@ class FactoryStore:
             self._conn.execute(
                 "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
             )
+        self._conn.execute("""INSERT OR IGNORE INTO push_decision_deliveries(endpoint,event_id,failures,completed)
+            SELECT endpoint,last_needs_you_id+1,needs_you_failures,0 FROM push_subscriptions
+            WHERE needs_you_start_id IS NULL AND needs_you_failures>0""")
+        self._conn.execute("UPDATE push_subscriptions SET needs_you_start_id=last_needs_you_id WHERE needs_you_start_id IS NULL")
         # Legacy questions can be linked only when the original pair is unambiguous.
         self._conn.execute("""
             UPDATE inbox_events SET proxy_decision_id = (
@@ -1048,8 +1061,8 @@ class FactoryStore:
                     self._add_inbox_event_tx(
                         category="needs_you",
                         item=item,
-                        summary=f"Approve Design for {item}",
-                        detail=canon,
+                        summary=f"Approve Acceptance Spec for {item}",
+                        detail=existing.spec_text or "",
                         push_notify=True,
                         now=ts,
                     )
@@ -2212,8 +2225,8 @@ class FactoryStore:
                 return False
             self._conn.execute(
                 """
-                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, last_needs_you_id, failures, created_at)
-                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), (SELECT COALESCE(MAX(id), 0) FROM inbox_events), 0, ?)
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, last_needs_you_id, needs_you_start_id, failures, created_at)
+                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), (SELECT COALESCE(MAX(id), 0) FROM inbox_events), (SELECT COALESCE(MAX(id), 0) FROM inbox_events), 0, ?)
                 ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth
                 """,
                 (endpoint, p256dh, auth, ts),
@@ -2222,6 +2235,7 @@ class FactoryStore:
 
     def delete_push_subscription(self, endpoint: str) -> None:
         with self._conn:
+            self._conn.execute("DELETE FROM push_decision_deliveries WHERE endpoint = ?", (endpoint,))
             self._conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
 
     def list_push_subscriptions(self) -> list[dict[str, Any]]:
@@ -2243,15 +2257,108 @@ class FactoryStore:
                 (int(last_id), int(failures), endpoint),
             )
 
+    def _decision_is_blocking(self, event: dict[str, Any]) -> bool:
+        """An old inbox label is not proof that the current work needs its owner."""
+        current = self._conn.execute("SELECT resolved FROM inbox_events WHERE id=?", (event["id"],)).fetchone()
+        if not current or current["resolved"]:
+            return False
+        row = self.get_item(str(event["item"]))
+        if row is None or row.status in {"landed", "cancelled", "abandoned", "running", "reviewing"}:
+            return False
+        if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running' LIMIT 1", (row.item,)).fetchone():
+            return False
+        if row.status == "parked":
+            blocking = row.on_milestone or any(
+                row.item in child.depends_on and child.status in {"queued", "running", "reviewing", "parked_score_gap"}
+                for child in self.list_items())
+            return bool(blocking and row.park_reason
+                       and event["summary"].startswith(f"Milestone/blocker item parked: {row.item}")
+                       and event["detail"].startswith(f"Reason: {row.park_reason}\n"))
+        decision_id = event.get("proxy_decision_id")
+        if decision_id is not None:
+            decision = self._conn.execute("SELECT * FROM proxy_decisions WHERE id=?", (decision_id,)).fetchone()
+            if (not decision or decision["item"] != row.item
+                    or decision["status"] != "parked_for_doug" or not decision["reserved_reason"]):
+                return False
+            if decision["source_role"] == "gap_recovery":
+                from .score_gaps import gap_context
+
+                gap = self.latest_score_gap(row.item)
+                resolution = self.score_gap_resolution(gap["id"]) if gap else None
+                if row.status != "parked_score_gap" or not resolution or resolution["kind"] != "needs_spec":
+                    return False
+                return bool(self._conn.execute(
+                    "SELECT 1 FROM gap_recoveries WHERE parent_item=? AND gap_id=? "
+                    "AND parent_sha IS ? AND resolution_id=? AND context_json=? AND status='parked_for_doug' "
+                    "AND ('gap-recovery-' || gap_id || '-r' || revision)=?",
+                    (row.item, gap["id"], row.spec_sha256, resolution["id"],
+                     gap_context(self, row.item, "needs_spec"), decision["run_id"])).fetchone())
+            latest = self._conn.execute(
+                "SELECT id FROM proxy_decisions WHERE item=? AND status!='deferred' ORDER BY id DESC LIMIT 1",
+                (row.item,)).fetchone()
+            return (row.status == "parked_for_doug" and row.park_reason == decision["decision_made"]
+                    and latest is not None and latest["id"] == decision_id)
+        if row.status in {"parked_for_doug", "paused_escalated"}:
+            return bool(row.park_reason and row.park_reason == event["summary"])
+        if row.status != "queued":
+            return False
+        # Request spec approval only when it is the outstanding dispatch prerequisite.
+        for dep in row.depends_on:
+            prerequisite = self.get_item(dep)
+            if prerequisite is None or (prerequisite.status != "landed" and not (
+                    not row.requires_landed_dependencies and prerequisite.status == "ready_to_land"
+                    and prerequisite.head_sha)):
+                return False
+        return bool(row.pipeline_stage == "build" and row.requires_spec and not row.spec_approved_by
+                    and ((event["summary"] == f"Approve Acceptance Spec for {row.item}"
+                          and event["detail"] == row.spec_text)
+                         or (event["summary"] == f"Approve Design for {row.item}"
+                             and row.spec_text and event["detail"] == row.design_text)))
+
     def list_open_needs_you(self, *, after_id: int = 0, notify_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
-        """Unresolved needs-you inbox events (oldest first): what the decision push and the feed report."""
+        """Current owner decisions blocking work, shared by the feed, snapshot and push delivery."""
         extra = " AND push_notify = 1" if notify_only else ""
         rows = self._conn.execute(
-            "SELECT id, item, summary, created_at FROM inbox_events "
-            f"WHERE id > ? AND category = 'needs_you' AND resolved = 0{extra} ORDER BY id ASC LIMIT ?",
-            (int(after_id), int(limit)),
+            "SELECT * FROM inbox_events "
+            f"WHERE id > ? AND category = 'needs_you' AND resolved = 0{extra} ORDER BY id ASC",
+            (int(after_id),),
         ).fetchall()
-        return [dict(r) for r in rows]
+        result = []
+        for raw in rows:
+            event = dict(raw)
+            if self._decision_is_blocking(event):
+                result.append(event)
+                if len(result) >= limit:
+                    break
+        return result
+
+    def list_pending_decision_pushes(self, endpoint: str, *, limit: int = 3) -> list[dict[str, Any]]:
+        # Eligibility can change out of event order. A delivery receipt, not an append cursor,
+        # prevents repeats while allowing a previously waiting question to become actionable.
+        rows = self._conn.execute(
+            """SELECT e.*, COALESCE(d.failures,0) AS delivery_failures FROM inbox_events e
+               JOIN push_subscriptions s ON s.endpoint=?
+               LEFT JOIN push_decision_deliveries d ON d.endpoint=s.endpoint AND d.event_id=e.id
+               WHERE e.id>s.needs_you_start_id AND e.category='needs_you' AND e.resolved=0
+                 AND e.push_notify=1 AND COALESCE(d.completed,0)=0 ORDER BY e.id""", (endpoint,)).fetchall()
+        result = []
+        for row in rows:
+            event = dict(row)
+            if self._decision_is_blocking(event):
+                result.append(event)
+                if len(result) >= limit:
+                    break
+        return result
+
+    def record_decision_push(self, endpoint: str, event_id: int, *, failures: int, completed: bool) -> None:
+        with self._conn:
+            self._conn.execute(
+                """INSERT INTO push_decision_deliveries(endpoint,event_id,failures,completed) VALUES(?,?,?,?)
+                   ON CONFLICT(endpoint,event_id) DO UPDATE SET failures=excluded.failures,completed=excluded.completed""",
+                (endpoint,event_id,failures,int(completed)))
+            self._conn.execute(
+                "UPDATE push_subscriptions SET last_needs_you_id=MAX(last_needs_you_id,?),needs_you_failures=? WHERE endpoint=?",
+                (event_id if completed else event_id-1,failures,endpoint))
 
     def update_item_state(
         self,
@@ -2716,11 +2823,7 @@ class FactoryStore:
     def export_mobile_snapshot(self, *, now: float | None = None) -> dict[str, Any]:
         """Export live state from SQLite for the mobile Tailscale web UI and status CLI."""
         ts = time.time() if now is None else now
-        needs_you = [
-            e
-            for e in self.list_inbox_events(unresolved_only=True)
-            if e["category"] in {"needs_you", "budget_trip"}
-        ]
+        needs_you = self.list_open_needs_you()
         all_items = [it for it in self.list_items() if it.status not in {"cancelled", "abandoned"}]
         groups: dict[str, dict[str, Any]] = {}
         for r_it in all_items:

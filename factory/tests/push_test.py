@@ -282,6 +282,8 @@ class PushSubscribeEndpointTest(unittest.TestCase):
     def test_feed_shows_open_needs_you_items_escaped_above_landings(self) -> None:
         store = FactoryStore(self.cfg.state_db_path)
         try:
+            store.upsert_item("R5-91.03-S2", "Choose scope", requires_spec=False)
+            store.update_item_state("R5-91.03-S2", status="parked_for_doug", park_reason="Pick <script>x</script> & go")
             store.add_inbox_event(category="needs_you", item="R5-91.03-S2", summary="Pick <script>x</script> & go", detail="", push_notify=True)
             done = store.add_inbox_event(category="needs_you", item="FX-01", summary="Already decided", detail="")
             store.resolve_inbox_event(done, "ok")
@@ -449,6 +451,8 @@ class LandingNotificationTest(_PushFixture):
 
 class NeedsYouNotificationTest(_PushFixture):
     def _needs(self, item: str = "R5-91.03-S2", summary: str = "Product Proxy parked a gap repair", *, notify: bool = True, category: str = "needs_you") -> int:
+        self.store.upsert_item(item, item, requires_spec=False)
+        self.store.update_item_state(item, status="parked_for_doug", park_reason=summary)
         return self.store.add_inbox_event(category=category, item=item, summary=summary, detail="d", push_notify=notify)
 
     def _notify_needs(self) -> tuple[int, str]:
@@ -465,6 +469,23 @@ class NeedsYouNotificationTest(_PushFixture):
         self.assertEqual(self.sent, [(first, expected), (second, expected)])
         self.assertEqual(self._notify_needs(), (0, ""))
         self.assertEqual(len(self.sent), 2)
+
+    def test_newly_blocking_older_question_is_delivered_after_newer_question(self):
+        self._subscribe()
+        self.store.upsert_item('dep', 'Dependency', requires_spec=False)
+        self.store.upsert_item('early', 'Early spec')
+        self.store.set_item_edges('early', depends_on=['dep'])
+        with self.store._conn:
+            self.store._conn.execute("UPDATE work_items SET spec_text='current' WHERE item='early'")
+        early = self.store.add_inbox_event(category='needs_you', item='early',
+            summary='Approve Acceptance Spec for early', detail='current', push_notify=True)
+        late = self._needs('late')
+        self.assertEqual(self._notify_needs()[0], 1)
+        self.assertEqual(self.sent[-1][1]['tag'], f'needs-you-{late}')
+        self.store.update_item_state('dep', status='landed')
+        self.assertEqual(self._notify_needs()[0], 1)
+        self.assertEqual(self.sent[-1][1]['tag'], f'needs-you-{early}')
+        self.assertEqual(self._notify_needs()[0], 0)
 
     def test_long_summary_is_truncated(self) -> None:
         self._subscribe()
@@ -490,7 +511,7 @@ class NeedsYouNotificationTest(_PushFixture):
         endpoint = self._subscribe()
         self._needs("FX-00", "weeks-old open decision")
         # Simulate a pre-deploy row: the migration adds the column as NULL; reopening backfills the cursor.
-        self.store._conn.execute("UPDATE push_subscriptions SET last_needs_you_id = NULL")
+        self.store._conn.execute("UPDATE push_subscriptions SET last_needs_you_id = NULL, needs_you_start_id = NULL")
         self.store._conn.commit()
         self.store.close()
         self.store = FactoryStore(self.cfg.state_db_path)
@@ -499,6 +520,23 @@ class NeedsYouNotificationTest(_PushFixture):
         self._needs("NEW")
         self.assertEqual(self._notify_needs()[0], 1)
         self.assertEqual(self.sent[0][0], endpoint)
+
+    def test_migration_preserves_attempts_for_an_unfinished_legacy_send(self):
+        self._subscribe()
+        event = self._needs()
+        self.statuses = [503, 503, 503]
+        self._notify_needs()
+        self._notify_needs()
+        with self.store._conn:
+            self.store._conn.execute('DELETE FROM push_decision_deliveries')
+            self.store._conn.execute('UPDATE push_subscriptions SET needs_you_start_id=NULL')
+        self.store.close()
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.addCleanup(self.store.close)
+        self.assertIn('dropped after 3 attempts', self._notify_needs()[1])
+        self.assertEqual(self._notify_needs()[0], 0)
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.store.list_push_subscriptions()[0]['last_needs_you_id'], event)
 
     def test_sender_failure_is_retried_and_gone_subscription_removed(self) -> None:
         self._subscribe()
