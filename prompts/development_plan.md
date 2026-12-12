@@ -9,6 +9,9 @@ SEALED SPEC:
 {{spec}}
 DESIGN CONTEXT:
 {{design}}
+APPROVED ADJACENT TASK SCOPES AND ENGINEERING DIAGNOSIS:
+{{scope_context}}
+The current sealed acceptance remains authoritative. Adjacent approved scopes identify where later work belongs; they do not add acceptance to this task. Engineering diagnosis is evidence to verify, not permission to weaken acceptance. Address its concrete scope findings explicitly. Preserve every requirement in the current sealed acceptance without importing responsibilities assigned exclusively to a dependent successor. Preserve already verified work and plan only remaining evidence or repairs.
 CURRENT UPHELD REVIEW DIRECTIONS:
 {{repairs}}
 PREVIOUS PLAN/PROGRESS (context, not current approval):

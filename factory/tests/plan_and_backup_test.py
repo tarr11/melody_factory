@@ -251,6 +251,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
         files = list_prompt_files()
         self.assertEqual(len(files), 15)
         sample_vars = {
+            "scope_context": "{}",
             "plan": "plan", "plan_sha": "c"*64, "design": "design",
             "repairs": "none", "previous": "none", "retrospective": False, "inspected_head": "d"*40,
             "repair_item": "GAP-app-1", "gap": "gap", "parent_spec": "parent",

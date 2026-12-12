@@ -206,3 +206,29 @@ class DevelopmentPlansTests(unittest.TestCase):
             return json.dumps({'verdict':'approve','notes':'Current plan', 'plan_sha':record['plan_sha'],
                 'spec_sha':record['spec_sha'],'inspected_head':record['inspected_head']}),'claude'
         plans.prepare(self.cfg,self.store,'run-2',invoke=invoke)
+
+    def test_planner_and_reviewer_receive_pinned_successor_and_diagnosis(self):
+        from factory.spec import validate_acceptance_spec
+        self.store.upsert_item('execute','Execute generated starts')
+        self.store.attach_spec(validate_acceptance_spec('item: execute\nallowed_languages: rust\nOutcome: Execute generated starts\nNon-goals: lowering\nSketch: start_observe()\nAcceptance: generated roots execute',approved_by='Doug'))
+        self.store.set_item_edges('execute',depends_on=['item'])
+        self.store.update_item_state('item',status='running',diagnosis_note='Verified: current item lowers and seals only; execution belongs to execute.')
+        seen=[]
+        def invoke(cfg,store,stage,prompt,run,author=None):
+            seen.append(prompt)
+            self.assertIn('Execute generated starts',prompt)
+            self.assertIn('current item lowers and seals only',prompt)
+            return self.invoke(cfg,store,stage,prompt,run,author)
+        record=plans.prepare(self.cfg,self.store,'run-1',invoke=invoke)
+        self.assertEqual(len(seen),2)
+        self.assertTrue(plans.current(self.store,record))
+        with self.store._conn:
+            self.store._conn.execute("UPDATE work_items SET spec_sha256='changed' WHERE item='execute'")
+        self.assertFalse(plans.current(self.store,record))
+
+    def test_legacy_plan_context_remains_current_after_scope_context_rollout(self):
+        record=self.prepare()
+        old=json.loads(record['context_json'])
+        old.pop('engineering_diagnosis');old.pop('adjacent_specs')
+        record.update(context_json=plans.canonical(old),context_sha=plans.digest(old))
+        self.assertTrue(plans.current(self.store,record))

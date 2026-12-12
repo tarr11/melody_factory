@@ -85,6 +85,10 @@ def context(store, item):
             'spec':row.spec_text or '', 'design_sha':row.design_sha256,
             'spec_approved_by':row.spec_approved_by, 'design_approved_by':row.design_approved_by,
             'stage':row.pipeline_stage, 'allowed_languages':list(row.allowed_languages),
+            'engineering_diagnosis':row.diagnosis_note or '',
+            'adjacent_specs':[{'item':it.item,'spec':it.spec_text,'spec_sha':it.spec_sha256,
+                               'depends_on':list(it.depends_on)} for it in sorted(store.list_items(), key=lambda entry: entry.item)
+                              if it.spec_approved_by and (it.item in row.depends_on or row.item in it.depends_on)],
             'dependencies':[{'item':d, 'spec_sha':getattr(store.get_item(d),'spec_sha256',None),
                              'head_sha':getattr(store.get_item(d),'head_sha',None)} for d in row.depends_on]}
 
@@ -95,8 +99,13 @@ def get_plan(store, run_id):
 def current(store, record, *, active=True):
     row = store.get_item(record['item'])
     run = store.get_run(record['run_id'])
+    snapshot=context(store,row.item) if row else {}
+    captured=json.loads(record['context_json'])
+    # Existing runs keep their original context contract; newly planned runs pin scope evidence.
+    for key in ('engineering_diagnosis','adjacent_specs'):
+        if key not in captured:snapshot.pop(key,None)
     return bool(row and run and run['item']==row.item
-        and digest(context(store,row.item))==record['context_sha']
+        and digest(snapshot)==record['context_sha']
         and (not active or (row.status=='running' and run['status']=='running'))
         and run['round_number']==row.round_count)
 
@@ -242,6 +251,7 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
         revision=store._conn.execute('SELECT record_json FROM development_plan_revisions WHERE run_id=? ORDER BY id DESC LIMIT 1',(run_id,)).fetchone()
         if revision:previous=json.loads(revision['record_json'])
         prompt=render_prompt('development_plan',spec=snapshot['spec'],design=row.design_text or '',
+            scope_context=canonical({'adjacent_specs':snapshot['adjacent_specs'],'engineering_diagnosis':snapshot['engineering_diagnosis']}),
             repairs=current_repair_directives(store,row),previous=canonical(dict(previous)) if previous else 'None',
             retrospective=retrospective,worktree=str(wt),inspected_head=inspected_head)
         print('Factory: preparing development plan',flush=True)
@@ -251,6 +261,7 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
             store._conn.execute('UPDATE development_plans SET plan_json=?,plan_sha=?,author_pool=?,state=?,updated_at=? WHERE run_id=?',
                 (canonical(plan),plan_sha,author,'reviewing',time.time(),run_id))
         review_prompt=render_prompt('development_plan_review',spec=snapshot['spec'],plan=canonical(plan),
+            scope_context=canonical({'adjacent_specs':snapshot['adjacent_specs'],'engineering_diagnosis':snapshot['engineering_diagnosis']}),
             plan_sha=plan_sha,spec_sha=snapshot['spec_sha'],repairs=current_repair_directives(store,row),worktree=str(wt),inspected_head=inspected_head)
         print('Factory: independently reviewing development plan',flush=True)
         raw,reviewer=invoke(config,store,'review',review_prompt,run,author)
