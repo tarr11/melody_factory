@@ -596,7 +596,16 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     telem = disp.telemetry_report(period_id=learning_period_id)
     now_ts = time.time()
     inbox = store.export_mobile_snapshot(now=now_ts)
-    inbox["moving"] = [_enrich_moving_lane(config, m, now_ts) for m in inbox["moving"]]
+    rows = {row.item: row for row in store.list_items()}
+    inbox["moving"] = [_enrich_moving_lane(config, m, now_ts)
+                       if m.get("run_id") else dict(m) for m in inbox["moving"]]
+    for entry in inbox["moving"] + inbox.get("queued_or_paused", []):
+        row = rows[entry["item"]]
+        entry.update(human_summary=row.human_summary, hold_landing=row.hold_landing,
+                     park_reason=row.park_reason, requires_landed_dependencies=row.requires_landed_dependencies)
+    overview_items = {key: {"title": row.human_summary or row.title,
+        "status": row.status, "hold_landing": row.hold_landing,
+        "depends_on": list(row.depends_on)} for key, row in rows.items()}
     recent_reviews = store.list_reviews(limit=20)
     recent_landings = store.list_landings(limit=20)
     proxy_decisions = store.list_proxy_decisions(limit=50)
@@ -653,6 +662,8 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
         except json.JSONDecodeError:
             duty_audit = None
     return {
+        "overview_items": overview_items,
+        "snapshot_at": now_ts,
         "budget": asdict(budget),
         "metrics": asdict(snap),
         "telemetry": asdict(telem),
@@ -674,7 +685,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     budget = payload["budget"]
     inbox = payload["inbox"]
     proxy_cnt = sum(1 for d in payload.get("proxy_decisions", []) if d.get("status") in {"proxy_decided", "parked_for_doug"})
-    moving_cnt = len(inbox["moving"])
+    moving_cnt = sum(bool(m.get("run_id")) and m["status"] != "ready_to_land" for m in inbox["moving"])
     ms_cnt = len(inbox["left_to_milestone"])
     badge_cls = "badge-ok" if budget["within_budget"] else "badge-warn"
     badge_txt = (
@@ -682,17 +693,20 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
         if budget["within_budget"]
         else f"Budget Trip ({', '.join(budget['tripped_reasons'])})"
     )
+    if active_tab == "moving":
+        badge_cls = "badge-neutral"
+        badge_txt = f"{moving_cnt} running"
     specs_cnt = len(payload.get("specs", []))
     p_counts = payload.get("plan_counts") or {}
     plan_lbl = f"Plan ({p_counts['plan_open']})" if p_counts.get("plan_total") else "Plan"
     debt_lbl = f"Debt ({p_counts['debt_open']})" if p_counts.get("debt_total") else "Debt"
     tabs = [
-        ("/", "moving", f"Moving ({moving_cnt})"),
+        ("/", "moving", "Overview"),
         (push.FEED_PATH, "feed", "Feed"),
         ("/specs", "specs", f"Specs ({specs_cnt})"),
         ("/plan", "plan", plan_lbl),
         ("/debt", "debt", debt_lbl),
-        ("/decisions", "decisions", f"Proxy ({proxy_cnt})"),
+        ("/decisions", "decisions", "Decisions"),
         ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Models"),
         ("/milestone", "milestone", f"Milestone ({ms_cnt})"),
@@ -989,183 +1003,89 @@ def render_decisions_tab(payload: dict[str, Any]) -> str:
     return intro + "".join(cards)
 
 
+def _overview_link(entry: dict[str, Any]) -> str:
+    label = entry.get("human_summary") or entry.get("title") or entry["item"]
+    return f"<a class='item-link' href='{_esc(item_href(str(entry['item'])))}'>{_esc(label)}</a>"
+
+
 def render_moving_tab(payload: dict[str, Any]) -> str:
-    budget = payload["budget"]
-    metrics = payload["metrics"]
-    moving = payload["inbox"]["moving"]
-    landings = payload["recent_landings"]
-    group_rollups = payload["inbox"].get("groups", {})
-    last_tick_age = payload.get("last_tick_age_sec")
+    """Separate actual worker activity from finished candidates and explicit blockers."""
+    inbox = payload["inbox"]
+    moving = inbox["moving"]
+    running = [m for m in moving if m.get("run_id") and m["status"] != "ready_to_land"]
+    ready = [m for m in moving if m["status"] == "ready_to_land"]
+    held = [m for m in ready if m.get("hold_landing")]
+    orphaned = [m for m in moving if not m.get("run_id") and m["status"] != "ready_to_land"]
+    queued = inbox.get("queued_or_paused", [])
+    names = payload.get("overview_items", {})
+    heading = f"{len(running)} item{'s' if len(running) != 1 else ''} running" if running else "No workers are running"
+    summary = f"{len(ready)} finished but not merged. {len(held)} have an explicit hold."
+    snapshot = payload.get("snapshot_at")
+    checked = datetime.fromtimestamp(snapshot).strftime("%H:%M:%S") if snapshot else "now"
+    parts = [f"<div class='card'><h2>{heading}</h2><p>{summary}</p>"
+             f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
 
-    tick_badge = (
-        f"Updated {_fmt_ago(last_tick_age)}"
-        if last_tick_age is not None
-        else ""
-    )
+    if held:
+        cards = []
+        for entry in held:
+            reason = entry.get("park_reason") or "A landing hold is set, but its reason has not been recorded. The factory owner needs to explain or clear it."
+            cards.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
+                         f"<p>{_esc(reason)}</p></div>")
+        parts.append("<div class='card'><h2>What is blocking progress</h2>" + "".join(cards) + "</div>")
+    elif not running and not ready and queued:
+        parts.append("<div class='card'><h2>What is blocking progress</h2>"
+                     "<p>Work is queued or paused, but no worker is running. The factory owner needs to check the blockers below.</p></div>")
 
-    kpis = f"""
-    <div class="kpi-grid">
-      <div class="kpi"><div class="muted">First-Pass Rate (last 20)</div><div class="val">{metrics['first_pass_rate']*100:.0f}%</div></div>
-      <div class="kpi"><div class="muted">Median Gate Wait</div><div class="val">{metrics['median_gate_wait_min']:.1f}m</div></div>
-      <div class="kpi"><div class="muted">Active / Lane Cap</div><div class="val">{len(moving)} / {budget['total_slots']}</div></div>
-      <div class="kpi"><div class="muted">Score vs Rust LOC</div><div class="val">{metrics['score_loc_delta_sum']:+d} / {metrics['rust_loc_delta_sum']:+d}</div></div>
-    </div>
-    """
+    activity = []
+    for entry in running:
+        if entry.get("worker_exited"):
+            state = "Awaiting review" if "review" not in str(entry.get("phase", "")) else "In review"
+        elif entry.get("log_age_sec") is not None:
+            age = float(entry["log_age_sec"])
+            state = f"Last activity {_fmt_ago(age)}"
+            if age > 300:
+                state += " · check for a stall"
+        else:
+            state = "Worker launched; activity not yet confirmed"
+        activity.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong><p>{_esc(state)}</p></div>")
+    for entry in orphaned:
+        activity.append(f"<div class='lane-block'>{_overview_link(entry)}<p>No worker is attached. Factory investigation needed.</p></div>")
+    parts.append("<div class='card'><h2>Running now</h2>" + ("".join(activity) or "<p>None.</p>") + "</div>")
 
-    if moving:
-        grouped = _group_items_for_table(moving, group_rollups)
-        blocks: list[str] = []
-        for gid, gtitle, rollup, items in grouped:
-            if gid != "standalone" or len(grouped) > 1:
-                stat_txt = f"{rollup['landed']}/{rollup['total']} landed · {rollup['running']} active" if rollup else ""
-                blocks.append(
-                    f"<div class='epic-bar'>"
-                    f"<span class='group-title'>{_esc(gtitle)}</span>"
-                    f"<span class='muted' style='font-size:12px;'>{_esc(stat_txt)}</span>"
-                    f"</div>"
-                )
-            for idx, m in enumerate(items):
-                is_last = idx == len(items) - 1
-                branch_chr = ("└─ " if is_last else "├─ ") if gid != "standalone" else ""
-                pct = int(m.get("progress_pct") or 25)
-                step_lbl = str(m.get("step_label") or m.get("phase") or m["status"])
-                log_age = m.get("log_age_sec")
-                if m.get("worker_exited"):
-                    pulse_cls = "pulse-ok"
-                    act_txt = "Code done · reviewing"
-                elif log_age is not None and float(log_age) <= 90.0:
-                    pulse_cls = "pulse-ok"
-                    act_txt = f"Active {_fmt_ago(float(log_age))}"
-                elif log_age is not None and float(log_age) <= 300.0:
-                    pulse_cls = "pulse-warn"
-                    act_txt = f"Waiting ({_fmt_ago(float(log_age))})"
-                elif log_age is not None:
-                    pulse_cls = "pulse-bad"
-                    act_txt = f"Quiet {_fmt_ago(float(log_age))}"
-                else:
-                    pulse_cls = "pulse-warn"
-                    act_txt = "Starting..."
+    eligible = [m for m in ready if not m.get("hold_landing")]
+    if eligible:
+        parts.append("<div class='card'><h2>Waiting to merge</h2>" + "".join(
+            f"<p>{_overview_link(m)} — awaiting final checks and merge.</p>" for m in eligible) + "</div>")
 
-                meta_parts = [f"{step_lbl}", f"Attempt #{max(1, int(m['round']))}"]
-                if m.get("commits_ahead"):
-                    meta_parts.append(f"{m['commits_ahead']} commit(s)")
-                if m.get("changed_files"):
-                    meta_parts.append(f"{m['changed_files']} file(s)")
-                if m.get("first_pass_hours") is not None:
-                    meta_parts.append(f"Est {float(m['first_pass_hours']):.1f}h ({float(m.get('scaled_hours') or 0.0):.1f}h scaled)")
-                prog_meta = " · ".join(meta_parts)
+    waiting = []
+    for entry in queued:
+        row = names.get(entry["item"], {})
+        deps = entry.get("waiting_on", [])
+        if entry["status"] == "parked_score_gap":
+            deps = [d for d in row.get("depends_on", []) if names.get(d, {}).get("status") != "landed"]
+        if deps:
+            reason = "Waiting for: " + ", ".join(names.get(d, {}).get("title", d) for d in deps)
+        elif entry.get("park_reason"):
+            reason = str(entry["park_reason"])
+        elif entry["status"] == "parked_score_gap":
+            reason = "Waiting for a missing compiler capability to be repaired."
+        elif entry["status"] == "queued":
+            reason = "Queued; no worker assigned."
+        else:
+            reason = "Paused; see item details for the recorded decision."
+        waiting.append(f"<p><strong>{_overview_link(entry)}</strong><br><span class='muted'>{_esc(reason)}</span></p>")
+    if waiting:
+        parts.append(f"<details class='card'><summary>Remaining work ({len(waiting)})</summary>{''.join(waiting)}</details>")
 
-                last_act = _strip_md_inline(str(m.get("last_action") or ""))
-                act_line = f"<div class='last-cmd-wide'>{_esc(last_act)}</div>" if last_act else ""
-                model_str = f"{m.get('pool') or '-'} · {m.get('model') or '-'} ({m.get('effort') or 'high'})"
-                elapsed_str = _fmt_dur_short(float(m.get("age_min") or 0.0) * 60.0)
-
-                blocks.append(
-                    f"<div class='lane-block' onclick=\"window.location='{_esc(item_href(str(m['item'])))}'\">"
-                    f"<div class='lane-top'>"
-                    f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap;'>"
-                    f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
-                    f"<a class='item-link' href='{_esc(item_href(str(m['item'])))}'>{_esc(m['item'])}</a>"
-                    f"<span class='lane-chip'>{_esc(model_str)}</span>"
-                    f"<span class='muted' style='font-size:12px;'>{_esc(m.get('task_class') or '')}</span>"
-                    f"</div>"
-                    f"<div style='font-size:12.5px;'>"
-                    f"<span class='pulse {pulse_cls}'></span><strong>{_esc(act_txt)}</strong>"
-                    f"<span class='muted'> · {_esc(elapsed_str)}</span>"
-                    f"</div></div>"
-                    f"<div class='muted' style='margin-top:4px;padding-left:{'18px' if gid != 'standalone' else '0'};'>{_esc(m['title'])}</div>"
-                    f"<div class='lane-prog-row' style='padding-left:{'18px' if gid != 'standalone' else '0'};'>"
-                    f"<div class='prog-track'><div class='prog-fill' style='width:{pct}%;'></div></div>"
-                    f"<span style='font-size:12px;font-weight:600;color:#e2e8f0;'>{_esc(prog_meta)}</span>"
-                    f"</div>"
-                    f"<div style='padding-left:{'18px' if gid != 'standalone' else '0'};'>{act_line}</div>"
-                    f"</div>"
-                )
-        moving_html = (
-            f"<div class='card'>"
-            f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:8px;'>"
-            f"<h2 style='margin:0;'>Active &amp; Ready Lanes</h2>"
-            f"<span class='muted' style='font-size:12px;'>{_esc(tick_badge)}</span></div>"
-            f"{''.join(blocks)}</div>"
-        )
-    else:
-        moving_html = (
-            f"<div class='card'><div style='display:flex;justify-content:space-between;align-items:center;'>"
-            f"<h2 style='margin:0;'>Active &amp; Ready Lanes</h2><span class='muted' style='font-size:12px;'>{_esc(tick_badge)}</span></div>"
-            "<p class='muted' style='margin-top:8px;'>No active worker sessions running right now.</p></div>"
-        )
-
-    queued_paused = payload["inbox"].get("queued_or_paused", [])
-    qp_html = ""
-    if queued_paused:
-        grouped_qp = _group_items_for_table(queued_paused, group_rollups)
-        qp_blocks: list[str] = []
-        for gid, gtitle, rollup, items in grouped_qp:
-            if gid != "standalone" or len(grouped_qp) > 1:
-                stat_txt = f"{rollup['landed']}/{rollup['total']} landed" if rollup else ""
-                qp_blocks.append(
-                    f"<div class='epic-bar'><span class='group-title'>{_esc(gtitle)}</span>"
-                    f"<span class='muted' style='font-size:12px;'>{_esc(stat_txt)}</span></div>"
-                )
-            for idx, q in enumerate(items):
-                branch_chr = ("└─ " if idx == len(items) - 1 else "├─ ") if gid != "standalone" else ""
-                q_fp = float(q.get("first_pass_hours") or 0.4)
-                q_sc = float(q.get("scaled_hours") or 0.7)
-                st_raw = str(q.get("status") or "queued")
-                b_cls = "badge-bad" if "paused" in st_raw or "parked" in st_raw else "badge-neutral"
-                wait_note = (
-                    f"Waiting on {', '.join(q['waiting_on'])}"
-                    if q.get("waiting_on")
-                    else (str(q.get("last_failure_sig") or ""))
-                )
-                indent = "18px" if gid != "standalone" else "0"
-                note_div = (
-                    f"<div class='muted' style='margin-top:3px;font-size:12px;padding-left:{indent};'>{_esc(wait_note)}</div>"
-                    if wait_note
-                    else ""
-                )
-                qp_blocks.append(
-                    f"<div class='lane-block' onclick=\"window.location='{_esc(item_href(str(q['item'])))}'\">"
-                    f"<div class='lane-top'>"
-                    f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap;'>"
-                    f"<span class='tree-branch'>{_esc(branch_chr)}</span>"
-                    f"<a class='item-link' href='{_esc(item_href(str(q['item'])))}'>{_esc(q['item'])}</a>"
-                    f"<span class='badge {b_cls}'>{_esc(st_raw.replace('_', ' '))}</span>"
-                    f"<span class='muted' style='font-size:12px;'>#{int(q.get('round') or 0)} &middot; {_esc(q.get('task_class') or '')}</span>"
-                    f"</div>"
-                    f"<div class='ms-hours'><span><strong>{q_sc:.1f}h</strong> scaled</span>"
-                    f"<span class='muted'>&middot; {q_fp:.1f}h 1st</span></div>"
-                    f"</div>"
-                    f"<div style='margin-top:4px;font-size:13.5px;color:#e2e8f0;padding-left:{indent};'>{_esc(q['title'])}</div>"
-                    f"{note_div}</div>"
-                )
-        qp_html = f"<div class='card'><h2>Queued &amp; Paused Items</h2>{''.join(qp_blocks)}</div>"
-
-    now_render = time.time()
-    actual_landings = [l for l in landings if int(l.get("gate_exit_code", 1)) == 0]
-    if actual_landings:
-        lrows: list[str] = []
-        for l in actual_landings:
-            dur_lbl = _fmt_dur_short(float(l.get("duration_sec") or 0.0))
-            when_lbl = (
-                _fmt_ago(max(0.0, now_render - float(l["created_at"])))
-                if l.get("created_at")
-                else "-"
-            )
-            items_links = ", ".join(
-                f"<a class='item-link' href='{_esc(item_href(str(it)))}'>{_esc(it)}</a>"
-                for it in l["items"]
-            )
-            sha10 = _esc((l.get("landed_sha") or l.get("candidate_sha") or "-")[:10])
-            lrows.append(
-                f"<tr><td>{items_links}</td><td><code>{sha10}</code></td>"
-                f"<td>{_esc(dur_lbl)}</td><td class='muted'>{_esc(when_lbl)}</td></tr>"
-            )
-        landed_html = f'<div class="card"><h2>Recent Landings on Master</h2><table><tr><th>Item</th><th>Commit</th><th>Gate Time</th><th>Landed</th></tr>{"".join(lrows)}</table></div>'
-    else:
-        landed_html = '<div class="card"><h2>Recent Landings on Master</h2><p class="muted">No completed landings recorded yet.</p></div>'
-
-    return kpis + moving_html + qp_html + landed_html
+    landings = [l for l in payload["recent_landings"] if int(l.get("gate_exit_code", 1)) == 0][:3]
+    if landings:
+        done = []
+        for landing in landings:
+            links = ", ".join(_overview_link({"item": item, "title": names.get(item, {}).get("title", item)}) for item in landing["items"])
+            ago = _fmt_ago(max(0, time.time() - float(landing["created_at"])))
+            done.append(f"<p>{links}<br><span class='muted'>Merged {ago}</span></p>")
+        parts.append("<div class='card'><h2>Recently completed</h2>" + "".join(done) + "<a class='item-link' href='/feed'>All completed work</a></div>")
+    return "".join(parts)
 
 FEED_PAGE_LANDINGS = 100
 
@@ -1552,7 +1472,7 @@ def create_web_server(
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path in {"/", "/moving"}:
-                    html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
+                    html_bytes = _layout("Factory status", "moving", payload, render_moving_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 if parsed.path == push.FEED_PATH:

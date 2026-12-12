@@ -2715,7 +2715,7 @@ class FactoryStore:
             g["total"] += 1
             if r_it.status == "landed":
                 g["landed"] += 1
-            elif r_it.status in {"running", "ready_to_land"}:
+            elif r_it.status == "running":
                 g["running"] += 1
             else:
                 g["queued"] += 1
@@ -2770,7 +2770,8 @@ class FactoryStore:
                     if by_item_map.get(dep) is None
                     or (
                         by_item_map[dep].status != "landed"
-                        and not (by_item_map[dep].status == "ready_to_land" and bool(by_item_map[dep].head_sha))
+                        and not (not row.requires_landed_dependencies
+                                 and by_item_map[dep].status == "ready_to_land" and bool(by_item_map[dep].head_sha))
                     )
                 ] if row.status == "queued" and row.depends_on else []
                 queued_or_paused.append(
