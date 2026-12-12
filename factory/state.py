@@ -38,6 +38,16 @@ VALID_REJECTION_REASONS: frozenset[str] = frozenset(
 )
 
 
+def round_cap_park(row) -> bool:
+    return bool(row and row.status == "parked" and row.max_rounds > 0
+                and row.round_count >= row.max_rounds and row.park_reason
+                and row.park_reason.startswith(f"reached {row.max_rounds}-round cap ("))
+
+
+def cap_notice_identity(row) -> str:
+    return f"Reason: {row.park_reason}\nSpec: {row.spec_sha256}\nRound: {row.round_count}\n"
+
+
 def read_proc_start_ticks(pid: int) -> int | None:
     """Return Linux /proc/<pid>/stat field 22 (starttime ticks) to detect PID/PGID reuse."""
     if pid <= 0:
@@ -2297,6 +2307,9 @@ class FactoryStore:
         if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running' LIMIT 1", (row.item,)).fetchone():
             return False
         if row.status == "parked":
+            if (round_cap_park(row) and event['summary'].startswith('Attempt limit reached: ')
+                    and event['detail'].startswith(cap_notice_identity(row))):
+                return True
             blocking = row.on_milestone or any(
                 row.item in child.depends_on and child.status in {"queued", "running", "reviewing", "parked_score_gap"}
                 for child in self.list_items())
@@ -2443,6 +2456,31 @@ class FactoryStore:
                     item,
                 ),
             )
+            if status == "parked":
+                self._notify_round_cap_tx(item, now=ts)
+
+    def _notify_round_cap_tx(self, item: str, *, now: float) -> int | None:
+        row = self.get_item(item)
+        if not round_cap_park(row):
+            return None
+        prefix = cap_notice_identity(row)
+        for event in self._conn.execute("SELECT * FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0", (item,)):
+            if event['summary'].startswith('Attempt limit reached: ') and event['detail'].startswith(prefix):
+                return event['id']
+        review = self._conn.execute("SELECT notes FROM reviews WHERE item=? AND spec_sha256 IS ? ORDER BY id DESC LIMIT 1",
+                                    (item, row.spec_sha256)).fetchone()
+        findings = review['notes'] if review else (row.diagnosis_note or 'See the latest run for its failure evidence.')
+        return self._add_inbox_event_tx(category='needs_you', item=item,
+            summary=f"Attempt limit reached: {row.human_summary or row.title}. Stopped after {row.round_count} attempts; approval is needed to continue.",
+            detail=prefix + "Review the remaining corrections and authorize another attempt, or defer this work.\n\n" + findings,
+            push_notify=True, now=now)
+
+    def notify_round_cap(self, item: str, *, now: float | None = None) -> int | None:
+        """Reconcile a pre-existing cap stop without changing work or retry authority."""
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute('BEGIN IMMEDIATE')
+            return self._notify_round_cap_tx(item, now=ts)
 
     def lift_cap_once(self, item: str, *, extra_rounds: int = 2, now: float | None = None) -> None:
         current = self.get_item(item)
