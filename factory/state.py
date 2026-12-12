@@ -2482,6 +2482,42 @@ class FactoryStore:
             self._conn.execute('BEGIN IMMEDIATE')
             return self._notify_round_cap_tx(item, now=ts)
 
+    def expire_progress_checkpoint(self, expected: WorkItemRow, *, now: float) -> bool:
+        """A checkpoint without an autonomous recovery gets a bounded owner alert."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self.get_item(expected.item)
+            if (row != expected or row.status != "paused_diagnosis" or row.on_milestone
+                    or row.round_count < row.max_rounds or now - row.updated_at < 900):
+                return False
+            if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running'", (row.item,)).fetchone():
+                return False
+            self._conn.execute("UPDATE work_items SET status='parked', park_reason=?, updated_at=? WHERE item=?",
+                (f"reached {row.max_rounds}-round cap (progress assessment or autonomous repair unavailable after 15 minutes)", now, row.item))
+            self._notify_round_cap_tx(row.item, now=now)
+            return True
+
+    def continue_after_checkpoint(self, expected: WorkItemRow, *, evidence: str, fix_scope: str, now: float | None = None) -> None:
+        """Authorize one attempt after a current Steward convergence assessment."""
+        if not evidence.strip() or not fix_scope.strip():
+            raise ValueError("checkpoint requires progress evidence and a concrete next approach")
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self.get_item(expected.item)
+            if row != expected or row.status != "paused_diagnosis":
+                raise ValueError("stale checkpoint assessment")
+            if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running'", (row.item,)).fetchone():
+                raise ValueError("checkpoint has an active worker")
+            self._conn.execute(
+                "UPDATE work_items SET status='queued', max_rounds=?, consecutive_failures=0, "
+                "diagnosis_note=?, park_reason=NULL, updated_at=? WHERE item=?",
+                (max(row.max_rounds, row.round_count + 1),
+                 "[Steward checkpoint] " + evidence + " | fix: " + fix_scope, ts, row.item))
+            self._add_inbox_event_tx(category="audit", item=row.item,
+                summary=f"Progress checkpoint: authorized attempt {row.round_count + 1}",
+                detail=evidence + "\nNext approach: " + fix_scope, push_notify=False, now=ts)
+
     def lift_cap_once(self, item: str, *, extra_rounds: int = 2, now: float | None = None) -> None:
         current = self.get_item(item)
         if current is None:

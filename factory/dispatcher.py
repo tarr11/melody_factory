@@ -1505,10 +1505,11 @@ class Dispatcher:
         if not row.on_milestone and row.round_count >= row.max_rounds:
             self.store.update_item_state(
                 item_id,
-                status="parked",
+                status="paused_diagnosis",
                 consecutive_failures=new_failures,
                 last_failure_sig=sig,
-                park_reason=f"reached {row.max_rounds}-round cap ({sig})",
+                diagnosis_note=None,
+                park_reason=None,
                 now=ts,
             )
             self.store.record_metric(
@@ -1525,7 +1526,7 @@ class Dispatcher:
                 ),
                 now=ts,
             )
-            return "parked"
+            return "paused_diagnosis"
 
         trigger = should_invoke_exception_agent(
             exit_code=exit_code,

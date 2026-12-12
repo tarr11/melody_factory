@@ -11,7 +11,7 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
   and turns `fix_scope` into mandatory `build` acceptance tests instead of looping in Markdown prose.
 - `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature
   slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.
-- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional) or off-milestone cap.
+- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional); an attempt count alone is never a reason to park.
 - `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package, OR when `item == '_fleet'` (`build_host_unreachable`, `build_host_starvation`, `local_cargo_bleed`, `wall_limit_churn`) reveals a build-host routing/SSH/offload misconfiguration or systemic wall-limit/test-duration churn.
   NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to `escalate` / `needs_you`!
 - `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only the product owner can decide
@@ -21,6 +21,19 @@ For `score_gap` incidents, use ONLY these actions:
 - `wait_for_prerequisites`: Name existing approved items in `depends_on`. Cite their exact sealed scope and why it repairs this gap in `evidence`. Never link a successor that already depends on this item. The dispatcher waits for landing before resuming.
 - `request_gap_spec`: No approved prerequisite covers the verified gap. Supply a concrete proposed acceptance spec (outcome, non-goals, allowed languages, minimal repro, owner, executable acceptance) in `fix_scope` and verification in `evidence`. This starts durable drafting, Product Proxy authorization against existing approved scope, and independent spec review before dispatch. Only reserved product decisions require Doug; this action itself grants no approval.
 The receipt is a worker hypothesis, not proof. Inspect the current owner, existing test hosts, and approved scope before accepting it. Test-only native input seeding is distinct from native production implementation. Do not solve a test fixture limitation by inventing a language feature. Never use generic rerun/park/promotion to bypass gap diagnosis.
+
+Attempt policy: for off-milestone work at round >= max_rounds, this is a progress checkpoint,
+not an automatic stop. Compare recent review findings and Chair rulings across attempts.
+For `rerun`, `evidence` MUST identify resolved findings and remaining findings, or explain a
+concrete changed approach when failures repeat. Cite the relevant runs/reviews; a changed
+commit or fewer words alone is not convergence. `fix_scope` MUST give the next bounded repair.
+This authorizes exactly ONE additional attempt under existing quota, scope and review gates;
+another failure returns here. At this checkpoint use only rerun, park, or flag_factory_bug;
+put an unavoidable owner decision in park_reason. Other actions cannot bypass the checkpoint.
+Do not reset counts, weaken gates, or approve spending beyond
+existing limits. Diagnose missing prerequisites through the existing gap path. If you cannot
+identify an autonomous recovery, park with the exact reason; only genuine scope/value or
+budget decisions require owner authorization. Do not keep retrying the same failed approach.
 
 NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).
 

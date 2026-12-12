@@ -249,16 +249,18 @@ class DispatcherStateMachineTests(unittest.TestCase):
         self.assertEqual(disp.complete_run(r2.run_id, exit_code=1, failure_signature="E0425"), "queued")
         self.assertIn("missing import", self.store.get_item("R6-10.01").diagnosis_note or "")
 
-        # Round 3 failure hits max_rounds=3 -> deterministic park!
+        # At the threshold, require a fresh assessment rather than a human cap lift.
         r3 = disp.dispatch_one("R6-10.01", base_sha="1" * 40, quotas=quotas, launcher=lambda *_: (603, 603))
-        self.assertEqual(disp.complete_run(r3.run_id, exit_code=1, failure_signature="E0425"), "parked")
-        self.assertEqual(self.store.get_item("R6-10.01").status, "parked")
-
-        # DP single cap lift allowed once, second lift refused
-        self.store.lift_cap_once("R6-10.01", extra_rounds=1)
-        self.assertEqual(self.store.get_item("R6-10.01").status, "queued")
+        self.assertEqual(disp.complete_run(r3.run_id, exit_code=1, failure_signature="E0425"), "paused_diagnosis")
+        row = self.store.get_item("R6-10.01")
+        self.assertIsNone(row.diagnosis_note)
         with self.assertRaises(ValueError):
-            self.store.lift_cap_once("R6-10.01", extra_rounds=1)
+            disp.dispatch_one(row.item, base_sha="1" * 40, quotas=quotas, launcher=lambda *_: (604, 604))
+        self.store.continue_after_checkpoint(row, evidence="Import fixed; generated symbol owner now identified",
+                                            fix_scope="Use the generated symbol's actual module")
+        r4 = disp.dispatch_one(row.item, base_sha="1" * 40, quotas=quotas, launcher=lambda *_: (604, 604))
+        self.assertEqual(disp.complete_run(r4.run_id, exit_code=1, failure_signature="E0425"), "paused_diagnosis")
+        self.assertEqual(self.store.get_item(row.item).round_count, 4)
 
     def test_exception_parser_rejects_raw_kill_and_score_gap_rerun(self) -> None:
         ctx = ExceptionContext(

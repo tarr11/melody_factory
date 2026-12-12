@@ -14,7 +14,7 @@ Inspects logs, reviews, Chair rulings, and worktree state READ-ONLY (routed via 
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import re
@@ -622,7 +622,7 @@ def build_steward_prompt(
         for r in runs
     )
     rev_summary = "\n".join(
-        f"- {rv['run_id']} ({rv['reviewer_pool']}:{rv['reviewer_model']} -> {rv['verdict']}:{rv['rejection_reason']}): {str(rv.get('notes') or '')[:400]}"
+        f"- {rv['run_id']} ({rv['reviewer_pool']}:{rv['reviewer_model']} -> {rv['verdict']}:{rv['rejection_reason']}): {str(rv.get('notes') or '')}"
         for rv in reviews
     )
     from .chair import current_repair_directives
@@ -704,7 +704,7 @@ def parse_steward_json(
         action = "rerun"
 
     diagnosis = str(parsed.get("diagnosis") or incident.summary).strip()
-    fix_scope = str(parsed.get("fix_scope") or "Apply minimal subtractive fix matching Sealed Spec.").strip()
+    fix_scope = str(parsed.get("fix_scope") or "").strip()
     atomic_group = str(parsed["atomic_group"]).strip() if parsed.get("atomic_group") else None
     coupled = tuple(str(x).strip() for x in (parsed.get("coupled_items") or []) if str(x).strip())
     deps = tuple(str(x).strip() for x in (parsed.get("depends_on") or []) if str(x).strip())
@@ -745,6 +745,14 @@ def run_steward_sweep(
     cfg: FactoryConfig = dispatcher.config
     store: FactoryStore = dispatcher.store
     router: BanditRouter = dispatcher.router
+
+    # Per-item deadline also runs when no assessment provider is configured/available.
+    checkpoint_now = time.time() if now is None else now
+    for pending in store.list_items():
+        if (pending.status == "paused_diagnosis" and not pending.on_milestone
+                and pending.round_count >= pending.max_rounds
+                and checkpoint_now - pending.updated_at >= 900):
+            store.expire_progress_checkpoint(pending, now=checkpoint_now)
 
     if steward_fn is None and not cfg.reviewer_commands:
         return []
@@ -910,8 +918,37 @@ def run_steward_sweep(
         # Guard against clobbering concurrent `approve-diagnosis` or state transitions during Steward LLM execution
         if not is_fleet_incident and inc.kind == "paused_diagnosis":
             fresh_row = store.get_item(row.item)
-            if fresh_row is None or fresh_row.status != "paused_diagnosis":
+            if fresh_row != row or fresh_row.status != "paused_diagnosis":
                 continue
+
+        checkpoint = (inc.kind == "paused_diagnosis" and not row.on_milestone
+                      and row.round_count >= row.max_rounds)
+        if checkpoint and decision.action not in {"rerun", "park", "flag_factory_bug"}:
+            decision = replace(decision, action="park", park_reason=(
+                decision.question_for_doug or
+                f"No bounded recovery authorized: {decision.action}. {decision.diagnosis}"))
+        if checkpoint and decision.action == "rerun":
+            if decision.evidence.strip() and decision.fix_scope.strip():
+                try:
+                    store.continue_after_checkpoint(row, evidence=decision.evidence,
+                                                    fix_scope=decision.fix_scope, now=now)
+                except ValueError:
+                    continue
+                store.record_steward_action(item=row.item, run_id=inc.run_id,
+                    incident_kind=inc.kind, steward_pool=decision.steward_pool,
+                    steward_model=decision.steward_model, steward_effort=decision.steward_effort,
+                    action="rerun", diagnosis=decision.evidence, fix_scope=decision.fix_scope,
+                    duration_sec=dur, input_tokens=usage.uncached_input_tokens,
+                    cached_tokens=usage.cached_tokens, output_tokens=usage.output_tokens,
+                    est_cost_usd=usage.est_cost_usd, now=now)
+                applied.append({"item": row.item, "run_id": inc.run_id, "incident": inc.kind,
+                                "action": "rerun", "diagnosis": decision.evidence})
+                continue
+            # No evidence is not permission to spend another attempt.
+            store.update_item_state(row.item, status="parked",
+                park_reason=f"reached {row.max_rounds}-round cap (no evidenced recovery plan)",
+                diagnosis_note=note_str, now=now)
+            continue
 
         # Apply validated typed action
         if is_fleet_incident:
@@ -1028,7 +1065,8 @@ def run_steward_sweep(
             store.update_item_state(
                 row.item,
                 status="parked",
-                park_reason=decision.park_reason,
+                park_reason=(f"reached {row.max_rounds}-round cap ({decision.park_reason})"
+                             if checkpoint else decision.park_reason),
                 diagnosis_note=note_str,
                 now=now,
             )
