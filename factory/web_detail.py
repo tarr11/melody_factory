@@ -307,6 +307,7 @@ def build_item_detail_payload(
     recovery = store._conn.execute(
         "SELECT * FROM gap_recoveries WHERE parent_item=? ORDER BY gap_id DESC LIMIT 1",
         (item_id,)).fetchone()
+    from .completion_handoffs import page_payload as completion_payload
     from .development_plans import page_payload as development_plan_payload
     decisions = [dict(event) for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id]
     for event in decisions:
@@ -314,6 +315,7 @@ def build_item_detail_payload(
         event['handoff_id'] = handoff['id'] if handoff else None
     return {
         "development_plan": development_plan_payload(store, config, item_id),
+        "completion_handoff": completion_payload(store, item_id),
         "current_decisions": decisions,
         "recovery": dict(recovery) if recovery else None,
         "now": now,
@@ -662,6 +664,13 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     elif it.get("hold_landing") and it.get("status") != "landed":
         attention_html = ('<div class="callout"><strong>Merge hold</strong><p>'
                           + _esc(it.get("park_reason") or "The reason for this hold has not been recorded.") + '</p></div>')
+    completion = detail.get("completion_handoff")
+    if completion and completion['outcome'] == 'continue':
+        attention_html += ('<div class="callout"><strong>Next step</strong><p>'
+            + f'<a class="item-link" href="{_esc(item_href(completion["next_item"]))}">{_esc(completion["next_title"] or completion["next_item"])}</a>'
+            + f' — {_esc(completion["next_status"])}</p><p>The design is delivered; the broader work continues here.</p></div>')
+    elif completion and completion['outcome'] == 'complete':
+        attention_html += '<div class="callout"><strong>Design-only goal complete</strong><p>' + _esc(completion['evidence']) + '</p></div>'
     history_notes = ""
     if proxy_banner or steward_banner:
         history_notes = ('<details class="card fold"><summary>Previous factory decisions</summary>'

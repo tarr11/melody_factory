@@ -32,6 +32,12 @@ def _snapshot(store, ts):
         'queued','running','reviewing','ready_to_land','paused_diagnosis','paused_spec_feedback',
         'paused_escalated','parked_score_gap','parked_for_doug'
     } or (r.status == 'parked' and r.on_milestone)]
+    followups = {r['item'] for r in store._conn.execute("SELECT item FROM completion_handoffs WHERE outcome='needs_owner'")}
+    unfinished += [r for r in items if r.status == 'landed' and r.item in followups]
+    linked = {r['next_item'] for r in store._conn.execute("SELECT next_item FROM completion_handoffs WHERE outcome='continue'")}
+    present = {r.item for r in unfinished}
+    unfinished += [r for r in items if r.item in linked and r.item not in present
+                   and r.status not in {'landed', 'cancelled', 'abandoned'}]
     if not unfinished or store.list_active_runs():
         return None
     lock = store._conn.execute("SELECT * FROM worktree_locks WHERE worktree_slug='_batch_land'").fetchone()

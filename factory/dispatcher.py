@@ -977,6 +977,8 @@ class Dispatcher:
 
         from .reviewed_handoffs import reconcile
         reconcile(self.store, now=now)
+        from .completion_handoffs import reconcile as reconcile_completions
+        reconcile_completions(self.store, now=now)
         reconcile_gap_prerequisites(self.store, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
@@ -1941,6 +1943,8 @@ class Dispatcher:
             head_sha=pushed_sha,
             now=now,
         )
+        from .completion_handoffs import register_design
+        register_design(self.store, row.item, now=now)
         spec_to_land = (
             max(0.01, (now - row.spec_approved_at) / 60.0)
             if row.spec_approved_at is not None

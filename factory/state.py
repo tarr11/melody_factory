@@ -701,6 +701,15 @@ CREATE TABLE IF NOT EXISTS push_attempts (
 CREATE INDEX IF NOT EXISTS push_attempts_delivery ON push_attempts(stream,event_id,subscription_hash,id);
 """
 
+SCHEMA_SQL += """
+CREATE TABLE IF NOT EXISTS completion_handoffs (
+ item TEXT PRIMARY KEY, spec_sha TEXT NOT NULL, head_sha TEXT NOT NULL, design_sha TEXT NOT NULL,
+ outcome TEXT NOT NULL, next_item TEXT, next_spec_sha TEXT, event_id INTEGER, evidence TEXT NOT NULL,
+ updated_at REAL NOT NULL
+);
+"""
+
+
 class FactoryStore:
     """Transactional SQLite store for all factory state."""
 
@@ -2311,6 +2320,10 @@ class FactoryStore:
         handoff_current = decision_is_current(self, event["id"])
         if handoff_current is not None:
             return handoff_current
+        from .completion_handoffs import decision_is_current as completion_decision_is_current
+        completion_current = completion_decision_is_current(self, event["id"])
+        if completion_current is not None:
+            return completion_current
         row = self.get_item(str(event["item"]))
         if row is None or row.status in {"landed", "cancelled", "abandoned", "running", "reviewing"}:
             return False
