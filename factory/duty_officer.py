@@ -9,6 +9,7 @@ asks the open-ended question: "Are we actually shipping cleanly, and if not, why
 from __future__ import annotations
 
 from dataclasses import dataclass
+import fcntl
 import json
 from pathlib import Path
 import time
@@ -274,6 +275,33 @@ def parse_duty_json(
     )
 
 
+def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=None) -> tuple[bool, str]:
+    """Apply only to the item/run generation inspected before the slow audit."""
+    store = dispatcher.store
+    with (dispatcher.config.state_db_path.parent / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, f"Deferred pause of {decision.item}: dispatcher tick is busy"
+        target = store.get_item(decision.item)
+        active = [r for r in store.list_active_runs() if r["item"] == decision.item]
+        active_ids = {r["run_id"] for r in active}
+        if target is None or target != items_before.get(decision.item) or active_ids != runs_before.get(decision.item, set()):
+            return False, f"Skipped pause of {decision.item}: item or active runs changed during audit"
+        if target.status == "parked_score_gap":
+            return False, f"Kept {decision.item} in parked_score_gap (avoided superseding active gap recovery)"
+        if target.status not in {"queued", "running", "reviewing", "ready_to_land", "paused_diagnosis"}:
+            return False, f"Skipped pause of {decision.item}: status is {target.status}"
+        if any((dispatcher.config.effective_runs_dir / r["run_id"] / "exit.json").is_file() for r in active):
+            return False, f"Deferred pause of {decision.item}: completed worker awaits review"
+        for run in active:
+            if not dispatcher.stop_run_by_session_id(run["run_id"], now=now):
+                return False, f"Deferred pause of {decision.item}: worker completed before stop"
+        store.update_item_state(decision.item, status="paused_diagnosis",
+            diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}", now=now)
+        return True, f"Paused {decision.item} for intervention"
+
+
 def run_duty_audit(
     dispatcher: Any,
     *,
@@ -301,6 +329,10 @@ def run_duty_audit(
         return None
 
     store.set_flag("last_duty_audit_started_at", str(ts))
+    items_before = {item.item: item for item in store.list_items()}
+    runs_before: dict[str, set[str]] = {}
+    for run in store.list_active_runs():
+        runs_before.setdefault(run["item"], set()).add(run["run_id"])
     prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason)
     t0 = time.time()
     usage = UsageMetrics()
@@ -368,6 +400,7 @@ def run_duty_audit(
 
     dur = max(0.1, time.time() - t0)
     applied_note = ""
+    applied_action = decision.action
 
     if decision.action == "enqueue_master_fix":
         existing = store.get_item(decision.item)
@@ -390,21 +423,9 @@ def run_duty_audit(
             applied_note = f"Repair item {decision.item} already exists (status={existing.status})"
 
     elif decision.action == "pause_and_flag_item":
-        target = store.get_item(decision.item)
-        if target is not None:
-            if target.status == "parked_score_gap":
-                applied_note = f"Kept {decision.item} in parked_score_gap (avoided superseding active gap recovery)"
-            else:
-                for r in store.list_active_runs():
-                    if str(r.get("item")) == decision.item:
-                        dispatcher.stop_run_by_session_id(str(r["run_id"]), now=ts)
-                store.update_item_state(
-                    decision.item,
-                    status="paused_diagnosis",
-                    diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}",
-                    now=ts,
-                )
-                applied_note = f"Paused {decision.item} for intervention"
+        paused, applied_note = _pause_audited_item(dispatcher, decision, items_before, runs_before, now=now)
+        if not paused:
+            applied_action = "pause_deferred"
 
     elif decision.action == "retry_gap_recovery" and decision.gap_id is not None:
         from . import gap_recovery_state
@@ -515,8 +536,9 @@ def run_duty_audit(
         steward_pool=decision.duty_pool,
         steward_model=decision.duty_model,
         steward_effort=decision.duty_effort,
-        action=decision.action,
-        diagnosis=decision.diagnosis,
+        action=applied_action,
+        diagnosis=(f"{applied_note}. {decision.diagnosis}"
+                   if decision.action == "pause_and_flag_item" else decision.diagnosis),
         fix_scope=decision.fix_scope or decision.recommendation or applied_note,
         duration_sec=dur,
         input_tokens=usage.uncached_input_tokens,
@@ -529,7 +551,7 @@ def run_duty_audit(
     result_payload = {
         "at": ts,
         "trigger": trigger_reason,
-        "action": decision.action,
+        "action": applied_action,
         "model": f"{decision.duty_pool}:{decision.duty_model}",
         "diagnosis": decision.diagnosis,
         "evidence": decision.evidence,

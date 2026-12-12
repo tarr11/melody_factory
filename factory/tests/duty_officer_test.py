@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import fcntl
 from pathlib import Path
 import subprocess
 import sys
@@ -45,6 +46,57 @@ class DutyOfficerTests(unittest.TestCase):
         store = FactoryStore(cfg.state_db_path)
         disp = Dispatcher(cfg, store)
         return cfg, store, disp
+
+    def test_pause_cannot_stop_a_replacement_started_during_the_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, store, disp = self._make_env(Path(tmp))
+            try:
+                store.upsert_item("task", "Task", requires_spec=False, now=1)
+                killed = []
+                disp._killpg = lambda pgid, sig: killed.append(pgid)
+                def audit(*_):
+                    store.update_item_state("task", status="running", round_count=5, now=11)
+                    store.record_run_start(run_id="new", item="task", worktree_slug="task",
+                        round_number=5, arm_key="architectural_design:astra:high:codex",
+                        pid=999999, pgid=999999, now=11)
+                    return json.dumps({"action": "pause_and_flag_item", "item": "task",
+                        "diagnosis": "Old drafts churned", "evidence": "Rounds 1-4",
+                        "fix_scope": "Review contract", "recommendation": "Try again"})
+                result = run_duty_audit(disp, force=True, audit_fn=audit, now=10)
+                self.assertEqual(killed, [])
+                self.assertEqual(store.get_run("new")["status"], "running")
+                self.assertEqual(store.get_item("task").round_count, 5)
+                self.assertEqual(store.get_item("task").status, "running")
+                self.assertIn("changed", result["applied_note"])
+                saved = store._conn.execute("SELECT action,diagnosis FROM steward_actions ORDER BY id DESC LIMIT 1").fetchone()
+                self.assertEqual(saved["action"], "pause_deferred")
+                self.assertIn("changed", saved["diagnosis"])
+                self.assertEqual(result["action"], "pause_deferred")
+            finally:
+                store.close()
+
+    def test_pause_preserves_new_approval_and_defers_while_dispatch_owns_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, store, disp = self._make_env(Path(tmp))
+            try:
+                store.upsert_item("task", "Task", requires_spec=False, now=1)
+                decision = json.dumps({"action": "pause_and_flag_item", "item": "task",
+                    "diagnosis": "Old drafts churned", "evidence": "Old review"})
+                def approved(*_):
+                    store.update_item_state("task", status="ready_to_land", now=11)
+                    return decision
+                run_duty_audit(disp, force=True, audit_fn=approved, now=10)
+                self.assertEqual(store.get_item("task").status, "ready_to_land")
+                with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    result = run_duty_audit(disp, force=True, audit_fn=lambda *_: decision, now=20)
+                    self.assertIn("busy", result["applied_note"])
+                    saved = store._conn.execute("SELECT action,diagnosis FROM steward_actions ORDER BY id DESC LIMIT 1").fetchone()
+                    self.assertEqual(saved["action"], "pause_deferred")
+                    self.assertIn("busy", saved["diagnosis"])
+                    self.assertEqual(store.get_item("task").status, "ready_to_land")
+            finally:
+                store.close()
 
     def test_select_frontier_duty_arm_excludes_weak_models_and_respects_cooldowns(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
