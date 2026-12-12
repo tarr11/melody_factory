@@ -389,7 +389,7 @@ class LandingNotificationTest(_PushFixture):
         self.assertEqual(len(set(tags(first))), push.MAX_LANDINGS_PER_TICK + 1)
         self.assertEqual(sorted(tags(first)), sorted(tags(second)))
 
-    def test_failed_send_is_logged_retried_a_bounded_number_of_times_then_dropped(self) -> None:
+    def test_failed_send_remains_pending_and_retries_after_backoff(self) -> None:
         self._subscribe()
         self._land(["R1-01.01"])
         self.statuses = [TimeoutError("timed out"), 503, 500]
@@ -401,17 +401,31 @@ class LandingNotificationTest(_PushFixture):
         self.assertIn("attempt 1/3", logs[0])
         self.assertIn("TimeoutError", logs[0])
         self.assertIn("HTTP 503", logs[1])
-        self.assertIn("dropped after 3 attempts", logs[2])
+        self.assertIn("still pending after 3 attempts", logs[2])
         self.assertEqual(len(self.sent), push.MAX_SEND_ATTEMPTS)
         self.assertEqual(self._notify(), (0, ""))
         self.assertEqual(len(self.sent), push.MAX_SEND_ATTEMPTS)
-        # The next landing still goes out, and a retry that succeeds is delivered once.
-        self._land(["R1-01.02"], sha="a" * 40)
-        self.statuses = [502, 201]
-        self.assertEqual(self._notify()[0], 0)
-        self.assertEqual(self._notify()[0], 1)
-        self.assertEqual(self._notify()[0], 0)
-        self.assertEqual(len(self.sent), push.MAX_SEND_ATTEMPTS + 2)
+        receipts=self.store._conn.execute('SELECT http_status FROM push_attempts ORDER BY id').fetchall()
+        self.assertEqual([r[0] for r in receipts],[0,503,500])
+        self.assertEqual(self.store.list_push_subscriptions()[0]['failures'],3)
+        self.statuses=[201]
+        with mock.patch('factory.push.time.time',return_value=push.time.time()+push.RETRY_BACKOFF_SEC+1):
+            self.assertEqual(self._notify()[0],1)
+        self.assertEqual(self._notify()[0],0)
+        self.assertEqual(self.store._conn.execute('SELECT http_status FROM push_attempts ORDER BY id DESC LIMIT 1').fetchone()[0],201)
+
+    def test_failed_landing_does_not_block_later_landing(self):
+        self._subscribe()
+        self._land(["R1-01.01"])
+        self._land(["R1-01.02"],sha="a"*40)
+        self.statuses=[503,201]
+        self.assertEqual(self._notify()[0],1)
+        failed_tag=self.sent[0][1]['tag'];good_tag=self.sent[1][1]['tag']
+        self.statuses=[201]
+        self.assertEqual(self._notify()[0],1)
+        self.assertEqual(self.sent[-1][1]['tag'],failed_tag)
+        self.assertEqual(sum(m['tag']==good_tag for _,m in self.sent),1)
+        self.assertEqual(self._notify()[0],0)
 
     def test_gone_subscription_is_removed(self) -> None:
         for status in (404, 410):
@@ -538,10 +552,21 @@ class NeedsYouNotificationTest(_PushFixture):
         self.store.close()
         self.store = FactoryStore(self.cfg.state_db_path)
         self.addCleanup(self.store.close)
-        self.assertIn('dropped after 3 attempts', self._notify_needs()[1])
+        self.assertIn('still pending after 3 attempts', self._notify_needs()[1])
         self.assertEqual(self._notify_needs()[0], 0)
         self.assertEqual(len(self.sent), 3)
-        self.assertEqual(self.store.list_push_subscriptions()[0]['last_needs_you_id'], event)
+        self.assertEqual(self.store.list_push_subscriptions()[0]['last_needs_you_id'], event-1)
+        self.assertEqual(self.store.list_pending_decision_pushes(self.store.list_push_subscriptions()[0]['endpoint'])[0]['id'],event)
+
+    def test_cooling_decisions_do_not_hide_newer_decision(self):
+        self._subscribe()
+        for name in ('one','two','three'):self._needs(name)
+        self.statuses=[503]*9
+        for _ in range(3):self._notify_needs()
+        fourth=self._needs('four')
+        self.statuses=[201]
+        self.assertEqual(self._notify_needs()[0],1)
+        self.assertEqual(self.sent[-1][1]['tag'],f'needs-you-{fourth}')
 
     def test_sender_failure_is_retried_and_gone_subscription_removed(self) -> None:
         self._subscribe()

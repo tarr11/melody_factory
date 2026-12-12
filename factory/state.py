@@ -692,6 +692,15 @@ class WorkItemRow:
     updated_at: float = 0.0
 
 
+SCHEMA_SQL += """
+CREATE TABLE IF NOT EXISTS push_attempts (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, stream TEXT NOT NULL, event_id INTEGER NOT NULL,
+ subscription_hash TEXT NOT NULL, attempted_at REAL NOT NULL, http_status INTEGER NOT NULL,
+ error TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_attempts_delivery ON push_attempts(stream,event_id,subscription_hash,id);
+"""
+
 class FactoryStore:
     """Transactional SQLite store for all factory state."""
 
@@ -2285,7 +2294,7 @@ class FactoryStore:
         cursor, failures_col = self.PUSH_STREAM_COLUMNS[stream]
         with self._conn:
             self._conn.execute(
-                f"UPDATE push_subscriptions SET {cursor} = ?, {failures_col} = ? WHERE endpoint = ?",
+                f"UPDATE push_subscriptions SET {cursor} = MAX({cursor}, ?), {failures_col} = ? WHERE endpoint = ?",
                 (int(last_id), int(failures), endpoint),
             )
 
@@ -2375,7 +2384,7 @@ class FactoryStore:
                     break
         return result
 
-    def list_pending_decision_pushes(self, endpoint: str, *, limit: int = 3) -> list[dict[str, Any]]:
+    def list_pending_decision_pushes(self, endpoint: str, *, limit: int | None = 3) -> list[dict[str, Any]]:
         # Eligibility can change out of event order. A delivery receipt, not an append cursor,
         # prevents repeats while allowing a previously waiting question to become actionable.
         rows = self._conn.execute(
@@ -2389,7 +2398,7 @@ class FactoryStore:
             event = dict(row)
             if self._decision_is_blocking(event):
                 result.append(event)
-                if len(result) >= limit:
+                if limit is not None and len(result) >= limit:
                     break
         return result
 

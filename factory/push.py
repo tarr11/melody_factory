@@ -40,6 +40,7 @@ VAPID_TTL_SEC = 12 * 3600
 PUSH_TTL_SEC = 24 * 3600
 SEND_TIMEOUT_SEC = 5.0
 MAX_SEND_ATTEMPTS = 3
+RETRY_BACKOFF_SEC = 15 * 60
 MAX_LANDINGS_PER_TICK = 3
 NOTIFY_BUDGET_SEC = 20.0
 MAX_BODY_CHARS = 240
@@ -273,6 +274,54 @@ def _warn(text: str) -> None:
     print(f"warning: push: {text}", file=sys.stderr, flush=True)
 
 
+def send_recorded(store: FactoryStore, subscription: dict[str, Any], *, stream: str,
+                  event_id: int, message: dict[str, Any], sender: Sender) -> tuple[int, str]:
+    """Keep push-service acceptance distinct from device display and failed delivery."""
+    try:
+        status = sender(subscription, message)
+        error = "" if 200 <= status < 300 else f"HTTP {status}"
+    except Exception as exc:
+        status, error = 0, f"{type(exc).__name__}: {exc}"
+    fingerprint = hashlib.sha256(str(subscription['endpoint']).encode()).hexdigest()
+    with store._conn:
+        store._conn.execute('INSERT INTO push_attempts(stream,event_id,subscription_hash,attempted_at,http_status,error) VALUES(?,?,?,?,?,?)',
+            (stream,event_id,fingerprint,time.time(),status,error))
+    return status,error
+
+
+def pending_push_rows(store: FactoryStore, sub: dict[str, Any], stream: str) -> list[dict[str, Any]]:
+    """Filter retry cooldowns before the send limit; failed rows cannot hide later events."""
+    fingerprint = hashlib.sha256(str(sub['endpoint']).encode()).hexdigest()
+    if stream == 'needs_you':
+        candidates = store.list_pending_decision_pushes(str(sub['endpoint']), limit=None)
+    else:
+        candidates = []
+        rows = store._conn.execute("""SELECT l.*, a.http_status AS last_status, a.attempted_at AS last_attempt
+            FROM landings l LEFT JOIN push_attempts a ON a.id=(
+              SELECT MAX(id) FROM push_attempts WHERE stream='landing' AND event_id=l.id AND subscription_hash=?)
+            WHERE l.gate_exit_code=0 AND l.landed_sha IS NOT NULL AND l.landed_sha!=''
+              AND ((l.id>? AND a.id IS NULL) OR (a.id IS NOT NULL AND
+                (a.http_status<200 OR a.http_status>=300) AND a.http_status NOT IN (404,410) AND a.attempted_at>=?))
+            ORDER BY l.id""", (fingerprint,int(sub['last_landing_id'] or 0),sub['created_at'])).fetchall()
+        for row in rows:
+            value=dict(row);value['items']=json.loads(value['items_json'])
+            failures=store._conn.execute("""SELECT COUNT(*) FROM push_attempts WHERE stream='landing'
+                AND event_id=? AND subscription_hash=? AND id>COALESCE((SELECT MAX(id) FROM push_attempts
+                 WHERE stream='landing' AND event_id=? AND subscription_hash=? AND http_status>=200 AND http_status<300),0)""",
+                 (value['id'],fingerprint,value['id'],fingerprint)).fetchone()[0]
+            value['delivery_failures']=failures
+            candidates.append(value)
+    selected=[]
+    for row in candidates:
+        if int(row['delivery_failures'])>=MAX_SEND_ATTEMPTS:
+            last=store._conn.execute('SELECT attempted_at FROM push_attempts WHERE stream=? AND event_id=? AND subscription_hash=? ORDER BY id DESC LIMIT 1',
+                (stream,row['id'],fingerprint)).fetchone()
+            if last and time.time()-last['attempted_at']<RETRY_BACKOFF_SEC:continue
+        selected.append(row)
+        if len(selected)>=MAX_LANDINGS_PER_TICK:break
+    return selected
+
+
 def _notify_stream(
     config: FactoryConfig,
     store: FactoryStore,
@@ -285,7 +334,7 @@ def _notify_stream(
     """Push every not-yet-notified row of one stream to every subscription; returns pushes delivered.
 
     Bounded per call (rows per subscription, per-request timeout, overall time budget). A row that fails
-    `MAX_SEND_ATTEMPTS` times for one subscription is skipped with a warning; 404/410 removes the subscription.
+    `MAX_SEND_ATTEMPTS` times backs off without being marked delivered; 404/410 removes the subscription.
     """
     subscriptions = store.list_push_subscriptions()
     if not subscriptions:
@@ -302,29 +351,22 @@ def _notify_stream(
         endpoint = str(sub["endpoint"])
         host = urlparse(endpoint).hostname
         failures = int(sub[failures_col])
-        rows = (store.list_pending_decision_pushes(endpoint, limit=MAX_LANDINGS_PER_TICK)
-                if stream == "needs_you" else pending(int(sub[cursor_col] or 0)))
+        rows = pending_push_rows(store, sub, stream)
         for row in rows:
             if stream == "needs_you":
                 if not store._decision_is_blocking(row):
                     continue
-                failures = int(row["delivery_failures"])
+            failures = int(row["delivery_failures"])
             if time.monotonic() >= deadline:
                 _warn(f"time budget used up; remaining {stream} pushes wait for the next tick")
                 return delivered
             # Persist the next device before I/O so even killed delivery cannot starve it.
             store.set_flag(position_key, str(subscriptions[(sub_index + 1) % len(subscriptions)]["endpoint"]))
-            # Failed retries encode their event as cursor+1. Resolved events may leave a gap.
-            if stream != "needs_you" and int(row["id"]) != int(sub[cursor_col] or 0) + 1:
-                failures = 0
             if sender is None:
                 vapid_key = load_or_create_vapid_key(config.state_db_path.parent)
                 sender = lambda s, m: send_push(s, m, vapid_key)  # noqa: E731
-            try:
-                status = sender(sub, message(row))
-                error = "" if 200 <= status < 300 else f"HTTP {status}"
-            except Exception as exc:  # network, TLS, timeout: recorded and retried, never raised into the tick
-                status, error = 0, f"{type(exc).__name__}: {exc}"
+            status,error = send_recorded(store, sub, stream=stream, event_id=row['id'],
+                                         message=message(row), sender=sender)
             if status in (404, 410):
                 store.delete_push_subscription(endpoint)
                 _warn(f"removed expired subscription at {host} (HTTP {status})")
@@ -344,13 +386,13 @@ def _notify_stream(
                     store.record_decision_push(endpoint, row["id"], failures=failures, completed=False)
                 else:
                     store.set_push_progress(endpoint, stream=stream, last_id=int(row["id"]) - 1, failures=failures)
-                break
-            _warn(f"{stream} {row['id']} to {host} dropped after {failures} attempts: {error}")
-            failures = 0
+                continue
+            _warn(f"{stream} {row['id']} to {host} still pending after {failures} attempts; retry in 15 minutes: {error}")
             if stream == "needs_you":
-                store.record_decision_push(endpoint, row["id"], failures=0, completed=True)
+                store.record_decision_push(endpoint, row["id"], failures=MAX_SEND_ATTEMPTS, completed=False)
             else:
-                store.set_push_progress(endpoint, stream=stream, last_id=row["id"], failures=0)
+                store.set_push_progress(endpoint, stream=stream, last_id=int(row["id"])-1, failures=MAX_SEND_ATTEMPTS)
+            continue
     return delivered
 
 
