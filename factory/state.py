@@ -1459,6 +1459,23 @@ class FactoryStore:
                 (ts, current_phase, pc_job_id, run_id),
             )
 
+    def record_review_handoff(
+        self, run_id: str, *, head_sha: str, quota_delta_pct: float,
+        input_tokens: int, cached_tokens: int, cache_write_tokens: int,
+        output_tokens: int, est_cost_usd: float, now: float | None = None,
+    ) -> None:
+        """Pin the completed candidate and worker accounting once, before review."""
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute(
+                """UPDATE runs SET head_sha=?, quota_delta_pct=?, input_tokens=?,
+                   cached_tokens=?, cache_write_tokens=?, output_tokens=?, est_cost_usd=?,
+                   current_phase='adversarial_review', last_heartbeat_at=?
+                   WHERE run_id=? AND status='running' AND head_sha IS NULL""",
+                (head_sha, quota_delta_pct, input_tokens, cached_tokens, cache_write_tokens,
+                 output_tokens, est_cost_usd, ts, run_id),
+            )
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM runs WHERE run_id = ?",

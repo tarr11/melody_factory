@@ -630,6 +630,7 @@ def _invoke_one_cli_reviewer(
     tried.add(f"{reviewer_pool}:{reviewer_model}")
     tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
     result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
+    result_path.unlink(missing_ok=True)
     substitutions = {
         "worktree": str(worktree_path),
         "prompt_path": str(prompt_path),
@@ -1371,6 +1372,7 @@ def review_completed_run(
         ).stdout.strip()
 
         t_dual0 = time.time()
+        review_errors: list[Exception] = []
         with ThreadPoolExecutor(max_workers=len(dual)) as ex:
             futs = [
                 ex.submit(
@@ -1390,7 +1392,8 @@ def review_completed_run(
                     results.append(f_i.result())
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
                     _record_role_error(review_stage, sel_i, max(0.01, time.time() - t_dual0), exc)
-                    raise
+                    review_errors.append(exc)
+                    results.append(None)
 
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -1409,12 +1412,16 @@ def review_completed_run(
 
         tot_in = tot_c = tot_out = 0
         tot_usd = 0.0
-        for idx_r, (r_pool, r_model, r_eff, r_unwrapped, u_i, dur_i) in enumerate(results):
+        for idx_r, result in enumerate(results):
+            if result is None:
+                continue
+            r_pool, r_model, r_eff, r_unwrapped, u_i, dur_i = result
             try:
                 v_i, r_i, n_i = parse_reviewer_json(r_unwrapped)
             except ValueError as exc:
                 _record_role_error(review_stage, dual[idx_r], dur_i, exc)
-                raise
+                review_errors.append(exc)
+                continue
             eval_entries.append((r_pool, r_model, r_eff, v_i, r_i, n_i, u_i, dur_i))
             tot_in += u_i.uncached_input_tokens
             tot_c += u_i.cached_tokens
@@ -1450,6 +1457,9 @@ def review_completed_run(
                     wall_minutes=max(0.1, dur_i / 60.0),
                     cost_usd=u_i.est_cost_usd,
                 )
+
+        if review_errors:
+            raise review_errors[0]
 
         rev_usage = UsageMetrics(tot_in, tot_c, tot_out, round(tot_usd, 6))
         rejections = [entry for entry in eval_entries if entry[3] != "approve"]
