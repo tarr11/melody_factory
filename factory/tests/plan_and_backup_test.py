@@ -249,8 +249,10 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
     def test_all_extracted_prompt_templates_render_cleanly(self) -> None:
         from factory.prompts import list_prompt_files, render_prompt
         files = list_prompt_files()
-        self.assertEqual(len(files), 13)
+        self.assertEqual(len(files), 15)
         sample_vars = {
+            "plan": "plan", "plan_sha": "c"*64, "design": "design",
+            "repairs": "none", "previous": "none", "retrospective": False, "inspected_head": "d"*40,
             "repair_item": "GAP-app-1", "gap": "gap", "parent_spec": "parent",
             "parent_diagnosis": "diagnosis", "feedback": "feedback", "authority_specs": "specs",
             "worktree": "/tmp/wt", "proxy_prompt": "proxy", "spec_sha": "a"*64,

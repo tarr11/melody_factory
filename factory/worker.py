@@ -490,6 +490,8 @@ def build_configured_worker_command(
         "--exit-file",
         str(exit_file),
     ]
+    if row.pipeline_stage == "build" and config._source_path is not None:
+        shim_argv.extend(["--development-plan-config", str(config._source_path), "--run-id", run_id, "--plan-state-db", str(config.state_db_path.resolve())])
     if needs_stdin:
         shim_argv.extend(["--stdin-file", str(brief_path)])
     shim_argv.extend(["--", *real_argv])
@@ -660,7 +662,12 @@ def poll_and_advance_runs(
         wt_path = cfg.worktrees_root / slug
         exit_file = cfg.effective_runs_dir / run_id / "exit.json"
 
+        from .development_plans import ingest_progress, get_plan
+        ingest_progress(store, cfg, run_id)
+        development_plan = get_plan(store, run_id)
         phase, pc_job_id, cargo_secs = inspect_worker_log(log_path)
+        if development_plan and not development_plan['retrospective'] and development_plan['state'] in {'drafting', 'reviewing'}:
+            phase = 'development_plan_' + development_plan['state']
         if _is_run_still_alive(dispatcher, run, exit_file=exit_file):
             store.update_run_heartbeat(run_id, current_phase=phase, pc_job_id=pc_job_id, now=now)
             continue

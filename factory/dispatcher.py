@@ -1134,6 +1134,9 @@ class Dispatcher:
                         )
                     )
 
+        from .development_plans import launch_observers
+        launch_observers(self.config, self.store)
+
         from .idle_health import reconcile as reconcile_idle
         reconcile_idle(self.store, now=now, diagnosis_available=bool(config_path and self.config.reviewer_commands))
 

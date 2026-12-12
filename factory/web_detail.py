@@ -140,6 +140,8 @@ def _format_duration_min(run: dict[str, Any], now: float) -> str:
 
 def _human_phase_label(phase: str | None) -> str:
     mapping = {
+        "development_plan_drafting": "Preparing development plan",
+        "development_plan_reviewing": "Reviewing development plan",
         "worker_exec": "Editing & testing",
         "pc_cargo": "Running Cargo on PC",
         "adversarial_review": "Subtractive pre-screen",
@@ -305,7 +307,9 @@ def build_item_detail_payload(
     recovery = store._conn.execute(
         "SELECT * FROM gap_recoveries WHERE parent_item=? ORDER BY gap_id DESC LIMIT 1",
         (item_id,)).fetchone()
+    from .development_plans import page_payload as development_plan_payload
     return {
+        "development_plan": development_plan_payload(store, config, item_id),
         "current_decisions": [event for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id],
         "recovery": dict(recovery) if recovery else None,
         "now": now,
@@ -492,7 +496,9 @@ def _build_human_card_bullets(
         latest = runs[0]
         ph = str(latest.get("current_phase") or "")
         run_dir_exited = bool(latest.get("ended_at"))
-        if ph == "adversarial_review" or run_dir_exited or "Cold code review" in _human_phase_label(ph):
+        if ph in {"development_plan_drafting", "development_plan_reviewing"}:
+            right_now = _human_phase_label(ph) + ". Coding starts after plan approval."
+        elif ph == "adversarial_review" or run_dir_exited or "Cold code review" in _human_phase_label(ph):
             right_now = "Nothing needed from you — coding is done and an independent reviewer is checking the changes before merging."
         elif ph == "pc_cargo":
             right_now = "Nothing needed from you — running build and test checks on the build PC right now."
@@ -597,6 +603,12 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     if runs and detail.get("latest_worker_exited") and runs[0].get("status") == "running":
         runs = [dict(runs[0], current_phase="adversarial_review"), *runs[1:]]
     goal_txt, prog_txt, now_txt = _build_human_card_bullets(it, detail, runs)
+    development_plan = detail.get("development_plan") or {}
+    if not development_plan.get("stale_context") and development_plan.get("state") in {"drafting", "reviewing"}:
+        now_txt = ("Preparing the development plan before coding." if development_plan['state']=='drafting'
+                   else "An independent reviewer is checking the development plan before coding.")
+        if development_plan.get('retrospective'):
+            now_txt = "The factory is documenting and reviewing the plan for this already-running attempt."
     clean_title = re.sub(r"^#\d+\s*·\s*", "", str(it.get("human_summary") or it["title"])).strip()
 
     steward_banner = ""
@@ -836,7 +848,8 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
         )
 
-    return header_card + contract_blocks + attempts_section + history_notes + ref_blocks
+    from .development_plan_view import render_plan
+    return header_card + render_plan(detail.get("development_plan"), now=now) + contract_blocks + attempts_section + history_notes + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:

@@ -1,0 +1,172 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from unittest.mock import patch
+from factory.config import FactoryConfig
+from factory.state import FactoryStore
+from factory import development_plans as plans
+from factory.development_plan_view import render_plan
+
+class DevelopmentPlansTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup);self.root=Path(tmp.name)
+        self.cfg=FactoryConfig(state_db_path=self.root/'factory.db',worktrees_root=self.root/'wts',
+            score_gaps_dir=self.root/'gaps',runs_dir=self.root/'runs',repo_root=self.root)
+        self.store=FactoryStore(self.cfg.state_db_path);self.addCleanup(self.store.close)
+        self.store.upsert_item('item','Build feature',requires_spec=False)
+        self.wt=self.cfg.worktrees_root/'item';self.wt.mkdir(parents=True)
+        subprocess.run(['git','init',str(self.wt)],check=True,capture_output=True)
+        subprocess.run(['git','-C',str(self.wt),'-c','user.name=Test','-c','user.email=test@example.com','commit','--allow-empty','-m','base'],check=True,capture_output=True)
+        self.store.record_run_start(run_id='run-1',item='item',worktree_slug='item',round_number=1,
+            arm_key='single_module_rust:sol:high:codex',pid=123,pgid=123)
+        self.store.update_item_state('item',status='running',round_count=1)
+        self.run_dir=self.cfg.effective_runs_dir/'run-1';self.run_dir.mkdir(parents=True)
+        (self.run_dir/'brief.md').write_text('original brief')
+        self.plan={'approach':'Use existing owner; estimate excludes review.', 'steps':[
+            {'id':'s1','title':'Implement root','deliverable':'existing module change','acceptance':'focused test', 'depends_on':[], 'estimate_minutes':20},
+            {'id':'s2','title':'Check compatibility','deliverable':'existing clients unchanged','acceptance':'compatibility checks','depends_on':['s1'],'estimate_minutes':10}]}
+
+    def invoke(self, cfg, store, stage, prompt, run, author=None):
+        if stage=='draft':return json.dumps(self.plan),'codex'
+        record=plans.get_plan(store,'run-1')
+        return json.dumps({'verdict':'approve','notes':'Bounded plan matches scope and owners',
+            'plan_sha':record['plan_sha'],'spec_sha':record['spec_sha'],'inspected_head':record['inspected_head']}),'claude'
+
+    def prepare(self, **kwargs):
+        return plans.prepare(self.cfg,self.store,'run-1',invoke=self.invoke,**kwargs)
+
+    def report(self):
+        return json.loads((self.run_dir/'development-progress.json').read_text())
+
+    def publish(self,value):
+        (self.run_dir/'development-progress.json').write_text(json.dumps(value))
+        plans.ingest_progress(self.store,self.cfg,'run-1')
+
+    def test_review_does_not_grant_code_or_scope_approval(self):
+        before=self.store.get_item('item');record=self.prepare()
+        self.assertEqual(record['state'],'approved')
+        self.assertEqual(before,self.store.get_item('item'))
+        self.assertEqual(self.store.list_reviews(item='item'),[])
+        self.assertIn('REVIEWED DEVELOPMENT PLAN',(self.run_dir/'brief.md').read_text())
+        with self.assertRaises(ValueError):plans.review_context(self.store,self.cfg,'run-1')
+
+    def test_progress_requires_identity_evidence_dependency_order_and_sequence(self):
+        record=self.prepare();p=self.report()
+        p['sequence']=1;p['steps'][1]['status']='working';self.publish(p)
+        self.assertIn('dependencies',plans.get_plan(self.store,'run-1')['error'])
+        p['steps'][1]['status']='waiting';p['steps'][0].update(status='done',remaining_minutes=0,evidence='test artifact: pass')
+        self.publish(p);self.assertEqual(plans.get_plan(self.store,'run-1')['error'],'')
+        p['steps'][1]['status']='working';self.publish(p)
+        self.assertIn('sequence',plans.get_plan(self.store,'run-1')['error'])
+        p['sequence']=2;p['steps'][1].update(status='done',remaining_minutes=0,evidence='compatibility passed')
+        self.publish(p);self.assertIn('WORKER-REPORTED',plans.review_context(self.store,self.cfg,'run-1'))
+        p['plan_sha']='wrong';p['sequence']=3;self.publish(p)
+        self.assertIn('different run',plans.get_plan(self.store,'run-1')['error'])
+
+    def test_changed_spec_during_review_never_admits_implementation(self):
+        def invoke(*args):
+            result=self.invoke(*args)
+            if args[2]=='review':
+                with self.store._conn:self.store._conn.execute("UPDATE work_items SET spec_sha256='changed' WHERE item='item'")
+            return result
+        with self.assertRaises(ValueError):plans.prepare(self.cfg,self.store,'run-1',invoke=invoke)
+        self.assertEqual(plans.get_plan(self.store,'run-1')['state'],'failed')
+        self.assertEqual((self.run_dir/'brief.md').read_text(),'original brief')
+
+    def test_unbound_review_refuses(self):
+        def invoke(*args):
+            if args[2]=='draft':return self.invoke(*args)
+            return json.dumps({'verdict':'approve','notes':'ok','plan_sha':'other','spec_sha':'other'}),'claude'
+        with self.assertRaises(ValueError):plans.prepare(self.cfg,self.store,'run-1',invoke=invoke)
+        self.assertEqual(plans.get_plan(self.store,'run-1')['state'],'failed')
+
+    def test_material_revision_cannot_pass_code_gate(self):
+        self.prepare();p=self.report();p['sequence']=1;p['replan_reason']='Need a different existing owner'
+        self.publish(p)
+        self.assertEqual(plans.get_plan(self.store,'run-1')['state'],'replan')
+        with self.assertRaises(ValueError):plans.review_context(self.store,self.cfg,'run-1')
+
+    def test_retrospective_does_not_change_existing_attempt_gate(self):
+        self.prepare(retrospective=True)
+        with self.store._conn:self.store._conn.execute("UPDATE development_plans SET state='rejected' WHERE run_id='run-1'")
+        self.assertIn('retrospectively',plans.review_context(self.store,self.cfg,'run-1'))
+        self.assertEqual((self.run_dir/'brief.md').read_text(),'original brief')
+
+    def test_plan_refuses_cycles_and_unbounded_estimates(self):
+        self.plan['steps'][0]['depends_on']=['s2']
+        with self.assertRaises(ValueError):plans.validate_plan(self.plan)
+        self.plan['steps'][0]['depends_on']=[];self.plan['steps'][0]['estimate_minutes']=float('nan')
+        with self.assertRaises(ValueError):plans.validate_plan(self.plan)
+
+    def test_plan_page_escapes_and_marks_reported_progress(self):
+        self.plan['steps'][0]['title']='<script>unsafe</script>';record=self.prepare(retrospective=True)
+        rendered=render_plan(record,now=record['updated_at'])
+        self.assertNotIn('<script>',rendered);self.assertIn('&lt;script&gt;',rendered)
+        self.assertIn('not a prerequisite',rendered);self.assertIn('Awaiting a progress report',rendered)
+
+    def test_preflight_failure_writes_exit_receipt_without_running_command(self):
+        marker=self.root/'ran';receipt=self.root/'exit.json'
+        shim=Path(plans.__file__).with_name('runner_shim.py')
+        result=subprocess.run([sys.executable,str(shim),'--exit-file',str(receipt),
+            '--development-plan-config',str(self.root/'missing.toml'),'--run-id','no-run',
+            '--',sys.executable,'-c',f'from pathlib import Path;Path({str(marker)!r}).touch()'],capture_output=True)
+        self.assertNotEqual(result.returncode,0);self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(receipt.read_text())['exit_code'],1)
+
+    def test_malformed_reports_cannot_crash_ingestion(self):
+        self.prepare()
+        for bad in ([], {}, 123):
+            p=self.report();p['sequence']=1;p['steps'][0]['status']=bad
+            self.publish(p)
+            self.assertIn('Unknown step or status',plans.get_plan(self.store,'run-1')['error'])
+        p=self.report();p['sequence']=1;p['steps'][0]['status']='waiting';p['steps'][0]['remaining_minutes']=10**500
+        self.publish(p);self.assertIn('finite estimate',plans.get_plan(self.store,'run-1')['error'])
+        self.plan['steps'][0]['id']=' s1 '
+        with self.assertRaises(ValueError):plans.validate_plan(self.plan)
+
+    def test_template_is_not_a_progress_report(self):
+        self.prepare();plans.ingest_progress(self.store,self.cfg,'run-1')
+        self.assertIsNone(plans.get_plan(self.store,'run-1')['progress_at'])
+
+    def test_invalid_final_report_cannot_reuse_prior_done(self):
+        self.prepare();p=self.report();p['sequence']=1
+        for step in p['steps']:step.update(status='done',remaining_minutes=0,evidence='test artifact passed')
+        self.publish(p);plans.review_context(self.store,self.cfg,'run-1')
+        p['sequence']=2;p['steps'][0]['evidence']='';self.publish(p)
+        with self.assertRaises(ValueError):plans.review_context(self.store,self.cfg,'run-1')
+
+    def test_retrospective_observer_is_attributed(self):
+        self.prepare(retrospective=True)
+        def observe(*args):
+            p=self.report();p['sequence']=1;p['steps'][0].update(status='working',evidence='Existing source inspected; tests still unverified')
+            return json.dumps(p),'codex'
+        with self.store._conn:self.store._conn.execute("UPDATE development_plans SET observer_started=100 WHERE run_id='run-1'")
+        plans.observe(self.cfg,self.store,'run-1',invoke=observe)
+        record=plans.get_plan(self.store,'run-1')
+        plans.ingest_progress(self.store,self.cfg,'run-1')
+        record=plans.get_plan(self.store,'run-1')
+        self.assertEqual(record['error'],'')
+        self.assertEqual(record['progress_source'],'observer')
+        self.assertIn('Read-only observer',render_plan(record,now=record['progress_at']))
+
+    def test_overlapping_observer_cannot_publish_after_claim_replaced(self):
+        self.prepare(retrospective=True)
+        with self.store._conn:self.store._conn.execute("UPDATE development_plans SET observer_started=100 WHERE run_id='run-1'")
+        def observe(*args):
+            with self.store._conn:self.store._conn.execute("UPDATE development_plans SET observer_started=200 WHERE run_id='run-1'")
+            p=self.report();p['sequence']=1;return json.dumps(p),'codex'
+        plans.observe(self.cfg,self.store,'run-1',invoke=observe)
+        self.assertIsNone(plans.get_plan(self.store,'run-1')['progress_json'])
+
+    def test_observer_launch_failure_is_contained_and_lease_prevents_overlap(self):
+        self.prepare(retrospective=True)
+        cfg=replace(self.cfg,_source_path=self.root/'config.toml')
+        with patch('factory.development_plans.subprocess.Popen',side_effect=OSError('unavailable')) as launch:
+            plans.launch_observers(cfg,self.store)
+            plans.launch_observers(cfg,self.store)
+            self.assertEqual(launch.call_count,1)
+        self.assertIn('Could not start',plans.get_plan(self.store,'run-1')['error'])

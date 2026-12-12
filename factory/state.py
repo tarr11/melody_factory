@@ -700,7 +700,8 @@ class FactoryStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA_SQL)
+        from .development_plans import SCHEMA as DEVELOPMENT_PLAN_SCHEMA
+        self._conn.executescript(SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA)
         self._migrate_columns()
         self._conn.commit()
 

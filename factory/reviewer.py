@@ -1234,6 +1234,17 @@ def review_completed_run(
                 push_notify=False,
                 now=now,
             )
+    from .development_plans import review_context as development_review_context
+    try:
+        development_context = development_review_context(store, config, run_id)
+    except ValueError as error:
+        notes = str(error)
+        store.record_review(run_id=run_id, item=item.item, reviewer_pool="mechanical",
+            reviewer_model="development-plan-gate", spec_sha256=spec_sha, diff_sha256=diff_sha256,
+            verdict="reject", rejection_reason="unverified_claim", notes=notes, duration_sec=0, now=now)
+        return ReviewOutcome(verdict="reject", rejection_reason="unverified_claim", notes=notes,
+            reviewer_pool="mechanical", reviewer_model="development-plan-gate", diff_sha256=diff_sha256,
+            changed_paths=changed_paths, duration_sec=0)
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
@@ -1251,6 +1262,8 @@ def review_completed_run(
         downstream_slices=downstream_slices,
         proxy_decisions=proxy_decs,
     )
+
+    prompt += development_context
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
 

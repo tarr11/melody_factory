@@ -21,6 +21,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Software Factory session runner shim")
     parser.add_argument("--exit-file", required=True, type=Path)
     parser.add_argument("--stdin-file", type=Path, default=None)
+    parser.add_argument("--development-plan-config")
+    parser.add_argument("--run-id")
+    parser.add_argument("--wall-seconds", type=int)
+    parser.add_argument("--plan-state-db")
     parser.add_argument("cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
 
@@ -33,15 +37,41 @@ def main(argv: list[str] | None = None) -> int:
 
     started_at = time.time()
     stdin_fh = None
+    rc = 1
     try:
+        if args.development_plan_config:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+            from factory.development_plans import preflight
+            preflight(args.development_plan_config, args.run_id, args.plan_state_db)
         if args.stdin_file is not None:
             stdin_fh = args.stdin_file.open("rb")
-        proc = subprocess.run(
-            cmd,
-            stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
-            check=False,
-        )
-        rc = int(proc.returncode)
+        proc = subprocess.Popen(cmd, stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL)
+        while True:
+            try:
+                rc = int(proc.wait(timeout=15))
+                if args.development_plan_config:
+                    from factory.development_plans import monitor
+                    monitor(args.development_plan_config, args.run_id, args.plan_state_db)
+                break
+            except subprocess.TimeoutExpired:
+                if args.wall_seconds and time.time()-started_at >= args.wall_seconds:
+                    proc.terminate()
+                    try: proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                    rc = 124
+                    break
+                if args.development_plan_config:
+                    from factory.development_plans import monitor
+                    if not monitor(args.development_plan_config, args.run_id, args.plan_state_db):
+                        proc.terminate()
+                        try: proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired: proc.kill(); proc.wait()
+                        print("Factory: implementation stopped for changed plan or admission", flush=True)
+                        rc = 1
+                        break
+    except Exception as exc:
+        print(f"runner_shim: development/worker execution failed: {exc}", file=sys.stderr, flush=True)
+        rc = 1
     finally:
         if stdin_fh is not None:
             stdin_fh.close()

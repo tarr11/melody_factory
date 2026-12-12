@@ -514,6 +514,8 @@ def _enrich_moving_lane(config: FactoryConfig, m: dict[str, Any], now: float) ->
     phase = str(m.get("phase") or "")
     if status == "ready_to_land" or phase == "push_gate":
         step_num, step_label, pct = 4, "Step 4/4 · Ready for Push-Gate", 92
+    elif phase in {"development_plan_drafting", "development_plan_reviewing"}:
+        step_num, step_label, pct = 0, ("Preparing development plan" if phase.endswith("drafting") else "Reviewing development plan"), 0
     elif worker_exited or phase == "adversarial_review":
         step_num, step_label, pct = 3, "Step 3/4 · Cold Code Review", 78
     elif phase == "pc_cargo" or "cargo-on-pc" in last_action or commits_ahead > 0:
@@ -997,7 +999,10 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     for entry in running:
         last_action = entry.get('last_action') or 'Activity details unavailable'
         phase = str(entry.get('phase') or '')
-        if entry.get('worker_exited') or phase == 'adversarial_review':
+        if phase in {'development_plan_drafting', 'development_plan_reviewing'}:
+            state = 'Preparing development plan' if phase.endswith('drafting') else 'Reviewing development plan'
+            detail = 'Implementation starts after plan approval.'
+        elif entry.get('worker_exited') or phase == 'adversarial_review':
             state = 'In independent review' if 'review' in phase else 'Worker finished; awaiting review'
             detail = f"Last worker action: {last_action}"
         else:
