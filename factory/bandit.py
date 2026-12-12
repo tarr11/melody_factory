@@ -650,16 +650,25 @@ class BanditRouter:
             )
             for arm in arms
         }
+        # Historical evidence remains reportable, but only configuration (or an
+        # explicit registration) grants permission to route new work to an arm.
+        self._configured_arm_keys = set(self.posteriors)
 
     def register_arm(self, arm: ArmSpec) -> None:
-        self.posteriors.setdefault(
-            arm.arm_key,
-            ArmPosterior(
-                arm=arm,
-                ewma_quota_pct=max(0.1, arm.quota_prior_pct),
-                ewma_cost_usd=max(0.005, arm.cost_prior_usd),
-            ),
-        )
+        with self._lock:
+            post = self.posteriors.setdefault(
+                arm.arm_key,
+                ArmPosterior(
+                    arm=arm,
+                    ewma_quota_pct=max(0.1, arm.quota_prior_pct),
+                    ewma_cost_usd=max(0.005, arm.cost_prior_usd),
+                ),
+            )
+            post.arm = arm
+            self._configured_arm_keys.add(arm.arm_key)
+
+    def _configured_posteriors(self) -> list[ArmPosterior]:
+        return [post for key, post in self.posteriors.items() if key in self._configured_arm_keys]
 
     def load_posterior(
         self,
@@ -771,7 +780,8 @@ class BanditRouter:
         allowed_pools: set[str] | frozenset[str] | None = None,
     ) -> bool:
         blocked = exclude_pools or frozenset()
-        has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
+        configured = self._configured_posteriors()
+        has_exact = any(p.arm.task_class == task_class for p in configured)
         effective_class = task_class if has_exact else normalize_melody_class(task_class)
         return any(
             post.arm.task_class == effective_class
@@ -782,7 +792,7 @@ class BanditRouter:
                 post.arm.pool,
                 PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
             ).exhausted
-            for post in self.posteriors.values()
+            for post in configured
         )
 
     def select_arm(
@@ -819,12 +829,13 @@ class BanditRouter:
         optimize_wall_time: bool = False,
     ) -> RoutingChoice:
         blocked = exclude_pools or frozenset()
-        has_exact = any(p.arm.task_class == task_class for p in self.posteriors.values())
+        configured = self._configured_posteriors()
+        has_exact = any(p.arm.task_class == task_class for p in configured)
         effective_class = task_class if has_exact else normalize_melody_class(task_class)
 
         candidates = [
             post
-            for post in self.posteriors.values()
+            for post in configured
             if post.arm.task_class == effective_class
             and post.arm.pool not in blocked
             and f"{post.arm.pool}:{post.arm.model}" not in self._cooled_models

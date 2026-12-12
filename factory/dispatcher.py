@@ -19,7 +19,7 @@ from typing import Any, Callable
 import uuid
 
 from .bandit import BanditRouter, PoolQuotaSnapshot, RoutingChoice
-from .config import FactoryConfig
+from .config import FactoryConfig, StaleConfigurationError
 from .exceptions import (
     EscalateAction,
     ExceptionContext,
@@ -490,6 +490,7 @@ class Dispatcher:
         extra_avoid_arm_keys: set[str] | frozenset[str] | None = None,
         now: float | None = None,
     ) -> DispatchedRun:
+        self.config.ensure_current_source()
         if self.is_global_hold():
             raise RuntimeError("dispatcher is under global hold")
         row = self.store.get_item(item_id)
@@ -575,6 +576,7 @@ class Dispatcher:
 
         if launcher is not None:
             cmd = cmd_builder(row, routing, worktree_path) if cmd_builder else ["worker-launcher"]
+            self.config.ensure_current_source()
             pid, pgid = launcher(cmd, worktree_path, worker_packet)
             proc_start_ticks = self._read_proc_ticks(pid)
         elif cmd_builder is not None:
@@ -582,6 +584,7 @@ class Dispatcher:
             cmd = cmd_builder(row, routing, worktree_path)
             worker_env = dict(os.environ)
             self._apply_offload_host_env(worker_env, slug)
+            self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -648,6 +651,7 @@ class Dispatcher:
             )
             worker_env = dict(os.environ)
             self._apply_offload_host_env(worker_env, slug)
+            self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -752,12 +756,15 @@ class Dispatcher:
             saturated = self._saturated_pools(self._active_pool_counts())
             if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=saturated):
                 continue
-            run = self.dispatch_one(
-                row.item,
-                base_sha=item_base,
-                quotas=quotas,
-                now=now,
-            )
+            try:
+                run = self.dispatch_one(
+                    row.item,
+                    base_sha=item_base,
+                    quotas=quotas,
+                    now=now,
+                )
+            except StaleConfigurationError:
+                break  # Next tick reloads config; this is not an item failure or a round.
             dispatched_ids.append(run.run_id)
             updated = self.store.get_item(row.item)
             if updated is not None:

@@ -8,6 +8,7 @@ and model-card routing tables load from MELODY_FACTORY_CONFIG (JSON or TOML).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,10 @@ from .bandit import (
 )
 
 BACKOFF_LADDER: tuple[int, ...] = (12, 8, 6)
+
+
+class StaleConfigurationError(RuntimeError):
+    """A queued launch must be retried against the current configuration."""
 
 
 def _reject_forbidden_model(name: str, context: str) -> None:
@@ -93,6 +98,18 @@ class FactoryConfig:
     reviewer_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
     reviewer_models: dict[str, tuple[str, str]] = field(default_factory=dict)
     piql: PiqlConfig | None = None
+    _source_path: Path | None = field(default=None, repr=False, compare=False)
+    _source_sha256: str | None = field(default=None, repr=False, compare=False)
+
+    def ensure_current_source(self) -> None:
+        if self._source_path is None:
+            return
+        try:
+            current = hashlib.sha256(self._source_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            raise StaleConfigurationError("Factory configuration unavailable; defer worker launch") from exc
+        if current != self._source_sha256:
+            raise StaleConfigurationError("Factory configuration changed; defer worker launch until reloaded")
 
     def __post_init__(self) -> None:
         for k, v in self.model_cli_ids.items():
@@ -177,8 +194,9 @@ class FactoryConfig:
         )
 
 
-def _parse_raw_config(path: Path) -> dict[str, Any]:
-    raw = path.read_bytes()
+def _parse_raw_config(path: Path, raw: bytes | None = None) -> dict[str, Any]:
+    if raw is None:
+        raw = path.read_bytes()
     if path.suffix.lower() == ".toml":
         return tomllib.loads(raw.decode("utf-8"))
     data = json.loads(raw.decode("utf-8"))
@@ -295,7 +313,8 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         return FactoryConfig.default_for_root(base, repo_root=Path.cwd())
 
     path = Path(selected).expanduser().resolve()
-    data = _parse_raw_config(path)
+    raw = path.read_bytes()
+    data = _parse_raw_config(path, raw)
     base_dir = path.parent
 
     def resolve_path(key: str, default_rel: str) -> Path:
@@ -417,4 +436,6 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         reviewer_commands=_parse_command_map(data.get("reviewer_commands"), "reviewer_commands"),
         reviewer_models=_parse_reviewer_models(data.get("reviewer_models")),
         piql=piql_cfg,
+        _source_path=path,
+        _source_sha256=hashlib.sha256(raw).hexdigest(),
     )

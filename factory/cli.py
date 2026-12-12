@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -144,8 +144,6 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg = load_config(args.config)
     if args.state_db:
-        from dataclasses import replace
-
         cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
 
     if args.command == "check-citations":
@@ -186,6 +184,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "daemon":
         ticks = 0
         while args.max_ticks <= 0 or ticks < args.max_ticks:
+            if ticks:
+                cfg = load_config(args.config)
+                if args.state_db:
+                    cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
             store = FactoryStore(cfg.state_db_path)
             try:
                 disp = Dispatcher(cfg, store)
