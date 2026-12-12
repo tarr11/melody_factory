@@ -107,7 +107,7 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_depends_on_inherits_landed_design_and_atomic_group_lands_together(self) -> None:
+    def test_depends_on_preserves_own_design_and_atomic_group_lands_together(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             cfg = FactoryConfig(
@@ -134,11 +134,12 @@ class FactoryStewardAndDagTests(unittest.TestCase):
                 elig = [r.item for r in disp.select_dispatchable_items(quotas=quotas)]
                 self.assertEqual(elig, [])
 
-                # Once eng-v0 lands, s1a & s1b become dispatchable AND automatically inherit design_text!
+                # Once eng-v0 lands, slices become dispatchable without inheriting approval.
                 store.update_item_state("eng-v0", status="landed")
                 elig2 = disp.select_dispatchable_items(quotas=quotas)
                 self.assertEqual({r.item for r in elig2}, {"s1a", "s1b"})
-                self.assertIn("Approved v0 Design", store.get_item("s1a").design_text or "")
+                self.assertIsNone(store.get_item("s1a").design_text)
+                self.assertIsNone(store.get_item("s1a").design_approved_by)
 
                 # When only s1a is ready_to_land while s1b is still running, land_ready_batch holds s1a!
                 store.update_item_state("s1a", status="ready_to_land", branch_ref="refs/heads/factory/s1a", head_sha="a" * 40)

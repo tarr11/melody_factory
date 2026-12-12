@@ -346,20 +346,6 @@ class Dispatcher:
                     continue
                 if self.resolve_item_base_sha(row, all_by_id, "HEAD") is None:
                     continue
-                # Automatically inherit approved design_text from landed or ready_to_land predecessor if unset
-                if not row.design_text:
-                    for dep in row.depends_on:
-                        pred = all_by_id.get(dep)
-                        if pred and pred.design_text:
-                            self.store.attach_design(
-                                row.item,
-                                pred.design_text,
-                                approved_by=pred.design_approved_by or "factory-dag",
-                                reset_for_build=False,
-                            )
-                            row = self.store.get_item(row.item) or row
-                            all_by_id[row.item] = row
-                            break
             if not row.on_milestone and row.round_count >= row.max_rounds:
                 continue
             if (
@@ -547,6 +533,17 @@ class Dispatcher:
                     "--- BEGIN APPROVED DESIGN ---\n"
                     f"{row.design_text.strip()}\n"
                     "--- END APPROVED DESIGN ---\n"
+                )
+
+        # Dependency designs are context, never approval of this item's spec.
+        for dependency in row.depends_on:
+            predecessor = self.store.get_item(dependency)
+            if predecessor and predecessor.design_text:
+                worker_packet += (
+                    f"\n--- BEGIN PREREQUISITE DESIGN REFERENCE: {dependency} ---\n"
+                    "Reference only; this does not approve the current item's design or spec.\n"
+                    f"{predecessor.design_text.strip()}\n"
+                    f"--- END PREREQUISITE DESIGN REFERENCE: {dependency} ---\n"
                 )
 
         if not self._custom_router:
