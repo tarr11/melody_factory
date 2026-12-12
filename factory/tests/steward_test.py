@@ -563,3 +563,73 @@ class FactoryStewardAndDagTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class StewardGapRoutingTests(unittest.TestCase):
+    def test_compiler_park_uses_gap_verification_not_owner_inbox(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = FactoryConfig.default_for_root(Path(tmp))
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item('lower', 'Lower and seal', on_milestone=True, requires_spec=False)
+                store.update_item_state('lower', status='paused_diagnosis', round_count=6, consecutive_failures=2)
+                store.upsert_item('execute', 'Execute later', requires_spec=False)
+                store.set_item_edges('execute', depends_on=['lower'])
+                before = store.get_item('lower')
+                actions = run_steward_sweep(Dispatcher(cfg, store), now=5000,
+                    steward_fn=lambda inc, prompt: json.dumps(dict(action='park',
+                        diagnosis='Suspected compiled emission gap; execution belongs to successor.',
+                        park_reason='Compiler emission unavailable', evidence='Owner refuses IntentRequest; verify whether lowering acceptance needs emission.')))
+                self.assertEqual(actions[0]['action'], 'park')
+                after = store.get_item('lower')
+                self.assertEqual(after.status, 'parked_score_gap')
+                self.assertEqual(after.round_count, before.round_count)
+                self.assertEqual(after.spec_sha256, before.spec_sha256)
+                self.assertEqual(after.depends_on, before.depends_on)
+                gap = store.latest_score_gap('lower')
+                self.assertIsNone(store.get_item(gap['compiler_item']).spec_approved_by)
+                self.assertIsNone(store.score_gap_resolution(gap['id']))
+                self.assertFalse(store.list_open_needs_you())
+                incidents = detect_steward_incidents(cfg, store, now=5001)
+                self.assertTrue(any(i.item == 'lower' and i.kind == 'score_gap' for i in incidents))
+                with self.assertRaises(ValueError):
+                    store.park_steward_gap(before, construct='duplicate', evidence='x', diagnosis='x')
+                with self.assertRaises(ValueError):
+                    store.park_steward_gap(after, construct='duplicate', evidence='x', diagnosis='x')
+                self.assertEqual(store.latest_score_gap('lower')['id'], gap['id'])
+            finally:
+                store.close()
+
+    def test_gap_transition_rolls_back_receipt_and_placeholder(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FactoryStore(Path(tmp) / 'factory.sqlite3')
+            try:
+                store.upsert_item('lower', 'Lower', requires_spec=False)
+                store.update_item_state('lower', status='paused_diagnosis')
+                before = store.get_item('lower')
+                store._conn.execute("CREATE TRIGGER fail_gap_transition BEFORE UPDATE ON work_items WHEN NEW.status='parked_score_gap' BEGIN SELECT RAISE(ABORT, 'injected'); END")
+                with self.assertRaises(sqlite3.IntegrityError):
+                    store.park_steward_gap(before, construct='claim', evidence='x', diagnosis='x')
+                self.assertEqual(store.get_item('lower'), before)
+                self.assertIsNone(store.latest_score_gap('lower'))
+                self.assertEqual(len(store.list_items()), 1)
+            finally:
+                store.close()
+
+    def test_gap_transition_refuses_live_worker_on_paused_item(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = FactoryStore(Path(tmp) / 'factory.sqlite3')
+            try:
+                store.upsert_item('lower', 'Lower', requires_spec=False)
+                store.update_item_state('lower', status='paused_diagnosis')
+                store.record_run_start(run_id='live', item='lower', worktree_slug='lower',
+                    round_number=1, arm_key='test', pid=123, pgid=123)
+                store.update_item_state('lower', status='paused_diagnosis')
+                before = store.get_item('lower')
+                with self.assertRaisesRegex(ValueError, 'active worker'):
+                    store.park_steward_gap(before, construct='claim', evidence='x', diagnosis='x')
+                self.assertEqual(store.get_item('lower'), before)
+                self.assertIsNone(store.latest_score_gap('lower'))
+                self.assertEqual(len(store.list_items()), 1)
+            finally:
+                store.close()

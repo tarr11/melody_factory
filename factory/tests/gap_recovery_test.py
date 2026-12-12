@@ -1,6 +1,7 @@
 """Whole recovery path using real role subprocesses, workers and a local Git remote."""
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -387,6 +388,20 @@ class GapRecoveryTests(unittest.TestCase):
         while not exit_file.exists() and time.time()<deadline:
             time.sleep(.05)
         self.assertTrue(exit_file.exists())
+        # The shim publishes its receipt before cleanup and process exit. Wait for
+        # the real child, rather than racing the dispatcher's live-worker fence.
+        pid = int(self.store.get_run(dispatched.run_id)["pid"])
+        exited = False
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                exited = os.waitpid(pid, os.WNOHANG)[0] == pid
+            except ChildProcessError:
+                exited = True  # subprocess cleanup already reaped this child.
+            if exited:
+                break
+            time.sleep(.01)
+        self.assertTrue(exited, "worker shim did not exit after publishing its receipt")
         gate_fn = build_real_merge_and_gate_fn(self.cfg, self.store,
                                               gate_cmd=(sys.executable,"-B",str(gate)))
         result = self.disp.tick(quotas=self.quotas, host_overloaded=False, merge_and_gate_fn=gate_fn)

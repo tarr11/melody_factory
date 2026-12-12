@@ -11,11 +11,11 @@ Diagnose the root cause across the whole path and return ONLY a single JSON obje
   and turns `fix_scope` into mandatory `build` acceptance tests instead of looping in Markdown prose.
 - `group_coupled_items`: When an item failed `push-gate` ONLY because coupled sibling items in the same feature
   slice must land together. Name `atomic_group` and `coupled_items` so `land_ready_batch` gates them together.
-- `park`: When blocked on an unbuilt Score compiler construct (`queue_compiler_item` optional); an attempt count alone is never a reason to park.
+- `park`: When a non-checkpoint incident appears blocked on an unbuilt Score compiler construct. This submits a hypothesis to the existing verified gap-recovery path, not to Doug. Include reproduction evidence; the gap owner must verify necessity against the sealed acceptance before authorizing any repair. An attempt count alone is never a reason to park.
 - `flag_factory_bug`: When blocked on an internal Factory orchestration/reviewer/plumbing bug inside the `factory` package, OR when `item == '_fleet'` (`build_host_unreachable`, `build_host_starvation`, `local_cargo_bleed`, `wall_limit_churn`) reveals a build-host routing/SSH/offload misconfiguration or systemic wall-limit/test-duration churn.
   NEVER send Factory plumbing, git, batching, or reviewer-deadlock questions to `escalate` / `needs_you`!
 - `escalate`: ONLY when blocked on a genuine PRODUCT, SCOPE, or USER-VISIBLE VALUES tradeoff that only the product owner can decide
-  (plain product English, zero internal Factory/git jargon).
+  (plain product English, zero internal Factory/git jargon). Task ownership, sequencing, and interpretation of already-approved acceptance are engineering decisions, not changes to user-facing scope. Read the adjacent sealed specs before diagnosing a missing prerequisite; never require later execution work to prove an earlier lowering-only task.
 For `score_gap` incidents, use ONLY these actions:
 - `reject_gap`: The receipt is mistaken. `evidence` must cite an executed passing check and its artifact/log path that exercises the claimed gap; `fix_scope` gives the worker the verified method. Merely naming an API is insufficient. Ordinary worker review still applies.
 - `wait_for_prerequisites`: Name existing approved items in `depends_on`. Cite their exact sealed scope and why it repairs this gap in `evidence`. Never link a successor that already depends on this item. The dispatcher waits for landing before resuming.

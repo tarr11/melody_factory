@@ -2574,31 +2574,53 @@ class FactoryStore:
     ) -> str:
         ts = time.time() if now is None else now
         with self._conn:
-            receipt = self._conn.execute(
-                """
-                INSERT INTO score_gaps (app_item, compiler_item, construct, why, repro, head_sha, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (app_item, compiler_item, construct, why, repro, head_sha, ts),
-            )
-            compiler_item = f"{compiler_item}-{receipt.lastrowid}"
-            self._conn.execute("UPDATE score_gaps SET compiler_item = ? WHERE id = ?",
-                               (compiler_item, receipt.lastrowid))
-            self._conn.execute(
-                """
-                INSERT INTO work_items (
-                    item, title, tier, task_class, requires_spec, on_milestone,
-                    status, max_rounds, created_at, updated_at
-                ) VALUES (?, ?, 1, 'compiler_k3_core', 1, 1, 'queued', 4, ?, ?)
-                ON CONFLICT(item) DO NOTHING
-                """,
-                (
-                    compiler_item,
-                    f"Score gap for {app_item}: {construct}",
-                    ts,
-                    ts,
-                ),
-            )
+            return self._record_score_gap_tx(app_item=app_item, compiler_item=compiler_item,
+                construct=construct, why=why, repro=repro, head_sha=head_sha, ts=ts)
+
+    def _record_score_gap_tx(self, *, app_item: str, compiler_item: str, construct: str,
+                             why: str, repro: str, head_sha: str, ts: float) -> str:
+        receipt = self._conn.execute(
+            """
+            INSERT INTO score_gaps (app_item, compiler_item, construct, why, repro, head_sha, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (app_item, compiler_item, construct, why, repro, head_sha, ts),
+        )
+        compiler_item = f"{compiler_item}-{receipt.lastrowid}"
+        self._conn.execute("UPDATE score_gaps SET compiler_item = ? WHERE id = ?",
+                           (compiler_item, receipt.lastrowid))
+        self._conn.execute(
+            """
+            INSERT INTO work_items (
+                item, title, tier, task_class, requires_spec, on_milestone,
+                status, max_rounds, created_at, updated_at
+            ) VALUES (?, ?, 1, 'compiler_k3_core', 1, 1, 'queued', 4, ?, ?)
+            ON CONFLICT(item) DO NOTHING
+            """,
+            (
+                compiler_item,
+                f"Score gap for {app_item}: {construct}",
+                ts,
+                ts,
+            ),
+        )
+        return compiler_item
+
+    def park_steward_gap(self, expected: WorkItemRow, *, construct: str, evidence: str,
+                         diagnosis: str, now: float | None = None) -> str:
+        """Atomically submit an unverified compiler claim without approving work."""
+        ts = time.time() if now is None else now
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if expected.status not in {"paused_diagnosis", "paused_escalated", "queued", "parked"} or self.get_item(expected.item) != expected:
+                raise ValueError("stale Steward compiler claim")
+            if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running' LIMIT 1", (expected.item,)).fetchone():
+                raise ValueError("active worker owns Steward compiler claim")
+            compiler_item = self._record_score_gap_tx(app_item=expected.item,
+                compiler_item=f"GAP-{expected.item}", construct=construct, why=diagnosis,
+                repro=evidence, head_sha=expected.head_sha or "unknown", ts=ts)
+            self._conn.execute("UPDATE work_items SET status='parked_score_gap', park_reason=?, diagnosis_note=?, updated_at=? WHERE item=?",
+                (f"SCORE_GAP ({compiler_item}): {construct}", diagnosis, ts, expected.item))
         return compiler_item
 
     def _add_inbox_event_tx(

@@ -611,6 +611,11 @@ def build_steward_prompt(
             except OSError:
                 wlog_tail = ""
 
+    adjacent = [it for it in store.list_items()
+                if it.item in row.depends_on or row.item in it.depends_on]
+    wlog_tail += "\nAdjacent approved task boundaries (do not make a successor a prerequisite):\n" + json.dumps([
+        {"item": it.item, "depends_on": it.depends_on, "spec": it.spec_text,
+         "approved": bool(it.spec_approved_by)} for it in adjacent])
     if incident.kind == "score_gap":
         related = [{"item": it.item, "title": it.title, "status": it.status,
                     "depends_on": it.depends_on, "spec_sha256": it.spec_sha256,
@@ -1055,6 +1060,15 @@ def run_steward_sweep(
                 diagnosis_note=note_str,
                 now=now,
             )
+        elif decision.action == "park" and not checkpoint:
+            # `park` means a suspected compiler prerequisite, not a product decision.
+            # Reuse verified gap recovery: no implementation or scope is authorized here.
+            try:
+                store.park_steward_gap(row, construct=decision.park_reason,
+                    evidence=decision.evidence or "Steward hypothesis; reproduce against the sealed acceptance before accepting this gap.",
+                    diagnosis=note_str, now=now)
+            except ValueError:
+                continue
         elif decision.action == "park":
             if decision.queue_compiler_item:
                 store.enqueue_compiler_item_if_absent(
