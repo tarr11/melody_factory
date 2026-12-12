@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS development_plans (
  progress_source TEXT, observer_started REAL
 );
 CREATE INDEX IF NOT EXISTS development_plans_item ON development_plans(item, created_at);
+CREATE TABLE IF NOT EXISTS development_plan_revisions (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, item TEXT NOT NULL, run_id TEXT NOT NULL,
+ record_json TEXT NOT NULL, created_at REAL NOT NULL
+);
 """
 STATUSES = {'waiting', 'working', 'verifying', 'done', 'blocked'}
 
@@ -217,7 +221,7 @@ def checkout_identity(path):
     return subprocess.check_output(['git','-C',str(path),'rev-parse','HEAD'],text=True).strip()+ '\n'+subprocess.check_output(
         ['git','-C',str(path),'status','--porcelain'],text=True)
 
-def prepare(config,store,run_id,*,retrospective=False,invoke=role):
+def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
     run=store.get_run(run_id)
     if not run:
         raise ValueError('Run has not been admitted')
@@ -235,6 +239,8 @@ def prepare(config,store,run_id,*,retrospective=False,invoke=role):
         from .prompts import render_prompt
         row=store.get_item(run['item'])
         previous=store._conn.execute('SELECT plan_json,progress_json,review_notes FROM development_plans WHERE item=? AND run_id<>? ORDER BY created_at DESC LIMIT 1',(row.item,run_id)).fetchone()
+        revision=store._conn.execute('SELECT record_json FROM development_plan_revisions WHERE run_id=? ORDER BY id DESC LIMIT 1',(run_id,)).fetchone()
+        if revision:previous=json.loads(revision['record_json'])
         prompt=render_prompt('development_plan',spec=snapshot['spec'],design=row.design_text or '',
             repairs=current_repair_directives(store,row),previous=canonical(dict(previous)) if previous else 'None',
             retrospective=retrospective,worktree=str(wt),inspected_head=inspected_head)
@@ -287,6 +293,27 @@ def prepare(config,store,run_id,*,retrospective=False,invoke=role):
             store._conn.execute("UPDATE development_plans SET state=CASE WHEN state='rejected' THEN state ELSE 'failed' END,error=?,updated_at=? WHERE run_id=?",
                 (str(exc)[:12000],time.time(),run_id))
         raise
+
+def prepare(config,store,run_id,*,retrospective=False,invoke=role):
+    """Feed one independent rejection back to the planner; then use normal recovery."""
+    for attempt in range(2):
+        with store._conn:
+            store._conn.execute('BEGIN IMMEDIATE')
+            old=get_plan(store,run_id)
+            if old:
+                if old['state'] not in {'rejected','failed'} or not current(store,old):
+                    raise ValueError('A current plan already owns this run, or its admission changed')
+                store._conn.execute('INSERT INTO development_plan_revisions(item,run_id,record_json,created_at) VALUES(?,?,?,?)',
+                    (old['item'],run_id,canonical(old),time.time()))
+                store._conn.execute('DELETE FROM development_plans WHERE run_id=?',(run_id,))
+        try:
+            return _prepare_once(config,store,run_id,retrospective=retrospective,invoke=invoke)
+        except Exception:
+            record=get_plan(store,run_id)
+            if attempt==0 and record and record['state']=='rejected':
+                print('Factory: revising development plan against independent review',flush=True)
+                continue
+            raise
 
 def monitor(config_path, run_id, state_db=None):
     """Publish progress while the worker runs, independently of a slow Factory tick."""

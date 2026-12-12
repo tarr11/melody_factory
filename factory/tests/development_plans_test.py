@@ -170,3 +170,39 @@ class DevelopmentPlansTests(unittest.TestCase):
             plans.launch_observers(cfg,self.store)
             self.assertEqual(launch.call_count,1)
         self.assertIn('Could not start',plans.get_plan(self.store,'run-1')['error'])
+
+    def test_rejected_plan_is_revised_with_feedback_and_archived(self):
+        calls=[]
+        def invoke(*args):
+            calls.append(args[2]);result,pool=self.invoke(*args)
+            if calls==['draft','review']:
+                reply=json.loads(result);reply.update(verdict='reject',notes='Existing implementation is present; plan remaining checks only')
+                return json.dumps(reply),pool
+            if calls==['draft','review','draft']:
+                self.assertIn('plan remaining checks only',args[3])
+            return result,pool
+        record=plans.prepare(self.cfg,self.store,'run-1',invoke=invoke)
+        self.assertEqual(record['state'],'approved')
+        self.assertEqual(calls,['draft','review','draft','review'])
+        self.assertEqual(self.store._conn.execute('SELECT COUNT(*) FROM development_plan_revisions').fetchone()[0],1)
+
+    def test_new_attempt_uses_latest_plan_not_old_rejected_revision(self):
+        self.prepare()
+        old=plans.get_plan(self.store,'run-1');old['review_notes']='SUPERSEDED REJECTION'
+        with self.store._conn:
+            self.store._conn.execute('INSERT INTO development_plan_revisions(item,run_id,record_json,created_at) VALUES(?,?,?,?)',
+                ('item','run-1',json.dumps(old),1))
+        self.store.finish_run_record('run-1',status='failed',exit_code=1)
+        self.store.record_run_start(run_id='run-2',item='item',worktree_slug='item',round_number=2,
+            arm_key='single_module_rust:sol:high:codex',pid=124,pgid=124)
+        self.store.update_item_state('item',status='running',round_count=2)
+        folder=self.cfg.effective_runs_dir/'run-2';folder.mkdir();(folder/'brief.md').write_text('brief')
+        def invoke(cfg,store,stage,prompt,run,author=None):
+            if stage=='draft':
+                self.assertNotIn('SUPERSEDED REJECTION',prompt)
+                self.assertIn('Bounded plan matches scope',prompt)
+                return json.dumps(self.plan),'codex'
+            record=plans.get_plan(store,'run-2')
+            return json.dumps({'verdict':'approve','notes':'Current plan', 'plan_sha':record['plan_sha'],
+                'spec_sha':record['spec_sha'],'inspected_head':record['inspected_head']}),'claude'
+        plans.prepare(self.cfg,self.store,'run-2',invoke=invoke)

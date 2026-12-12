@@ -18,14 +18,14 @@ def render_plan(record, *, now):
     if record.get('retrospective'):
         parts.append('<p class="muted">Plan added during implementation; it was not a prerequisite for this attempt.</p>')
     if record.get('error'):
-        parts.append('<p><strong>Problem:</strong> '+esc(record['error'])+'</p>')
+        parts.append('<details class="fold"><summary>Plan issue — view details</summary><p>'+esc(record['error'])+'</p></details>')
     plan=json.loads(record['plan_json'] or '{}')
     progress=json.loads(record['progress_json'] or '{}')
     reports={s['id']:s for s in progress.get('steps',[])}
     if progress.get('replan_reason'):
         parts.append('<p><strong>Approach change:</strong> '+esc(progress['replan_reason'])+'</p>')
     if plan:
-        parts.append('<p>'+esc(plan['approach'])+'</p>')
+        parts.append('<details class="fold"><summary>Implementation approach</summary><p>'+esc(plan['approach'])+'</p></details>')
         total=sum(reports.get(s['id'],{}).get('remaining_minutes',s['estimate_minutes']) for s in plan['steps'])
         parts.append(f'<p>Estimated work remaining: <strong>{total:g} min</strong><br><span class="muted">Excludes queue, independent review and merge time. Estimates can change.</span></p>')
         stamp=record.get('progress_at')
