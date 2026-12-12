@@ -138,8 +138,6 @@ def should_run_duty_audit(
     active_items = [
         it for it in items if it.status in {"queued", "running", "reviewing", "ready_to_land"}
     ]
-    if not active_items:
-        return (False, "no_active_work")
 
     # 1. Master is red and no MASTER-* repair item is active
     # Throttle 15m re-audits back to 90m when an unresolved Duty Officer factory_plumbing bug is already open
@@ -176,6 +174,12 @@ def should_run_duty_audit(
     ]
     if unflagged and since_last >= RED_MASTER_RECHECK_SEC:
         return (True, f"gap_recovery_paused_diagnosis:gap_id={unflagged[0]}")
+
+    paused = [it for it in items if it.status == "paused_diagnosis"]
+    if paused and since_last >= PERIODIC_INTERVAL_SEC:
+        return (True, "paused_items_without_progress")
+    if not active_items:
+        return (False, "no_active_work")
 
     # 2. Zero landings in the last 3 hours while work is active
     landed_recently = any(
@@ -300,6 +304,45 @@ def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=
         store.update_item_state(decision.item, status="paused_diagnosis",
             diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}", now=now)
         return True, f"Paused {decision.item} for intervention"
+
+
+def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *, now=None):
+    store = dispatcher.store
+    if not decision.item:
+        if proxy.record_id is not None:
+            with store._conn:
+                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                    ("proxy_decided" if proxy.action == "decide_and_continue" else "parked_for_doug", proxy.record_id))
+        return True, f"Fleet Proxy decision: {proxy.decision_made}"
+    with (dispatcher.config.state_db_path.parent / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "Deferred escalation: dispatcher tick is busy"
+        target = store.get_item(decision.item)
+        active = [r for r in store.list_active_runs() if r["item"] == decision.item]
+        if (target is None or target != items_before.get(decision.item)
+                or {r["run_id"] for r in active} != runs_before.get(decision.item, set())
+                or target.status not in {"queued", "paused_diagnosis", "parked_for_doug"}
+                or active):
+            return False, f"Deferred escalation of {decision.item}: item or active runs changed or remain active"
+        continuing = proxy.action == "decide_and_continue"
+        with store._conn:
+            store._conn.execute("BEGIN IMMEDIATE")
+            if store.get_item(decision.item) != target:
+                return False, "Deferred escalation: item changed before commit"
+            store._conn.execute(
+                """UPDATE work_items SET status=?, consecutive_failures=?, park_reason=?,
+                   diagnosis_note=?, updated_at=? WHERE item=?""",
+                ("queued" if continuing else "parked_for_doug",
+                 0 if continuing else target.consecutive_failures,
+                 None if continuing else proxy.decision_made,
+                 f"[Duty Officer -> Proxy]: {proxy.decision_made}",
+                 time.time() if now is None else now, decision.item))
+            if proxy.record_id is not None:
+                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                    ("proxy_decided" if continuing else "parked_for_doug", proxy.record_id))
+        return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
 
 
 def run_duty_audit(
@@ -448,18 +491,18 @@ def run_duty_audit(
         already_flagged = any(
             str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
             and str(ev.get("item") or "") == "_fleet"
-            and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
-            and (ts - float(ev.get("created_at") or 0.0)) < 10800.0
+            and str(ev.get("summary") or "") == summary_txt
+            and str(ev.get("detail") or "") == detail_txt
             for ev in recent_events
         )
         if not already_flagged:
-            # Only a person can change Factory code, so a flagged Factory bug blocks on Doug: put it in his inbox and push it.
+            # Internal repair evidence belongs to Factory plumbing, not owner approval.
             store.add_inbox_event(
-                category="needs_you",
+                category="factory_plumbing",
                 item="_fleet",
                 summary=summary_txt,
                 detail=detail_txt,
-                push_notify=True,
+                push_notify=False,
                 now=ts,
             )
 
@@ -500,31 +543,15 @@ def run_duty_audit(
             item=target_row,
             run_id=None,
             source_role="duty_officer",
+            defer_publication=True,
             question=decision.question_for_doug,
             recommendation=decision.recommendation or decision.diagnosis,
             now=ts,
         )
-        if p_dec.action == "decide_and_continue":
-            applied_note = f"[Product Proxy decided]: {p_dec.decision_made} (Why: {p_dec.why})"
-            if decision.item and store.get_item(decision.item) is not None:
-                store.update_item_state(
-                    decision.item,
-                    status="queued",
-                    consecutive_failures=0,
-                    park_reason=None,
-                    diagnosis_note=f"[Duty Officer -> Proxy]: {p_dec.decision_made}",
-                    now=ts,
-                )
-        else:
-            applied_note = f"[Proxy escalated to Owner ({p_dec.reserved_reason})]: {p_dec.decision_made}"
-            if decision.item and store.get_item(decision.item) is not None:
-                store.update_item_state(
-                    decision.item,
-                    status="parked_for_doug",
-                    park_reason=p_dec.decision_made,
-                    diagnosis_note=f"[Duty Officer -> Proxy reserved ({p_dec.reserved_reason})]: {p_dec.decision_made}",
-                    now=ts,
-                )
+        applied, applied_note = _apply_audited_escalation(
+            dispatcher, decision, p_dec, items_before, runs_before, now=now)
+        if not applied:
+            applied_action = "escalation_deferred"
 
     else:
         applied_note = "Factory healthy"

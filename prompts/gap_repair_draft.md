@@ -13,7 +13,7 @@ Recorded gap:
 {{gap}}
 Previous diagnosis:
 {{parent_diagnosis}}
-Binding owner directions and steering (verbatim, oldest first):
+Current verified owner directions (verbatim; corrections supersede earlier text):
 {{directions}}
 Rejected draft (revise this, do not start over):
 {{rejected_spec}}

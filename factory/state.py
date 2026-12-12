@@ -557,6 +557,7 @@ def derive_item_group(
     return ("standalone", "Standalone Items")
 
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("inbox_events", "proxy_decision_id", "INTEGER"),
     ("push_subscriptions", "last_needs_you_id", "INTEGER"),
     ("push_subscriptions", "needs_you_failures", "INTEGER NOT NULL DEFAULT 0"),
     ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
@@ -684,6 +685,20 @@ class FactoryStore:
             self._conn.execute(
                 "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
             )
+        # Legacy questions can be linked only when the original pair is unambiguous.
+        self._conn.execute("""
+            UPDATE inbox_events SET proxy_decision_id = (
+                SELECT p.id FROM proxy_decisions p
+                WHERE p.item=inbox_events.item AND p.decision_made=inbox_events.summary
+                  AND p.created_at=inbox_events.created_at)
+            WHERE category='needs_you' AND proxy_decision_id IS NULL
+              AND (SELECT COUNT(*) FROM proxy_decisions p
+                   WHERE p.item=inbox_events.item AND p.decision_made=inbox_events.summary
+                     AND p.created_at=inbox_events.created_at)=1
+              AND (SELECT COUNT(*) FROM inbox_events e
+                   WHERE e.item=inbox_events.item AND e.summary=inbox_events.summary
+                     AND e.created_at=inbox_events.created_at AND e.category='needs_you')=1
+        """)
         self._record_gap_directions()
 
     def _record_gap_directions(self, *, now: float | None = None) -> None:
@@ -700,11 +715,11 @@ class FactoryStore:
                 continue
             gap_id, revision = int(match.group(1)), int(match.group(2))
             seen = self._conn.execute(
-                """SELECT 1 FROM gap_recovery_events WHERE gap_id=? AND stage='direction'
-                   AND json_extract(payload,'$.proxy_decision_id')=?""",
+                """SELECT payload FROM gap_recovery_events WHERE gap_id=? AND stage='direction'
+                   AND json_extract(payload,'$.proxy_decision_id')=? ORDER BY id DESC LIMIT 1""",
                 (gap_id, row["id"]),
             ).fetchone()
-            if seen:
+            if seen and json.loads(seen["payload"]).get("text") == row["doug_override"]:
                 continue
             self._conn.execute(
                 "INSERT INTO gap_recovery_events(gap_id,revision,stage,payload,created_at) VALUES(?,?,?,?,?)",
@@ -712,6 +727,13 @@ class FactoryStore:
                  json.dumps({"source": "doug", "proxy_decision_id": row["id"], "text": row["doug_override"]}),
                  row["created_at"] if now is None else now),
             )
+            self._conn.execute(
+                """UPDATE gap_recoveries SET status='draft', feedback=?, proxy_receipt=NULL,
+                   review_receipt=NULL, lease_token=NULL, lease_until=0, retry_at=0,
+                   revision=revision+1, updated_at=? WHERE gap_id=?
+                   AND status NOT IN ('dispatched','superseded','cancelled')""",
+                (f"Doug's recorded direction: {row['doug_override']}",
+                 time.time() if now is None else now, gap_id))
 
     def close(self) -> None:
         self._conn.close()
@@ -2028,12 +2050,14 @@ class FactoryStore:
                 "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ? WHERE id = ?",
                 (doug_direction.strip(), decision_id),
             )
-            # Doug has answered: close the needs-you event this park raised (same item, summary = the decision text).
+            # Resolve only the question tied to this exact decision.
             self._conn.execute(
                 """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
-                   WHERE category = 'needs_you' AND resolved = 0 AND item = ? AND summary = ?""",
-                (f"doug_override:proxy#{decision_id}", ts, rec["item"], rec["decision_made"]),
+                   WHERE category = 'needs_you' AND resolved = 0 AND proxy_decision_id = ?""",
+                (f"doug_override:proxy#{decision_id}", ts, decision_id),
             )
+            if rec["source_role"] == "gap_recovery":
+                self._record_gap_directions(now=ts)
         # Penalize the product_proxy arm that guessed wrong so the bandit learns empirically
         if rec["proxy_pool"] not in {"injected-proxy", "mechanical"}:
             self.record_role_arm_outcome(
@@ -2049,17 +2073,6 @@ class FactoryStore:
                 now=ts,
             )
         if rec["source_role"] == "gap_recovery":
-            with self._conn:
-                self._record_gap_directions(now=ts)
-                recovery = self._conn.execute(
-                    "SELECT * FROM gap_recoveries WHERE ('gap-recovery-' || gap_id || '-r' || revision) = ?",
-                    (rec.get("run_id"),)).fetchone()
-                if recovery and recovery["status"] == "parked_for_doug":
-                    self._conn.execute(
-                        """UPDATE gap_recoveries SET status='draft', feedback=?, proxy_receipt=NULL,
-                           review_receipt=NULL, lease_token=NULL, lease_until=0, retry_at=0, updated_at=?
-                           WHERE gap_id=?""",
-                        (f"Doug's recorded direction: {doug_direction.strip()}", ts, recovery["gap_id"]))
             return rec
         self.update_item_state(
             str(rec["item"]),
@@ -2360,13 +2373,14 @@ class FactoryStore:
         detail: str,
         push_notify: bool,
         now: float,
+        proxy_decision_id: int | None = None,
     ) -> int:
         cur = self._conn.execute(
             """
-            INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
+            INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at, proxy_decision_id)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (category, item, summary, detail, 1 if push_notify else 0, now),
+            (category, item, summary, detail, 1 if push_notify else 0, now, proxy_decision_id),
         )
         return int(cur.lastrowid or 0)
 
@@ -2379,6 +2393,7 @@ class FactoryStore:
         detail: str,
         push_notify: bool = False,
         now: float | None = None,
+        proxy_decision_id: int | None = None,
     ) -> int:
         ts = time.time() if now is None else now
         with self._conn:
@@ -2389,6 +2404,7 @@ class FactoryStore:
                 detail=detail,
                 push_notify=push_notify,
                 now=ts,
+                proxy_decision_id=proxy_decision_id,
             )
 
     def resolve_inbox_event(self, event_id: int, resolution: str, *, now: float | None = None) -> None:

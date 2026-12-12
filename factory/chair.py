@@ -63,18 +63,21 @@ class ChairDecision:
 
 def current_repair_directives(store: FactoryStore, item: WorkItemRow) -> str:
     """Carry the applicable rejected review's ruling intact into both handoffs."""
+    import hashlib
+
+    spec_identity = item.spec_sha256 or hashlib.sha256(item.item.encode("utf-8")).hexdigest()
     review = store.latest_review_for_item(item.item)
     stage = "design_review" if item.pipeline_stage == "design" else "diff_review"
     if not review or review["verdict"] != "reject":
         return ""
-    if review["stage"] != stage or review["spec_sha256"] != item.spec_sha256:
+    if review["stage"] != stage or review["spec_sha256"] != spec_identity:
         return ""
     rulings = store.list_chair_rulings(run_id=review["run_id"], limit=1)
     if not rulings:
         return ""
     ruling = rulings[0]
     if (ruling["item"] != item.item or ruling["stage"] != stage
-            or ruling["spec_sha256"] != item.spec_sha256
+            or ruling["spec_sha256"] != spec_identity
             or ruling["final_verdict"] != "reject"
             or ruling["created_at"] > review["created_at"]
             or not ruling["upheld"]):
@@ -82,7 +85,7 @@ def current_repair_directives(store: FactoryStore, item: WorkItemRow) -> str:
     payload = {
         "ruling_id": ruling["id"], "review_id": review["id"],
         "run_id": review["run_id"], "stage": stage,
-        "spec_sha256": item.spec_sha256, "upheld": ruling["upheld"],
+        "spec_sha256": spec_identity, "upheld": ruling["upheld"],
     }
     return (
         "## Binding Repair Directives from the Review Chair\n"

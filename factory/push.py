@@ -1,8 +1,8 @@
 """Web Push for landing and needs-your-decision notifications: RFC 8291 (aes128gcm) + RFC 8292 VAPID (ES256).
 
-Uses only `cryptography` and urllib. The dispatcher tick calls `notify_landings` and `notify_needs_you`;
+Uses optional `cryptography` and urllib. The tick launches bounded delivery outside its lock;
 each subscription carries a durable cursor per stream (`last_landing_id`, `last_needs_you_id`) so a row
-is pushed at most once per device and a push failure can never fail a landing or a tick.
+advances after delivery; interrupted sends may be retried with the same notification tag.
 """
 
 from __future__ import annotations
@@ -20,10 +20,6 @@ from urllib.error import HTTPError
 from urllib.parse import urlparse
 import urllib.request
 
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .config import FactoryConfig
 from .state import FactoryStore
@@ -62,6 +58,7 @@ def b64url_decode(text: str) -> bytes:
 
 
 def _public_point_bytes(public_key: ec.EllipticCurvePublicKey) -> bytes:
+    from cryptography.hazmat.primitives import hashes, serialization
     return public_key.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
 
 
@@ -91,6 +88,7 @@ def validate_endpoint(endpoint: Any) -> str:
 
 def validate_subscription(data: Any) -> tuple[str, str, str]:
     """Return `(endpoint, p256dh, auth)` from a browser `PushSubscription.toJSON()` or raise ValueError."""
+    from cryptography.hazmat.primitives.asymmetric import ec
     if not isinstance(data, dict):
         raise ValueError("subscription must be a JSON object")
     endpoint = validate_endpoint(data.get("endpoint"))
@@ -112,6 +110,8 @@ def validate_subscription(data: Any) -> tuple[str, str, str]:
 
 def load_or_create_vapid_key(state_dir: Path) -> ec.EllipticCurvePrivateKey:
     """Load the VAPID signing key from the state dir, generating it once (0600, never in git)."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
     key_path = Path(state_dir) / VAPID_KEY_FILENAME
     if not key_path.is_file():
         pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
@@ -141,6 +141,9 @@ def vapid_public_key_b64(key: ec.EllipticCurvePrivateKey) -> str:
 
 def vapid_authorization(key: ec.EllipticCurvePrivateKey, endpoint: str, *, now: float | None = None) -> str:
     """RFC 8292 `Authorization: vapid t=<ES256 JWT>, k=<public key>` for one push endpoint."""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
     ts = time.time() if now is None else now
     parsed = urlparse(endpoint)
     claims = {"aud": f"{parsed.scheme}://{parsed.netloc}", "exp": int(ts) + VAPID_TTL_SEC, "sub": VAPID_CONTACT}
@@ -176,6 +179,8 @@ def encrypt_payload(
     salt: bytes | None = None,
 ) -> bytes:
     """Encrypt one message as a single RFC 8188 `aes128gcm` record (key and salt are injectable for test vectors)."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     record_size = 4096
     if len(plaintext) > record_size - 17:
         raise ValueError("push payload too large for one record")
@@ -285,10 +290,15 @@ def _notify_stream(
     subscriptions = store.list_push_subscriptions()
     if not subscriptions:
         return 0
+    position_key = f"push_next_subscription_{stream}"
+    next_endpoint = store.get_flag(position_key)
+    if next_endpoint:
+        index = next((i for i, sub in enumerate(subscriptions) if sub["endpoint"] == next_endpoint), 0)
+        subscriptions = subscriptions[index:] + subscriptions[:index]
     cursor_col, failures_col = FactoryStore.PUSH_STREAM_COLUMNS[stream]
     deadline = time.monotonic() + NOTIFY_BUDGET_SEC
     delivered = 0
-    for sub in subscriptions:
+    for sub_index, sub in enumerate(subscriptions):
         endpoint = str(sub["endpoint"])
         host = urlparse(endpoint).hostname
         failures = int(sub[failures_col])
@@ -296,6 +306,11 @@ def _notify_stream(
             if time.monotonic() >= deadline:
                 _warn(f"time budget used up; remaining {stream} pushes wait for the next tick")
                 return delivered
+            # Persist the next device before I/O so even killed delivery cannot starve it.
+            store.set_flag(position_key, str(subscriptions[(sub_index + 1) % len(subscriptions)]["endpoint"]))
+            # Failed retries encode their event as cursor+1. Resolved events may leave a gap.
+            if int(row["id"]) != int(sub[cursor_col] or 0) + 1:
+                failures = 0
             if sender is None:
                 vapid_key = load_or_create_vapid_key(config.state_db_path.parent)
                 sender = lambda s, m: send_push(s, m, vapid_key)  # noqa: E731
@@ -350,3 +365,52 @@ def notify_needs_you(config: FactoryConfig, store: FactoryStore, *, sender: Send
         message=needs_you_message,
         sender=sender,
     )
+
+
+
+def spawn_delivery(config: FactoryConfig, store: FactoryStore) -> None:
+    """Delivery owns a separate process/lock; never retain the dispatcher's tick lock."""
+    import subprocess
+
+    if not store.list_push_subscriptions():
+        return
+    subprocess.Popen(
+        [sys.executable, "-B", "-m", "factory.push", str(config.state_db_path.resolve())],
+        cwd=Path(__file__).resolve().parent.parent,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        start_new_session=True, close_fds=True,
+    )
+
+
+def deliver_pending(state_db_path: Path) -> None:
+    """Single delivery owner with a hard process deadline, including DNS and TLS stalls."""
+    import fcntl
+    import signal
+
+    with (state_db_path.parent / "push.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.alarm(45)
+        store = FactoryStore(state_db_path)
+        try:
+            config = FactoryConfig(state_db_path=state_db_path,
+                worktrees_root=state_db_path.parent, score_gaps_dir=state_db_path.parent)
+            streams = [notify_landings, notify_needs_you]
+            if store.get_flag("push_first_stream") == "needs_you":
+                streams.reverse()
+            store.set_flag("push_first_stream", "landing" if streams[0] == notify_needs_you else "needs_you")
+            for notify in streams:
+                try:
+                    notify(config, store)
+                except Exception as exc:
+                    _warn(f"delivery failed: {type(exc).__name__}: {exc}")
+        finally:
+            store.close()
+            signal.alarm(0)
+
+
+if __name__ == "__main__":
+    deliver_pending(Path(sys.argv[1]))

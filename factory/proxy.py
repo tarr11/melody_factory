@@ -16,7 +16,7 @@ Factory Steward encounters an open product/UX/design/spelling fork:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 import subprocess
@@ -61,6 +61,7 @@ class ProxyDecision:
     proxy_pool: str = "injected-proxy"
     proxy_model: str = "proxy"
     proxy_effort: str = "high"
+    record_id: int | None = None
 
 
 def load_doug_product_context(config: FactoryConfig, store: FactoryStore) -> str:
@@ -206,6 +207,7 @@ def adjudicate_escalation_via_proxy(
     question: str,
     recommendation: str,
     proxy_fn: Callable[[str, WorkItemRow], str] | None = None,
+    defer_publication: bool = False,
     now: float | None = None,
 ) -> ProxyDecision:
     """Resolve an `escalate` event via Doug's Proxy, recording `proxy_decisions` + bandit telemetry."""
@@ -282,7 +284,7 @@ def adjudicate_escalation_via_proxy(
 
     dur = max(0.01, time.time() - t0)
     status_str = "proxy_decided" if decision.action == "decide_and_continue" else "parked_for_doug"
-    store.record_proxy_decision(
+    record_id = store.record_proxy_decision(
         item=item.item,
         run_id=run_id,
         source_role=source_role,
@@ -291,7 +293,7 @@ def adjudicate_escalation_via_proxy(
         why=decision.why,
         undo_how=decision.undo_how,
         reserved_reason=decision.reserved_reason,
-        status=status_str,
+        status="deferred" if defer_publication else status_str,
         proxy_pool=decision.proxy_pool,
         proxy_model=decision.proxy_model,
         proxy_effort=decision.proxy_effort,
@@ -327,7 +329,7 @@ def adjudicate_escalation_via_proxy(
                 wall_minutes=max(0.1, dur / 60.0),
                 cost_usd=usage.est_cost_usd if usage.est_cost_usd > 0 else None,
             )
-    return decision
+    return replace(decision, record_id=record_id)
 
 
 def build_milestone_review_digest(store: FactoryStore) -> dict[str, Any]:

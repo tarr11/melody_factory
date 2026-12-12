@@ -962,7 +962,9 @@ def render_decisions_tab(payload: dict[str, Any]) -> str:
     for d in decisions:
         raw_item = str(d["item"])
         st = str(d.get("status") or "proxy_decided")
-        if st == "parked_for_doug":
+        if st == "deferred":
+            badge = '<span class="badge badge-warn">Deferred · not applied</span>'
+        elif st == "parked_for_doug":
             badge = '<span class="badge badge-bad">Reserved for Doug (ask via agy)</span>'
         elif st == "overridden_by_doug":
             badge = '<span class="badge badge-warn">Overridden by Doug</span>'

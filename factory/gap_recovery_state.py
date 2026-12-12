@@ -10,20 +10,24 @@ from .spec import validate_acceptance_spec
 
 
 def binding_directions(store, gap_id):
-    """Doug's directions and diagnosed-restart steering: append-only events, rendered every round."""
-    lines = []
+    """Only verified owner overrides are authority; corrections supersede older text."""
+    latest = {}
     for ev in store._conn.execute(
-            "SELECT stage, payload, created_at FROM gap_recovery_events WHERE gap_id=? "
-            "AND stage IN ('direction','diagnosed_restart') ORDER BY created_at, id", (gap_id,)):
+            "SELECT id, payload, created_at FROM gap_recovery_events WHERE gap_id=? "
+            "AND stage='direction' ORDER BY id", (gap_id,)):
         data = json.loads(ev["payload"])
-        day = time.strftime("%Y-%m-%d", time.localtime(ev["created_at"]))
-        if ev["stage"] == "direction":
-            ref = f", proxy decision #{data['proxy_decision_id']}" if data.get("proxy_decision_id") else ""
-            lines.append(f"- Doug's recorded direction ({day}{ref}): {data['text']}")
-        else:
-            who = "Duty Officer" if data.get("source") == "duty_officer" else "Diagnosed restart"
-            lines.append(f"- {who} steering ({day}): {data['note']}")
-    return "\n".join(lines) or "(none recorded)"
+        decision_id = data.get("proxy_decision_id")
+        if data.get("source") != "doug" or not decision_id:
+            continue
+        owner = store._conn.execute(
+            "SELECT doug_override FROM proxy_decisions WHERE id=? AND status='overridden_by_doug'",
+            (decision_id,)).fetchone()
+        if owner and owner["doug_override"] == data.get("text"):
+            latest[decision_id] = (ev["id"], data["text"])
+    return "\n".join(
+        f"- Doug's recorded direction (proxy decision #{key}): {text}"
+        for key, (_, text) in sorted(latest.items(), key=lambda pair: pair[1][0])
+    ) or "(none recorded)"
 
 
 def rejection_history(store, gap_id):

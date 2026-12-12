@@ -614,7 +614,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         )
 
     proxy_banner = ""
-    p_decs = detail.get("proxy_decisions") or []
+    p_decs = [d for d in (detail.get("proxy_decisions") or []) if d.get("status") != "deferred"]
     if p_decs:
         pd0 = p_decs[0]
         p_lbl = "Parked for Doug (via agy)" if pd0.get("status") == "parked_for_doug" else "Doug's Proxy Guess (unreviewed by Doug)"

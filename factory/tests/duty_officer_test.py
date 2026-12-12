@@ -333,12 +333,12 @@ class DutyOfficerTests(unittest.TestCase):
                 )
                 evs = [
                     e for e in store.list_inbox_events(unresolved_only=True)
-                    if e.get("category") == "needs_you" and e.get("item") == "_fleet"
+                    if e.get("category") == "factory_plumbing" and e.get("item") == "_fleet"
                 ]
                 self.assertEqual(len(evs), 1)
                 self.assertIn("zero_landings_in_3h", evs[0]["summary"])
-                # Only a person can fix Factory code: the flag blocks on Doug and is pushed once.
-                self.assertEqual(evs[0]["push_notify"], 1)
+                # Factory repair evidence must not impersonate an owner approval request.
+                self.assertEqual(evs[0]["push_notify"], 0)
             finally:
                 store.close()
 

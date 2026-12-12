@@ -417,31 +417,34 @@ class LandingNotificationTest(_PushFixture):
                 self.assertIn("removed expired subscription", log)
                 self.assertEqual(self.store.list_push_subscriptions(), [])
 
-    def test_tick_pushes_a_recorded_landing_once_and_survives_send_failure(self) -> None:
+    def test_tick_launches_delivery_without_network_and_survives_launch_failure(self):
         self._subscribe()
         self._land(["R1-01.01"])
         quotas = {"codex": PoolQuotaSnapshot("codex", 90.0, 4.0), "agy": PoolQuotaSnapshot("agy", 90.0, 4.0)}
-        calls: list[dict] = []
-
-        def flaky_send(sub: dict, message: dict, vapid_key: object, **_: object) -> int:
-            calls.append(message)
-            if len(calls) == 1:
-                raise OSError("network unreachable")
-            return 201
-
-        err = io.StringIO()
-        with mock.patch.object(push, "send_push", flaky_send), redirect_stderr(err):
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)  # send fails: the tick still completes
-            self.assertEqual(len(calls), 1)
-            self.assertIn("network unreachable", err.getvalue())
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)  # retried and delivered
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)  # not re-sent
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[1]["body"], "Readers can comment on blog posts (0123456)")
-
-        with mock.patch.object(push, "notify_landings", side_effect=RuntimeError("boom")), redirect_stderr(err):
+        with mock.patch("subprocess.Popen") as launch, mock.patch.object(push, "send_push") as send:
             Dispatcher(self.cfg, self.store).tick(quotas=quotas)
-        self.assertIn("landing push failed: RuntimeError: boom", err.getvalue())
+            send.assert_not_called()
+            self.assertTrue(launch.call_args.kwargs["close_fds"])
+            self.assertTrue(launch.call_args.kwargs["start_new_session"])
+        err = io.StringIO()
+        with mock.patch.object(push, "spawn_delivery", side_effect=OSError("boom")), redirect_stderr(err):
+            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
+        self.assertIn("push launch failed", err.getvalue())
+
+    def test_slow_first_device_does_not_starve_later_devices(self):
+        first = self._subscribe("first")
+        second = self._subscribe("second")
+        self._land(["R1-01.01"])
+        clock = [0.0]
+        seen = []
+        def slow(sub, message):
+            seen.append(sub["endpoint"])
+            clock[0] += push.NOTIFY_BUDGET_SEC + 1
+            return 503
+        with mock.patch.object(push.time, "monotonic", side_effect=lambda: clock[0]):
+            push.notify_landings(self.cfg, self.store, sender=slow)
+            push.notify_landings(self.cfg, self.store, sender=slow)
+        self.assertEqual(seen, [first, second])
 
 
 class NeedsYouNotificationTest(_PushFixture):
@@ -511,25 +514,28 @@ class NeedsYouNotificationTest(_PushFixture):
         self.assertIn("removed expired subscription", self._notify_needs()[1])
         self.assertEqual(self.store.list_push_subscriptions(), [])
 
-    def test_tick_pushes_needs_you_and_landing_and_survives_failure(self) -> None:
+    def test_delivery_handles_both_streams_and_retries(self):
         self._subscribe()
         self._needs()
         self._land(["R1-01.01"])
-        quotas = {"codex": PoolQuotaSnapshot("codex", 90.0, 4.0), "agy": PoolQuotaSnapshot("agy", 90.0, 4.0)}
-        calls: list[dict] = []
+        with mock.patch.object(push, "send_push", side_effect=lambda sub, msg, key: self._sender(sub, msg)):
+            push.deliver_pending(self.cfg.state_db_path)
+            push.deliver_pending(self.cfg.state_db_path)
+        self.assertEqual(sorted(m["title"] for _, m in self.sent), ["Landed on master", "Needs your decision"])
 
-        def send(sub: dict, message: dict, vapid_key: object, **_: object) -> int:
-            calls.append(message)
-            return 201
-
-        err = io.StringIO()
-        with mock.patch.object(push, "send_push", send), redirect_stderr(err):
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
-        self.assertEqual(sorted(m["title"] for m in calls), ["Landed on master", "Needs your decision"])
-        with mock.patch.object(push, "notify_needs_you", side_effect=RuntimeError("boom")), redirect_stderr(err):
-            Dispatcher(self.cfg, self.store).tick(quotas=quotas)
-        self.assertIn("needs-you push failed: RuntimeError: boom", err.getvalue())
+    def test_resolved_failed_event_does_not_spend_next_events_retries(self):
+        self._subscribe()
+        old = self._needs("A")
+        self.statuses = [503, 503, 503, 201]
+        self._notify_needs()
+        self._notify_needs()
+        self.store.resolve_inbox_event(old, "answered")
+        new = self._needs("B")
+        self._notify_needs()
+        sub = self.store.list_push_subscriptions()[0]
+        self.assertEqual(sub["needs_you_failures"], 1)
+        self.assertLess(sub["last_needs_you_id"], new)
+        self.assertEqual(self._notify_needs()[0], 1)
 
 
 if __name__ == "__main__":

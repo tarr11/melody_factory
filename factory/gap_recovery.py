@@ -206,7 +206,7 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             role_meta = store._conn.execute(
                 "SELECT model, effort FROM role_arm_outcomes WHERE run_id=? AND melody_class='product_proxy' ORDER BY id DESC LIMIT 1",
                 (role_run,)).fetchone()
-            store.record_proxy_decision(item=parent.item, run_id=f"gap-recovery-{row['gap_id']}-r{row['revision']}",
+            decision_id = store.record_proxy_decision(item=parent.item, run_id=f"gap-recovery-{row['gap_id']}-r{row['revision']}",
                 source_role="gap_recovery", question=f"Authorize repair spec {row['spec_sha']} under {authority.item}@{authority.spec_sha256}",
                 decision_made=decision.decision_made, why=decision.why, undo_how=decision.undo_how,
                 reserved_reason=decision.reserved_reason,
@@ -216,7 +216,7 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             if decision.action == "park_for_doug":
                 store.add_inbox_event(category="needs_you", item=parent.item,
                     summary=decision.decision_made, detail=f"{decision.why}\nExact repair spec:\n{row['spec_text']}",
-                    push_notify=True, now=ts)
+                    push_notify=True, now=ts, proxy_decision_id=decision_id)
         elif stage == "review":
             authority = candidates.get(row["authority_item"])
             if not authority or authority.spec_sha256 != row["authority_sha"]:

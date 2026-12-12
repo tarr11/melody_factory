@@ -9,7 +9,7 @@ Exact draft:
 {{spec}}
 Approved authority:
 {{authority_spec}}
-Binding owner directions and steering (verbatim, oldest first):
+Current verified owner directions (verbatim; corrections supersede earlier text):
 {{directions}}
 Cited clause:
 {{authority_clause}}

@@ -1126,19 +1126,13 @@ class Dispatcher:
                         )
                     )
 
-        # Landing notifications ride the tick after landings are recorded; a push problem never fails the tick.
+        # Notification networking runs outside the tick and its lock.
         try:
-            from .push import notify_landings
+            from .push import spawn_delivery
 
-            notify_landings(self.config, self.store)
+            spawn_delivery(self.config, self.store)
         except Exception as push_exc:
-            print(f"warning: landing push failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
-        try:
-            from .push import notify_needs_you
-
-            notify_needs_you(self.config, self.store)
-        except Exception as push_exc:
-            print(f"warning: needs-you push failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
+            print(f"warning: push launch failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
 
         return TickSummary(
             reaped=tuple(reaped),

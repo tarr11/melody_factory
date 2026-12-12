@@ -32,7 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     recovery_p.add_argument("--authority", help="Pin the repair's authority item (an approved related spec)")
 
     sub.add_parser("status", help="Print live factory status, telemetry, and mobile inbox JSON")
-    sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %, and ROI JSON")
+    sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %%, and ROI JSON")
 
     sub.add_parser("learning-periods", help="List learning periods without changing routing")
     period_p = sub.add_parser("start-learning-period", help="Start fresh model learning; preserve historical evidence")
