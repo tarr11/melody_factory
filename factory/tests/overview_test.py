@@ -84,3 +84,18 @@ class OverviewTests(unittest.TestCase):
         page = render_moving_tab(payload)
         self.assertNotIn('/item/_fleet', page)
         self.assertIn("href='/'>Read the decision", page)
+
+    def test_active_investigation_is_visible_but_pending_request_is_not_running(self):
+        payload = dict(snapshot_at=200, budget={}, recent_landings=[], overview_items={}, inbox=dict(
+            queued_or_paused=[], moving=[], idle_health=dict(state='investigating', summary='Diagnosis requested'),
+            investigation=dict(item='stage2', title='Stage 2 blocker', started_at=100)))
+        page = render_moving_tab(payload)
+        self.assertIn('Investigating a blocker', page)
+        self.assertIn("href='/item/stage2'", page)
+        self.assertIn('Duty Officer is checking', page)
+        self.assertNotIn('No workers are running', page)
+        self.assertNotIn('Factory needs attention', page)
+        payload['inbox']['investigation'] = None
+        page = render_moving_tab(payload)
+        self.assertIn('Diagnosis requested', page)
+        self.assertNotIn('Duty Officer is checking', page)

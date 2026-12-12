@@ -633,3 +633,28 @@ class StewardGapRoutingTests(unittest.TestCase):
                 self.assertEqual(len(store.list_items()), 1)
             finally:
                 store.close()
+
+    def test_investigation_visible_during_call_cleared_on_error_and_stale_pid(self):
+        from factory.idle_health import active_investigation
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = FactoryConfig.default_for_root(Path(tmp))
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item('lower', 'Lower and seal', on_milestone=True, requires_spec=False)
+                store.update_item_state('lower', status='paused_diagnosis', consecutive_failures=2)
+                seen = []
+                def investigate(inc, prompt):
+                    seen.append(active_investigation(store))
+                    with patch('factory.idle_health.read_proc_start_ticks', return_value=None):
+                        self.assertIsNone(active_investigation(store))
+                    raise RuntimeError('test failure')
+                run_steward_sweep(Dispatcher(cfg, store), steward_fn=investigate)
+                self.assertEqual(seen[0]['item'], 'lower')
+                self.assertIsNone(active_investigation(store))
+                from factory.duty_officer import run_duty_audit
+                run_duty_audit(Dispatcher(cfg, store), force=True, audit_fn=investigate)
+                self.assertEqual(seen[1]['item'], '_fleet')
+                self.assertIsNone(active_investigation(store))
+            finally:
+                store.close()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -829,6 +830,11 @@ def run_steward_sweep(
             if r_rec and r_rec.get("pool"):
                 wedged_pool = {str(r_rec["pool"])}
 
+        from .state import read_proc_start_ticks
+        activity = json.dumps({"item": row.item, "title": row.human_summary or row.title,
+            "kind": inc.kind, "started_at": t0, "pid": os.getpid(),
+            "proc_start_ticks": read_proc_start_ticks(os.getpid())})
+        store.set_flag("steward_activity", activity)
         try:
             if steward_fn is not None:
                 raw_out = steward_fn(inc, prompt)
@@ -910,6 +916,10 @@ def run_steward_sweep(
                     now=now,
                 )
             continue
+
+        finally:
+            if store.get_flag("steward_activity") == activity:
+                store.set_flag("steward_activity", "")
 
         # Coupling cannot act on a Duty pause, changed candidate, or superseded run.
         fresh = store.get_item(row.item) if not is_fleet_incident else None

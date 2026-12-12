@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import fcntl
 import json
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -386,6 +387,10 @@ def run_duty_audit(
     t0 = time.time()
     usage = UsageMetrics()
 
+    from .state import read_proc_start_ticks
+    activity = json.dumps({"item": "_fleet", "title": "Factory progress", "kind": "duty_audit",
+        "started_at": t0, "pid": os.getpid(), "proc_start_ticks": read_proc_start_ticks(os.getpid())})
+    store.set_flag("duty_activity", activity)
     try:
         if audit_fn is not None:
             raw_out = audit_fn(trigger_reason, prompt)
@@ -446,6 +451,10 @@ def run_duty_audit(
         store.set_flag("last_duty_audit_json", json.dumps(err_payload, sort_keys=True))
         store.set_flag("last_duty_audit_at", str(ts))
         return err_payload
+
+    finally:
+        if store.get_flag("duty_activity") == activity:
+            store.set_flag("duty_activity", "")
 
     dur = max(0.1, time.time() - t0)
     applied_note = ""

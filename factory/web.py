@@ -567,8 +567,9 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     telem = disp.telemetry_report(period_id=learning_period_id)
     now_ts = time.time()
     inbox = store.export_mobile_snapshot(now=now_ts)
-    from .idle_health import read as read_idle_health
+    from .idle_health import read as read_idle_health, active_investigation
     inbox['idle_health'] = read_idle_health(store)
+    inbox['investigation'] = active_investigation(store)
     rows = {row.item: row for row in store.list_items()}
     inbox["moving"] = [_enrich_moving_lane(config, m, now_ts)
                        if m.get("run_id") else dict(m) for m in inbox["moving"]]
@@ -992,6 +993,9 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     queued = inbox.get("queued_or_paused", [])
     names = payload.get("overview_items", {})
     heading = f"{len(running)} item{'s' if len(running) != 1 else ''} running" if running else "No workers are running"
+    investigation = inbox.get("investigation")
+    if investigation and not running:
+        heading = "Investigating a blocker"
     summary = f"{len(ready)} finished but not merged. {len(held)} have an explicit hold."
     snapshot = payload.get("snapshot_at")
     checked = datetime.fromtimestamp(snapshot).strftime("%H:%M:%S") if snapshot else "now"
@@ -1016,6 +1020,13 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
             detail = f"{detail} · {stamp}" if detail else stamp
         activity.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
                         f"<p>{_esc(state)}</p><p class='muted'>{_esc(detail)}</p></div>")
+    if investigation:
+        age = max(0, (snapshot or time.time()) - investigation['started_at'])
+        target = (_overview_link(investigation) if investigation['item'] != '_fleet'
+                  else 'Factory progress')
+        activity.append(f"<div class='lane-block'><strong>{target}</strong>"
+                        f"<p>Duty Officer is checking the blocker and next recovery step.</p>"
+                        f"<p class='muted'>Investigation started {_fmt_ago(age)}.</p></div>")
     for entry in orphaned:
         activity.append(f"<div class='lane-block'>{_overview_link(entry)}<p>No worker is attached. Factory investigation needed.</p></div>")
 
@@ -1024,7 +1035,7 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
              f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
 
     idle = inbox.get('idle_health', {})
-    if not running and idle.get('state') not in {None, 'clear'}:
+    if not running and not investigation and idle.get('state') not in {None, 'clear'}:
         parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
     if inbox.get('needs_you'):
         parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
@@ -1037,7 +1048,7 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
             cards.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
                          f"<p>{_esc(reason)}</p></div>")
         parts.append("<div class='card'><h2>What is blocking progress</h2>" + "".join(cards) + "</div>")
-    elif not running and not ready and queued:
+    elif not running and not investigation and not ready and queued:
         parts.append("<div class='card'><h2>What is blocking progress</h2>"
                      "<p>Work is queued or paused, but no worker is running. The factory owner needs to check the blockers below.</p></div>")
 

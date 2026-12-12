@@ -15,6 +15,17 @@ def read(store):
     return json.loads(store.get_flag(_FLAG) or '{}')
 
 
+def active_investigation(store):
+    """A request for diagnosis is not evidence that an investigator is running."""
+    for key in ('steward_activity', 'duty_activity'):
+        activity = json.loads(store.get_flag(key) or '{}')
+        pid, ticks = activity.get('pid'), activity.get('proc_start_ticks')
+        if (pid and ticks is not None and read_proc_start_ticks(pid) == ticks
+                and not is_proc_zombie(pid)):
+            return activity
+    return None
+
+
 def _snapshot(store, ts):
     items = store.list_items()
     unfinished = [r for r in items if r.status in {
