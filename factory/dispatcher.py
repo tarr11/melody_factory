@@ -1126,6 +1126,14 @@ class Dispatcher:
                         )
                     )
 
+        # Notification networking runs outside the tick and its lock.
+        try:
+            from .push import spawn_delivery
+
+            spawn_delivery(self.config, self.store)
+        except Exception as push_exc:
+            print(f"warning: push launch failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
+
         return TickSummary(
             reaped=tuple(reaped),
             land_outcome=land_outcome,

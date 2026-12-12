@@ -105,6 +105,170 @@ class GapRecoveryTests(unittest.TestCase):
         self.advance()
         self.assertEqual(self.recovery()["status"], "proxy")
 
+    def recording(self, prompts, reason=None):
+        def role(stage, prompt, row):
+            prompts[stage] = prompt
+            raw, pool = self.response(stage, prompt, row)
+            if stage == "review" and reason:
+                data = json.loads(raw)
+                data.update(verdict="reject", reason=reason)
+                raw = json.dumps(data)
+            return raw, pool
+        return lambda **kw: advance_gap_recovery(self.disp, quotas=self.quotas, role_fn=role, **kw)
+
+    def test_doug_direction_reaches_every_role_after_rejection_overwrites_feedback(self):
+        self.advance()
+        def reserve(stage, prompt, row):
+            data = json.loads(self.response(stage, prompt, row)[0])
+            data.update(action="park_for_doug", reserved_reason="product_scope_change", decision_made="Ask Doug")
+            return json.dumps(data), "agy"
+        advance_gap_recovery(self.disp, quotas=self.quotas, role_fn=reserve)
+        decision = self.store.list_proxy_decisions()[0]
+        self.store.override_proxy_decision(decision["id"], "Doug approves Plan v1.3 for this repair.")
+        prompts = {}
+        step = self.recording(prompts, reason="Acceptance skipped the real output")
+        for _ in range(3):
+            step()  # draft, proxy, rejecting review
+        self.assertNotIn("Plan v1.3", self.recovery()["feedback"])
+        prompts.clear()
+        step = self.recording(prompts)
+        for _ in range(3):
+            step()
+        for stage in ("draft", "proxy", "review"):
+            self.assertIn("Doug approves Plan v1.3 for this repair.", prompts[stage], stage)
+
+    def test_correction_supersedes_owner_text_and_old_question_cannot_close_new(self):
+        self.advance()
+        ids = []
+        events = []
+        for revision in (1, 2):
+            decision = self.store.record_proxy_decision(item="app", run_id=f"gap-recovery-{self.gap['id']}-r{revision}",
+                source_role="gap_recovery", question="Scope?", decision_made="Ask Doug", why="scope", undo_how="none",
+                status="parked_for_doug")
+            ids.append(decision)
+            events.append(self.store.add_inbox_event(category="needs_you", item="app", summary="Ask Doug",
+                detail="scope", proxy_decision_id=decision))
+        self.store.override_proxy_decision(ids[0], "Allow scope X")
+        self.store.override_proxy_decision(ids[0], "Correction: forbid scope X")
+        from factory.gap_recovery_state import binding_directions
+        directions = binding_directions(self.store, self.gap['id'])
+        self.assertIn("Correction: forbid scope X", directions)
+        self.assertNotIn("Allow scope X", directions)
+        open_ids = [e['id'] for e in self.store.list_inbox_events(unresolved_only=True)]
+        self.assertNotIn(events[0], open_ids)
+        self.assertIn(events[1], open_ids)
+        self.store._record_gap_directions()
+        self.assertEqual(binding_directions(self.store, self.gap['id']), directions)
+
+    def test_correction_invalidates_approved_materialization(self):
+        self.advance()
+        decision = self.store.record_proxy_decision(item='app', run_id=f"gap-recovery-{self.gap['id']}-r1",
+            source_role='gap_recovery', question='scope', decision_made='Ask Doug', why='scope', undo_how='none')
+        self.store.override_proxy_decision(decision, 'Allow scope X')
+        for _ in range(3):
+            self.advance()
+        self.assertEqual(self.recovery()['status'], 'materialize')
+        self.store.override_proxy_decision(decision, 'Withdraw approval: do not dispatch this repair')
+        self.assertEqual(self.recovery()['status'], 'draft')
+        self.assertIsNone(self.recovery()['proxy_receipt'])
+        self.assertIsNone(self.recovery()['review_receipt'])
+        self.assertIsNone(self.recovery()['lease_token'])
+        self.assertIsNone(self.store.get_item(self.repair).spec_approved_by)
+
+    def test_migration_invalidates_receipts_for_preexisting_corrected_authority(self):
+        self.advance()
+        decision = self.store.record_proxy_decision(item='app', run_id=f"gap-recovery-{self.gap['id']}-r1",
+            source_role='gap_recovery', question='scope', decision_made='Ask Doug', why='scope', undo_how='none')
+        self.store.override_proxy_decision(decision, 'Allow scope X')
+        for _ in range(3):
+            self.advance()
+        self.assertEqual(self.recovery()['status'], 'materialize')
+        with self.store._conn:
+            self.store._conn.execute("UPDATE proxy_decisions SET doug_override='Withdraw approval' WHERE id=?", (decision,))
+        from factory.state import FactoryStore
+        other = FactoryStore(self.cfg.state_db_path)
+        other.close()
+        self.assertEqual(self.recovery()['status'], 'draft')
+        self.assertIsNone(self.recovery()['review_receipt'])
+        revision = self.recovery()['revision']
+        other = FactoryStore(self.cfg.state_db_path)
+        other.close()
+        self.assertEqual(self.recovery()['revision'], revision)
+
+    def test_legacy_question_linked_only_when_uniquely_identified(self):
+        self.advance()
+        decision = self.store.record_proxy_decision(item='app', run_id=f"gap-recovery-{self.gap['id']}-r1",
+            source_role='gap_recovery', question='scope', decision_made='Legacy ask', why='scope', undo_how='none', now=42)
+        event = self.store.add_inbox_event(category='needs_you', item='app', summary='Legacy ask', detail='scope', now=42)
+        from factory.state import FactoryStore
+        other = FactoryStore(self.cfg.state_db_path)
+        try:
+            other.override_proxy_decision(decision, 'Keep scope')
+            self.assertNotIn(event, [e['id'] for e in other.list_inbox_events(unresolved_only=True)])
+        finally:
+            other.close()
+
+    def test_autonomous_restart_is_never_owner_authority(self):
+        self.advance()
+        with self.store._conn:
+            self.store._conn.execute("INSERT INTO gap_recovery_events(gap_id,revision,stage,payload,created_at) VALUES(?,?,?,?,?)",
+                (self.gap['id'], 1, 'diagnosed_restart', json.dumps(dict(source='duty_officer', note='Doug approves scope X')), 1))
+        from factory.gap_recovery_state import binding_directions
+        self.assertEqual(binding_directions(self.store, self.gap['id']), '(none recorded)')
+
+    def test_redraft_revises_rejected_spec_with_all_prior_reasons(self):
+        prompts = {}
+        for reason in ("First flaw in acceptance", "Second flaw in owners"):
+            step = self.recording(prompts, reason=reason)
+            for _ in range(3):
+                step()
+        self.recording(prompts)()
+        draft = prompts["draft"]
+        rejected = draft.split("Rejected draft (revise this, do not start over):\n", 1)[1]
+        self.assertTrue(rejected.startswith(_python_spec_text(self.repair).strip()[:60]))
+        self.assertIn("First flaw in acceptance", draft)
+        self.assertIn("Second flaw in owners", draft)
+
+    def test_authority_item_stays_pinned_across_redrafts(self):
+        self.store.upsert_item("other", "Other approved work")
+        self.store.attach_spec(validate_acceptance_spec(_python_spec_text("other"), approved_by="Doug"))
+        self.store.set_item_edges("other", depends_on=["app"])
+        prompts = {}
+        step = self.recording(prompts, reason="Acceptance skipped the real output")
+        for _ in range(3):
+            step()
+        self.assertEqual(self.recovery()["authority_item"], "app")
+        other = self.store.get_item("other")
+        def switch(stage, prompt, row):
+            prompts[stage] = prompt
+            data = json.loads(self.response(stage, prompt, row)[0])
+            data.update(authority_item="other", authority_sha256=other.spec_sha256)
+            return json.dumps(data), "codex"
+        self.assertEqual(advance_gap_recovery(self.disp, quotas=self.quotas, role_fn=switch), "retry")
+        self.assertIn("pinned to app", self.recovery()["last_error"])
+        self.assertNotIn(other.spec_sha256, prompts["draft"])
+
+    def test_lifetime_rejections_survive_restart_and_duty_officer_restarts_once(self):
+        from factory.gap_recovery_state import restart
+        self.cfg = replace(self.cfg, max_rounds_off_milestone=1)
+        self.disp = Dispatcher(self.cfg, self.store)
+        step = self.recording({}, reason="Whole-path acceptance incomplete")
+        for _ in range(3):
+            step()
+        self.assertEqual(self.recovery()["status"], "paused_diagnosis")
+        restart(self.store, self.gap["id"], "First steering", source="duty_officer")
+        self.assertEqual(self.recovery()["review_rejections"], 1)
+        with self.assertRaisesRegex(ValueError, "already restarted"):
+            restart(self.store, self.gap["id"], "Second steering", source="duty_officer")
+        for _ in range(3):
+            step()
+        self.assertEqual(self.recovery()["status"], "paused_diagnosis")
+        self.assertEqual(self.recovery()["review_rejections"], 2)
+        with self.assertRaisesRegex(ValueError, "already restarted"):
+            restart(self.store, self.gap["id"], "Third steering", source="duty_officer")
+        restart(self.store, self.gap["id"], "Human diagnosis")
+        self.assertEqual(self.recovery()["status"], "draft")
+
     def test_fabricated_hash_and_same_vendor_review_fail_closed(self):
         self.advance()
         def wrong(stage, prompt, row):
@@ -270,7 +434,10 @@ class GapRecoveryTests(unittest.TestCase):
         advance_gap_recovery(self.disp, role_fn=reserve)
         self.assertEqual(self.recovery()["status"], "parked_for_doug")
         decision = self.store.list_proxy_decisions()[0]
+        asks = lambda: [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
+        self.assertEqual(len(asks()), 1)
         self.store.override_proxy_decision(decision["id"], "Keep existing scope; use the already approved helper.")
+        self.assertEqual(asks(), [])  # Doug's answer closes the question it raised
         self.assertEqual(self.recovery()["status"], "draft")
         self.assertEqual(self.store.get_item("app").status, "parked_score_gap")
         self.assertIsNone(self.store.get_item(self.repair).spec_approved_by)

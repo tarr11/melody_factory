@@ -5,6 +5,7 @@ Find the smallest COMPLETE successful user path. Do not just cure the most recen
 For a target Build gap, require the published one-argument compiled Score lower to create a NONEMPTY artifact whose bytes depend on checked input, pass real Build sealing, and reject bad metadata/oversize output. Host may seed inputs, never finished outputs. Check payload construction, exact length and digest as well as input inspection. Do not assume new APIs until tracing the existing owners.
 Separate compiler/source facts from unexecuted hypotheses. Do not weaken existing runtime bounds, safety gates, purity, or acceptance. The implementation must retain a regression on the final candidate.
 Select a related approved authority spec and quote an exact clause; graph reachability alone does not authorize scope.
+Binding owner directions below are recorded authority: build on them and never narrow or drop scope for lack of an approval they record. If a rejected draft is shown, revise that draft: keep everything the rejections did not criticise and fix every listed rejection, rather than starting over.
 Return ONLY JSON: {"spec":"full exact spec text","authority_item":"id","authority_sha256":"exact hash","authority_clause":"exact quote","evidence":"whole-path diagnosis, current-source owners, reproduction and why prior checks missed it"}.
 Parent spec:
 {{parent_spec}}
@@ -12,6 +13,12 @@ Recorded gap:
 {{gap}}
 Previous diagnosis:
 {{parent_diagnosis}}
+Current verified owner directions (verbatim; corrections supersede earlier text):
+{{directions}}
+Rejected draft (revise this, do not start over):
+{{rejected_spec}}
+All prior cold-review rejections (oldest first):
+{{rejections}}
 Review/retry feedback:
 {{feedback}}
 Approved authority candidates:

@@ -308,19 +308,20 @@ def detect_steward_incidents(
         if (
             row.status == "paused_diagnosis"
             and not (row.park_reason or "").startswith("[Factory Plumbing]")
-            and not (row.diagnosis_note or "").startswith("[Duty Officer]")
             and (row.item, "paused_diagnosis") not in recently_handled_items
         ):
             latest_runs = store.list_runs_for_item(row.item, limit=1)
             last_rid = str(latest_runs[0]["run_id"]) if latest_runs else None
-            if last_rid and last_rid in already_diagnosed_paused_runs:
+            if (last_rid and last_rid in already_diagnosed_paused_runs
+                    and not (row.diagnosis_note or "").startswith("[Duty Officer]")):
                 continue
             incidents.append(
                 StewardIncident(
                     kind="paused_diagnosis",
                     item=row.item,
                     run_id=last_rid,
-                    summary=f"{row.item} paused after {row.consecutive_failures} failures ({row.last_failure_sig or 'unknown'})",
+                    summary=(f"{row.item} paused after {row.consecutive_failures} failures ({row.last_failure_sig or 'unknown'}). "
+                             f"Retained diagnosis and intervention evidence: {row.diagnosis_note or 'none'}"),
                     severity_round=max(2, row.round_count),
                 )
             )
@@ -330,6 +331,7 @@ def detect_steward_incidents(
         # 3. Coupled push-gate failure with unfinished siblings in the same group
         if (
             row.status in {"queued", "paused_diagnosis"}
+            and not (row.diagnosis_note or "").startswith("[Duty Officer]")
             and not (row.park_reason or "").startswith("[Factory Plumbing]")
             and row.item not in already_diagnosed_coupled_items
             and (row.last_failure_sig or "").startswith("gate_rc:")
@@ -873,6 +875,10 @@ def run_steward_sweep(
                 )
             continue
 
+        # A Duty pause established while diagnosis ran must not be bypassed by coupling.
+        fresh = store.get_item(row.item) if not is_fleet_incident else None
+        if inc.kind == "coupled_gate_failure" and (fresh is None or fresh != row):
+            continue
         dur = max(0.01, time.time() - t0)
         note_str = f"[Steward] {decision.diagnosis}" + (f" | fix: {decision.fix_scope}" if decision.fix_scope else "")
 

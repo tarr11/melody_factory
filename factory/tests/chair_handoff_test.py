@@ -108,3 +108,13 @@ class ChairHandoffTests(unittest.TestCase):
                 self.assertEqual(current_repair_directives(self.store, self.row), '')
         self.chair()
         self.assertTrue(current_repair_directives(self.store, self.row))
+
+    def test_spec_less_item_preserves_chair_directives_through_dispatch(self):
+        import hashlib
+        identity = hashlib.sha256(b"eng").hexdigest()
+        with self.store._conn:
+            self.store._conn.execute("UPDATE work_items SET spec_sha256=NULL, requires_spec=0 WHERE item='eng'")
+        self.row = self.store.get_item('eng')
+        self.chair(spec_sha256=identity)
+        self.review(spec_sha256=identity)
+        self.test_exact_ruling_survives_contradictory_steward_into_real_dispatch_brief()

@@ -138,18 +138,18 @@ def should_run_duty_audit(
     active_items = [
         it for it in items if it.status in {"queued", "running", "reviewing", "ready_to_land"}
     ]
-    if not active_items:
-        return (False, "no_active_work")
 
     # 1. Master is red and no MASTER-* repair item is active
     # Throttle 15m re-audits back to 90m when an unresolved Duty Officer factory_plumbing bug is already open
     # so a latched plumbing bug never drains frontier quota every 15m overnight.
-    open_factory_bug = any(
-        str(ev.get("category") or "") == "factory_plumbing"
+    open_bug_summaries = [
+        str(ev.get("summary") or "")
+        for ev in store.list_inbox_events(unresolved_only=True)
+        if str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
         and str(ev.get("item") or "") == "_fleet"
         and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
-        for ev in store.list_inbox_events(unresolved_only=True)
-    )
+    ]
+    open_factory_bug = bool(open_bug_summaries)
     red_recheck_sec = PERIODIC_INTERVAL_SEC if open_factory_bug else RED_MASTER_RECHECK_SEC
     master_failed = store.get_flag("master_deferred_failed") == "1"
     if master_failed:
@@ -160,15 +160,26 @@ def should_run_duty_audit(
         if not has_master_repair and since_last >= red_recheck_sec:
             return (True, "master_deferred_failed_without_repair")
 
-    # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock)
+    # 1b. A Score gap recovery hit paused_diagnosis (risk of silent fleet deadlock).
+    # A paused gap that already has an open Duty Officer factory-bug flag waits for that fix, not another audit.
     try:
-        paused_gap = store._conn.execute(
-            "SELECT gap_id FROM gap_recoveries WHERE status='paused_diagnosis' LIMIT 1"
-        ).fetchone()
+        paused_ids = [r[0] for r in store._conn.execute(
+            "SELECT gap_id FROM gap_recoveries WHERE status='paused_diagnosis' ORDER BY gap_id"
+        ).fetchall()]
     except Exception:
-        paused_gap = None
-    if paused_gap is not None and since_last >= RED_MASTER_RECHECK_SEC:
-        return (True, f"gap_recovery_paused_diagnosis:gap_id={paused_gap[0]}")
+        paused_ids = []
+    unflagged = [
+        gid for gid in paused_ids
+        if not any(f"gap_recovery_paused_diagnosis:gap_id={gid})" in s for s in open_bug_summaries)
+    ]
+    if unflagged and since_last >= RED_MASTER_RECHECK_SEC:
+        return (True, f"gap_recovery_paused_diagnosis:gap_id={unflagged[0]}")
+
+    paused = [it for it in items if it.status == "paused_diagnosis"]
+    if paused and since_last >= PERIODIC_INTERVAL_SEC:
+        return (True, "paused_items_without_progress")
+    if not active_items:
+        return (False, "no_active_work")
 
     # 2. Zero landings in the last 3 hours while work is active
     landed_recently = any(
@@ -293,6 +304,45 @@ def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=
         store.update_item_state(decision.item, status="paused_diagnosis",
             diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}", now=now)
         return True, f"Paused {decision.item} for intervention"
+
+
+def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *, now=None):
+    store = dispatcher.store
+    if not decision.item:
+        if proxy.record_id is not None:
+            with store._conn:
+                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                    ("proxy_decided" if proxy.action == "decide_and_continue" else "parked_for_doug", proxy.record_id))
+        return True, f"Fleet Proxy decision: {proxy.decision_made}"
+    with (dispatcher.config.state_db_path.parent / "tick.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False, "Deferred escalation: dispatcher tick is busy"
+        target = store.get_item(decision.item)
+        active = [r for r in store.list_active_runs() if r["item"] == decision.item]
+        if (target is None or target != items_before.get(decision.item)
+                or {r["run_id"] for r in active} != runs_before.get(decision.item, set())
+                or target.status not in {"queued", "paused_diagnosis", "parked_for_doug"}
+                or active):
+            return False, f"Deferred escalation of {decision.item}: item or active runs changed or remain active"
+        continuing = proxy.action == "decide_and_continue"
+        with store._conn:
+            store._conn.execute("BEGIN IMMEDIATE")
+            if store.get_item(decision.item) != target:
+                return False, "Deferred escalation: item changed before commit"
+            store._conn.execute(
+                """UPDATE work_items SET status=?, consecutive_failures=?, park_reason=?,
+                   diagnosis_note=?, updated_at=? WHERE item=?""",
+                ("queued" if continuing else "parked_for_doug",
+                 0 if continuing else target.consecutive_failures,
+                 None if continuing else proxy.decision_made,
+                 f"[Duty Officer -> Proxy]: {proxy.decision_made}",
+                 time.time() if now is None else now, decision.item))
+            if proxy.record_id is not None:
+                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                    ("proxy_decided" if continuing else "parked_for_doug", proxy.record_id))
+        return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
 
 
 def run_duty_audit(
@@ -424,8 +474,14 @@ def run_duty_audit(
         from . import gap_recovery_state
 
         note = (decision.fix_scope or decision.diagnosis or "Duty Officer diagnosed restart").strip()
-        gap_recovery_state.restart(store, decision.gap_id, note, now=ts)
-        applied_note = f"Restarted gap_id={decision.gap_id} recovery into drafting"
+        try:
+            gap_recovery_state.restart(store, decision.gap_id, note, now=ts, source="duty_officer")
+            applied_note = f"Restarted gap_id={decision.gap_id} recovery into drafting"
+        except (KeyError, ValueError) as exc:
+            applied_note = f"Refused restart of gap_id={decision.gap_id}: {exc}"
+            store.add_inbox_event(category="factory_plumbing", item="_fleet",
+                summary=f"Duty Officer restart of gap {decision.gap_id} refused: {exc}",
+                detail=note, push_notify=False, now=ts)
 
     elif decision.action == "flag_factory_bug":
         applied_note = f"[Factory Bug] {decision.diagnosis}"
@@ -433,13 +489,14 @@ def run_duty_audit(
         detail_txt = f"{decision.diagnosis}\n\nFix scope: {decision.fix_scope}\n\nEvidence: {decision.evidence}".strip()
         recent_events = store.list_inbox_events(unresolved_only=True)
         already_flagged = any(
-            str(ev.get("category") or "") == "factory_plumbing"
+            str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
             and str(ev.get("item") or "") == "_fleet"
-            and str(ev.get("summary") or "").startswith("Duty Officer flagged Factory bug")
-            and (ts - float(ev.get("created_at") or 0.0)) < 10800.0
+            and str(ev.get("summary") or "") == summary_txt
+            and str(ev.get("detail") or "") == detail_txt
             for ev in recent_events
         )
         if not already_flagged:
+            # Internal repair evidence belongs to Factory plumbing, not owner approval.
             store.add_inbox_event(
                 category="factory_plumbing",
                 item="_fleet",
@@ -486,31 +543,15 @@ def run_duty_audit(
             item=target_row,
             run_id=None,
             source_role="duty_officer",
+            defer_publication=True,
             question=decision.question_for_doug,
             recommendation=decision.recommendation or decision.diagnosis,
             now=ts,
         )
-        if p_dec.action == "decide_and_continue":
-            applied_note = f"[Product Proxy decided]: {p_dec.decision_made} (Why: {p_dec.why})"
-            if decision.item and store.get_item(decision.item) is not None:
-                store.update_item_state(
-                    decision.item,
-                    status="queued",
-                    consecutive_failures=0,
-                    park_reason=None,
-                    diagnosis_note=f"[Duty Officer -> Proxy]: {p_dec.decision_made}",
-                    now=ts,
-                )
-        else:
-            applied_note = f"[Proxy escalated to Owner ({p_dec.reserved_reason})]: {p_dec.decision_made}"
-            if decision.item and store.get_item(decision.item) is not None:
-                store.update_item_state(
-                    decision.item,
-                    status="parked_for_doug",
-                    park_reason=p_dec.decision_made,
-                    diagnosis_note=f"[Duty Officer -> Proxy reserved ({p_dec.reserved_reason})]: {p_dec.decision_made}",
-                    now=ts,
-                )
+        applied, applied_note = _apply_audited_escalation(
+            dispatcher, decision, p_dec, items_before, runs_before, now=now)
+        if not applied:
+            applied_action = "escalation_deferred"
 
     else:
         applied_note = "Factory healthy"

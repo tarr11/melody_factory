@@ -2,7 +2,7 @@
 
 *The autonomous software factory used to build [runmelody.dev](https://runmelody.dev).*
 
-A deterministic, SQLite-backed software factory that turns short, human-approved **Acceptance Specs** into verified commits on `master` — combining isolated git worktrees, cross-vendor adversarial review, a scope-enforcing Review Chair, closed-loop Thompson-sampling model routing, automatic Best-of-2 racing on serial bottlenecks, a Whole-Factory Duty Officer, autonomous gap recovery, and a strictly read-only Tailscale observability UI.
+A deterministic, SQLite-backed software factory that turns short, human-approved **Acceptance Specs** into verified commits on `master` — combining isolated git worktrees, cross-vendor adversarial review, a scope-enforcing Review Chair, closed-loop Thompson-sampling model routing, automatic Best-of-2 racing on serial bottlenecks, a Whole-Factory Duty Officer, autonomous gap recovery, and a read-only Tailscale observability UI.
 
 ---
 
@@ -58,7 +58,10 @@ flowchart LR
    - *What:* A zero-penalty `SCORE_GAP` exit (`42`) triggers Steward triage and a durable **draft → Product Proxy → independent cross-vendor spec review → materialize** pipeline bound to exact authority hashes, sweeping co-occurring subsystem gaps together when possible.
 10. **SQLite Plan Registry, R2 Backups & Read-Only Web UI (`factory/plan_registry.py`, `factory/backup.py`, `factory/web.py`)**
     - *Why:* Storing sprint tables and review logs in git caused constant merge conflicts and noisy history, while mutable web dashboards created an unaudited control plane.
-    - *What:* Keeps plans, debt, and review history in WAL-safe SQLite (with verified online **Cloudflare R2** snapshots) and serves a strictly read-only (`405` on all `POST`s) loopback/Tailscale UI covering `Moving`, `Specs`, `Plan`, `Debt`, `Proxy`, `Builds`, `Models` (`/telemetry`), and `Milestone`.
+    - *What:* Keeps plans, debt, and review history in WAL-safe SQLite (with verified online **Cloudflare R2** snapshots) and serves a read-only loopback/Tailscale UI covering `Moving`, `Specs`, `Plan`, `Debt`, `Proxy`, `Builds`, `Models` (`/telemetry`), and `Milestone`. Every `POST` returns `405` with one deliberate exception: `POST /push/subscribe` and `/push/unsubscribe` store or delete the calling device's own Web Push subscription (same Host/Origin checks plus a CSRF token, 4 KiB JSON cap, `https` endpoints on known push-service hosts only, at most 16 devices). Nothing in the factory can be steered through it.
+11. **Installable PWA & Landing Notifications (`factory/push.py`, `factory/web.py`)**
+    - *Why:* Knowing that work reached `master` meant opening the UI and looking.
+    - *What:* The UI ships a web manifest, service worker, and icon, so it installs to a phone's home screen; **Enable landing notifications** subscribes that device. After each successful landing the next tick launches a separate delivery process to send Web Push (RFC 8291 `aes128gcm` + RFC 8292 VAPID, via `cryptography` and `urllib` only) carrying the items' plain-English summaries and the short SHA. Each device keeps a durable cursor; interrupted sends may retry the same notification tag. Failed sends are logged, retried up to three attempts per event, then dropped. Delivery has its own lock and a 45-second process deadline, rotates devices and streams, and cannot block the dispatcher tick. `cryptography` is needed only for push operations; other CLI commands do not require it. The VAPID key is generated once beside the state DB (`web-push-vapid.pem`, `0600`). Browsers only allow push over HTTPS, so front the UI with an HTTPS reverse proxy (e.g. `tailscale serve`) and list its `host[:port]` in `web_extra_hosts`.
 
 ---
 
@@ -92,9 +95,10 @@ Every agent prompt lives as a standalone Markdown template in [`prompts/`](promp
 | `factory/proxy.py` | Decide-by-default Product Proxy + 5-red-line guardrail + Milestone Review Digest |
 | `factory/plan_registry.py` | SQLite release plan, debt register, and DAG validator |
 | `factory/backup.py` | Online `sqlite3.Connection.backup()` snapshotter + Cloudflare R2 upload & restore verification |
-| `factory/web.py` | Read-only loopback/Tailscale observability UI and `/api/status` JSON API |
+| `factory/web.py` | Read-only loopback/Tailscale observability UI, `/api/status` JSON API, PWA shell, and the push-subscription endpoint |
+| `factory/push.py` | Web Push encryption (RFC 8291), VAPID (RFC 8292), subscription validation, and once-per-landing notification delivery |
 | `factory/state.py` | Transactional SQLite WAL store, learning periods, and failure-scaled clock-hour estimator |
-| `factory/tests/` | Hermetic unit & integration test suite (`128` tests, ~14s) |
+| `factory/tests/` | Hermetic unit & integration test suite (`148` tests, ~18s) |
 
 Design proposals: [Versioned factory strategy experiments](docs/strategy-experiments.md) *(proposal, not active policy)*.
 
@@ -134,7 +138,7 @@ python3 -B -m factory.cli --config /path/to/factory.toml tick
 # 5. Snapshot SQLite and verify round-trip restore on Cloudflare R2
 python3 -B -m factory.cli --config /path/to/factory.toml backup-state --require-r2 --verify-r2
 
-# 6. Serve the read-only observability UI (loopback or Tailscale IP only)
+# 6. Serve the read-only observability UI (loopback or Tailscale IP only; `web_extra_hosts` admits an HTTPS front)
 python3 -B -m factory.cli --config /path/to/factory.toml serve-web
 ```
 

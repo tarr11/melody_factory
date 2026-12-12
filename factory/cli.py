@@ -29,9 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
     recovery_p = sub.add_parser("retry-gap-recovery", help="Resume diagnosed repair preparation with fresh approvals")
     recovery_p.add_argument("--gap-id", type=int, required=True)
     recovery_p.add_argument("--note", required=True)
+    recovery_p.add_argument("--authority", help="Pin the repair's authority item (an approved related spec)")
 
     sub.add_parser("status", help="Print live factory status, telemetry, and mobile inbox JSON")
-    sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %, and ROI JSON")
+    sub.add_parser("telemetry", help="Print quantified ETA, rejection breakdown, phase %%, and ROI JSON")
 
     sub.add_parser("learning-periods", help="List learning periods without changing routing")
     period_p = sub.add_parser("start-learning-period", help="Start fresh model learning; preserve historical evidence")
@@ -223,7 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             from .gap_recovery_state import restart
             with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                restart(store, args.gap_id, args.note)
+                restart(store, args.gap_id, args.note, authority_item=args.authority)
             print(f"recovery {args.gap_id} returned to drafting; fresh approvals required")
             return 0
 

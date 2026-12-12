@@ -523,6 +523,17 @@ CREATE TABLE IF NOT EXISTS plan_source_snapshots (
     content_text TEXT NOT NULL,
     imported_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    last_landing_id INTEGER NOT NULL,
+    last_needs_you_id INTEGER,
+    needs_you_failures INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
 """
 
 
@@ -546,6 +557,9 @@ def derive_item_group(
     return ("standalone", "Standalone Items")
 
 _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
+    ("inbox_events", "proxy_decision_id", "INTEGER"),
+    ("push_subscriptions", "last_needs_you_id", "INTEGER"),
+    ("push_subscriptions", "needs_you_failures", "INTEGER NOT NULL DEFAULT 0"),
     ("work_items", "estimated_hours", "REAL NOT NULL DEFAULT 1.0"),
     ("work_items", "review_verdict", "TEXT"),
     ("work_items", "review_reason", "TEXT"),
@@ -661,10 +675,65 @@ class FactoryStore:
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols.add(col)
+        # A subscription without a needs-you cursor (pre-existing at deploy) starts after the newest event,
+        # so old unresolved needs-you rows are never pushed.
+        self._conn.execute(
+            "UPDATE push_subscriptions SET last_needs_you_id = (SELECT COALESCE(MAX(id), 0) FROM inbox_events) "
+            "WHERE last_needs_you_id IS NULL"
+        )
         if "ewma_cost_usd" in existing_by_table.get("bandit_posteriors", set()):
             self._conn.execute(
                 "UPDATE bandit_posteriors SET ewma_cost_usd = COALESCE(ewma_cost_usd, 0.25)"
             )
+        # Legacy questions can be linked only when the original pair is unambiguous.
+        self._conn.execute("""
+            UPDATE inbox_events SET proxy_decision_id = (
+                SELECT p.id FROM proxy_decisions p
+                WHERE p.item=inbox_events.item AND p.decision_made=inbox_events.summary
+                  AND p.created_at=inbox_events.created_at)
+            WHERE category='needs_you' AND proxy_decision_id IS NULL
+              AND (SELECT COUNT(*) FROM proxy_decisions p
+                   WHERE p.item=inbox_events.item AND p.decision_made=inbox_events.summary
+                     AND p.created_at=inbox_events.created_at)=1
+              AND (SELECT COUNT(*) FROM inbox_events e
+                   WHERE e.item=inbox_events.item AND e.summary=inbox_events.summary
+                     AND e.created_at=inbox_events.created_at AND e.category='needs_you')=1
+        """)
+        self._record_gap_directions()
+
+    def _record_gap_directions(self, *, now: float | None = None) -> None:
+        """Copy each Doug override of a gap-recovery Proxy decision into that gap's append-only
+        'direction' events once (idempotent; also backfills overrides recorded before this existed)."""
+        rows = self._conn.execute(
+            """SELECT id, run_id, doug_override, created_at FROM proxy_decisions
+               WHERE source_role='gap_recovery' AND status='overridden_by_doug'
+               AND COALESCE(doug_override,'') != '' ORDER BY id"""
+        ).fetchall()
+        for row in rows:
+            match = re.fullmatch(r"gap-recovery-(\d+)-r(\d+)", str(row["run_id"] or ""))
+            if not match:
+                continue
+            gap_id, revision = int(match.group(1)), int(match.group(2))
+            seen = self._conn.execute(
+                """SELECT payload FROM gap_recovery_events WHERE gap_id=? AND stage='direction'
+                   AND json_extract(payload,'$.proxy_decision_id')=? ORDER BY id DESC LIMIT 1""",
+                (gap_id, row["id"]),
+            ).fetchone()
+            if seen and json.loads(seen["payload"]).get("text") == row["doug_override"]:
+                continue
+            self._conn.execute(
+                "INSERT INTO gap_recovery_events(gap_id,revision,stage,payload,created_at) VALUES(?,?,?,?,?)",
+                (gap_id, revision, "direction",
+                 json.dumps({"source": "doug", "proxy_decision_id": row["id"], "text": row["doug_override"]}),
+                 row["created_at"] if now is None else now),
+            )
+            self._conn.execute(
+                """UPDATE gap_recoveries SET status='draft', feedback=?, proxy_receipt=NULL,
+                   review_receipt=NULL, lease_token=NULL, lease_until=0, retry_at=0,
+                   revision=revision+1, updated_at=? WHERE gap_id=?
+                   AND status NOT IN ('dispatched','superseded','cancelled')""",
+                (f"Doug's recorded direction: {row['doug_override']}",
+                 time.time() if now is None else now, gap_id))
 
     def close(self) -> None:
         self._conn.close()
@@ -1981,6 +2050,14 @@ class FactoryStore:
                 "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ? WHERE id = ?",
                 (doug_direction.strip(), decision_id),
             )
+            # Resolve only the question tied to this exact decision.
+            self._conn.execute(
+                """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+                   WHERE category = 'needs_you' AND resolved = 0 AND proxy_decision_id = ?""",
+                (f"doug_override:proxy#{decision_id}", ts, decision_id),
+            )
+            if rec["source_role"] == "gap_recovery":
+                self._record_gap_directions(now=ts)
         # Penalize the product_proxy arm that guessed wrong so the bandit learns empirically
         if rec["proxy_pool"] not in {"injected-proxy", "mechanical"}:
             self.record_role_arm_outcome(
@@ -1996,16 +2073,6 @@ class FactoryStore:
                 now=ts,
             )
         if rec["source_role"] == "gap_recovery":
-            with self._conn:
-                recovery = self._conn.execute(
-                    "SELECT * FROM gap_recoveries WHERE ('gap-recovery-' || gap_id || '-r' || revision) = ?",
-                    (rec.get("run_id"),)).fetchone()
-                if recovery and recovery["status"] == "parked_for_doug":
-                    self._conn.execute(
-                        """UPDATE gap_recoveries SET status='draft', feedback=?, proxy_receipt=NULL,
-                           review_receipt=NULL, lease_token=NULL, lease_until=0, retry_at=0, updated_at=?
-                           WHERE gap_id=?""",
-                        (f"Doug's recorded direction: {doug_direction.strip()}", ts, recovery["gap_id"]))
             return rec
         self.update_item_state(
             str(rec["item"]),
@@ -2089,6 +2156,85 @@ class FactoryStore:
             d["step_timings"] = json.loads(d["step_timings_json"])
             out.append(d)
         return out
+
+    def _successful_landings(self, where: str, order: str, params: tuple[int, ...]) -> list[dict[str, Any]]:
+        """Landings that reached master (gate passed, landed sha recorded): what the push and the feed report."""
+        rows = self._conn.execute(
+            "SELECT id, landed_sha, items_json, created_at FROM landings "
+            f"WHERE {where} AND gate_exit_code = 0 AND landed_sha IS NOT NULL AND landed_sha != '' "
+            f"ORDER BY id {order} LIMIT ?",
+            params,
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "landed_sha": str(r["landed_sha"]),
+                "items": json.loads(r["items_json"]),
+                "created_at": float(r["created_at"]),
+            }
+            for r in rows
+        ]
+
+    def list_successful_landings_after(self, landing_id: int, *, limit: int) -> list[dict[str, Any]]:
+        return self._successful_landings("id > ?", "ASC", (int(landing_id), int(limit)))
+
+    def list_recent_successful_landings(self, *, limit: int) -> list[dict[str, Any]]:
+        """Newest first."""
+        return self._successful_landings("1 = 1", "DESC", (int(limit),))
+
+    def upsert_push_subscription(self, *, endpoint: str, p256dh: str, auth: str, max_subscriptions: int, now: float | None = None) -> bool:
+        """Store one Web Push subscription; a new one starts after the newest landing and inbox event so history is never replayed.
+
+        Returns False (storing nothing) when the endpoint is new and the table is already full.
+        """
+        ts = time.time() if now is None else now
+        with self._conn:
+            known = self._conn.execute("SELECT 1 FROM push_subscriptions WHERE endpoint = ?", (endpoint,)).fetchone()
+            count = self._conn.execute("SELECT COUNT(*) AS n FROM push_subscriptions").fetchone()["n"]
+            if known is None and int(count) >= int(max_subscriptions):
+                return False
+            self._conn.execute(
+                """
+                INSERT INTO push_subscriptions (endpoint, p256dh, auth, last_landing_id, last_needs_you_id, failures, created_at)
+                VALUES (?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM landings), (SELECT COALESCE(MAX(id), 0) FROM inbox_events), 0, ?)
+                ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth
+                """,
+                (endpoint, p256dh, auth, ts),
+            )
+        return True
+
+    def delete_push_subscription(self, endpoint: str) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
+
+    def list_push_subscriptions(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM push_subscriptions ORDER BY created_at ASC, endpoint ASC").fetchall()
+        return [dict(r) for r in rows]
+
+    # Each notification stream's (cursor column, failure-count column) on push_subscriptions.
+    PUSH_STREAM_COLUMNS = {
+        "landing": ("last_landing_id", "failures"),
+        "needs_you": ("last_needs_you_id", "needs_you_failures"),
+    }
+
+    def set_push_progress(self, endpoint: str, *, stream: str, last_id: int, failures: int) -> None:
+        """Advance one subscription's cursor and failure count for one stream (`landing` or `needs_you`)."""
+        cursor, failures_col = self.PUSH_STREAM_COLUMNS[stream]
+        with self._conn:
+            self._conn.execute(
+                f"UPDATE push_subscriptions SET {cursor} = ?, {failures_col} = ? WHERE endpoint = ?",
+                (int(last_id), int(failures), endpoint),
+            )
+
+    def list_open_needs_you(self, *, after_id: int = 0, notify_only: bool = False, limit: int = 100) -> list[dict[str, Any]]:
+        """Unresolved needs-you inbox events (oldest first): what the decision push and the feed report."""
+        extra = " AND push_notify = 1" if notify_only else ""
+        rows = self._conn.execute(
+            "SELECT id, item, summary, created_at FROM inbox_events "
+            f"WHERE id > ? AND category = 'needs_you' AND resolved = 0{extra} ORDER BY id ASC LIMIT ?",
+            (int(after_id), int(limit)),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def update_item_state(
         self,
@@ -2227,13 +2373,14 @@ class FactoryStore:
         detail: str,
         push_notify: bool,
         now: float,
+        proxy_decision_id: int | None = None,
     ) -> int:
         cur = self._conn.execute(
             """
-            INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
+            INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at, proxy_decision_id)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
             """,
-            (category, item, summary, detail, 1 if push_notify else 0, now),
+            (category, item, summary, detail, 1 if push_notify else 0, now, proxy_decision_id),
         )
         return int(cur.lastrowid or 0)
 
@@ -2246,6 +2393,7 @@ class FactoryStore:
         detail: str,
         push_notify: bool = False,
         now: float | None = None,
+        proxy_decision_id: int | None = None,
     ) -> int:
         ts = time.time() if now is None else now
         with self._conn:
@@ -2256,6 +2404,7 @@ class FactoryStore:
                 detail=detail,
                 push_notify=push_notify,
                 now=ts,
+                proxy_decision_id=proxy_decision_id,
             )
 
     def resolve_inbox_event(self, event_id: int, resolution: str, *, now: float | None = None) -> None:
