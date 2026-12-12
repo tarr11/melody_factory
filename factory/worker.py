@@ -381,6 +381,7 @@ def write_worker_brief(
     base_sha: str = "origin/master",
     prior_review: dict[str, Any] | None = None,
     settled_out_of_bounds: list[dict[str, str]] | None = None,
+    repair_directives: str = "",
 ) -> Path:
     """Write sealed brief outside the repo under `<runs_dir>/<run_id>/brief.md`."""
     run_dir = config.effective_runs_dir / run_id
@@ -389,9 +390,12 @@ def write_worker_brief(
     allowed = ", ".join(row.allowed_languages) if row.allowed_languages else "as scoped"
 
     extra_sections: list[str] = []
+    if repair_directives:
+        extra_sections.append(repair_directives)
     if row.diagnosis_note:
         extra_sections.append(f"## Prior Diagnosis / Feedback\n{row.diagnosis_note}\n")
-    framed_rejection = filter_and_frame_prior_rejection(row, prior_review)
+    # The adjudicated ruling bypasses the diagnosis-derived sentence filter.
+    framed_rejection = None if repair_directives else filter_and_frame_prior_rejection(row, prior_review)
     if framed_rejection:
         extra_sections.append(framed_rejection)
     if settled_out_of_bounds:

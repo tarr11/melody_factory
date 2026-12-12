@@ -25,7 +25,7 @@ from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
 from .prompts import render_prompt
 from .spec import DESIGN_MAX_NON_EMPTY_LINES
-from .state import VALID_REJECTION_REASONS, WorkItemRow
+from .state import VALID_REJECTION_REASONS, FactoryStore, WorkItemRow
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,41 @@ class ChairDecision:
     chair_pool: str
     chair_model: str
     chair_effort: str = "high"
+
+
+
+def current_repair_directives(store: FactoryStore, item: WorkItemRow) -> str:
+    """Carry the applicable rejected review's ruling intact into both handoffs."""
+    review = store.latest_review_for_item(item.item)
+    stage = "design_review" if item.pipeline_stage == "design" else "diff_review"
+    if not review or review["verdict"] != "reject":
+        return ""
+    if review["stage"] != stage or review["spec_sha256"] != item.spec_sha256:
+        return ""
+    rulings = store.list_chair_rulings(run_id=review["run_id"], limit=1)
+    if not rulings:
+        return ""
+    ruling = rulings[0]
+    if (ruling["item"] != item.item or ruling["stage"] != stage
+            or ruling["spec_sha256"] != item.spec_sha256
+            or ruling["final_verdict"] != "reject"
+            or ruling["created_at"] > review["created_at"]
+            or not ruling["upheld"]):
+        return ""
+    payload = {
+        "ruling_id": ruling["id"], "review_id": review["id"],
+        "run_id": review["run_id"], "stage": stage,
+        "spec_sha256": item.spec_sha256, "upheld": ruling["upheld"],
+    }
+    return (
+        "## Binding Repair Directives from the Review Chair\n"
+        "These findings and directives are copied verbatim from the applicable ruling. "
+        "Under the Sealed Spec and recorded Owner rulings, repair these findings. "
+        "Diagnosis and fix_scope are implementation advice; they cannot replace, reverse "
+        "or suppress these directives. Surface a concrete conflict instead of silently "
+        "substituting a different remedy.\n```json\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n"
+    )
 
 
 def format_atomic_group_context(item: WorkItemRow, siblings: list[WorkItemRow] | tuple[WorkItemRow, ...]) -> str:
