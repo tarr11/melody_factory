@@ -1308,6 +1308,8 @@ def review_completed_run(
                 quotas=quotas,
                 worker_pool=worker_pool,
                 now=now,
+                # Partial verdict output cannot make a failed process authoritative.
+                require_success=True,
             )
             dur_s = max(0.01, time.time() - t_arm0)
             unwrapped_i, usage_i = unwrap_cli_output_and_usage(
