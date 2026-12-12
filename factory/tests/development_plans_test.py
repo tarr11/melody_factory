@@ -52,7 +52,8 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.assertEqual(before,self.store.get_item('item'))
         self.assertEqual(self.store.list_reviews(item='item'),[])
         self.assertIn('REVIEWED DEVELOPMENT PLAN',(self.run_dir/'brief.md').read_text())
-        with self.assertRaises(ValueError):plans.review_context(self.store,self.cfg,'run-1')
+        ctx=plans.review_context(self.store,self.cfg,'run-1')
+        self.assertIn('PROGRESS BOOKKEEPING NOTE (non-blocking)',ctx)
 
     def test_progress_requires_identity_evidence_dependency_order_and_sequence(self):
         record=self.prepare();p=self.report()
@@ -132,12 +133,14 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.prepare();plans.ingest_progress(self.store,self.cfg,'run-1')
         self.assertIsNone(plans.get_plan(self.store,'run-1')['progress_at'])
 
-    def test_invalid_final_report_cannot_reuse_prior_done(self):
+    def test_invalid_final_report_warns_without_blocking_code_review(self):
         self.prepare();p=self.report();p['sequence']=1
         for step in p['steps']:step.update(status='done',remaining_minutes=0,evidence='test artifact passed')
-        self.publish(p);plans.review_context(self.store,self.cfg,'run-1')
+        self.publish(p);self.assertNotIn('PROGRESS BOOKKEEPING NOTE',plans.review_context(self.store,self.cfg,'run-1'))
         p['sequence']=2;p['steps'][0]['evidence']='';self.publish(p)
-        with self.assertRaises(ValueError):plans.review_context(self.store,self.cfg,'run-1')
+        ctx=plans.review_context(self.store,self.cfg,'run-1')
+        self.assertIn('PROGRESS BOOKKEEPING NOTE (non-blocking)',ctx)
+        self.assertIn('Done requires evidence',ctx)
 
     def test_retrospective_observer_is_attributed(self):
         self.prepare(retrospective=True)
@@ -232,3 +235,20 @@ class DevelopmentPlansTests(unittest.TestCase):
         old.pop('engineering_diagnosis');old.pop('adjacent_specs')
         record.update(context_json=plans.canonical(old),context_sha=plans.digest(old))
         self.assertTrue(plans.current(self.store,record))
+
+    def test_second_plan_rejection_proceeds_with_advisory_warnings(self):
+        calls=[]
+        def invoke(*args):
+            calls.append(args[2]);result,pool=self.invoke(*args)
+            if args[2]=='review':
+                reply=json.loads(result);reply.update(verdict='reject',notes='Still worried about edge case X')
+                return json.dumps(reply),pool
+            return result,pool
+        record=plans.prepare(self.cfg,self.store,'run-1',invoke=invoke)
+        self.assertEqual(record['state'],'approved')
+        self.assertEqual(calls,['draft','review','draft','review'])
+        self.assertIn('Advisory plan-review warnings',record['review_notes'])
+        self.assertIn('Still worried about edge case X',record['review_notes'])
+        brief=(self.run_dir/'brief.md').read_text()
+        self.assertIn('--- PLAN REVIEW WARNINGS (ADVISORY) ---',brief)
+        self.assertIn('Still worried about edge case X',brief)

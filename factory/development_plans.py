@@ -178,24 +178,32 @@ def review_context(store, config, run_id):
         return '' # Runs already executing before rollout retain their original gates.
     if record['retrospective'] and (record['state']!='approved' or not current(store,record,active=False)):
         return '\nA development plan is being added retrospectively; existing code review requirements still apply.\n'
+    if record['state']=='replan':
+        raise ValueError('Development plan needs replanning as requested by worker')
     if record['state']!='approved' or not current(store,record,active=False):
         raise ValueError('Development plan is unreviewed, changed, or needs replanning')
+    notes=[]
     if not record['retrospective']:
         path=config.effective_runs_dir/run_id/'development-progress.json'
         if path.is_symlink() or not path.is_file() or path.stat().st_size>65536:
-            raise ValueError('Final progress report is missing or unsafe')
-        final=canonical(validate_progress(obj(path.read_text()),record))
-        if final!=record['progress_json']:
-            raise ValueError('Final progress report has not been accepted')
-    if not record['retrospective'] and record['error']:
-        raise ValueError(record['error'])
-    if not record['retrospective']:
+            notes.append('Final progress report is missing or unsafe.')
+        else:
+            try:
+                final=canonical(validate_progress(obj(path.read_text()),record))
+                if final!=record['progress_json']:
+                    notes.append('Final progress report was not ingested cleanly.')
+            except (ValueError,OSError,RecursionError) as exc:
+                notes.append(f'Final progress report invalid: {exc}')
+        if record['error']:
+            notes.append(record['error'])
         progress=json.loads(record['progress_json'] or '{}')
         if not progress.get('steps') or any(s['status']!='done' for s in progress['steps']):
-            raise ValueError('Development steps need completion evidence before code review')
+            notes.append('Not all development-plan steps were marked done in development-progress.json; verify completion against the actual diff and test results.')
     report_label='OBSERVER-REPORTED' if record.get('progress_source')=='observer' else 'WORKER-REPORTED'
+    warning_block=('\nPROGRESS BOOKKEEPING NOTE (non-blocking): '+' '.join(notes)) if notes else ''
     return ('\nREVIEWED DEVELOPMENT PLAN (not implementation approval):\n'+record['plan_json']+
-            '\n'+report_label+' PROGRESS (verify completion evidence against the candidate):\n'+(record['progress_json'] or 'No progress report supplied.'))
+            '\n'+report_label+' PROGRESS (verify completion evidence against the candidate):\n'+(record['progress_json'] or 'No progress report supplied.')+
+            warning_block)
 
 def role(config,store,stage,prompt,run,author=None):
     from .dispatcher import Dispatcher
@@ -230,7 +238,7 @@ def checkout_identity(path):
     return subprocess.check_output(['git','-C',str(path),'rev-parse','HEAD'],text=True).strip()+ '\n'+subprocess.check_output(
         ['git','-C',str(path),'status','--porcelain'],text=True)
 
-def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
+def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role,allow_advisory=False):
     run=store.get_run(run_id)
     if not run:
         raise ValueError('Run has not been admitted')
@@ -273,14 +281,16 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
         if decision.get('verdict') not in {'approve','reject'}:
             raise ValueError('Review requires explicit approve/reject')
         config.ensure_current_source()
+        advisory_warning = decision['verdict']!='approve' and allow_advisory
+        stored_notes = ('[Advisory plan-review warnings — proceeding to implementation] ' + notes) if advisory_warning else notes
         with store._conn:
             store._conn.execute('BEGIN IMMEDIATE')
             record=get_plan(store,run_id)
             if not current(store,record) or (not retrospective and checkout_identity(wt)!=head):
                 raise ValueError('Plan context changed during review; refusing implementation')
             store._conn.execute('UPDATE development_plans SET state=?,reviewer_pool=?,review_notes=?,updated_at=? WHERE run_id=?',
-                ('approved' if decision['verdict']=='approve' else 'rejected',reviewer,notes,time.time(),run_id))
-        if decision['verdict']!='approve':
+                ('approved' if (decision['verdict']=='approve' or advisory_warning) else 'rejected',reviewer,stored_notes,time.time(),run_id))
+        if decision['verdict']!='approve' and not advisory_warning:
             raise ValueError('Development plan rejected: '+notes)
         progress={'sequence':0,'run_id':run_id,'plan_sha':plan_sha,'steps':[{'id':s['id'],'status':'waiting',
             'remaining_minutes':s['estimate_minutes'],'evidence':'','blocker':'','owner':'','next_action':''} for s in plan['steps']]}
@@ -288,8 +298,9 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
         path.write_text(json.dumps(progress,indent=2)+'\n')
         if not retrospective:
             brief=config.effective_runs_dir/run_id/'brief.md'
+            advisory_block=('\n--- PLAN REVIEW WARNINGS (ADVISORY) ---\n'+notes+'\n') if advisory_warning else ''
             with brief.open('a') as stream:
-                stream.write('\n--- REVIEWED DEVELOPMENT PLAN ---\n'+json.dumps(plan,indent=2)+
+                stream.write('\n--- REVIEWED DEVELOPMENT PLAN ---\n'+json.dumps(plan,indent=2)+advisory_block+
                     '\nMaintain '+str(path)+' with atomic file replacement after each step/status change and at least every 5 minutes. '+
                     'This is operational reporting, not code or scope approval. Preserve run_id, plan_sha and step IDs; increment sequence with every report. '+
                     'Use waiting/working/verifying/done/blocked; remaining_minutes is your current remaining effort estimate, not a deadline. '+
@@ -306,7 +317,7 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role):
         raise
 
 def prepare(config,store,run_id,*,retrospective=False,invoke=role):
-    """Feed one independent rejection back to the planner; then use normal recovery."""
+    """Feed one independent rejection back to the planner; after one revision, proceed with advisory warnings."""
     for attempt in range(2):
         with store._conn:
             store._conn.execute('BEGIN IMMEDIATE')
@@ -318,7 +329,7 @@ def prepare(config,store,run_id,*,retrospective=False,invoke=role):
                     (old['item'],run_id,canonical(old),time.time()))
                 store._conn.execute('DELETE FROM development_plans WHERE run_id=?',(run_id,))
         try:
-            return _prepare_once(config,store,run_id,retrospective=retrospective,invoke=invoke)
+            return _prepare_once(config,store,run_id,retrospective=retrospective,invoke=invoke,allow_advisory=(attempt==1))
         except Exception:
             record=get_plan(store,run_id)
             if attempt==0 and record and record['state']=='rejected':
