@@ -1025,21 +1025,23 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                     time.sleep(0.05)
                 time.sleep(0.05)
 
-                # First test flaky reviewer raising RuntimeError -> run recovers cleanly without burning round_count!
+                # A review outage retains this candidate and round without launching implementation.
                 def _flaky_rev(_p, _i, _u):
                     raise RuntimeError("transient reviewer timeout")
 
                 t_flaky = disp.tick(quotas=healthy_q, reviewer_fn=_flaky_rev)
-                self.assertEqual(t_flaky.reaped[0]["state"], "queued")
-                # Restored to 0 on reap, then immediately re-dispatched in same tick as Round 1 (not Round 2!)
+                self.assertEqual(t_flaky.reaped[0]["state"], "reviewing")
+                self.assertEqual(t_flaky.dispatched, ())
                 self.assertEqual(store.get_item("R47-55.01").round_count, 1)
                 self.assertEqual(store.get_item("R47-55.01").consecutive_failures, 0)
-                # Note: tick() immediately re-dispatched the recovered design item -> wait for it
-                d_run2 = t_flaky.dispatched[0]
-                d_exit2 = cfg.effective_runs_dir / d_run2 / "exit.json"
-                while time.time() < deadline and not d_exit2.is_file():
-                    time.sleep(0.05)
-                time.sleep(0.05)
+                self.assertEqual([r["run_id"] for r in store.list_active_runs()], [d_run_id])
+                pinned_head = store.get_run(d_run_id)["head_sha"]
+                self.assertTrue(pinned_head)
+                second_timeout = disp.tick(quotas=healthy_q, reviewer_fn=_flaky_rev)
+                self.assertEqual(second_timeout.dispatched, ())
+                self.assertEqual(store.get_run(d_run_id)["head_sha"], pinned_head)
+                self.assertEqual(len([p for p in store.list_phase_spans(run_id=d_run_id)
+                    if p["phase"] == "worker_exec"]), 1)
 
                 # Now design review approves -> advances to pipeline_stage='build', demotes task_class
                 # to single_module_rust, and DOES NOT land or dispatch build until Doug approves spec!

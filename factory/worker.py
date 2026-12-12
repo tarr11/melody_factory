@@ -30,7 +30,7 @@ from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
-from .usage import unwrap_cli_output_and_usage
+from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, is_proc_zombie
 
 REBASE_CONFLICT_RC = 74
@@ -619,6 +619,24 @@ def _is_run_still_alive(dispatcher: Any, run: dict[str, Any], *, exit_file: Path
     return bool(dispatcher._is_pgid_alive(pgid))
 
 
+def _retire_superseded_review(store: FactoryStore, run: dict[str, Any], *, now: float | None) -> str | None:
+    current = store.get_run(str(run["run_id"]))
+    if current is None or current["status"] != "running":
+        return "stopped"
+    if not current.get("head_sha"):
+        return None
+    row = store.get_item(str(run["item"]))
+    if (row is not None and row.status in {"running", "reviewing"}
+            and row.pipeline_stage == current["stage"] and row.round_count == current["round_number"]):
+        return None
+    # This worker has exited. Retire its review ownership without signalling a
+    # process or changing a winner's state, newer round, or explicit pause.
+    store.finish_run_record(str(run["run_id"]), status="stopped", exit_code=-2,
+        failure_class="review_superseded", now=now)
+    store.release_worktree_lock(str(run["worktree_slug"]), run_id=str(run["run_id"]))
+    return row.status if row is not None else "stopped"
+
+
 def poll_and_advance_runs(
     dispatcher: Any,
     *,
@@ -646,6 +664,10 @@ def poll_and_advance_runs(
         if _is_run_still_alive(dispatcher, run, exit_file=exit_file):
             store.update_run_heartbeat(run_id, current_phase=phase, pc_job_id=pc_job_id, now=now)
             continue
+        superseded = _retire_superseded_review(store, run, now=now)
+        if superseded is not None:
+            outcomes.append({"run_id": run_id, "item": item_id, "state": superseded})
+            continue
         ended_at = time.time() if now is None else now
         exit_code = 137
         if exit_file.is_file():
@@ -659,23 +681,24 @@ def poll_and_advance_runs(
         total_exec = max(0.0, ended_at - started_at)
         capped_cargo = min(cargo_secs, total_exec * 0.95) if cargo_secs > 0 else 0.0
         worker_only_end = started_at + (total_exec - capped_cargo)
-        store.record_phase_span(
-            run_id=run_id,
-            item=item_id,
-            phase="worker_exec",
-            started_at=started_at,
-            ended_at=worker_only_end,
-            detail=f"exit={exit_code}",
-        )
-        if capped_cargo > 0.0:
+        if not run.get("head_sha"):
             store.record_phase_span(
                 run_id=run_id,
                 item=item_id,
-                phase="pc_cargo",
-                started_at=worker_only_end,
-                ended_at=ended_at,
-                detail=pc_job_id or "",
+                phase="worker_exec",
+                started_at=started_at,
+                ended_at=worker_only_end,
+                detail=f"exit={exit_code}",
             )
+            if capped_cargo > 0.0:
+                store.record_phase_span(
+                    run_id=run_id,
+                    item=item_id,
+                    phase="pc_cargo",
+                    started_at=worker_only_end,
+                    ended_at=ended_at,
+                    detail=pc_job_id or "",
+                )
 
         head_proc = subprocess.run(
             ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
@@ -700,6 +723,23 @@ def poll_and_advance_runs(
         )
         if gap_receipt is not None:
             exit_code = 42
+        dirty_review = False
+        if run.get("head_sha"):
+            status = subprocess.run(["git", "-C", str(wt_path), "status", "--porcelain"],
+                capture_output=True, text=True, check=False)
+            dirty_review = status.returncode != 0 or bool(status.stdout.strip())
+        if run.get("head_sha") and (head_sha != run["head_sha"] or exit_code != 0 or dirty_review):
+            note = "Completed review candidate or exit receipt changed; inspect before resuming"
+            store.finish_run_record(run_id, status="reviewer_error", exit_code=-2,
+                failure_class="review_candidate_changed", now=now)
+            store.release_worktree_lock(slug, run_id=run_id)
+            row = store.get_item(item_id)
+            if row is not None and row.status in {"running", "reviewing"}:
+                store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note, now=now)
+            store.add_inbox_event(category="factory_plumbing", item=item_id,
+                summary=note, detail=f"run={run_id} pinned={run['head_sha']} observed={head_sha}", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": "paused_diagnosis"})
+            continue
         base_sha = str(run.get("base_sha") or "")
         wall_minutes = max(0.1, total_exec / 60.0)
 
@@ -709,22 +749,32 @@ def poll_and_advance_runs(
         w_res_txt = (run_dir_p / "worker_result.txt").read_text(encoding="utf-8", errors="replace") if (run_dir_p / "worker_result.txt").is_file() else ""
         w_log_txt = (run_dir_p / "worker.log").read_text(encoding="utf-8", errors="replace")[-16_000:] if (run_dir_p / "worker.log").is_file() else ""
         codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
-        _unw, w_usage = unwrap_cli_output_and_usage(
-            w_res_txt if w_res_txt.strip() else w_log_txt,
-            log_text=w_log_txt,
-            pool=pool_id,
-            model=model_id,
-            cards=cfg.model_cards,
-            codex_session_dir=codex_sdir,
-            started_at=float(run.get("started_at") or 0.0) or None,
-        )
-        quota_before = run.get("quota_before_pct")
-        quota_after = quotas[pool_id].remaining_pct if (quotas and pool_id in quotas) else None
-        quota_delta = (
-            max(0.0, float(quota_before) - float(quota_after))
-            if (quota_before is not None and quota_after is not None)
-            else 0.0
-        )
+        if run.get("head_sha"):
+            w_usage = UsageMetrics(
+                uncached_input_tokens=int(run.get("input_tokens") or 0),
+                cached_tokens=int(run.get("cached_tokens") or 0),
+                cache_write_tokens=int(run.get("cache_write_tokens") or 0),
+                output_tokens=int(run.get("output_tokens") or 0),
+                est_cost_usd=float(run.get("est_cost_usd") or 0.0),
+            )
+            quota_delta = float(run.get("quota_delta_pct") or 0.0)
+        else:
+            _unw, w_usage = unwrap_cli_output_and_usage(
+                w_res_txt if w_res_txt.strip() else w_log_txt,
+                log_text=w_log_txt,
+                pool=pool_id,
+                model=model_id,
+                cards=cfg.model_cards,
+                codex_session_dir=codex_sdir,
+                started_at=float(run.get("started_at") or 0.0) or None,
+            )
+            quota_before = run.get("quota_before_pct")
+            quota_after = quotas[pool_id].remaining_pct if (quotas and pool_id in quotas) else None
+            quota_delta = (
+                max(0.0, float(quota_before) - float(quota_after))
+                if (quota_before is not None and quota_after is not None)
+                else 0.0
+            )
 
         score_loc, rust_loc = (
             compute_diff_loc_deltas(wt_path, base_sha, head_sha)
@@ -808,6 +858,10 @@ def poll_and_advance_runs(
         assert row is not None
         is_design_run = (str(run.get("stage") or row.pipeline_stage) == "design")
         rev_stage = "design_review" if is_design_run else "diff_review"
+        store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
+            input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,
+            cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
+            est_cost_usd=w_usage.est_cost_usd, now=now)
         store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
         pending_reviews.append(
             {
@@ -882,6 +936,10 @@ def poll_and_advance_runs(
         rust_loc = job["rust_loc"]
         row = store.get_item(item_id) or job["row"]
         is_design_run = job["is_design_run"]
+        superseded = _retire_superseded_review(store, run, now=now)
+        if superseded is not None:
+            outcomes.append({"run_id": run_id, "item": item_id, "state": superseded})
+            continue
 
         if rev_exc is not None or rev_opt is None:
             exc = rev_exc or RuntimeError("missing review result")
@@ -893,32 +951,14 @@ def poll_and_advance_runs(
                 ended_at=rev_t1,
                 detail=f"reviewer_error:{type(exc).__name__}",
             )
-            store.release_worktree_lock(slug, run_id=run_id)
-            store.finish_run_record(
-                run_id,
-                status="reviewer_error",
-                exit_code=-2,
-                head_sha=head_sha,
-                quota_delta_pct=quota_delta,
-                failure_class=f"reviewer_error:{type(exc).__name__}",
-                now=now,
-            )
-            other_active = any(
-                str(r.get("item")) == item_id and str(r.get("run_id")) != run_id
-                for r in store.list_active_runs()
-            )
-            if not other_active:
-                store.update_item_state(
-                    item_id,
-                    status="queued",
-                    round_count=max(0, row.round_count - 1),
-                    now=now,
-                )
+            # Keep the completed candidate owned by this run. A review outage is
+            # not a new implementation round; the next tick retries its review.
+            store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
             outcomes.append(
                 {
                     "run_id": run_id,
                     "item": item_id,
-                    "state": "running" if other_active else "queued",
+                    "state": "reviewing",
                     "reviewer_error": str(exc)[:200],
                 }
             )
