@@ -34,7 +34,7 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
-from .prompts import render_prompt
+from .prompts import MAX_REVIEW_DIFF_CHARS, render_prompt, review_diff_context
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
     DESIGN_MAX_BYTES,
@@ -51,7 +51,6 @@ _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("production raise NotImplementedError", re.compile(r"\braise\s+NotImplementedError\b")),
 )
 _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
-MAX_REVIEW_DIFF_CHARS: int = 400_000
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
 
@@ -756,6 +755,8 @@ def build_cold_review_prompt(
     memory_index_text: str = "",
     worktree_path: Path | None = None,
     changed_paths: tuple[str, ...] = (),
+    base_sha: str = "",
+    head_sha: str = "",
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
@@ -782,22 +783,10 @@ def build_cold_review_prompt(
             f"{memory_index_text.strip()[:16_000]}\n"
             "--- END SHARED MEMORY INDEX ---\n\n"
         )
-    wt_header = ""
-    if worktree_path is not None:
-        paths_str = ", ".join(changed_paths[:30]) if changed_paths else "(see diff stat)"
-        wt_header = f"Worktree path (read-only): {worktree_path}\nChanged files: {paths_str}\n"
-    if len(unified_diff) <= max_diff_chars:
-        clipped_diff = unified_diff
-    else:
-        wt_notice = (
-            f" — YOU MUST READ THE FULL CHANGED FILES DIRECTLY IN {worktree_path} BEFORE ISSUING A VERDICT"
-            if worktree_path is not None
-            else ""
-        )
-        clipped_diff = (
-            unified_diff[:max_diff_chars]
-            + f"\n... [diff truncated at {max_diff_chars} chars{wt_notice}] ...\n"
-        )
+    wt_header, clipped_diff = review_diff_context(
+        unified_diff, worktree_path=worktree_path, changed_paths=changed_paths,
+        base_sha=base_sha, head_sha=head_sha, max_diff_chars=max_diff_chars,
+    )
     allowed = ", ".join(item.allowed_languages) if item.allowed_languages else "unrestricted"
     reason_enum = (
         '"none" | "workaround" | "overengineering" | "stub_or_mock" | '
@@ -1255,6 +1244,8 @@ def review_completed_run(
         memory_index_text=mem_index_text,
         worktree_path=worktree_path,
         changed_paths=changed_paths,
+        base_sha=base_sha,
+        head_sha=head_sha,
         settled_out_of_bounds=settled_oob,
         atomic_siblings=atomic_sibs,
         downstream_slices=downstream_slices,
@@ -1561,6 +1552,9 @@ def review_completed_run(
             diff_stat=stat_proc.stdout,
             unified_diff=unified_diff,
             worktree_path=worktree_path,
+            changed_paths=changed_paths,
+            base_sha=base_sha,
+            head_sha=head_sha,
             settled_out_of_bounds=settled_oob,
             reviewer_rejections=rej_tuples,
             atomic_siblings=atomic_sibs,

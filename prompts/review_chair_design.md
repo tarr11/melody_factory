@@ -22,6 +22,9 @@ Classify EVERY distinct finding raised by the reviewers below into `upheld`, `ou
   this item/stage so neither the worker nor future reviewers re-litigate it.
 - If ALL reviewer findings are `out_of_bounds`, leave `upheld` as `[]` — the Factory will immediately APPROVE
   the run without wasting another round.
+- NEVER approve (`upheld: []`) with unread/skipped changes or unchecked required acceptance evidence.
+  Inspect the complete diff at the supplied base and candidate, including any partial or omitted sections,
+  before ruling; incomplete review is not an out-of-bounds finding.
 - Use `escalate` ONLY if a finding exposes an undecided product/scope tradeoff that genuinely requires the human product owner.
 
 Respond with ONLY a single JSON object matching this exact schema:

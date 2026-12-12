@@ -23,7 +23,7 @@ from typing import Any
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
-from .prompts import render_prompt
+from .prompts import render_prompt, review_diff_context
 from .spec import DESIGN_MAX_NON_EMPTY_LINES
 from .state import VALID_REJECTION_REASONS, FactoryStore, WorkItemRow
 
@@ -216,6 +216,9 @@ def build_chair_prompt(
     diff_stat: str,
     unified_diff: str = "",
     worktree_path: Path | None,
+    changed_paths: tuple[str, ...] = (),
+    base_sha: str = "",
+    head_sha: str = "",
     settled_out_of_bounds: list[dict[str, str]],
     reviewer_rejections: list[tuple[str, str, str, str]],
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
@@ -228,7 +231,7 @@ def build_chair_prompt(
     if review_stage != "design_review" and item.design_text and item.design_text.strip():
         design_section = (
             "--- BEGIN APPROVED DESIGN ---\n"
-            f"{item.design_text.strip()[:24_000]}\n"
+            f"{item.design_text.strip()}\n"
             "--- END APPROVED DESIGN ---\n\n"
         )
     oob_section = format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds)
@@ -239,7 +242,10 @@ def build_chair_prompt(
     for idx, (r_pool, r_model, r_reason, r_notes) in enumerate(reviewer_rejections, 1):
         rev_blocks.append(f"[Reviewer #{idx}: {r_pool}:{r_model} (reason={r_reason})]\n{r_notes.strip()}")
     joined_revs = "\n\n".join(rev_blocks)
-    wt_line = f"Read-only worktree (inspect files only if needed to check a disputed claim): {worktree_path}\n" if worktree_path else ""
+    wt_line, review_diff = review_diff_context(
+        unified_diff, worktree_path=worktree_path, changed_paths=changed_paths,
+        base_sha=base_sha, head_sha=head_sha,
+    )
     template_name = "review_chair_design" if review_stage == "design_review" else "review_chair_diff"
     extra = {"max_non_empty_lines": DESIGN_MAX_NON_EMPTY_LINES} if review_stage == "design_review" else {}
     return render_prompt(
@@ -254,7 +260,7 @@ def build_chair_prompt(
         claude_md_text=claude_md_text.strip()[:12_000],
         memory_index_text=memory_index_text.strip()[:12_000],
         diff_stat=diff_stat.strip(),
-        unified_diff=unified_diff[:40_000],
+        unified_diff=review_diff,
         joined_reviews=joined_revs,
         **extra,
     )

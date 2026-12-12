@@ -18,7 +18,7 @@ Classify EVERY distinct finding raised by the reviewers below into `upheld`, `ou
 - If ALL reviewer findings are `out_of_bounds`, leave `upheld` as `[]` — the Factory will immediately APPROVE
   the run without wasting another round.
 - NEVER approve (`upheld: []`) if a reviewer reports unread/skipped files, an incomplete review, or diff truncation
-  without confirming every remaining changed file was read in `{worktree}`. Either inspect the unread files yourself
+  without confirming every remaining changed file was read in the read-only worktree. Either inspect the unread files yourself
   before approving, or uphold a finding requiring full review / splitting the oversized diff.
 - Use `escalate` ONLY if a finding exposes an undecided product/scope tradeoff that genuinely requires the human product owner.
 
