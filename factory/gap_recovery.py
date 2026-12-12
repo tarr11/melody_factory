@@ -134,7 +134,13 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
         parent = store.get_item(row["parent_item"])
         gap = store.latest_score_gap(parent.item)
         candidates = state.authority_candidates(store, parent.item)
+        directions = state.binding_directions(store, row["gap_id"])
         if stage == "draft":
+            # Once chosen, the authority item stays pinned while it remains an approved candidate.
+            pinned = row.get("authority_item")
+            if pinned in candidates:
+                candidates = {pinned: candidates[pinned]}
+            rejected_spec, rejections = state.rejection_history(store, row["gap_id"])
             fb_parts = [str(row["feedback"] or "").strip()]
             if row.get("last_error"):
                 fb_parts.append(f"Previous draft error (must fix): {row['last_error']}")
@@ -142,6 +148,8 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             prompt = render_prompt("gap_repair_draft", repair_item=row["repair_item"],
                 gap=json.dumps(gap), parent_spec=parent.spec_text or "",
                 parent_diagnosis=parent.diagnosis_note or "", feedback=combined_feedback,
+                directions=directions, rejected_spec=rejected_spec or "(none)",
+                rejections="\n".join(rejections) or "(none)",
                 authority_specs=json.dumps([
                     {
                         "item": r.item,
@@ -160,7 +168,8 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             if spec.item != row["repair_item"]:
                 raise ValueError("draft must name its reserved unique repair item")
             if not authority or authority.spec_sha256 != draft["authority_sha256"]:
-                raise ValueError("draft authority is not an approved related spec")
+                raise ValueError("draft authority is not an approved related spec"
+                                 + (f"; authority is pinned to {pinned}" if pinned in candidates else ""))
             if draft["authority_clause"] not in authority.spec_text:
                 raise ValueError("draft must cite an exact authorizing clause")
             if not set(spec.allowed_languages) <= set(authority.allowed_languages):
@@ -180,7 +189,7 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
                 question="Does this exact repair fall within the recorded approved outcome? A technical prerequisite is not automatically new product scope. Do not authorize new product scope, weakened gates, spending, timeout changes or irreversible external actions.",
                 recommendation=f"Assess the exact proposed spec, not merely its title.\n{row['spec_text']}\nAuthority clause: {row['authority_clause']}\nEvidence: {row['feedback']}",
                 product_context=load_doug_product_context(cfg, store))
-            prompt = render_prompt("gap_repair_proxy", proxy_prompt=base,
+            prompt = render_prompt("gap_repair_proxy", proxy_prompt=base, directions=directions,
                                    spec_sha=row["spec_sha"], authority_sha=row["authority_sha"])
             raw, pool = invoke_role(dispatcher, row, stage, prompt, quotas, role_fn)
             data = _bound_result(raw, row, "action")
@@ -217,7 +226,7 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             prompt = render_prompt("gap_repair_review", spec=row["spec_text"],
                 spec_sha=row["spec_sha"], authority_spec=authority.spec_text,
                 authority_sha=row["authority_sha"], authority_clause=row["authority_clause"],
-                evidence=row["feedback"], gap=json.dumps(gap),
+                evidence=row["feedback"], gap=json.dumps(gap), directions=directions,
                 worktree=cfg.worktrees_root / parent.item.lower().replace(".", "-"))
             raw, pool = invoke_role(dispatcher, row, stage, prompt, quotas, role_fn)
             data = _bound_result(raw, row, "verdict")
@@ -233,7 +242,10 @@ def advance_gap_recovery(dispatcher, *, quotas=None, role_fn=None, now=None):
             if not approved:
                 updates.update(proxy_receipt=None, review_rejections=row["review_rejections"] + 1,
                     feedback=f"Cold spec review rejected: {data['reason']}\nPrior evidence: {row['feedback']}")
-                if updates["review_rejections"] >= cfg.max_rounds_off_milestone:
+                # Lifetime count from the append-only review events (+1 for this rejection).
+                lifetime = len(state.rejection_history(store, row["gap_id"])[1]) + 1
+                if lifetime >= state.rejection_limit(
+                        store, row["gap_id"], cfg.max_rounds_off_milestone):
                     updates["status"] = "paused_diagnosis"
             state.finish(store, row, updates, data, ts)
             if updates["status"] == "paused_diagnosis":

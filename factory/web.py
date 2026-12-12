@@ -2,6 +2,7 @@
 
 Provides four fast, touch-friendly mobile views plus JSON APIs:
   - `/`           : Needs you (one-tap Approve Spec + Send Feedback)
+  - `/feed`       : Feed (open needs-you items, then landings on master; same text as the push notifications)
   - `/moving`     : Moving / Landed (Error Budget banner, live runs + PC job IDs, recent landings)
   - `/telemetry`  : Quantified Telemetry & ROI (scaled ETA, rejection reasons, phase %, bandit ROI)
   - `/milestone`  : Left to milestone (remaining milestone items + failure-scaled clock hours)
@@ -15,6 +16,7 @@ so deployments stay strictly on loopback (`127.0.0.1`) or Tailscale IPv4.
 from __future__ import annotations
 
 from dataclasses import asdict
+from datetime import datetime
 import hmac
 import html
 from http import HTTPStatus
@@ -24,12 +26,15 @@ import json
 from pathlib import Path
 import re
 import secrets
+import struct
 import time
 from typing import Any
 from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
+import zlib
 
 from .config import FactoryConfig
 from .dispatcher import Dispatcher
+from . import push
 from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore
 from .web_builds import build_builds_payload, render_builds_tab
@@ -181,6 +186,8 @@ details.fold > summary:hover { color: var(--accent); }
 }
 .lane-block:last-child { border-bottom: none; padding-bottom: 4px; }
 .lane-block:hover { background: rgba(56,189,248,0.08); }
+.feed-entry { padding: 10px 2px; border-bottom: 1px solid var(--border); }
+.feed-entry:last-child { border-bottom: none; padding-bottom: 2px; }
 .lane-top {
   display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
 }
@@ -296,6 +303,122 @@ def ensure_csrf_token(store: FactoryStore) -> str:
         store.set_flag("web_csrf_token", tok)
     return tok
 
+
+
+_PWA_MANIFEST = json.dumps(
+    {
+        "name": "Melody Software Factory",
+        "short_name": "Factory",
+        "start_url": "/",
+        "scope": "/",
+        "display": "standalone",
+        "background_color": "#0f172a",
+        "theme_color": "#0b1120",
+        "icons": [
+            {"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+).encode("utf-8")
+
+# `skipWaiting` + `clients.claim` make an edited worker replace the installed one on the next page load
+# (/sw.js is served `no-store`, so the browser's update check always sees the current bytes).
+_SERVICE_WORKER_JS = b"""self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
+self.addEventListener('push', (event) => {
+  let data = {};
+  try { data = event.data.json(); } catch (_) {}
+  event.waitUntil(self.registration.showNotification(data.title || 'Melody Factory', {
+    body: data.body || '', tag: data.tag, icon: '/icon-192.png', data: { url: data.url || '/' },
+  }));
+});
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || '/';
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((wins) => {
+    const win = wins.find((w) => 'focus' in w);
+    if (!win) return self.clients.openWindow(url);
+    // Bring the already-open app to the notification's page; if it cannot be navigated, still focus it.
+    return win.navigate(url).then((moved) => (moved || win).focus(), () => win.focus());
+  }));
+});
+"""
+
+# The one page script: registers the service worker and toggles this device's landing-push subscription.
+# An installed iPhone app never reloads on resume and has no pull-to-refresh: reload when back after 2+ minutes away.
+_RESUME_RELOAD_JS = """(() => {
+  let hiddenAt = 0;
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) { hiddenAt = Date.now(); return; }
+    if (hiddenAt && Date.now() - hiddenAt > 120000) location.reload();
+  });
+})();"""
+
+_PUSH_CLIENT_JS = """(async () => {
+  const btn = document.getElementById('push-btn'), note = document.getElementById('push-note');
+  if (!window.isSecureContext) { note.textContent = 'Landing notifications need the HTTPS address.'; return; }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    note.textContent = 'To get landing notifications, add this page to your Home Screen and open it from there.';
+    return;
+  }
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    const cfg = await (await fetch('/push/config')).json();
+    const send = async (path, body) => {
+      const resp = await fetch(path, { method: 'POST', body: JSON.stringify(body),
+        headers: { 'Content-Type': 'application/json', 'X-Factory-CSRF': cfg.csrf } });
+      if (!resp.ok) throw new Error(await resp.text());
+    };
+    const keyBytes = Uint8Array.from(atob(cfg.public_key.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+    let sub = await reg.pushManager.getSubscription();
+    const show = () => { btn.textContent = sub ? 'Disable landing notifications' : 'Enable landing notifications'; btn.hidden = false; };
+    btn.addEventListener('click', async () => {
+      note.textContent = '';
+      try {
+        if (sub) {
+          await send('/push/unsubscribe', { endpoint: sub.endpoint });
+          await sub.unsubscribe();
+          sub = null;
+        } else {
+          if (await Notification.requestPermission() !== 'granted') { note.textContent = 'Notifications are blocked for this site.'; return; }
+          sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes });
+          try { await send('/push/subscribe', sub.toJSON()); } catch (err) { await sub.unsubscribe(); sub = null; throw err; }
+          note.textContent = 'You will be notified when the factory lands on master.';
+        }
+      } catch (err) { note.textContent = 'Notification setup failed: ' + err.message; }
+      show();
+    });
+    show();
+  } catch (err) { note.textContent = 'Notification setup failed: ' + err.message; }
+})();"""
+
+
+def _pwa_icon_png(size: int) -> bytes:
+    """App icon generated in-process: an accent disc on the UI's dark background (full-bleed, so maskable)."""
+    bg, fg = bytes((0x0B, 0x11, 0x20)), bytes((0x38, 0xBD, 0xF8))
+    center, radius = (size - 1) / 2.0, size * 0.28
+    rows = bytearray()
+    for y in range(size):
+        dy = y - center
+        half = int((radius * radius - dy * dy) ** 0.5) if abs(dy) < radius else -1
+        left = size if half < 0 else int(center - half)
+        span = 0 if half < 0 else 2 * half + 1
+        rows += b"\x00" + bg * left + fg * span + bg * (size - left - span)
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+_PWA_STATIC: dict[str, tuple[str, bytes]] = {
+    "/manifest.webmanifest": ("application/manifest+json", _PWA_MANIFEST),
+    "/sw.js": ("text/javascript; charset=utf-8", _SERVICE_WORKER_JS),
+    "/icon-180.png": ("image/png", _pwa_icon_png(180)),
+    "/icon-192.png": ("image/png", _pwa_icon_png(192)),
+    "/icon-512.png": ("image/png", _pwa_icon_png(512)),
+}
 
 
 def _fmt_dur_short(seconds: float) -> str:
@@ -565,6 +688,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     debt_lbl = f"Debt ({p_counts['debt_open']})" if p_counts.get("debt_total") else "Debt"
     tabs = [
         ("/", "moving", f"Moving ({moving_cnt})"),
+        (push.FEED_PATH, "feed", "Feed"),
         ("/specs", "specs", f"Specs ({specs_cnt})"),
         ("/plan", "plan", plan_lbl),
         ("/debt", "debt", debt_lbl),
@@ -584,6 +708,12 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{_esc(title)} — Melody Factory</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <meta name="theme-color" content="#0b1120">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Factory">
+  <link rel="apple-touch-icon" href="/icon-180.png">
   <style>{_CSS}</style>
 </head>
 <body>
@@ -597,7 +727,13 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
   <main>
     {flash_html}
     {body_html}
+    <div class="card">
+      <button id="push-btn" class="btn btn-secondary" type="button" hidden>Enable landing notifications</button>
+      <p id="push-note" class="muted"></p>
+    </div>
   </main>
+  <script>{_RESUME_RELOAD_JS}</script>
+  <script>{_PUSH_CLIENT_JS}</script>
 </body>
 </html>
 """
@@ -1029,6 +1165,44 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
 
     return kpis + moving_html + qp_html + landed_html
 
+FEED_PAGE_LANDINGS = 100
+
+
+def render_needs_you_card(store: FactoryStore) -> str:
+    """Open needs-you events (oldest first) with exactly the text of their push notification; empty when none."""
+    rows: list[str] = []
+    for event in store.list_open_needs_you(limit=FEED_PAGE_LANDINGS):
+        when = datetime.fromtimestamp(event["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        rows.append(
+            f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
+            f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
+            f"{_esc(push.needs_you_message(event)['body'])}</div></div>"
+        )
+    if not rows:
+        return ""
+    return f'<div class="card"><h2>Needs Your Decision</h2>{"".join(rows)}</div>'
+
+
+def render_feed_tab(store: FactoryStore) -> str:
+    """Open needs-you items, then landings on master newest first, each with exactly its push text."""
+    return render_needs_you_card(store) + _render_landings_card(store)
+
+
+def _render_landings_card(store: FactoryStore) -> str:
+    rows: list[str] = []
+    for landing in store.list_recent_successful_landings(limit=FEED_PAGE_LANDINGS):
+        when = datetime.fromtimestamp(landing["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        rows.append(
+            f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
+            f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
+            f"{_esc(push.landing_message(store, landing)['body'])}</div></div>"
+        )
+    if not rows:
+        return '<div class="card"><h2>Landed on Master</h2><p class="muted">No completed landings recorded yet.</p></div>'
+    note = f"<p class='muted'>Latest {len(rows)} landings, newest first; the same text as the landing notifications.</p>"
+    return f'<div class="card"><h2>Landed on Master</h2>{note}{"".join(rows)}</div>'
+
+
 def render_telemetry_tab(payload: dict[str, Any]) -> str:
     t = payload["telemetry"]
     reviews = payload["recent_reviews"]
@@ -1240,6 +1414,7 @@ def create_web_server(
         ensure_csrf_token(init_store)
     finally:
         init_store.close()
+    extra_netlocs = {h.lower() for h in config.web_extra_hosts}
 
     class FactoryHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1262,7 +1437,7 @@ def create_web_server(
             for h in hosts:
                 allowed.add(h.lower())
                 allowed.add(f"{h.lower()}:{bound_port}")
-            return allowed
+            return allowed | extra_netlocs
 
         def _check_request_host_and_origin(self, *, is_post: bool) -> bool:
             allowed = self._allowed_netlocs()
@@ -1295,8 +1470,16 @@ def create_web_server(
             parsed = urlparse(self.path)
             qs = parse_qs(parsed.query)
             flash = qs.get("msg", [""])[0]
+            if parsed.path in _PWA_STATIC:
+                self._send_bytes(HTTPStatus.OK, *_PWA_STATIC[parsed.path])
+                return
             store = FactoryStore(db_path)
             try:
+                if parsed.path == "/push/config":
+                    vapid_key = push.load_or_create_vapid_key(db_path.parent)
+                    cfg_pay = {"public_key": push.vapid_public_key_b64(vapid_key), "csrf": ensure_csrf_token(store)}
+                    self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(cfg_pay).encode("utf-8"))
+                    return
                 if parsed.path == "/api/plan":
                     p_pay = build_plan_view_payload(store, release_filter=qs.get("release", [""])[0], state_filter=qs.get("state", ["open"])[0])
                     body = json.dumps(p_pay, indent=2, sort_keys=True).encode("utf-8")
@@ -1370,6 +1553,10 @@ def create_web_server(
                     html_bytes = _layout("Moving", "moving", payload, render_moving_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
+                if parsed.path == push.FEED_PATH:
+                    html_bytes = _layout("Feed", "feed", payload, render_feed_tab(store), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
                 if parsed.path == "/specs":
                     html_bytes = _layout("Specs", "specs", payload, render_specs_tab(payload), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
@@ -1405,13 +1592,56 @@ def create_web_server(
             finally:
                 store.close()
 
+        def _refuse(self, status: int, reason: str) -> None:
+            self.close_connection = True  # the request body may be unread
+            self._send_bytes(status, "text/plain; charset=utf-8", reason.encode("utf-8"))
+
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_request_host_and_origin(is_post=True):
                 return
-            self._send_bytes(
-                HTTPStatus.METHOD_NOT_ALLOWED,
-                "text/plain; charset=utf-8",
-                b"factory web UI is read-only; steer via agy / factory.cli",
-            )
+            path = urlparse(self.path).path
+            if path not in {"/push/subscribe", "/push/unsubscribe"}:
+                self._send_bytes(
+                    HTTPStatus.METHOD_NOT_ALLOWED,
+                    "text/plain; charset=utf-8",
+                    b"factory web UI is read-only; steer via agy / factory.cli",
+                )
+                return
+            # The single write exception: this device's own Web Push subscription for landing notifications.
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                self._refuse(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "expected application/json")
+                return
+            raw_len = (self.headers.get("Content-Length") or "").strip()
+            if not raw_len.isdigit():
+                self._refuse(HTTPStatus.LENGTH_REQUIRED, "Content-Length required")
+                return
+            if int(raw_len) > push.MAX_SUBSCRIPTION_BODY_BYTES:
+                self._refuse(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "subscription too large")
+                return
+            store = FactoryStore(db_path)
+            try:
+                sent_csrf = self.headers.get("X-Factory-CSRF") or ""
+                if not hmac.compare_digest(sent_csrf.encode("utf-8"), ensure_csrf_token(store).encode("utf-8")):
+                    self._refuse(HTTPStatus.FORBIDDEN, "bad csrf token")
+                    return
+                try:
+                    data = json.loads(self.rfile.read(int(raw_len)).decode("utf-8"))
+                    if path == "/push/unsubscribe":
+                        if not isinstance(data, dict):
+                            raise ValueError("expected a JSON object")
+                        store.delete_push_subscription(push.validate_endpoint(data.get("endpoint")))
+                    else:
+                        endpoint, p256dh, auth = push.validate_subscription(data)
+                        if not store.upsert_push_subscription(
+                            endpoint=endpoint, p256dh=p256dh, auth=auth, max_subscriptions=push.MAX_SUBSCRIPTIONS
+                        ):
+                            self._refuse(HTTPStatus.CONFLICT, "too many subscriptions")
+                            return
+                except ValueError as exc:  # includes JSON and UTF-8 decode errors
+                    self._refuse(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+                self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", b'{"ok": true}')
+            finally:
+                store.close()
 
     return ThreadingHTTPServer((bind_host, bind_port), FactoryHandler)

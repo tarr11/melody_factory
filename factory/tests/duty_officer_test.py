@@ -111,6 +111,29 @@ class DutyOfficerTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_paused_gap_with_open_factory_bug_flag_is_not_reaudited(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, store, _disp = self._make_env(Path(tmp))
+            try:
+                now = 100000.0
+                store.upsert_item("item-1", "Active work", requires_spec=False, now=now)
+                store.upsert_item("item-0", "Landed work", requires_spec=False, now=now)
+                store.update_item_state("item-0", status="landed", now=now - 600)
+                store.set_flag("last_duty_audit_at", str(now - 1200), now=now)
+                store._conn.execute("PRAGMA foreign_keys=OFF")
+                store._conn.execute(
+                    """INSERT INTO gap_recoveries(gap_id,repair_item,parent_item,resolution_id,context_json,status,updated_at)
+                       VALUES(30,'GAP-p-30','p',1,'{}','paused_diagnosis',?)""", (now,))
+                store._conn.commit()
+                self.assertEqual(should_run_duty_audit(cfg, store, now=now),
+                                 (True, "gap_recovery_paused_diagnosis:gap_id=30"))
+                store.add_inbox_event(category="needs_you", item="_fleet",
+                    summary="Duty Officer flagged Factory bug (gap_recovery_paused_diagnosis:gap_id=30): loop",
+                    detail="", push_notify=True, now=now)
+                self.assertEqual(should_run_duty_audit(cfg, store, now=now), (False, "not_due"))
+            finally:
+                store.close()
+
     def test_run_duty_audit_executes_enqueue_master_fix_and_pause_and_flag(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg, store, disp = self._make_env(Path(tmp))
@@ -258,10 +281,12 @@ class DutyOfficerTests(unittest.TestCase):
                 )
                 evs = [
                     e for e in store.list_inbox_events(unresolved_only=True)
-                    if e.get("category") == "factory_plumbing" and e.get("item") == "_fleet"
+                    if e.get("category") == "needs_you" and e.get("item") == "_fleet"
                 ]
                 self.assertEqual(len(evs), 1)
                 self.assertIn("zero_landings_in_3h", evs[0]["summary"])
+                # Only a person can fix Factory code: the flag blocks on Doug and is pushed once.
+                self.assertEqual(evs[0]["push_notify"], 1)
             finally:
                 store.close()
 

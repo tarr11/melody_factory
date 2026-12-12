@@ -8,6 +8,9 @@ backup_dir = "./state/backups"
 # backup_env_file = "~/.config/melodydb/cloudflare-r2.env"
 web_bind_host = "127.0.0.1"
 web_bind_port = 8780
+# Web Push needs HTTPS. When an HTTPS reverse proxy (e.g. `tailscale serve`) fronts the UI, list the
+# host[:port] the browser uses so the Host/Origin checks accept it:
+# web_extra_hosts = ["my-machine.example.ts.net:8443"]
 
 [pools.codex]
 max_slots = 6
