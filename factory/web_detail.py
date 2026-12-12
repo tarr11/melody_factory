@@ -287,11 +287,51 @@ def build_item_detail_payload(
         dependencies.append(
             {
                 "item": dep_id,
+                "title": d_row.title if d_row else "",
                 "status": d_status,
                 "phase": _human_phase_label(d_run.get("current_phase")) if d_run else d_status.replace("_", " "),
                 "satisfied_for_start": d_ready,
             }
         )
+    # Build transitive downstream tree (active/non-cancelled dependents blocked by this item)
+    active_children: dict[str, list[str]] = {}
+    for other in all_items:
+        if other.status in {"cancelled", "abandoned"}:
+            continue
+        for dep_id in other.depends_on:
+            active_children.setdefault(dep_id, []).append(other.item)
+    for k in active_children:
+        active_children[k].sort()
+
+    downstream_nodes: list[dict[str, Any]] = []
+    seen_down: set[str] = {item_id}
+    terminal_milestones: list[str] = []
+
+    def _walk_down(parent_id: str, depth: int) -> None:
+        for cid in active_children.get(parent_id, []):
+            if cid in seen_down or len(downstream_nodes) >= 40:
+                continue
+            seen_down.add(cid)
+            c_row = all_by_id.get(cid)
+            if c_row is None:
+                continue
+            has_kids = any(k not in seen_down for k in active_children.get(cid, []))
+            if not active_children.get(cid):
+                terminal_milestones.append(cid)
+            downstream_nodes.append(
+                {
+                    "item": cid,
+                    "title": c_row.title,
+                    "status": c_row.status,
+                    "depth": depth,
+                    "is_leaf": not active_children.get(cid),
+                }
+            )
+            if has_kids:
+                _walk_down(cid, depth + 1)
+
+    _walk_down(item_id, 0)
+    downstream_remaining = sum(1 for n in downstream_nodes if n["status"] != "landed")
     siblings: list[dict[str, Any]] = []
     if gid != "standalone":
         for other in all_items:
@@ -321,6 +361,9 @@ def build_item_detail_payload(
         "now": now,
         "item": item_dict,
         "dependencies": dependencies,
+        "downstream_tree": downstream_nodes,
+        "downstream_remaining": downstream_remaining,
+        "terminal_milestones": terminal_milestones,
         "siblings": siblings,
         "runs": runs,
         "reviews": reviews,
@@ -545,6 +588,92 @@ def _build_human_card_bullets(
         right_now = f"Status: {status.replace('_', ' ')}."
 
     return (goal, progress, right_now)
+
+
+def _status_glyph(status: str) -> str:
+    if status == "landed":
+        return "✓"
+    if status == "running":
+        return "●"
+    if status == "ready_to_land":
+        return "◐"
+    return "○"
+
+
+def _render_milestone_tree_card(it: dict[str, Any], detail: dict[str, Any]) -> str:
+    deps = detail.get("dependencies") or []
+    downstream = detail.get("downstream_tree") or []
+    if not deps and not downstream:
+        return ""
+
+    item_id = str(it.get("item") or "")
+    status = str(it.get("status") or "")
+    remaining = int(detail.get("downstream_remaining") or 0)
+    milestones = [str(m) for m in (detail.get("terminal_milestones") or [])]
+
+    parts: list[str] = ['<div class="card"><h2>Milestone &amp; dependency path</h2>']
+
+    if downstream:
+        if remaining > 0:
+            ms_txt = (
+                " toward " + ", ".join(f'<a class="item-link" href="{_esc(item_href(m))}">{_esc(m)}</a>' for m in milestones[:4])
+                if milestones
+                else ""
+            )
+            parts.append(f'<p>Blocking <strong>{remaining} remaining item(s)</strong>{ms_txt}.</p>')
+        else:
+            parts.append('<p class="muted">All downstream items have landed.</p>')
+    else:
+        unmet = sum(1 for d in deps if not d.get("satisfied_for_start"))
+        if unmet:
+            parts.append(f'<p>Waiting on <strong>{unmet} prerequisite(s)</strong>; no downstream items depend on this task.</p>')
+        else:
+            parts.append('<p class="muted">All prerequisites satisfied; milestone leaf (no downstream items depend on this task).</p>')
+
+    if deps:
+        dep_bits: list[str] = []
+        for d in deps:
+            did = str(d["item"])
+            dst = str(d.get("status") or "")
+            dep_bits.append(
+                f'<a class="sib-pill" href="{_esc(item_href(did))}">{_status_glyph(dst)} {_esc(did)} &middot; {_esc(dst.replace("_", " "))}</a>'
+            )
+        parts.append(
+            '<div style="margin:8px 0;display:flex;gap:6px;flex-wrap:wrap;align-items:center;">'
+            '<span class="muted" style="font-size:12px;">Prerequisites:</span>'
+            + "".join(dep_bits)
+            + "</div>"
+        )
+
+    parts.append(
+        f'<div style="margin:8px 0 4px 0;font-weight:700;">&#9654; {_esc(item_id)} '
+        f'<span class="muted" style="font-weight:400;">&middot; {_esc(status.replace("_", " "))} (you are here)</span></div>'
+    )
+
+    if downstream:
+        rows: list[str] = []
+        for node in downstream:
+            nid = str(node["item"])
+            nst = str(node.get("status") or "")
+            ntitle = str(node.get("title") or "")
+            if len(ntitle) > 72:
+                ntitle = ntitle[:69] + "..."
+            depth = min(int(node.get("depth") or 0), 8)
+            pad = 14 + depth * 16
+            leaf_tag = ' <span class="badge badge-ok" style="font-size:10px;padding:1px 6px;">milestone</span>' if node.get("is_leaf") else ""
+            rows.append(
+                f'<div style="padding:3px 0 3px {pad}px;border-left:1px solid rgba(148,163,184,0.22);margin-left:6px;font-size:13px;">'
+                f'<span>{_status_glyph(nst)}</span> '
+                f'<a class="item-link" href="{_esc(item_href(nid))}">{_esc(nid)}</a>'
+                f'{leaf_tag} '
+                f'<span class="muted">&middot; {_esc(nst.replace("_", " "))}</span>'
+                f'<div class="muted" style="font-size:12px;margin-left:14px;">{_esc(ntitle)}</div>'
+                f'</div>'
+            )
+        parts.append('<div style="margin-top:6px;">' + "".join(rows) + "</div>")
+
+    parts.append("</div>")
+    return "".join(parts)
 
 
 def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
@@ -865,7 +994,8 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         )
 
     from .development_plan_view import render_plan
-    return header_card + render_plan(detail.get("development_plan"), now=now) + contract_blocks + attempts_section + history_notes + ref_blocks
+    dep_tree_card = _render_milestone_tree_card(it, detail)
+    return header_card + dep_tree_card + render_plan(detail.get("development_plan"), now=now) + contract_blocks + attempts_section + history_notes + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:

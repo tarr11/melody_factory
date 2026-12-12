@@ -252,3 +252,29 @@ class DevelopmentPlansTests(unittest.TestCase):
         brief=(self.run_dir/'brief.md').read_text()
         self.assertIn('--- PLAN REVIEW WARNINGS (ADVISORY) ---',brief)
         self.assertIn('Still worried about edge case X',brief)
+
+    def test_plan_view_shows_step_counts_not_minute_estimates(self):
+        record=self.prepare()
+        rendered=render_plan(record,now=record['updated_at'])
+        self.assertIn('0 of 2 steps done',rendered)
+        self.assertNotIn('min remaining',rendered)
+        self.assertNotIn('Estimated work remaining',rendered)
+
+    def test_item_detail_renders_milestone_dependency_tree(self):
+        from factory.web_detail import build_item_detail_payload, render_item_detail_page
+        self.store.upsert_item('prereq','Prerequisite task',requires_spec=False)
+        self.store.update_item_state('prereq',status='landed')
+        self.store.upsert_item('mid','Middle task',requires_spec=False)
+        self.store.upsert_item('goal','Final milestone',requires_spec=False)
+        self.store.set_item_edges('item',depends_on=['prereq'])
+        self.store.set_item_edges('mid',depends_on=['item'])
+        self.store.set_item_edges('goal',depends_on=['mid'])
+        detail=build_item_detail_payload(self.cfg,self.store,'item')
+        self.assertEqual(detail['downstream_remaining'],2)
+        self.assertEqual(detail['terminal_milestones'],['goal'])
+        page=render_item_detail_page(detail,'tok')
+        self.assertIn('Milestone &amp; dependency path',page)
+        self.assertIn('Blocking <strong>2 remaining item(s)</strong>',page)
+        self.assertIn('prereq',page)
+        self.assertIn('mid',page)
+        self.assertIn('goal',page)

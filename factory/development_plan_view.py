@@ -26,21 +26,31 @@ def render_plan(record, *, now):
         parts.append('<p><strong>Approach change:</strong> '+esc(progress['replan_reason'])+'</p>')
     if plan:
         parts.append('<details class="fold"><summary>Implementation approach</summary><p>'+esc(plan['approach'])+'</p></details>')
-        total=sum(reports.get(s['id'],{}).get('remaining_minutes',s['estimate_minutes']) for s in plan['steps'])
-        parts.append(f'<p>Estimated work remaining: <strong>{total:g} min</strong><br><span class="muted">Excludes queue, independent review and merge time. Estimates can change.</span></p>')
+        steps=plan['steps']
+        done_cnt=sum(1 for s in steps if reports.get(s['id'],{}).get('status')=='done')
+        working_cnt=sum(1 for s in steps if reports.get(s['id'],{}).get('status') in {'working','verifying'})
+        blocked_cnt=sum(1 for s in steps if reports.get(s['id'],{}).get('status')=='blocked')
+        summary_bits=[f'<strong>{done_cnt} of {len(steps)} steps done</strong>']
+        if working_cnt:
+            summary_bits.append(f'{working_cnt} in progress')
+        if blocked_cnt:
+            summary_bits.append(f'{blocked_cnt} blocked')
+        if record.get('created_at') and record.get('item_status','running')=='running':
+            elapsed_m=max(0,int((now-float(record['created_at']))/60))
+            summary_bits.append(f'{elapsed_m}m elapsed')
+        parts.append('<p>'+' &middot; '.join(summary_bits)+'</p>')
         stamp=record.get('progress_at')
         if stamp:
             age=max(0,int((now-stamp)/60))
             source='Read-only observer' if record.get('progress_source')=='observer' else 'Worker report'
             parts.append(f'<p class="muted">{source} updated {age} min ago.'+(' Update overdue; progress may be stale.' if age>=10 and record.get('item_status','running')=='running' else '')+'</p>')
         else:
-            parts.append('<p class="muted">Awaiting a progress report; initial estimates are from the plan.</p>')
-        for index,step in enumerate(plan['steps'],1):
+            parts.append('<p class="muted">Awaiting a progress report.</p>')
+        for index,step in enumerate(steps,1):
             report=reports.get(step['id'],{})
             status=report.get('status','waiting')
             label='Reported done' if status=='done' else status.capitalize()
-            remaining=report.get('remaining_minutes',step['estimate_minutes'])
-            parts.append(f'<div class="lane-block"><strong>{index}. {esc(step["title"])}</strong><p>{label} · {remaining:g} min remaining</p>')
+            parts.append(f'<div class="lane-block"><strong>{index}. {esc(step["title"])}</strong><p>{label}</p>')
             if report.get('blocker'):
                 parts.append('<p><strong>Blocked:</strong> '+esc(report['blocker'])+'<br>Owner: '+esc(report.get('owner'))+'<br>Next: '+esc(report.get('next_action'))+'</p>')
             parts.append('<details class="fold"><summary>Deliverable and completion checks</summary><p>'+esc(step['deliverable'])+'</p><p>'+esc(step['acceptance'])+'</p>')
