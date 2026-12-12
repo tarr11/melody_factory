@@ -627,6 +627,7 @@ class Dispatcher:
                 )
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
+            from .chair import current_repair_directives
             brief_path = write_worker_brief(
                 config=self.config,
                 run_id=run_id,
@@ -636,6 +637,7 @@ class Dispatcher:
                 branch_name=branch_name,
                 base_sha=base_sha,
                 prior_review=self.store.latest_review_for_item(item_id),
+                repair_directives=current_repair_directives(self.store, row),
                 settled_out_of_bounds=self.store.settled_out_of_bounds_topics(
                     item_id,
                     spec_sha256=row.spec_sha256,

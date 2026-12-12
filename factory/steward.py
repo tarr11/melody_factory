@@ -600,7 +600,8 @@ def build_steward_prompt(
         f"- {rv['run_id']} ({rv['reviewer_pool']}:{rv['reviewer_model']} -> {rv['verdict']}:{rv['rejection_reason']}): {str(rv.get('notes') or '')[:400]}"
         for rv in reviews
     )
-    chair_summary = "\n".join(
+    from .chair import current_repair_directives
+    chair_summary = current_repair_directives(store, row) + "\n" + "\n".join(
         f"- {cr['run_id']} -> {cr['final_verdict']}: {cr.get('chair_summary', '')}"
         for cr in chairs
     )
