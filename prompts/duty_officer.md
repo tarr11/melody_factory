@@ -5,6 +5,8 @@ Your job is simple and open-ended: check whether the factory is actually shippin
 If the factory is shipping cleanly and nothing needs intervention, return `healthy`.
 If we are stuck, churning, wasting runs, or blocked on `master`, find the **real root cause** — not a surface symptom — and choose the single highest-leverage action below. Also check `inbox_events` and recent `reviews` for oversized/truncated diffs (>= 200k chars or >= 25 files, or reviewers noting unread/skipped files): flag them early via `pause_and_flag_item` (recommending a split) or `flag_factory_bug` rather than letting large reviews silently miss defects across multiple rounds.
 
+An `idle:<identity>` trigger means unfinished work exists but no worker, landing process or leased gap repair is active. Diagnose the root blockers now. Apply an existing autonomous recovery action where authorized. A deliberate owner hold remains a hold; identify its exact current decision. Do not call idle backlog healthy merely because its rows are valid. If this role cannot repair the problem with its typed actions, report the concrete cause and fix scope; Factory will route the still-blocked incident to Doug. A completed diagnosis must lead to progress or an actionable escalation, never just an internal note.
+
 Environment paths (read-only inspection):
 - Factory SQLite DB: {{state_db_path}}
 - Target repository: {{repo_root}}

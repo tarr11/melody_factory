@@ -1134,6 +1134,9 @@ class Dispatcher:
                         )
                     )
 
+        from .idle_health import reconcile as reconcile_idle
+        reconcile_idle(self.store, now=now, diagnosis_available=bool(config_path and self.config.reviewer_commands))
+
         # Notification networking runs outside the tick and its lock.
         try:
             from .push import spawn_delivery

@@ -121,7 +121,8 @@ def should_run_duty_audit(
     started_raw = store.get_flag("last_duty_audit_started_at")
     if started_raw:
         try:
-            if (ts - float(started_raw)) < IN_FLIGHT_GUARD_SEC:
+            completed = float(store.get_flag("last_duty_audit_at") or 0)
+            if float(started_raw) > completed and (ts - float(started_raw)) < IN_FLIGHT_GUARD_SEC:
                 return (False, "in_flight_guard")
         except ValueError:
             pass
@@ -138,6 +139,11 @@ def should_run_duty_audit(
     active_items = [
         it for it in items if it.status in {"queued", "running", "reviewing", "ready_to_land"}
     ]
+
+    from .idle_health import audit_due
+    idle_due, idle_reason = audit_due(store, now=ts)
+    if idle_due:
+        return True, idle_reason
 
     # 1. Master is red and no MASTER-* repair item is active
     # Throttle 15m re-audits back to 90m when an unresolved Duty Officer factory_plumbing bug is already open
@@ -393,7 +399,7 @@ def run_duty_audit(
         else:
             sel = select_frontier_duty_arm(cfg, store=store, quotas=quotas, now=ts)
             if sel is None:
-                return None
+                raise RuntimeError("No available frontier model can diagnose the idle Factory")
             d_dir = cfg.effective_runs_dir / f"duty-audit-{int(ts)}"
             d_dir.mkdir(parents=True, exist_ok=True)
             p_path = d_dir / "duty_prompt.md"
@@ -430,7 +436,6 @@ def run_duty_audit(
                 duty_effort=d_eff,
             )
     except Exception as exc:
-        store.set_flag("last_duty_audit_at", str(ts))
         err_payload = {
             "at": ts,
             "trigger": trigger_reason,
@@ -439,6 +444,7 @@ def run_duty_audit(
             "evidence": "",
         }
         store.set_flag("last_duty_audit_json", json.dumps(err_payload, sort_keys=True))
+        store.set_flag("last_duty_audit_at", str(ts))
         return err_payload
 
     dur = max(0.1, time.time() - t0)
@@ -588,6 +594,6 @@ def run_duty_audit(
         "recommendation": decision.recommendation,
         "applied_note": applied_note,
     }
-    store.set_flag("last_duty_audit_at", str(ts))
     store.set_flag("last_duty_audit_json", json.dumps(result_payload, sort_keys=True))
+    store.set_flag("last_duty_audit_at", str(ts))
     return result_payload

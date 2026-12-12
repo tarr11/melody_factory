@@ -596,6 +596,8 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     telem = disp.telemetry_report(period_id=learning_period_id)
     now_ts = time.time()
     inbox = store.export_mobile_snapshot(now=now_ts)
+    from .idle_health import read as read_idle_health
+    inbox['idle_health'] = read_idle_health(store)
     rows = {row.item: row for row in store.list_items()}
     inbox["moving"] = [_enrich_moving_lane(config, m, now_ts)
                        if m.get("run_id") else dict(m) for m in inbox["moving"]]
@@ -1025,6 +1027,9 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     parts = [f"<div class='card'><h2>{heading}</h2><p>{summary}</p>"
              f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
 
+    idle = inbox.get('idle_health', {})
+    if not running and idle.get('state') not in {None, 'clear'}:
+        parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
     if inbox.get('needs_you'):
         parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
             f"<p>{_esc(e['summary'])}</p>" for e in inbox['needs_you'])

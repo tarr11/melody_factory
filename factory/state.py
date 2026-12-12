@@ -2283,6 +2283,10 @@ class FactoryStore:
         current = self._conn.execute("SELECT resolved FROM inbox_events WHERE id=?", (event["id"],)).fetchone()
         if not current or current["resolved"]:
             return False
+        from .idle_health import decision_is_current as idle_decision_is_current
+        idle_current = idle_decision_is_current(self, event["id"])
+        if idle_current is not None:
+            return idle_current
         from .reviewed_handoffs import decision_is_current
         handoff_current = decision_is_current(self, event["id"])
         if handoff_current is not None:
