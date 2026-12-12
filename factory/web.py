@@ -993,27 +993,6 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
     summary = f"{len(ready)} finished but not merged. {len(held)} have an explicit hold."
     snapshot = payload.get("snapshot_at")
     checked = datetime.fromtimestamp(snapshot).strftime("%H:%M:%S") if snapshot else "now"
-    parts = [f"<div class='card'><h2>{heading}</h2><p>{summary}</p>"
-             f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
-
-    idle = inbox.get('idle_health', {})
-    if not running and idle.get('state') not in {None, 'clear'}:
-        parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
-    if inbox.get('needs_you'):
-        parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
-            f"<p>{_esc(e['summary'])}</p>" for e in inbox['needs_you'])
-            + "<a href='/feed'>Read the decision and exact changes</a></div>")
-    if held:
-        cards = []
-        for entry in held:
-            reason = entry.get("park_reason") or "A landing hold is set, but its reason has not been recorded. The factory owner needs to explain or clear it."
-            cards.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
-                         f"<p>{_esc(reason)}</p></div>")
-        parts.append("<div class='card'><h2>What is blocking progress</h2>" + "".join(cards) + "</div>")
-    elif not running and not ready and queued:
-        parts.append("<div class='card'><h2>What is blocking progress</h2>"
-                     "<p>Work is queued or paused, but no worker is running. The factory owner needs to check the blockers below.</p></div>")
-
     activity = []
     for entry in running:
         last_action = entry.get('last_action') or 'Activity details unavailable'
@@ -1034,7 +1013,28 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
                         f"<p>{_esc(state)}</p><p class='muted'>{_esc(detail)}</p></div>")
     for entry in orphaned:
         activity.append(f"<div class='lane-block'>{_overview_link(entry)}<p>No worker is attached. Factory investigation needed.</p></div>")
-    parts.append("<div class='card'><h2>Running now</h2>" + ("".join(activity) or "<p>None.</p>") + "</div>")
+
+    parts = [f"<div class='card'><h2>{heading}</h2>"
+             + "".join(activity) + f"<p>{summary}</p>"
+             f"<p class='muted'>Checked {checked} · <a class='item-link' href='/'>Refresh</a></p></div>"]
+
+    idle = inbox.get('idle_health', {})
+    if not running and idle.get('state') not in {None, 'clear'}:
+        parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
+    if inbox.get('needs_you'):
+        parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
+            f"<p>{_esc(e['summary'])}</p>" for e in inbox['needs_you'])
+            + "<a href='/feed'>Read the decision and exact changes</a></div>")
+    if held:
+        cards = []
+        for entry in held:
+            reason = entry.get("park_reason") or "A landing hold is set, but its reason has not been recorded. The factory owner needs to explain or clear it."
+            cards.append(f"<div class='lane-block'><strong>{_overview_link(entry)}</strong>"
+                         f"<p>{_esc(reason)}</p></div>")
+        parts.append("<div class='card'><h2>What is blocking progress</h2>" + "".join(cards) + "</div>")
+    elif not running and not ready and queued:
+        parts.append("<div class='card'><h2>What is blocking progress</h2>"
+                     "<p>Work is queued or paused, but no worker is running. The factory owner needs to check the blockers below.</p></div>")
 
     eligible = [m for m in ready if not m.get("hold_landing")]
     if eligible:
