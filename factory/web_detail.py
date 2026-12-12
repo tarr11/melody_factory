@@ -306,6 +306,7 @@ def build_item_detail_payload(
         "SELECT * FROM gap_recoveries WHERE parent_item=? ORDER BY gap_id DESC LIMIT 1",
         (item_id,)).fetchone()
     return {
+        "current_decisions": [event for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id],
         "recovery": dict(recovery) if recovery else None,
         "now": now,
         "item": item_dict,
@@ -485,7 +486,8 @@ def _build_human_card_bullets(
     elif status == "landed":
         right_now = "Complete — nothing needed from you."
     elif status == "ready_to_land":
-        right_now = "Nothing needed from you — pre-screened and queued for push-gate."
+        right_now = ("Review passed. Merging is on hold." if it.get("hold_landing")
+                     else "Review passed. Waiting for final checks and merge.")
     elif status == "running" and runs:
         latest = runs[0]
         ph = str(latest.get("current_phase") or "")
@@ -498,7 +500,9 @@ def _build_human_card_bullets(
             right_now = "Nothing needed from you — drafting the design document right now (you'll review it once cold design review finishes)."
         else:
             right_now = "Nothing needed from you — a worker is actively editing and testing on the branch right now."
-    elif status in {"paused_escalated", "paused_diagnosis"}:
+    elif status == "paused_diagnosis":
+        right_now = "The factory is diagnosing the problem and assessing the next repair."
+    elif status == "paused_escalated":
         note = str(it.get("diagnosis_note") or it.get("park_reason") or "hit repeated failures")
         right_now = f"Paused and waiting on your direction ({note}). Leave a note below to resume."
     elif status == "parked_score_gap":
@@ -559,14 +563,9 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         spans_by_run.setdefault(rid, []).append(sp)
     gates_by_run = _associate_gate_spans(runs, spans)
 
-    needs_spec_app = bool(it.get("pipeline_stage") != "design" and it.get("spec_text") and not it.get("spec_approved_by"))
-    needs_des_app = bool(it.get("design_text") and not it.get("design_approved_by"))
     # Read-only dashboard: all steering happens via agy / factory.cli
 
     active_run = next((r for r in runs if r.get("status") == "running"), None)
-    plain_summary = _build_plain_summary(it, runs, reviews_by_run, gates_by_run, now)
-    langs = ", ".join(it.get("allowed_languages") or ()) or "any"
-    steer_open = " open" if str(it.get("status") or "").startswith("paused") else ""
 
     siblings = detail.get("siblings") or []
     group_banner = ""
@@ -598,7 +597,7 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     if runs and detail.get("latest_worker_exited") and runs[0].get("status") == "running":
         runs = [dict(runs[0], current_phase="adversarial_review"), *runs[1:]]
     goal_txt, prog_txt, now_txt = _build_human_card_bullets(it, detail, runs)
-    clean_title = re.sub(r"^#\d+\s*·\s*", "", str(it["title"])).strip()
+    clean_title = re.sub(r"^#\d+\s*·\s*", "", str(it.get("human_summary") or it["title"])).strip()
 
     steward_banner = ""
     s_acts = detail.get("steward_actions") or []
@@ -627,8 +626,29 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             f"</div>"
         )
 
-    header_card = proxy_banner + steward_banner + f"""
-    <div style="margin-bottom:10px;"><a class="item-link" href="/moving">&larr; Back to Moving Lanes</a></div>
+    from .activity import last_action
+    action_text = last_action(str(detail.get("latest_log_tail") or "")) or "Activity details unavailable"
+    activity_html = ""
+    if active_run is not None:
+        activity_label = "Last worker action" if detail.get("latest_worker_exited") else "Last action"
+        activity_html = f'<p><strong>{activity_label}</strong><br>{_esc(action_text)}</p>'
+    current_decisions = detail.get("current_decisions") or []
+    attention_html = ""
+    if current_decisions:
+        now_txt = "Blocked pending your decision."
+        attention_html = '<div class="callout"><strong>Needs your decision</strong>' + "".join(
+            f'<p>{_esc(event["summary"])}</p>' for event in current_decisions
+        ) + '<a class="item-link" href="/feed">Read the decision and exact changes</a></div>'
+        proxy_banner = ""  # The current decision is above, not historical context.
+    elif it.get("hold_landing") and it.get("status") != "landed":
+        attention_html = ('<div class="callout"><strong>Merge hold</strong><p>'
+                          + _esc(it.get("park_reason") or "The reason for this hold has not been recorded.") + '</p></div>')
+    history_notes = ""
+    if proxy_banner or steward_banner:
+        history_notes = ('<details class="card fold"><summary>Previous factory decisions</summary>'
+                         + proxy_banner + steward_banner + '</details>')
+    header_card = f"""
+    <div style="margin-bottom:10px;"><a class="item-link" href="/">&larr; Factory overview</a></div>
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
         <div>
@@ -637,13 +657,18 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         </div>
         {_human_item_badge(str(it['status']))}
       </div>
-      <ul class="human-list">
-        <li><span class="human-label">What this does</span>{_esc(goal_txt)}</li>
-        <li><span class="human-label">Progress so far</span>{_esc(prog_txt)}</li>
-        <li><span class="human-label">Right now</span>{_esc(now_txt)}</li>
-        <li><span class="human-label">Clock-hour estimate</span>{_esc(_format_item_clock_line(it))}</li>
-      </ul>
-      {siblings_html}
+      <p style="font-size:17px;line-height:1.6;margin:18px 0;">{_esc(now_txt)}</p>
+      {activity_html}
+      {attention_html}
+      <p class="muted">Attempt {int(it.get('round_count') or 0)} &middot; {_esc(item_id)}</p>
+      <details class="fold">
+        <summary>Task context and estimates</summary>
+        <p><strong>Goal</strong><br>{_esc(goal_txt)}</p>
+        <p><strong>Branch changes</strong><br>{_esc(prog_txt)}</p>
+        <p><strong>Time estimate</strong><br>{_esc(_format_item_clock_line(it))}</p>
+        <p><strong>Technical title</strong><br>{_esc(it['title'])}</p>
+        {siblings_html}
+      </details>
     </div>
     """
 
@@ -729,11 +754,11 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                         f"{render_markdown(str(cr_rec.get('chair_summary') or ''), parse_leading_meta=False)}{oob_html}</div>"
                     )
                 rev_box = (
-                    f"<div class='review-box {box_cls}'>"
+                    f"<details class='review-box {box_cls}'><summary>Review findings</summary>"
                     f"<div style='font-weight:700;font-size:12px;margin-bottom:4px;'>{_esc(verdict_title)}</div>"
                     f"{render_markdown(str(rv.get('notes') or ''), parse_leading_meta=False)}"
                     f"{cr_card}"
-                    f"</div>"
+                    f"</details>"
                 )
 
             gate_box = ""
@@ -759,21 +784,21 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
                 f"</div>"
             )
         attempts_section = (
-            f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:6px;margin-bottom:6px;"><h2 style="margin:0;">Attempt History ({total_runs})</h2><span class="muted" style="font-size:12px;">id <code>{_esc(item_id)}</code> &middot; class <code>{_esc(it["melody_class"])}</code> &middot; allowed <code>{_esc(langs)}</code></span></div>'
-            + "".join(attempt_cards)
-            + "</div>"
+            f'<details class="card fold"><summary><strong>Attempt History ({total_runs})</strong></summary>'
+            + "".join(attempt_cards) + "</details>"
         )
     else:
-        attempts_section = '<div class="card"><h2>Attempt History</h2><p class="muted">No worker attempts have started yet.</p></div>'
+        attempts_section = '<details class="card fold"><summary>Attempt History</summary><p>No worker attempts yet.</p></details>'
 
-    # 2b. Agreed Contract Near Top: Sealed Acceptance Spec (open by default!) & Design Document rendered as Markdown
+    # Agreed scope is available on demand below the current status.
     contract_blocks = ""
     if it.get("spec_text"):
         app_by = f"approved by {it['spec_approved_by']}" if it.get("spec_approved_by") else "awaiting approval"
         sha_short = f" · sha256 {str(it['spec_sha256'])[:10]}" if it.get("spec_sha256") else ""
         contract_blocks += (
-            '<div class="card"><details class="fold" open>'
-            f"<summary><strong>Sealed Acceptance Spec</strong> <span class='muted'>({_esc(app_by + sha_short)})</span></summary>"
+            '<div class="card"><details class="fold">'
+            f"<summary><strong>Sealed Acceptance Spec</strong> · {'Approved' if it.get('spec_approved_by') else 'Awaiting approval'}</summary>"
+            f"<p class='muted'>{_esc(app_by + sha_short)}</p>"
             f"{render_markdown(str(it['spec_text']), parse_leading_meta=True)}</details></div>"
         )
     if it.get("design_text"):
@@ -783,10 +808,10 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
             if (not raw_d_by or raw_d_by.startswith("pre-screened:") or ":" in raw_d_by) and not it.get("spec_approved_by")
             else (f"approved by {raw_d_by}" if raw_d_by else "awaiting approval")
         )
-        des_open = " open" if (it.get("pipeline_stage") == "design" or needs_des_app or needs_spec_app or int(it.get("round_count") or 0) == 0) else ""
         contract_blocks += (
-            f'<div class="card"><details class="fold"{des_open}>'
-            f"<summary><strong>Design Document</strong> <span class='muted'>({_esc(d_by)})</span></summary>"
+            '<div class="card"><details class="fold">'
+            "<summary><strong>Design Document</strong></summary>"
+            f"<p class='muted'>{_esc(d_by)}</p>"
             f"{render_markdown(str(it['design_text']), parse_leading_meta=False)}</details></div>"
         )
 
@@ -794,25 +819,24 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
     ref_blocks = ""
     if detail["latest_result_text"]:
         ref_blocks += (
-            '<div class="card"><details class="fold" open>'
+            '<div class="card"><details class="fold">'
             "<summary><strong>Latest Worker Summary</strong></summary>"
             f"{render_markdown(str(detail['latest_result_text']), parse_leading_meta=False)}</details></div>"
         )
     if detail["worktree_diff_summary"]:
         ref_blocks += (
-            '<div class="card"><details class="fold" open>'
+            '<div class="card"><details class="fold">'
             "<summary><strong>Current Branch Commits &amp; Diffstat</strong></summary>"
             f"<pre>{_esc(detail['worktree_diff_summary'])}</pre></details></div>"
         )
     if detail["latest_log_tail"]:
-        log_open = " open" if active_run is not None else ""
         ref_blocks += (
-            f'<div class="card"><details class="fold"{log_open}>'
+            '<div class="card"><details class="fold">'
             "<summary><strong>Live Worker Terminal Output (recent lines)</strong></summary>"
             f"<pre>{_esc(detail['latest_log_tail'])}</pre></details></div>"
         )
 
-    return header_card + contract_blocks + attempts_section + ref_blocks
+    return header_card + contract_blocks + attempts_section + history_notes + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
