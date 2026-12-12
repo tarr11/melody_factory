@@ -1107,10 +1107,13 @@ def render_needs_you_card(store: FactoryStore) -> str:
         when = datetime.fromtimestamp(event["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
         handoff = store._conn.execute("SELECT id FROM reviewed_handoffs WHERE event_id=?", (event['id'],)).fetchone()
         link = f"<p><a href='/handoff/{_esc(handoff['id'])}'>Read the decision and exact changes</a></p>" if handoff else ""
+        body = _esc(push.needs_you_message(event)['body'])
+        if store.get_item(str(event['item'])) is not None:
+            body = f"<a class='item-link' href='{_esc(item_href(str(event['item'])))}'>{body}</a>"
         rows.append(
             f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
             f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
-            f"{_esc(push.needs_you_message(event)['body'])}</div>{link}</div>"
+            f"{body}</div>{link}</div>"
         )
     if not rows:
         return '<div class="card"><h2>Needs Your Decision</h2><p>No decisions are blocking active work.</p></div>'
@@ -1126,10 +1129,18 @@ def _render_landings_card(store: FactoryStore) -> str:
     rows: list[str] = []
     for landing in store.list_recent_successful_landings(limit=FEED_PAGE_LANDINGS):
         when = datetime.fromtimestamp(landing["created_at"]).astimezone().strftime("%a %b %d, %Y %H:%M %Z")
+        body = _esc(push.landing_message(store, landing)['body'])
+        items = [str(item) for item in landing['items'] if store.get_item(str(item)) is not None]
+        if len(landing['items']) == 1 and items:
+            body = f"<a class='item-link' href='{_esc(item_href(items[0]))}'>{body}</a>"
+        elif items:
+            body += "<p>" + " · ".join(
+                f"<a class='item-link' href='{_esc(item_href(item))}'>{_esc(item)}</a>" for item in items
+            ) + "</p>"
         rows.append(
             f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
             f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
-            f"{_esc(push.landing_message(store, landing)['body'])}</div></div>"
+            f"{body}</div></div>"
         )
     if not rows:
         return '<div class="card"><h2>Landed on Master</h2><p class="muted">No completed landings recorded yet.</p></div>'

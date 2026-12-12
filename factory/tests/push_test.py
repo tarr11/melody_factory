@@ -275,7 +275,12 @@ class PushSubscribeEndpointTest(unittest.TestCase):
         self.assertIn('<a href="/feed" class="active">Feed</a>', page)
         feed = page.split("<h2>Landed on Master</h2>", 1)[1].split('id="push-btn"', 1)[0]
         self.assertNotIn("<b>", feed)  # item text is escaped, never markup
-        entries = [html_lib.unescape(chunk.split("</div>", 1)[0].rsplit(">", 1)[1]) for chunk in feed.split("overflow-wrap:anywhere;")[1:]]
+        import re
+        entries = [html_lib.unescape(re.sub(r"<[^>]*>", "", chunk.split("</div>", 1)[0].split("<p>", 1)[0].split(">", 1)[1]))
+                   for chunk in feed.split("overflow-wrap:anywhere;")[1:]]
+        self.assertIn("href='/item/R1-01.01'", feed)
+        self.assertIn("href='/item/R1-01.02'", feed)
+        self.assertNotIn("href='/item/unknown-item'", feed)
         self.assertEqual(entries, bodies[::-1])  # newest first, the failed gate absent, text identical to the push
         self.assertNotIn("ccccccc", feed)
 
