@@ -640,7 +640,12 @@ def _invoke_one_cli_reviewer(
         "run_id": run_id,
         "item": item_id,
     }
-    argv = [part.format(**substitutions) for part in argv_template]
+    # Legacy configured launchers called every read-only role a cold reviewer.
+    # The task file owns its schema (plan, diagnosis, progress, or verdict).
+    legacy_instruction = "Read the cold diff review prompt at {prompt_path} and respond with ONLY the single JSON verdict object."
+    task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
+    argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
+            for part in argv_template]
     if should_pipe_prompt_on_stdin(argv_template):
         with prompt_path.open("rb") as stdin_fh:
             proc = subprocess.run(
