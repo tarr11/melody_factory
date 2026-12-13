@@ -113,7 +113,9 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             retro.execute_split_item(self.store, "big-item", bad_slices, retro_id="retro-1")
 
-        # Valid subset slices succeed and wire parent dependencies
+        # Valid subset slices succeed, wire parent dependencies, and inherit requires_landed_dependencies
+        with self.store._conn:
+            self.store._conn.execute("UPDATE work_items SET requires_landed_dependencies=1 WHERE item='big-item'")
         good_slices = [
             {"item": "big-item-S1", "title": "Part 1", "task_class": "single_module_rust", "depends_on": [],
              "spec_text": "item: big-item-S1\nallowed_languages: rust\nOutcome: Part 1\nNon-goals: P2\nSketch: P1\nAcceptance: P1 passes"},
@@ -128,3 +130,4 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIn("big-item-S2", parent.depends_on)
         s1 = self.store.get_item("big-item-S1")
         self.assertEqual(s1.spec_approved_by, "retro-split:retro-1")
+        self.assertTrue(s1.requires_landed_dependencies)

@@ -347,6 +347,12 @@ def execute_split_item(
         store.attach_spec(spec)
         slice_deps = list(dict.fromkeys([*parent_deps, *sl["depends_on"]]))
         store.set_item_edges(sid, depends_on=slice_deps)
+        if parent.requires_landed_dependencies:
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE work_items SET requires_landed_dependencies=1 WHERE item=?",
+                    (sid,),
+                )
         store.update_item_state(
             sid,
             status="queued",
