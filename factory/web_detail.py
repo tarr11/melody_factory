@@ -473,12 +473,14 @@ def build_item_detail_payload(
         (item_id,)).fetchone()
     from .completion_handoffs import page_payload as completion_payload
     from .development_plans import page_payload as development_plan_payload
+    from .retrospective import list_retrospectives
     decisions = [dict(event) for event in store.list_open_needs_you(limit=10000) if event["item"] == item_id]
     for event in decisions:
         handoff = store._conn.execute("SELECT id FROM reviewed_handoffs WHERE event_id=?", (event['id'],)).fetchone()
         event['handoff_id'] = handoff['id'] if handoff else None
     return {
         "development_plan": development_plan_payload(store, config, item_id),
+        "retrospectives": list_retrospectives(store, item=item_id, limit=10),
         "completion_handoff": completion_payload(store, item_id),
         "current_decisions": decisions,
         "recovery": dict(recovery) if recovery else None,
@@ -1152,8 +1154,10 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
         )
 
     from .development_plan_view import render_plan
+    from .retrospective import render_item_retrospectives_card
     dep_tree_card = _render_milestone_tree_card(it, detail)
-    return header_card + dep_tree_card + render_plan(detail.get("development_plan"), now=now) + contract_blocks + attempts_section + history_notes + ref_blocks
+    retro_card = render_item_retrospectives_card(detail.get("retrospectives") or [])
+    return header_card + dep_tree_card + render_plan(detail.get("development_plan"), now=now) + retro_card + contract_blocks + attempts_section + history_notes + ref_blocks
 
 
 def render_run_detail_page(detail: dict[str, Any], csrf_token: str) -> str:

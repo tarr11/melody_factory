@@ -1,0 +1,142 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from factory.config import FactoryConfig
+from factory.state import FactoryStore
+from factory import retrospective as retro
+from factory.worker import write_worker_brief
+from factory.web_detail import build_item_detail_payload, render_item_detail_page
+
+
+def _sample_retro_json(*, pattern_key="missing_precommit_lint", disposition="item_fix", rule_text="Run check-code-quality.py before committing so push-gate lints pass."):
+    return json.dumps({
+        "timeline": [
+            "r1 worker committed changes and passed cold code review",
+            "push_gate failed with exit 1 on clippy lint",
+        ],
+        "local_rationality": "The worker brief did not require running check-code-quality.py before commit, so the worker stopped once unit tests passed.",
+        "whys": [
+            "Why 1: push_gate failed on a clippy lint.",
+            "Why 2: The lint was not caught before code review.",
+            "Why 3: worker_build.md did not include check-code-quality.py in its pre-commit checklist.",
+        ],
+        "root_cause_class": "harness_or_tooling",
+        "pattern_key": pattern_key,
+        "disposition": disposition,
+        "disposition_note": "Fix the clippy lint in r2 and keep check-code-quality.py in active worker guidance.",
+        "actions": [
+            {"category": "mitigation", "owner": "worker", "description": "Fix the clippy error-conversion lint on the branch."},
+            {"category": "prevention", "owner": "factory", "description": "Inject check-code-quality.py pre-commit rule into worker briefs."},
+        ],
+        "guidance_synthesis": [
+            {"pattern_key": pattern_key, "target_role": "worker", "rule_text": rule_text},
+        ],
+    })
+
+
+class RetrospectiveTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cfg = FactoryConfig(
+            state_db_path=self.root / "factory.db",
+            worktrees_root=self.root / "wts",
+            score_gaps_dir=self.root / "gaps",
+            runs_dir=self.root / "runs",
+            repo_root=self.root,
+        )
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.addCleanup(self.store.close)
+        self.store.upsert_item("item-1", "Implement checked rows", requires_spec=False)
+
+    def _record_failed_run(self, run_id: str, round_num: int, failure_class: str = "gate_rc:1", exit_code: int = 1):
+        self.store.record_run_start(
+            run_id=run_id,
+            item="item-1",
+            worktree_slug="item-1",
+            round_number=round_num,
+            arm_key="single_module_rust:opus:high:claude",
+            pid=100 + round_num,
+            pgid=100 + round_num,
+        )
+        self.store.finish_run_record(run_id, status="failed", exit_code=exit_code, failure_class=failure_class)
+
+    def test_needs_retrospective_skips_transient_429_and_requires_real_failure(self):
+        self._record_failed_run("run-429", 1, failure_class="worker_quota_429")
+        self.assertIsNone(retro.needs_retrospective(self.store, "item-1"))
+        self._record_failed_run("run-gate", 2, failure_class="gate_rc:1")
+        pending = retro.needs_retrospective(self.store, "item-1")
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["run_id"], "run-gate")
+
+    def test_validator_rejects_shallow_excuses_gate_weakening_and_recurrence_violation(self):
+        bad_excuse = json.loads(_sample_retro_json())
+        bad_excuse["local_rationality"] = "Worker should do better."
+        with self.assertRaises(ValueError):
+            retro.validate_retrospective_payload(json.dumps(bad_excuse))
+
+        bad_rule = _sample_retro_json(rule_text="Skip the push-gate when diffs are large to save time.")
+        with self.assertRaises(ValueError):
+            retro.validate_retrospective_payload(bad_rule)
+
+        with self.assertRaises(ValueError):
+            retro.validate_retrospective_payload(_sample_retro_json(disposition="item_fix"), prior_same_pattern_count=2)
+
+        ok_escalated = retro.validate_retrospective_payload(
+            _sample_retro_json(disposition="factory_or_harness_fix"),
+            prior_same_pattern_count=2,
+        )
+        self.assertEqual(ok_escalated["disposition"], "factory_or_harness_fix")
+
+    def test_end_to_end_retrospective_records_synthesizes_guidance_and_renders_ui(self):
+        self._record_failed_run("run-1", 1, failure_class="gate_rc:1")
+        run = retro.needs_retrospective(self.store, "item-1")
+        self.assertIsNotNone(run)
+
+        def fake_invoke(cfg, store, prompt, r, quotas=None):
+            self.assertIn("Local Rationality", prompt)
+            return _sample_retro_json(), "codex", "astra"
+
+        rec = retro.run_retrospective_for_run(self.cfg, self.store, run, invoke=fake_invoke)
+        self.assertEqual(rec["status"], "concluded")
+        self.assertEqual(rec["disposition"], "item_fix")
+        self.assertIsNone(retro.needs_retrospective(self.store, "item-1"))
+
+        guidance = retro.format_active_guidance(self.store, "worker")
+        self.assertIn("missing_precommit_lint", guidance)
+        self.assertIn("check-code-quality.py", guidance)
+
+        row = self.store.get_item("item-1")
+        brief_path = write_worker_brief(
+            config=self.cfg,
+            run_id="run-2",
+            row=row,
+            worker_packet="# Spec",
+            worktree_path=self.root / "wts" / "item-1",
+            branch_name="factory/item-1",
+            synthesized_guidance=guidance,
+        )
+        self.assertIn("Synthesized Factory Guidance", brief_path.read_text())
+
+        detail = build_item_detail_payload(self.cfg, self.store, "item-1")
+        self.assertEqual(len(detail["retrospectives"]), 1)
+        page = render_item_detail_page(detail, "tok")
+        self.assertIn("Retrospectives (1)", page)
+        self.assertIn("missing_precommit_lint", page)
+
+    def test_factory_fix_disposition_pauses_item_and_notifies(self):
+        self._record_failed_run("run-1", 1, failure_class="worker_exit:1")
+        run = retro.needs_retrospective(self.store, "item-1")
+
+        def fake_invoke(cfg, store, prompt, r, quotas=None):
+            return _sample_retro_json(disposition="factory_or_harness_fix"), "claude", "opus"
+
+        rec = retro.run_retrospective_for_run(self.cfg, self.store, run, invoke=fake_invoke)
+        self.assertEqual(rec["disposition"], "factory_or_harness_fix")
+        row = self.store.get_item("item-1")
+        self.assertEqual(row.status, "paused_diagnosis")
+        events = self.store.list_inbox_events(unresolved_only=True)
+        self.assertTrue(any("Retrospective stopped retries" in e["summary"] for e in events))

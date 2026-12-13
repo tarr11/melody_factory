@@ -631,6 +631,7 @@ class Dispatcher:
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
             from .chair import current_repair_directives
+            from .retrospective import format_active_guidance
             brief_path = write_worker_brief(
                 config=self.config,
                 run_id=run_id,
@@ -645,6 +646,7 @@ class Dispatcher:
                     item_id,
                     spec_sha256=row.spec_sha256,
                 ),
+                synthesized_guidance=format_active_guidance(self.store, "worker"),
             )
             cmd = build_configured_worker_command(
                 config=self.config,
@@ -752,9 +754,35 @@ class Dispatcher:
         all_by_id = {it.item: it for it in self.store.list_items()}
         active_items = {str(r.get("item") or "") for r in self.store.list_active_runs()}
         dispatched_ids: list[str] = []
+        from .retrospective import needs_retrospective, run_retrospective_for_run
         for row in eligible:
             if row.item in active_items:
                 continue
+            if self.config.reviewer_commands:
+                pending_retro_run = needs_retrospective(self.store, row.item)
+                if pending_retro_run is not None:
+                    try:
+                        retro = run_retrospective_for_run(
+                            self.config,
+                            self.store,
+                            pending_retro_run,
+                            quotas=quotas,
+                            now=now,
+                        )
+                    except Exception as exc:
+                        self.store.add_inbox_event(
+                            category="factory_plumbing",
+                            item=row.item,
+                            summary=f"Retrospective Facilitator failed on {pending_retro_run['run_id']}: {exc}",
+                            detail=str(exc),
+                            push_notify=False,
+                        )
+                        continue
+                    if retro.get("disposition") != "item_fix":
+                        updated_row = self.store.get_item(row.item)
+                        if updated_row is not None:
+                            all_by_id[row.item] = updated_row
+                        continue
             item_base = self.resolve_item_base_sha(row, all_by_id, default_base)
             if item_base is None:
                 continue

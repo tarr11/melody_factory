@@ -382,6 +382,7 @@ def write_worker_brief(
     prior_review: dict[str, Any] | None = None,
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     repair_directives: str = "",
+    synthesized_guidance: str = "",
 ) -> Path:
     """Write sealed brief outside the repo under `<runs_dir>/<run_id>/brief.md`."""
     run_dir = config.effective_runs_dir / run_id
@@ -400,6 +401,8 @@ def write_worker_brief(
         extra_sections.append(framed_rejection)
     if settled_out_of_bounds:
         extra_sections.append(format_out_of_bounds_ledger(settled_out_of_bounds))
+    if synthesized_guidance:
+        extra_sections.append(synthesized_guidance)
 
     memory_bullet = ""
     if config.shared_memory_dir is not None and (config.shared_memory_dir / "MEMORY.md").is_file():

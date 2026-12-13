@@ -249,7 +249,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
     def test_all_extracted_prompt_templates_render_cleanly(self) -> None:
         from factory.prompts import list_prompt_files, render_prompt
         files = list_prompt_files()
-        self.assertEqual(len(files), 15)
+        self.assertEqual(len(files), 16)
         sample_vars = {
             "scope_context": "{}",
             "plan": "plan", "plan_sha": "c"*64, "design": "design",
@@ -258,6 +258,10 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "parent_diagnosis": "diagnosis", "feedback": "feedback", "authority_specs": "specs",
             "worktree": "/tmp/wt", "proxy_prompt": "proxy", "spec_sha": "a"*64,
             "authority_sha": "b"*64, "spec": "draft", "authority_spec": "parent",
+            "item_title": "title", "run_id": "run-1", "round_number": 1, "pool": "codex",
+            "model": "astra", "effort": "high", "failure_class": "gate_rc:1", "exit_code": 1,
+            "reviews_text": "none", "evidence_text": "none", "prior_retros_text": "none",
+            "active_guidance_text": "none",
             "authority_clause": "outcome", "evidence": "receipt", "directions": "directions",
             "rejected_spec": "rejected", "rejections": "rejections",
             "worktree_path": "/tmp/wt",
