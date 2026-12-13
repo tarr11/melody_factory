@@ -162,6 +162,14 @@ class Dispatcher:
     def is_global_hold(self) -> bool:
         return self.store.get_flag("global_hold", "0") == "1"
 
+    def sleep_mode_state(self) -> str:
+        from .sleep_mode import get_sleep_mode
+
+        return get_sleep_mode(self.store)
+
+    def is_sleep_active(self) -> bool:
+        return self.sleep_mode_state() in {"draining", "sleeping"}
+
     def set_master_deferred_failed(self, failed: bool, *, sync_marker_file: bool = True) -> None:
         was_failed = not self.is_master_green()
         self.store.set_flag("master_deferred_failed", "1" if failed else "0")
@@ -319,6 +327,10 @@ class Dispatcher:
         if self.is_global_hold():
             return []
 
+        sleep_state = self.sleep_mode_state()
+        if sleep_state == "draining":
+            return []
+
         budget = self.current_budget(host_overloaded=host_overloaded)
         active_runs = self.store.list_active_runs()
         active = len(active_runs)
@@ -328,7 +340,15 @@ class Dispatcher:
 
         sim_pool_counts = self._active_pool_counts()
         all_by_id = {it.item: it for it in self.store.list_items()}
-        queued = [it for it in all_by_id.values() if it.status == "queued"]
+        if sleep_state == "sleeping":
+            from .sleep_mode import SLEEP_GROUP_ID
+
+            queued = [
+                it for it in all_by_id.values()
+                if it.status == "queued" and it.group_id == SLEEP_GROUP_ID and it.round_count < 1
+            ]
+        else:
+            queued = [it for it in all_by_id.values() if it.status == "queued"]
         selected: list[WorkItemRow] = []
         repair_used = 0
         product_used = 0
@@ -1129,6 +1149,36 @@ class Dispatcher:
                     )
         else:
             advance_gap_recovery(self, quotas=effective_quotas, now=now)
+
+        from .sleep_mode import run_sleep_cycle, should_spawn_sleep_cycle
+
+        sleep_due, sleep_cycle_id = should_spawn_sleep_cycle(self.store, now=now)
+        if sleep_due:
+            ts_s = time.time() if now is None else now
+            if config_path is not None:
+                self.store.set_flag("sleep_cycle_started_at", str(ts_s), now=ts_s)
+                s_log = self.config.effective_runs_dir / f"sleep-cycle-{sleep_cycle_id}.log"
+                s_log.parent.mkdir(parents=True, exist_ok=True)
+                with s_log.open("ab") as sf:
+                    subprocess.Popen(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "factory.cli",
+                            "--config",
+                            str(config_path),
+                            "run-sleep-cycle",
+                            "--cycle-id",
+                            sleep_cycle_id,
+                        ],
+                        cwd=str(Path(__file__).resolve().parent.parent),
+                        stdout=sf,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+            else:
+                run_sleep_cycle(self.config, self.store, cycle_id=sleep_cycle_id, now=ts_s)
 
         # Pass 3: Dispatch into newly freed slots & pipeline `depends_on` successors onto newly `ready_to_land` items.
         dispatched_ids.extend(

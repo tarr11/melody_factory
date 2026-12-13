@@ -27,6 +27,8 @@ def active_investigation(store):
 
 
 def _snapshot(store, ts):
+    if store.get_flag("sleep_mode", "off") in {"draining", "sleeping"}:
+        return None
     items = store.list_items()
     unfinished = [r for r in items if r.status in {
         'queued','running','reviewing','ready_to_land','paused_diagnosis','paused_spec_feedback',

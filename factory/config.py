@@ -74,6 +74,7 @@ class FactoryConfig:
     backup_dir: Path | None = None
     backup_env_file: Path | None = None
     shared_memory_dir: Path | None = None
+    sleep_max_cleanup_items: int = 2
     cargo_offload_dir: Path | None = None
     usage_history_tsv: Path | None = None
     deferred_failed_file: Path | None = None
@@ -434,6 +435,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         backup_dir=resolve_optional_path("backup_dir"),
         backup_env_file=resolve_optional_path("backup_env_file"),
         shared_memory_dir=resolve_optional_path("shared_memory_dir"),
+        sleep_max_cleanup_items=max(0, min(2, int(data.get("sleep_max_cleanup_items", 2)))),
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),
         deferred_check_cmd=tuple(raw_def_cmd),

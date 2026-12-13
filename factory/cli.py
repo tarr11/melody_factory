@@ -147,6 +147,18 @@ def build_parser() -> argparse.ArgumentParser:
     piql_p = sub.add_parser("share-piql", help="Share pending terminal runs to configured Piql MCP endpoint")
     piql_p.add_argument("--limit", type=int, default=5, help="Maximum unshared runs to post")
 
+    sleep_p = sub.add_parser("sleep", help="Enter Sleep / Consolidation Mode (drain active runs, pause features)")
+    sleep_p.add_argument("--reason", default="manual:going_to_bed", help="Reason for entering Sleep Mode")
+    sleep_p.add_argument("--run-now", action="store_true", help="Run the sleep consolidation cycle immediately if idle")
+
+    wake_p = sub.add_parser("wake", help="Wake the Factory from Sleep Mode and resume feature work")
+    wake_p.add_argument("--reason", default="manual:morning", help="Reason for waking")
+
+    sub.add_parser("sleep-status", help="Print Sleep Mode state and latest Morning Briefing JSON")
+
+    rc_p = sub.add_parser("run-sleep-cycle", help="Execute a bounded 5-phase Sleep / Consolidation cycle")
+    rc_p.add_argument("--cycle-id", default=None, help="Existing sleep cycle ID to execute")
+
     return parser
 
 
@@ -487,6 +499,35 @@ def main(argv: list[str] | None = None) -> int:
             res = advance_gap_recovery(dispatcher, quotas=quotas)
             store.set_flag("last_gap_recovery_started_at", "0")
             print(json.dumps({"stage_result": res}, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "sleep":
+            from .sleep_mode import request_sleep, run_sleep_cycle
+
+            res = request_sleep(store, reason=args.reason)
+            if args.run_now and res.get("sleep_mode") == "sleeping" and not res.get("already_sleeping"):
+                res["cycle_result"] = run_sleep_cycle(cfg, store, cycle_id=res.get("cycle_id"))
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "wake":
+            from .sleep_mode import wake_factory
+
+            res = wake_factory(store, reason=args.reason)
+            print(json.dumps(res, indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "sleep-status":
+            from .sleep_mode import build_sleep_status_payload
+
+            print(json.dumps(build_sleep_status_payload(cfg, store), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "run-sleep-cycle":
+            from .sleep_mode import run_sleep_cycle
+
+            res = run_sleep_cycle(cfg, store, cycle_id=args.cycle_id)
+            print(json.dumps(res, indent=2, sort_keys=True))
             return 0
 
         return 2

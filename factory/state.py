@@ -721,7 +721,10 @@ class FactoryStore:
         from .development_plans import SCHEMA as DEVELOPMENT_PLAN_SCHEMA
         from .retrospective import SCHEMA as RETROSPECTIVE_SCHEMA
         from .self_repair import SELF_REPAIR_SCHEMA
-        self._conn.executescript(SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA + RETROSPECTIVE_SCHEMA + SELF_REPAIR_SCHEMA)
+        from .sleep_mode import SLEEP_SCHEMA
+        self._conn.executescript(
+            SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA + RETROSPECTIVE_SCHEMA + SELF_REPAIR_SCHEMA + SLEEP_SCHEMA
+        )
         self._migrate_columns()
         self._conn.commit()
 

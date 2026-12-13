@@ -635,6 +635,8 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
                 duty_audit = parsed_duty
         except json.JSONDecodeError:
             duty_audit = None
+    from .sleep_mode import build_sleep_status_payload
+
     return {
         "overview_items": overview_items,
         "snapshot_at": now_ts,
@@ -652,6 +654,7 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
         "plan_counts": store.plan_registry_counts(),
         "latest_backup": _read_latest_backup_manifest(config),
         "specs": specs_list,
+        "sleep_status": build_sleep_status_payload(config, store),
     }
 
 
@@ -670,10 +673,18 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
     if active_tab == "moving":
         badge_cls = "badge-neutral"
         badge_txt = f"{moving_cnt} running"
+    sleep_mode_val = str((payload.get("sleep_status") or {}).get("sleep_mode") or "off")
+    if sleep_mode_val == "draining":
+        badge_cls = "badge-warn"
+        badge_txt = "Draining -> Sleep"
+    elif sleep_mode_val == "sleeping":
+        badge_cls = "badge-neutral"
+        badge_txt = "Sleeping"
     specs_cnt = len(payload.get("specs", []))
     p_counts = payload.get("plan_counts") or {}
     plan_lbl = f"Plan ({p_counts['plan_open']})" if p_counts.get("plan_total") else "Plan"
     debt_lbl = f"Debt ({p_counts['debt_open']})" if p_counts.get("debt_total") else "Debt"
+    sleep_lbl = "Sleep (Zzz)" if sleep_mode_val in {"draining", "sleeping"} else "Sleep"
     tabs = [
         ("/", "moving", "Overview"),
         (push.FEED_PATH, "feed", "Feed"),
@@ -684,6 +695,7 @@ def _layout(title: str, active_tab: str, payload: dict[str, Any], body_html: str
         ("/builds", "builds", "Builds"),
         ("/telemetry", "telemetry", "Models"),
         ("/milestone", "milestone", f"Milestone ({ms_cnt})"),
+        ("/sleep", "sleep", sleep_lbl),
     ]
     nav_links = "".join(
         f'<a href="{href}" class="{"active" if key == active_tab else ""}">{_esc(label)}</a>'
@@ -1345,6 +1357,88 @@ def render_milestone_tab(payload: dict[str, Any]) -> str:
     return header + f"<div class='card'>{''.join(blocks)}</div>"
 
 
+def render_sleep_tab(sleep_data: dict[str, Any]) -> str:
+    """Read-only Sleep / Consolidation Mode status, Morning Briefing, and cycle history."""
+    mode = str(sleep_data.get("sleep_mode") or "off")
+    if mode == "sleeping":
+        mode_badge = "<span class='badge badge-neutral'>Sleeping (Features Paused)</span>"
+    elif mode == "draining":
+        mode_badge = "<span class='badge badge-warn'>Draining In-Flight Runs</span>"
+    else:
+        mode_badge = "<span class='badge badge-ok'>Awake (Normal Feature Mode)</span>"
+
+    reason = str(sleep_data.get("requested_reason") or "").strip()
+    reason_line = f"<p class='muted'>Last trigger: <code>{_esc(reason)}</code></p>" if reason else ""
+    header_card = (
+        "<div class='card'>"
+        f"<div class='lane-top'><h2>Sleep / Consolidation Mode</h2>{mode_badge}</div>"
+        f"{reason_line}"
+        "<p class='muted'>Trigger via <code>factory.cli sleep</code> (or say &ldquo;going to bed&rdquo;) "
+        "and resume via <code>factory.cli wake</code> (or &ldquo;morning&rdquo;). "
+        f"Max bounded cleanup PRs per sleep cycle: <strong>{int(sleep_data.get('sleep_max_cleanup_items', 2))}</strong> (1-strike rule).</p>"
+        "</div>"
+    )
+
+    latest = sleep_data.get("latest_cycle")
+    if latest and latest.get("briefing_md"):
+        briefing_card = (
+            "<div class='card'>"
+            f"<div class='md-body'>{render_markdown(str(latest['briefing_md']))}</div>"
+            "</div>"
+        )
+    elif latest:
+        briefing_card = (
+            "<div class='card'><h2>Morning Briefing</h2>"
+            f"<p class='muted'>Cycle <code>{_esc(latest.get('cycle_id'))}</code> is currently "
+            f"<strong>{_esc(latest.get('status'))}</strong>. Briefing will appear once consolidation completes.</p></div>"
+        )
+    else:
+        briefing_card = (
+            "<div class='card'><h2>Morning Briefing</h2>"
+            "<p class='muted'>No sleep cycles have run yet.</p></div>"
+        )
+
+    cleanup_items = sleep_data.get("cleanup_items") or []
+    cleanup_card = ""
+    if cleanup_items:
+        rows_html = "".join(
+            f"<tr class='clickable-row' onclick=\"window.location='{_esc(item_href(str(c['item'])))}'\">"
+            f"<td><a class='item-link' href='{_esc(item_href(str(c['item'])))}'>{_esc(c['item'])}</a></td>"
+            f"<td>{_esc(c['title'])}</td>"
+            f"<td>{_esc(c['status'])} (r{int(c.get('round_count', 0))})</td>"
+            f"</tr>"
+            for c in cleanup_items[:10]
+        )
+        cleanup_card = (
+            "<div class='card'><h2>Sleep Mode Code Cleanup Items</h2>"
+            f"<table><tr><th>Item</th><th>Title</th><th>Status</th></tr>{rows_html}</table></div>"
+        )
+
+    cycles = sleep_data.get("recent_cycles") or []
+    history_card = ""
+    if cycles:
+        c_rows = []
+        for cyc in cycles:
+            st_ts = float(cyc.get("started_at") or 0.0)
+            st_lbl = datetime.fromtimestamp(st_ts).strftime("%Y-%m-%d %H:%M") if st_ts else "?"
+            g_cnt = len(cyc.get("guidance_changes") or [])
+            cl_cnt = len(cyc.get("cleanup_items") or [])
+            c_rows.append(
+                f"<tr><td><code>{_esc(cyc.get('cycle_id'))}</code></td>"
+                f"<td>{_esc(st_lbl)}</td>"
+                f"<td>{_esc(cyc.get('status'))}</td>"
+                f"<td class='num'>{g_cnt}</td>"
+                f"<td class='num'>{cl_cnt}</td></tr>"
+            )
+        history_card = (
+            "<div class='card'><h2>Recent Sleep Cycles</h2>"
+            "<table><tr><th>Cycle</th><th>Started</th><th>Status</th>"
+            f"<th class='num'>Guidance</th><th class='num'>Cleanup PRs</th></tr>{''.join(c_rows)}</table></div>"
+        )
+
+    return header_card + briefing_card + cleanup_card + history_card
+
+
 def _sanitize_return_to(raw_ret: str) -> str:
     cleaned = raw_ret.strip()
     if not cleaned or "\\" in cleaned or any(ord(c) < 0x20 for c in cleaned):
@@ -1353,7 +1447,7 @@ def _sanitize_return_to(raw_ret: str) -> str:
     if parsed_ret.scheme or parsed_ret.netloc:
         return "/"
     path = parsed_ret.path
-    if path in {"/", "/moving", "/builds", "/telemetry", "/milestone"} or path.startswith(("/item/", "/run/")):
+    if path in {"/", "/moving", "/builds", "/telemetry", "/milestone", "/sleep"} or path.startswith(("/item/", "/run/")):
         return cleaned
     return "/"
 
@@ -1461,6 +1555,13 @@ def create_web_server(
                     body = json.dumps(b_payload, indent=2, sort_keys=True).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
                     return
+                if parsed.path == "/api/sleep":
+                    from .sleep_mode import build_sleep_status_payload
+
+                    s_payload = build_sleep_status_payload(config, store)
+                    body = json.dumps(s_payload, indent=2, sort_keys=True).encode("utf-8")
+                    self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
+                    return
                 if parsed.path == "/api/health":
                     body = json.dumps({"ok": True, "state_db": str(db_path)}).encode("utf-8")
                     self._send_bytes(HTTPStatus.OK, "application/json; charset=utf-8", body)
@@ -1552,6 +1653,10 @@ def create_web_server(
                     return
                 if parsed.path == "/milestone":
                     html_bytes = _layout("Milestone", "milestone", payload, render_milestone_tab(payload), flash)
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+                    return
+                if parsed.path == "/sleep":
+                    html_bytes = _layout("Sleep Mode", "sleep", payload, render_sleep_tab(payload.get("sleep_status") or {}), flash)
                     self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
                     return
                 self._send_bytes(HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"not found")
