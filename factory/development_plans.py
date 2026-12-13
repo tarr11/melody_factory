@@ -320,8 +320,9 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role,allow_ad
                     'Done needs specific test/artifact evidence and zero remaining. Blocked needs blocker, owner and next_action. '+
                     'Dependencies must be done before work starts. Do not mark done just because code was written. '+
                     'The current initial report is a template, not an assertion that prior work was discarded. Inspect retained code and update evidence. '+
-                    'If the approach, steps, dependencies or acceptance need material changes, add replan_reason, explain it in the result and exit 1 BEFORE implementing the new approach. '+
-                    'Factory will review a revised plan on the next attempt. Do not edit the reviewed plan or claim code review/merge has passed.\n')
+                    'Adapt step ordering or internal implementation details in place as you inspect the real code — do NOT exit 1 to replan over minor step-order or design-detail adjustments. '+
+                    'Only set replan_reason and exit 1 if the sealed acceptance spec itself is genuinely contradicted or impossible without a scope change. '+
+                    'Do not edit the reviewed plan or claim code review/merge has passed.\n')
         return get_plan(store,run_id)
     except Exception as exc:
         with store._conn:
