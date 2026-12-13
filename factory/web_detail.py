@@ -780,26 +780,46 @@ def _render_milestone_tree_card(it: dict[str, Any], detail: dict[str, Any]) -> s
     )
 
     if downstream:
-        rows: list[str] = []
+        waves: dict[int, list[dict[str, Any]]] = {}
         for node in downstream:
-            nid = str(node["item"])
-            nst = str(node.get("status") or "")
-            ntitle = str(node.get("title") or "")
-            if len(ntitle) > 72:
-                ntitle = ntitle[:69] + "..."
-            step_num = max(1, int(node.get("depth") or 1))
-            leaf_tag = ' <span class="badge badge-ok" style="font-size:10px;padding:1px 6px;">milestone</span>' if node.get("is_leaf") else ""
-            rows.append(
-                f'<div style="padding:4px 0 4px 12px;border-left:2px solid rgba(148,163,184,0.28);margin-left:6px;font-size:13px;">'
-                f'<span class="muted" style="font-size:11px;margin-right:4px;">+{step_num}</span>'
-                f'<span>{_status_glyph(nst)}</span> '
-                f'<a class="item-link" href="{_esc(item_href(nid))}">{_esc(nid)}</a>'
-                f'{leaf_tag} '
-                f'<span class="muted">&middot; {_esc(nst.replace("_", " "))}</span>'
-                f'<div class="muted" style="font-size:12px;margin-left:22px;">{_esc(ntitle)}</div>'
-                f'</div>'
+            waves.setdefault(max(1, int(node.get("depth") or 1)), []).append(node)
+        wave_blocks: list[str] = []
+        for idx, wave_num in enumerate(sorted(waves)):
+            w_nodes = waves[wave_num]
+            if idx > 0:
+                wave_blocks.append('<div class="muted" style="text-align:center;font-size:13px;line-height:1.1;margin:2px 0;">&darr;</div>')
+            wave_hdr = (
+                f"Step {wave_num} · unblocks next"
+                if wave_num == 1
+                else (f"Step {wave_num} · {len(w_nodes)} in parallel" if len(w_nodes) > 1 else f"Step {wave_num}")
             )
-        parts.append('<div style="margin-top:6px;">' + "".join(rows) + "</div>")
+            inner_rows: list[str] = []
+            for node in w_nodes:
+                nid = str(node["item"])
+                nst = str(node.get("status") or "")
+                ntitle = str(node.get("title") or "")
+                if len(ntitle) > 72:
+                    ntitle = ntitle[:69] + "..."
+                leaf_tag = ' <span class="badge badge-ok" style="font-size:10px;padding:1px 6px;">milestone</span>' if node.get("is_leaf") else ""
+                inner_rows.append(
+                    f'<div style="padding:3px 0;font-size:13px;">'
+                    f'<span>{_status_glyph(nst)}</span> '
+                    f'<a class="item-link" href="{_esc(item_href(nid))}">{_esc(nid)}</a>'
+                    f'{leaf_tag} '
+                    f'<span class="muted">&middot; {_esc(nst.replace("_", " "))}</span>'
+                    f'<div class="muted" style="font-size:12px;margin-left:16px;">{_esc(ntitle)}</div>'
+                    f'</div>'
+                )
+            wave_blocks.append(
+                f'<div style="border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:6px 10px;margin:2px 0;">'
+                f'<div class="muted" style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:2px;">{_esc(wave_hdr)}</div>'
+                + "".join(inner_rows)
+                + "</div>"
+            )
+        parts.append(
+            '<div class="muted" style="text-align:center;font-size:13px;line-height:1.1;margin:4px 0 2px 0;">&darr;</div>'
+            + "".join(wave_blocks)
+        )
 
     parts.append("</div>")
     return "".join(parts)
