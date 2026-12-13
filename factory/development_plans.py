@@ -66,7 +66,7 @@ def minutes(value):
     return value
 
 def validate_plan(value):
-    text(value.get('approach'), 'approach', 4000)
+    text(value.get('approach'), 'approach', 12000)
     steps = value.get('steps')
     if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
         raise ValueError('A development plan needs 1–12 bounded steps')
@@ -80,7 +80,7 @@ def validate_plan(value):
         if identity in seen:
             raise ValueError('Duplicate step id')
         for key in ('title','deliverable','acceptance'):
-            text(step[key], key, 2000)
+            text(step[key], key, 4000)
         deps = step['depends_on']
         if not isinstance(deps, list) or any(not isinstance(d,str) or d not in seen for d in deps) or len(set(deps)) != len(deps):
             raise ValueError('Dependencies must name earlier steps; cycles and unknown dependencies refuse')
