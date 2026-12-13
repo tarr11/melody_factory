@@ -34,13 +34,26 @@ def digest(value):
     return hashlib.sha256(canonical(value).encode()).hexdigest()
 
 def obj(text):
-    text = text.strip()
-    if text.startswith('```'):
-        text = '\n'.join(text.splitlines()[1:-1])
-    value = json.loads(text)
-    if not isinstance(value, dict):
-        raise ValueError('Expected a JSON object')
-    return value
+    raw = text.strip()
+    if raw.startswith('```'):
+        raw = '\n'.join(raw.splitlines()[1:-1]).strip()
+    try:
+        value = json.loads(raw)
+        if isinstance(value, dict):
+            return value
+    except json.JSONDecodeError:
+        pass
+    decoder = json.JSONDecoder()
+    idx = raw.find('{')
+    while idx != -1:
+        try:
+            value, end = decoder.raw_decode(raw, idx)
+            if isinstance(value, dict) and not raw[end:].strip().startswith('{'):
+                return value
+        except json.JSONDecodeError:
+            pass
+        idx = raw.find('{', idx + 1)
+    raise ValueError('Expected a JSON object')
 
 def text(value, name, limit=2000):
     if not isinstance(value, str) or not value.strip() or len(value) > limit:

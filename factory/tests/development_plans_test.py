@@ -291,3 +291,9 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.assertIn('Edited driver.rs',detail['live_activity']['label'])
         page=render_item_detail_page(detail,'tok')
         self.assertIn('Edited driver.rs',page)
+
+    def test_obj_extracts_json_with_leading_prose(self):
+        parsed=plans.obj('Writing the revised plan JSON now.\n\n{"approach":"ok","steps":[]}')
+        self.assertEqual(parsed,{'approach':'ok','steps':[]})
+        fenced=plans.obj('Here it is:\n```json\n{"verdict":"approve"}\n```')
+        self.assertEqual(fenced,{'verdict':'approve'})
