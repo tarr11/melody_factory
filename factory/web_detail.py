@@ -76,6 +76,114 @@ def _safe_read_tail(
         return ""
 
 
+def _detect_live_activity(
+    config: FactoryConfig,
+    run: dict[str, Any],
+    *,
+    now: float,
+) -> dict[str, Any] | None:
+    """Detect the freshest live activity signal (Cargo offload, worktree edits, agent transcript)."""
+    import json as _json
+
+    started = float(run.get("started_at") or 0.0)
+    best_ts = 0.0
+    best_label = ""
+
+    def _consider(ts: float, label: str) -> None:
+        nonlocal best_ts, best_label
+        if ts > best_ts and ts >= started - 5.0:
+            best_ts = ts
+            best_label = label
+
+    slug = str(run.get("worktree_slug") or "").strip()
+    run_id = str(run.get("run_id") or "").strip()
+    wt = (config.worktrees_root / slug) if slug else None
+    if wt is not None and wt.is_dir():
+        if (wt / ".git").exists():
+            try:
+                st_proc = subprocess.run(
+                    ["git", "-c", "core.fsmonitor=false", "-C", str(wt), "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                    check=False,
+                )
+                if st_proc.returncode == 0:
+                    for ln in st_proc.stdout.splitlines()[:40]:
+                        rel = ln[3:].strip().split(" -> ")[-1].strip('"')
+                        if not rel:
+                            continue
+                        try:
+                            mt = (wt / rel).stat().st_mtime
+                            _consider(mt, f"Edited {Path(rel).name}")
+                        except OSError:
+                            continue
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+        offload_dir = getattr(config, "cargo_offload_dir", None) or (Path.home() / ".cache" / "melody-cargo-offload")
+        req_root = Path(offload_dir) / "requests"
+        if req_root.is_dir():
+            wt_str = str(wt)
+            try:
+                for rj in req_root.glob("*/*/request.json"):
+                    try:
+                        st_r = rj.stat()
+                        if st_r.st_mtime < started - 5.0:
+                            continue
+                        rec = _json.loads(rj.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(rec, dict) and str(rec.get("repo") or "") == wt_str:
+                            latest_c = st_r.st_mtime
+                            for child in rj.parent.iterdir():
+                                try:
+                                    latest_c = max(latest_c, child.stat().st_mtime)
+                                except OSError:
+                                    continue
+                            _consider(latest_c, "Running Cargo on build PC")
+                    except (OSError, ValueError):
+                        continue
+            except OSError:
+                pass
+
+    pool = str(run.get("pool") or "").strip().lower()
+    if pool == "claude" and slug:
+        claude_projects = Path.home() / ".claude" / "projects"
+        if claude_projects.is_dir():
+            try:
+                for proj_dir in claude_projects.iterdir():
+                    if slug not in proj_dir.name or not proj_dir.is_dir():
+                        continue
+                    for tf in proj_dir.glob("*.jsonl"):
+                        try:
+                            _consider(tf.stat().st_mtime, "Agent active in Claude session transcript")
+                        except OSError:
+                            continue
+            except OSError:
+                pass
+    elif pool == "agy" and (slug or run_id):
+        agy_brain = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        if agy_brain.is_dir():
+            try:
+                for tf in agy_brain.glob("*/.system_generated/logs/transcript.jsonl"):
+                    try:
+                        mt = tf.stat().st_mtime
+                        if mt <= best_ts or mt < started - 5.0:
+                            continue
+                        with tf.open("r", encoding="utf-8", errors="replace") as fh:
+                            head_txt = fh.read(8192)
+                        if (run_id and run_id in head_txt) or (slug and slug in head_txt):
+                            _consider(mt, "Agent active in session transcript")
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+
+    if best_ts <= 0.0:
+        return None
+    age_sec = max(0.0, now - best_ts)
+    return {"ts": best_ts, "age_sec": age_sec, "label": f"{best_label} ({_fmt_dur(age_sec)} ago)"}
+
+
 def _worktree_diff_summary(config: FactoryConfig, item_id: str, base_sha: str | None) -> str:
     slug = item_id.lower().replace(".", "-")
     wt_root = config.worktrees_root.resolve(strict=False)
@@ -373,6 +481,11 @@ def build_item_detail_payload(
         "phase_spans": spans,
         "gate_logs": gate_logs,
         "latest_worker_exited": latest_worker_exited,
+        "live_activity": (
+            _detect_live_activity(config, latest_run, now=now)
+            if latest_run is not None and latest_run.get("status") == "running" and not latest_worker_exited
+            else None
+        ),
         "latest_result_text": latest_result_text,
         "latest_log_tail": latest_log_tail,
         "worktree_diff_summary": _worktree_diff_summary(config, item_id, base_sha),
@@ -775,10 +888,19 @@ def render_item_detail_page(detail: dict[str, Any], csrf_token: str) -> str:
 
     from .activity import last_action
     action_text = last_action(str(detail.get("latest_log_tail") or "")) or "Activity details unavailable"
+    live_act = detail.get("live_activity")
     activity_html = ""
     if active_run is not None:
         activity_label = "Last worker action" if detail.get("latest_worker_exited") else "Last action"
-        activity_html = f'<p><strong>{activity_label}</strong><br>{_esc(action_text)}</p>'
+        if live_act and live_act.get("label"):
+            extra = (
+                f'<br><span class="muted" style="font-size:12px;">Log: {_esc(action_text)}</span>'
+                if action_text and action_text != "Activity details unavailable"
+                else ""
+            )
+            activity_html = f'<p><strong>{activity_label}</strong><br>{_esc(live_act["label"])}{extra}</p>'
+        else:
+            activity_html = f'<p><strong>{activity_label}</strong><br>{_esc(action_text)}</p>'
     current_decisions = detail.get("current_decisions") or []
     attention_html = ""
     if current_decisions:

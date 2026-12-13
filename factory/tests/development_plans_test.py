@@ -278,3 +278,12 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.assertIn('prereq',page)
         self.assertIn('mid',page)
         self.assertIn('goal',page)
+
+    def test_item_detail_surfaces_live_worktree_activity_when_log_buffered(self):
+        from factory.web_detail import build_item_detail_payload, render_item_detail_page
+        (self.wt/'driver.rs').write_text('fn main() {}\n')
+        detail=build_item_detail_payload(self.cfg,self.store,'item')
+        self.assertIsNotNone(detail['live_activity'])
+        self.assertIn('Edited driver.rs',detail['live_activity']['label'])
+        page=render_item_detail_page(detail,'tok')
+        self.assertIn('Edited driver.rs',page)
