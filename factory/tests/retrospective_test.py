@@ -140,3 +140,37 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertEqual(row.status, "paused_diagnosis")
         events = self.store.list_inbox_events(unresolved_only=True)
         self.assertTrue(any("Retrospective stopped retries" in e["summary"] for e in events))
+
+    def test_compact_versioned_chord_diff_replaces_copied_lines_with_delta(self):
+        import subprocess
+        from factory.reviewer import _compact_versioned_chord_diff
+
+        repo = self.root / "chord_repo"
+        (repo / "open/control/chords/engine-target-kit").mkdir(parents=True)
+        base_lines = [f"fn helper_{i}() {{ return {i} }}\n" for i in range(200)]
+        (repo / "open/control/chords/engine-target-kit/root.score").write_text("".join(base_lines))
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "base"],
+            check=True,
+            capture_output=True,
+        )
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        (repo / "open/control/chords/engine-target-kit-v1-1").mkdir(parents=True)
+        new_lines = list(base_lines)
+        new_lines[100] = "fn helper_100() { return 999 }\n"
+        (repo / "open/control/chords/engine-target-kit-v1-1/root.score").write_text("".join(new_lines))
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e.com", "commit", "-m", "v1-1"],
+            check=True,
+            capture_output=True,
+        )
+        head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        raw_diff = subprocess.check_output(["git", "-C", str(repo), "diff", "--no-renames", base_sha, head_sha], text=True)
+        compact = _compact_versioned_chord_diff(repo, base_sha, head_sha, raw_diff)
+        self.assertLess(len(compact), len(raw_diff) // 4)
+        self.assertIn("return 999", compact)
+        self.assertIn("Factory versioned-copy delta", compact)

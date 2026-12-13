@@ -748,6 +748,93 @@ def should_pipe_prompt_on_stdin(argv_template: tuple[str, ...] | list[str]) -> b
     return reads_stdin_dash or not has_prompt_path
 
 
+_VERSIONED_DIR_RE = re.compile(r"^(?P<prefix>.+)-v(?P<maj>\d+)-(?P<min>\d+)/(?P<rel>.+)$")
+
+
+def _compact_versioned_chord_diff(
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    unified_diff: str,
+) -> str:
+    """Replace raw '+' dumps of newly added versioned sibling copies (*-vX-Y/*) with delta vs predecessor."""
+    if not unified_diff or "new file mode" not in unified_diff:
+        return unified_diff
+    import difflib
+
+    sections = re.split(r"(?m)(?=^diff --git )", unified_diff)
+    out: list[str] = []
+    for sec in sections:
+        if not sec:
+            continue
+        if "new file mode " not in sec[:400]:
+            out.append(sec)
+            continue
+        m_hdr = re.match(r"^diff --git a/\S+ b/(\S+)", sec)
+        if not m_hdr:
+            out.append(sec)
+            continue
+        new_path = m_hdr.group(1)
+        m_ver = _VERSIONED_DIR_RE.match(new_path)
+        if not m_ver:
+            out.append(sec)
+            continue
+        prefix = m_ver.group("prefix")
+        maj = int(m_ver.group("maj"))
+        minor = int(m_ver.group("min"))
+        rel = m_ver.group("rel")
+        candidates: list[str] = []
+        if minor > 1:
+            candidates.append(f"{prefix}-v{maj}-{minor - 1}/{rel}")
+        candidates.append(f"{prefix}/{rel}")
+
+        pred_path: str | None = None
+        pred_text: str | None = None
+        for cand in candidates:
+            p = subprocess.run(
+                ["git", "-C", str(worktree_path), "show", f"{base_sha}:{cand}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if p.returncode == 0:
+                pred_path = cand
+                pred_text = p.stdout
+                break
+        if pred_path is None or pred_text is None:
+            out.append(sec)
+            continue
+
+        new_proc = subprocess.run(
+            ["git", "-C", str(worktree_path), "show", f"{head_sha}:{new_path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if new_proc.returncode != 0:
+            out.append(sec)
+            continue
+
+        delta_lines = list(
+            difflib.unified_diff(
+                pred_text.splitlines(keepends=True),
+                new_proc.stdout.splitlines(keepends=True),
+                fromfile=f"a/{pred_path}",
+                tofile=f"b/{new_path}",
+                n=3,
+            )
+        )
+        header = (
+            f"diff --git a/{pred_path} b/{new_path}\n"
+            f"# [Factory versioned-copy delta: new file {new_path} diffed against {pred_path} at {base_sha[:10]}]\n"
+        )
+        if not delta_lines:
+            out.append(header + "# (byte-identical copy of predecessor)\n")
+        else:
+            out.append(header + "".join(delta_lines))
+    return "".join(out)
+
+
 def build_cold_review_prompt(
     *,
     item: WorkItemRow,
@@ -1216,8 +1303,9 @@ def review_completed_run(
                 if len(downstream_slices) >= 10:
                     break
         frontier = next_frontier
-    if len(unified_diff) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
-        truncated = len(unified_diff) > MAX_REVIEW_DIFF_CHARS
+    review_diff = _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff)
+    if len(review_diff) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
+        truncated = len(review_diff) > MAX_REVIEW_DIFF_CHARS
         tag = f"large_diff:{item.item}:{diff_sha256[:12]}"
         existing_ev = any(
             tag in str(ev.get("detail") or "")
@@ -1228,13 +1316,13 @@ def review_completed_run(
                 category="factory_plumbing",
                 item=item.item,
                 summary=(
-                    f"Large review diff ({len(changed_paths)} files, {len(unified_diff):,} chars"
+                    f"Large review diff ({len(changed_paths)} files, {len(review_diff):,} chars"
                     + (", TRUNCATED" if truncated else "")
                     + ") — risk of missed defects; consider splitting"
                 ),
                 detail=(
                     f"{tag} run={run_id} stage={review_stage} files={len(changed_paths)} "
-                    f"diff_chars={len(unified_diff)} cap={MAX_REVIEW_DIFF_CHARS} truncated={truncated}"
+                    f"diff_chars={len(review_diff)} raw_chars={len(unified_diff)} cap={MAX_REVIEW_DIFF_CHARS} truncated={truncated}"
                 ),
                 push_notify=False,
                 now=now,
@@ -1254,7 +1342,7 @@ def review_completed_run(
         item=item,
         claude_md_text=claude_text,
         diff_stat=stat_proc.stdout,
-        unified_diff=unified_diff,
+        unified_diff=review_diff,
         review_stage=review_stage,
         shared_memory_dir=config.shared_memory_dir,
         memory_index_text=mem_index_text,
