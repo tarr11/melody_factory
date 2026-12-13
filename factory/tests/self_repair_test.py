@@ -131,3 +131,98 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         s1 = self.store.get_item("big-item-S1")
         self.assertEqual(s1.spec_approved_by, "retro-split:retro-1")
         self.assertTrue(s1.requires_landed_dependencies)
+
+    def test_duty_officer_flag_factory_bug_triggers_self_repair_and_resolves(self) -> None:
+        from factory.dispatcher import Dispatcher
+        from factory.duty_officer import run_duty_audit
+
+        disp = Dispatcher(self.cfg, self.store)
+        calls: list[dict] = []
+
+        def fake_audit(_trigger: str, _prompt: str) -> str:
+            return json.dumps({
+                "action": "flag_factory_bug",
+                "diagnosis": "Review chair can accept partial-read approval.",
+                "fix_scope": "Tighten factory/chair.py to reject partial-read approvals.",
+                "evidence": "chair_rulings row #1",
+            })
+
+        def fake_repair(_cfg, store, retro_rec: dict) -> dict:
+            calls.append(retro_rec)
+            with store._conn:
+                store._conn.execute(
+                    "INSERT INTO self_repairs(repair_id, retro_id, item, attempt, status, commit_sha, created_at, finished_at) "
+                    "VALUES(?, ?, ?, 1, 'landed', 'abc123456789', 100.0, 101.0)",
+                    (f"rep-{len(calls)}", retro_rec["retro_id"], retro_rec["item"]),
+                )
+            return {"status": "landed", "commit_sha": "abc123456789"}
+
+        res = run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=fake_repair, now=1000.0)
+        self.assertIsNotNone(res)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("Self-Repair Landed abc123456789", res["applied_note"])
+        # The factory_plumbing inbox event should be auto-resolved
+        self.assertEqual(self.store.list_inbox_events(unresolved_only=True), [])
+
+        # Re-running the same bug flag does NOT re-invoke self-repair
+        res2 = run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=fake_repair, now=2000.0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("already self-repaired", res2["applied_note"])
+
+    def test_duty_officer_self_repair_escalates_after_two_failures_and_skips_external(self) -> None:
+        from factory.dispatcher import Dispatcher
+        from factory.duty_officer import run_duty_audit
+
+        disp = Dispatcher(self.cfg, self.store)
+        calls = 0
+
+        def fake_audit(_trigger: str, _prompt: str) -> str:
+            return json.dumps({
+                "action": "flag_factory_bug",
+                "diagnosis": "Broken parser in factory/reviewer.py.",
+                "fix_scope": "Fix factory/reviewer.py JSON parser.",
+                "evidence": "crash log",
+            })
+
+        def failing_repair(_cfg, store, retro_rec: dict) -> dict:
+            nonlocal calls
+            calls += 1
+            with store._conn:
+                store._conn.execute(
+                    "INSERT INTO self_repairs(repair_id, retro_id, item, attempt, status, error, created_at, finished_at) "
+                    "VALUES(?, ?, ?, ?, 'failed_tests', 'boom', 100.0, 101.0)",
+                    (f"rep-fail-{calls}", retro_rec["retro_id"], retro_rec["item"], calls),
+                )
+            return {"status": "failed_tests", "error": "boom"}
+
+        run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=1000.0)
+        self.assertEqual(calls, 1)
+        needs_you = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
+        self.assertEqual(len(needs_you), 0)
+
+        res2 = run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=2000.0)
+        self.assertEqual(calls, 2)
+        self.assertIn("Self-Repair Escalated", res2["applied_note"])
+        needs_you2 = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
+        self.assertEqual(len(needs_you2), 1)
+        self.assertTrue(needs_you2[0]["push_notify"])
+
+        # External host script bug does NOT trigger Factory repo self-repair
+        ext_calls = 0
+
+        def ext_audit(_trigger: str, _prompt: str) -> str:
+            return json.dumps({
+                "action": "flag_factory_bug",
+                "diagnosis": "Host wrapper drops args.",
+                "fix_scope": "Repair stack_args in /opt/host/pc-cargo.sh.",
+                "evidence": "zero tests ran",
+            })
+
+        def ext_repair(_cfg, _store, _retro_rec: dict) -> dict:
+            nonlocal ext_calls
+            ext_calls += 1
+            return {"status": "landed", "commit_sha": "deadbeef"}
+
+        res_ext = run_duty_audit(disp, force=True, audit_fn=ext_audit, self_repair_fn=ext_repair, now=3000.0)
+        self.assertEqual(ext_calls, 0)
+        self.assertIn("External Host Bug", res_ext["applied_note"])

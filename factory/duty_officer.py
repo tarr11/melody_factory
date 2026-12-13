@@ -10,9 +10,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 
@@ -352,6 +354,26 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
         return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
 
 
+def _duty_bug_key(diagnosis: str, fix_scope: str) -> str:
+    """Stable deduplication key for a Duty Officer Factory bug report."""
+    norm = " ".join((fix_scope or diagnosis).lower().split())[:240]
+    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+    return f"duty-bug-{digest}"
+
+
+_EXTERNAL_HOST_PATH_RE = re.compile(
+    r"(?:/[A-Za-z0-9_.-]+/[^ \n]+?\.(?:sh|service|timer|toml))\b"
+)
+
+
+def _is_external_to_factory_repo(fix_scope: str) -> bool:
+    """Return True if fix_scope clearly points only to an external host script/config outside factory/."""
+    text = fix_scope or ""
+    if "factory/" in text or "prompts/" in text:
+        return False
+    return bool(_EXTERNAL_HOST_PATH_RE.search(text))
+
+
 def run_duty_audit(
     dispatcher: Any,
     *,
@@ -359,6 +381,7 @@ def run_duty_audit(
     trigger_reason_override: str | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     audit_fn: Callable[[str, str], str] | None = None,
+    self_repair_fn: Callable[[FactoryConfig, FactoryStore, dict[str, Any]], dict[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
     """Run a whole-factory Duty Officer audit if due (or forced), and apply its typed action."""
@@ -460,6 +483,7 @@ def run_duty_audit(
     applied_note = ""
     applied_action = decision.action
 
+    self_repair_result: dict[str, Any] | None = None
     if decision.action == "enqueue_master_fix":
         existing = store.get_item(decision.item)
         if existing is None:
@@ -503,16 +527,20 @@ def run_duty_audit(
         summary_txt = f"Duty Officer flagged Factory bug ({trigger_reason}): {decision.diagnosis[:140]}"
         detail_txt = f"{decision.diagnosis}\n\nFix scope: {decision.fix_scope}\n\nEvidence: {decision.evidence}".strip()
         recent_events = store.list_inbox_events(unresolved_only=True)
-        already_flagged = any(
-            str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
-            and str(ev.get("item") or "") == "_fleet"
-            and str(ev.get("summary") or "") == summary_txt
-            and str(ev.get("detail") or "") == detail_txt
-            for ev in recent_events
+        existing_ev = next(
+            (
+                ev for ev in recent_events
+                if str(ev.get("category") or "") in {"factory_plumbing", "needs_you"}
+                and str(ev.get("item") or "") == "_fleet"
+                and str(ev.get("summary") or "") == summary_txt
+                and str(ev.get("detail") or "") == detail_txt
+            ),
+            None,
         )
-        if not already_flagged:
+        event_id: int | None = int(existing_ev["id"]) if existing_ev is not None else None
+        if existing_ev is None:
             # Internal repair evidence belongs to Factory plumbing, not owner approval.
-            store.add_inbox_event(
+            event_id = store.add_inbox_event(
                 category="factory_plumbing",
                 item="_fleet",
                 summary=summary_txt,
@@ -520,6 +548,69 @@ def run_duty_audit(
                 push_notify=False,
                 now=ts,
             )
+
+        # Autonomously attempt bounded Factory self-repair (up to MAX_SELF_REPAIR_ATTEMPTS)
+        # when the bug is inside the Factory repo and an execution path is available.
+        bug_key = _duty_bug_key(decision.diagnosis, decision.fix_scope)
+        if _is_external_to_factory_repo(decision.fix_scope):
+            applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
+        elif self_repair_fn is not None or (audit_fn is None and bool(cfg.reviewer_commands)):
+            from .self_repair import MAX_SELF_REPAIR_ATTEMPTS, execute_factory_self_repair
+
+            prior_rows = store._conn.execute(
+                "SELECT status, commit_sha FROM self_repairs WHERE retro_id=? ORDER BY attempt ASC",
+                (bug_key,),
+            ).fetchall()
+            already_landed = any(str(r["status"]) == "landed" for r in prior_rows)
+            attempts_so_far = len(prior_rows)
+            if already_landed:
+                applied_note = f"[Factory Bug already self-repaired ({bug_key})] {decision.diagnosis}"
+            elif attempts_so_far < MAX_SELF_REPAIR_ATTEMPTS:
+                retro_record = {
+                    "retro_id": bug_key,
+                    "item": decision.item or "_fleet",
+                    "pattern_key": bug_key,
+                    "disposition_note": decision.fix_scope or decision.diagnosis,
+                    "whys_json": json.dumps([decision.diagnosis, decision.evidence or f"Trigger: {trigger_reason}"]),
+                    "actions_json": json.dumps([
+                        {"category": "prevention", "description": decision.fix_scope or decision.diagnosis}
+                    ]),
+                }
+                if self_repair_fn is not None:
+                    self_repair_result = self_repair_fn(cfg, store, retro_record)
+                else:
+                    self_repair_result = execute_factory_self_repair(
+                        cfg,
+                        store,
+                        retro_record,
+                        quotas=quotas,
+                        now=ts,
+                    )
+                r_status = str((self_repair_result or {}).get("status") or "failed")
+                r_sha = str((self_repair_result or {}).get("commit_sha") or "")[:12]
+                r_err = str((self_repair_result or {}).get("error") or "")[:240]
+                if r_status == "landed":
+                    applied_note = f"[Factory Bug -> Self-Repair Landed {r_sha}] {decision.diagnosis}"
+                    if event_id is not None:
+                        with store._conn:
+                            store._conn.execute(
+                                "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? WHERE id=?",
+                                (f"duty_self_repair_landed:{r_sha or bug_key}", ts, event_id),
+                            )
+                else:
+                    new_attempts = attempts_so_far + 1
+                    if new_attempts >= MAX_SELF_REPAIR_ATTEMPTS or r_status == "escalated":
+                        applied_note = f"[Factory Bug -> Self-Repair Escalated ({new_attempts} attempts)] {decision.diagnosis}"
+                        store.add_inbox_event(
+                            category="needs_you",
+                            item="_fleet",
+                            summary=f"Duty Officer Factory self-repair failed ({new_attempts} attempts): {decision.diagnosis[:120]}",
+                            detail=f"{detail_txt}\n\nSelf-repair status: {r_status}\nError: {r_err}",
+                            push_notify=True,
+                            now=ts,
+                        )
+                    else:
+                        applied_note = f"[Factory Bug -> Self-Repair Attempt {new_attempts} failed ({r_status}): {r_err}] {decision.diagnosis}"
 
     elif decision.action == "escalate_to_doug":
         from .proxy import adjudicate_escalation_via_proxy
@@ -602,6 +693,7 @@ def run_duty_audit(
         "question_for_doug": decision.question_for_doug,
         "recommendation": decision.recommendation,
         "applied_note": applied_note,
+        "self_repair": self_repair_result,
     }
     store.set_flag("last_duty_audit_json", json.dumps(result_payload, sort_keys=True))
     store.set_flag("last_duty_audit_at", str(ts))
