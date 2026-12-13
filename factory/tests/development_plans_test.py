@@ -297,3 +297,17 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.assertEqual(parsed,{'approach':'ok','steps':[]})
         fenced=plans.obj('Here it is:\n```json\n{"verdict":"approve"}\n```')
         self.assertEqual(fenced,{'verdict':'approve'})
+
+    def test_reuses_approved_plan_after_quota_exhausted_without_reinvoking(self):
+        first=self.prepare()
+        self.store.finish_run_record('run-1',status='quota_exhausted',exit_code=1,failure_class='worker_quota_429')
+        self.store.record_run_start(run_id='run-2',item='item',worktree_slug='item',round_number=1,
+            arm_key='single_module_rust:opus:high:claude',pid=125,pgid=125)
+        self.store.update_item_state('item',status='running',round_count=1)
+        folder=self.cfg.effective_runs_dir/'run-2';folder.mkdir();(folder/'brief.md').write_text('brief')
+        def fail_if_called(*args,**kwargs):
+            raise AssertionError('Should have reused approved plan without calling planner/reviewer')
+        reused=plans.prepare(self.cfg,self.store,'run-2',invoke=fail_if_called)
+        self.assertEqual(reused['state'],'approved')
+        self.assertEqual(reused['plan_sha'],first['plan_sha'])
+        self.assertIn('REVIEWED DEVELOPMENT PLAN',(folder/'brief.md').read_text())

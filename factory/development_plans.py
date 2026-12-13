@@ -305,24 +305,7 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role,allow_ad
                 ('approved' if (decision['verdict']=='approve' or advisory_warning) else 'rejected',reviewer,stored_notes,time.time(),run_id))
         if decision['verdict']!='approve' and not advisory_warning:
             raise ValueError('Development plan rejected: '+notes)
-        progress={'sequence':0,'run_id':run_id,'plan_sha':plan_sha,'steps':[{'id':s['id'],'status':'waiting',
-            'remaining_minutes':s['estimate_minutes'],'evidence':'','blocker':'','owner':'','next_action':''} for s in plan['steps']]}
-        path=config.effective_runs_dir/run_id/'development-progress.json'
-        path.write_text(json.dumps(progress,indent=2)+'\n')
-        if not retrospective:
-            brief=config.effective_runs_dir/run_id/'brief.md'
-            advisory_block=('\n--- PLAN REVIEW WARNINGS (ADVISORY) ---\n'+notes+'\n') if advisory_warning else ''
-            with brief.open('a') as stream:
-                stream.write('\n--- REVIEWED DEVELOPMENT PLAN ---\n'+json.dumps(plan,indent=2)+advisory_block+
-                    '\nMaintain '+str(path)+' with atomic file replacement after each step/status change and at least every 5 minutes. '+
-                    'This is operational reporting, not code or scope approval. Preserve run_id, plan_sha and step IDs; increment sequence with every report. '+
-                    'Use waiting/working/verifying/done/blocked; remaining_minutes is your current remaining effort estimate, not a deadline. '+
-                    'Done needs specific test/artifact evidence and zero remaining. Blocked needs blocker, owner and next_action. '+
-                    'Dependencies must be done before work starts. Do not mark done just because code was written. '+
-                    'The current initial report is a template, not an assertion that prior work was discarded. Inspect retained code and update evidence. '+
-                    'Adapt step ordering or internal implementation details in place as you inspect the real code — do NOT exit 1 to replan over minor step-order or design-detail adjustments. '+
-                    'Only set replan_reason and exit 1 if the sealed acceptance spec itself is genuinely contradicted or impossible without a scope change. '+
-                    'Do not edit the reviewed plan or claim code review/merge has passed.\n')
+        _append_plan_to_brief(config, run_id, plan, plan_sha, retrospective=retrospective, advisory_notes=notes if advisory_warning else '')
         return get_plan(store,run_id)
     except Exception as exc:
         with store._conn:
@@ -330,8 +313,84 @@ def _prepare_once(config,store,run_id,*,retrospective=False,invoke=role,allow_ad
                 (str(exc)[:12000],time.time(),run_id))
         raise
 
+def _append_plan_to_brief(config, run_id, plan, plan_sha, *, retrospective=False, advisory_notes=''):
+    progress={'sequence':0,'run_id':run_id,'plan_sha':plan_sha,'steps':[{'id':s['id'],'status':'waiting',
+        'remaining_minutes':s['estimate_minutes'],'evidence':'','blocker':'','owner':'','next_action':''} for s in plan['steps']]}
+    path=config.effective_runs_dir/run_id/'development-progress.json'
+    path.write_text(json.dumps(progress,indent=2)+'\n')
+    if not retrospective:
+        brief=config.effective_runs_dir/run_id/'brief.md'
+        advisory_block=('\n--- PLAN REVIEW WARNINGS (ADVISORY) ---\n'+advisory_notes+'\n') if advisory_notes else ''
+        with brief.open('a') as stream:
+            stream.write('\n--- REVIEWED DEVELOPMENT PLAN ---\n'+json.dumps(plan,indent=2)+advisory_block+
+                '\nMaintain '+str(path)+' with atomic file replacement after each step/status change and at least every 5 minutes. '+
+                'This is operational reporting, not code or scope approval. Preserve run_id, plan_sha and step IDs; increment sequence with every report. '+
+                'Use waiting/working/verifying/done/blocked; remaining_minutes is your current remaining effort estimate, not a deadline. '+
+                'Done needs specific test/artifact evidence and zero remaining. Blocked needs blocker, owner and next_action. '+
+                'Dependencies must be done before work starts. Do not mark done just because code was written. '+
+                'The current initial report is a template, not an assertion that prior work was discarded. Inspect retained code and update evidence. '+
+                'Adapt step ordering or internal implementation details in place as you inspect the real code — do NOT exit 1 to replan over minor step-order or design-detail adjustments. '+
+                'Only set replan_reason and exit 1 if the sealed acceptance spec itself is genuinely contradicted or impossible without a scope change. '+
+                'Do not edit the reviewed plan or claim code review/merge has passed.\n')
+
+
+def _try_reuse_approved_plan(config, store, run_id, *, retrospective=False):
+    """Reuse an identical-context approved plan when a prior run died before coding (e.g. 429/stopped)."""
+    if retrospective or get_plan(store, run_id) is not None:
+        return None
+    run = store.get_run(run_id)
+    if not run:
+        return None
+    snapshot = context(store, run['item'])
+    ctx_sha = digest(snapshot)
+    wt = config.worktrees_root / run['worktree_slug']
+    head = checkout_identity(wt)
+    if len(head.splitlines()) != 1:
+        return None
+    inspected_head = head.splitlines()[0]
+    prior = store._conn.execute(
+        "SELECT dp.* FROM development_plans dp "
+        "JOIN runs r ON r.run_id = dp.run_id "
+        "WHERE dp.item=? AND dp.run_id<>? AND dp.state='approved' AND dp.retrospective=0 "
+        "AND dp.context_sha=? AND dp.inspected_head=? "
+        "AND (r.status IN ('quota_exhausted','stopped') OR r.round_number=? OR r.failure_class IN ('worker_quota_429','worker_timeout','worker_infra')) "
+        "ORDER BY dp.created_at DESC LIMIT 1",
+        (run['item'], run_id, ctx_sha, inspected_head, run['round_number']),
+    ).fetchone()
+    if not prior or not prior['plan_json'] or not prior['plan_sha']:
+        return None
+    newer_rev = store._conn.execute(
+        "SELECT 1 FROM reviews WHERE item=? AND created_at > ? AND reviewer_pool != 'mechanical' LIMIT 1",
+        (run['item'], prior['created_at']),
+    ).fetchone()
+    if newer_rev is not None:
+        return None
+    try:
+        plan = validate_plan(json.loads(prior['plan_json']))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if digest(plan) != prior['plan_sha']:
+        return None
+    ts = time.time()
+    with store._conn:
+        store._conn.execute(
+            "INSERT INTO development_plans(run_id,item,spec_sha,context_sha,context_json,inspected_head,plan_sha,plan_json,state,author_pool,reviewer_pool,review_notes,retrospective,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+            (run_id, run['item'], snapshot['spec_sha'], ctx_sha, canonical(snapshot), inspected_head,
+             prior['plan_sha'], prior['plan_json'], 'approved', prior['author_pool'], prior['reviewer_pool'],
+             prior['review_notes'], ts, ts),
+        )
+    advisory_notes = prior['review_notes'] if str(prior['review_notes'] or '').startswith('[Advisory plan-review warnings') else ''
+    _append_plan_to_brief(config, run_id, plan, prior['plan_sha'], retrospective=False, advisory_notes=advisory_notes)
+    print(f"Factory: reusing approved development plan from {prior['run_id']}", flush=True)
+    return get_plan(store, run_id)
+
+
 def prepare(config,store,run_id,*,retrospective=False,invoke=role):
     """Feed one independent rejection back to the planner; after one revision, proceed with advisory warnings."""
+    reused = _try_reuse_approved_plan(config, store, run_id, retrospective=retrospective)
+    if reused is not None:
+        return reused
     for attempt in range(2):
         with store._conn:
             store._conn.execute('BEGIN IMMEDIATE')
