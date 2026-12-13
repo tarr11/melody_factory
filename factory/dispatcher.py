@@ -767,6 +767,7 @@ class Dispatcher:
                             self.store,
                             pending_retro_run,
                             quotas=quotas,
+                            enable_self_repair=True,
                             now=now,
                         )
                     except Exception as exc:
@@ -778,7 +779,8 @@ class Dispatcher:
                             push_notify=False,
                         )
                         continue
-                    if retro.get("disposition") != "item_fix":
+                    self_repaired = (retro.get("self_repair") or {}).get("status") == "landed"
+                    if retro.get("disposition") != "item_fix" and not self_repaired:
                         updated_row = self.store.get_item(row.item)
                         if updated_row is not None:
                             all_by_id[row.item] = updated_row

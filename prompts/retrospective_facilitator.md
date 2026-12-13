@@ -44,6 +44,10 @@ Your job is to guide a blameless, systemic engineering retrospective on a failed
   ],
   "guidance_synthesis": [
     {"pattern_key": "short_snake_case_rule", "target_role": "worker | reviewer | spec_author | factory", "rule_text": "One concise operational rule to prevent recurrence (must never weaken gates/tests/security)."}
-  ]
+  ],
+  "split_slices": []
 }
 ```
+Note: When `disposition` is `"split_item"`, you may populate `split_slices` with 2–5 bounded child slices so the Factory splits and enqueues them automatically:
+`[{"item": "<parent>-S1", "title": "...", "task_class": "single_module_rust", "depends_on": [], "spec_text": "item: <parent>-S1\nallowed_languages: ...\nOutcome: ...\nNon-goals: ...\nSketch: ...\nAcceptance: ..."}]` (each slice's `allowed_languages` must be a subset of the parent's approved languages).
+

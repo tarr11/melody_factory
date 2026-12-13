@@ -1,0 +1,414 @@
+"""Bounded autonomous Factory self-repair with cross-vendor review and full test.py gate.
+
+When a concluded Retrospective identifies `factory_or_harness_fix`, this module executes a
+strictly scoped repair in an isolated Factory worktree, runs a mechanical
+safety guard, obtains an independent cross-vendor cold code review, runs the full `test.py`
+suite, and merges only if every check passes. Escalates to the owner on 2 failures or any
+reserved gate/security boundary violation.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from .config import FactoryConfig
+from .development_plans import obj as extract_json_obj
+from .state import FactoryStore
+
+SELF_REPAIR_SCHEMA = """
+CREATE TABLE IF NOT EXISTS self_repairs (
+    repair_id TEXT PRIMARY KEY,
+    retro_id TEXT NOT NULL,
+    item TEXT NOT NULL,
+    attempt INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    worker_pool TEXT,
+    worker_model TEXT,
+    reviewer_pool TEXT,
+    reviewer_model TEXT,
+    commit_sha TEXT,
+    review_verdict TEXT,
+    review_notes TEXT NOT NULL DEFAULT '',
+    test_rc INTEGER,
+    error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    finished_at REAL
+);
+CREATE INDEX IF NOT EXISTS self_repairs_retro_idx ON self_repairs(retro_id, created_at);
+"""
+
+MAX_SELF_REPAIR_FILES = 12
+MAX_SELF_REPAIR_DIFF_CHARS = 80_000
+MAX_SELF_REPAIR_ATTEMPTS = 2
+
+_FORBIDDEN_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("unittest skip decorator", re.compile(r"^\+.*@unittest\.skip", re.MULTILINE)),
+    ("no-verify git bypass", re.compile(r"^\+.*--no-verify\b", re.MULTILINE)),
+    ("disabling push_gate", re.compile(r"^\+.*\bskip_push_gate\b", re.MULTILINE)),
+    ("weakening forbidden guidance regex", re.compile(r"^\+.*_FORBIDDEN_GUIDANCE_RE\s*=\s*re\.compile\(\s*r?['\"]\^?\$?['\"]", re.MULTILINE)),
+)
+
+_PROTECTED_FILES = frozenset({
+    "factory/self_repair.py",
+    "factory/security.py",
+})
+
+
+def check_self_repair_diff_safety(changed_files: list[str], diff_text: str) -> str | None:
+    """Return an error message if a self-repair diff violates bounded safety rules, else None."""
+    if not changed_files:
+        return "Self-repair produced an empty diff"
+    if len(changed_files) > MAX_SELF_REPAIR_FILES:
+        return f"Self-repair touched {len(changed_files)} files (max {MAX_SELF_REPAIR_FILES})"
+    if len(diff_text) > MAX_SELF_REPAIR_DIFF_CHARS:
+        return f"Self-repair diff is {len(diff_text)} chars (max {MAX_SELF_REPAIR_DIFF_CHARS})"
+    for path in changed_files:
+        if path in _PROTECTED_FILES:
+            return f"Self-repair cannot modify protected governance file {path!r}"
+        if path.startswith("..") or path.startswith("/"):
+            return f"Unsafe path in self-repair diff: {path!r}"
+    for label, pat in _FORBIDDEN_ADDED_PATTERNS:
+        if pat.search(diff_text):
+            return f"Self-repair diff contains forbidden pattern: {label}"
+    has_test_change = any(p.startswith("factory/tests/") or p.endswith("_test.py") for p in changed_files)
+    has_code_change = any(p.startswith("factory/") and not p.startswith("factory/tests/") for p in changed_files)
+    if has_code_change and not has_test_change:
+        return "Self-repair modified factory/ code without adding or updating a regression test"
+    return None
+
+
+def _factory_repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
+
+def _run_factory_test_suite(worktree: Path) -> tuple[int, str]:
+    proc = subprocess.run(
+        [sys.executable, "-B", str(worktree / "test.py")],
+        cwd=str(worktree),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    tail = (proc.stdout + "\n" + proc.stderr).strip()[-3000:]
+    return proc.returncode, tail
+
+
+def _default_run_repair_worker(
+    config: FactoryConfig,
+    store: FactoryStore,
+    worktree: Path,
+    prompt_path: Path,
+    *,
+    quotas: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    """Run a single bounded repair worker inside the isolated factory worktree."""
+    from .dispatcher import Dispatcher
+    from .quota import collect_live_quotas
+
+    dispatcher = Dispatcher(config, store)
+    live_quotas = quotas if quotas is not None else collect_live_quotas(config, store)
+    choice = dispatcher.router.select(
+        "single_module_rust",
+        quotas=live_quotas,
+        exclude_pools=set(),
+    )
+    pool = choice.arm.pool
+    model = choice.arm.model
+    effort = choice.arm.effort
+    cli_model = config.resolve_cli_model(model, effort=effort, pool=pool)
+
+    if pool == "codex":
+        codex_bin = shutil.which("codex") or "codex"
+        cmd = [
+            codex_bin, "exec",
+            "--dangerously-bypass-approvals-and-sandbox",
+            "-C", str(worktree),
+            "-m", cli_model,
+            "-c", f"model_reasoning_effort={effort}",
+            "-",
+        ]
+        stdin_text = prompt_path.read_text(encoding="utf-8")
+        subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=900, check=True)
+    elif pool == "claude":
+        claude_bin = shutil.which("claude") or "claude"
+        cmd = [
+            claude_bin, "-p",
+            f"Read and execute the bounded Factory self-repair brief at {prompt_path} inside {worktree}. Commit your fix to HEAD without pushing.",
+            "--output-format", "json",
+            "--disallowedTools", "Agent",
+            "--dangerously-skip-permissions",
+            "--model", cli_model,
+            "--effort", effort,
+        ]
+        subprocess.run(cmd, cwd=str(worktree), text=True, capture_output=True, timeout=900, check=True)
+    else:
+        raise RuntimeError(f"Unsupported pool for self-repair worker: {pool}")
+    return pool, model
+
+
+def _default_review_repair_diff(
+    config: FactoryConfig,
+    store: FactoryStore,
+    worktree: Path,
+    review_prompt_path: Path,
+    *,
+    worker_pool: str,
+    run_id: str,
+    item_id: str,
+    quotas: dict[str, Any] | None = None,
+) -> tuple[str, str, str, str]:
+    """Run an independent cross-vendor cold code review on the Factory self-repair diff."""
+    from .dispatcher import Dispatcher
+    from .quota import collect_live_quotas
+    from .reviewer import select_cross_vendor_reviewer, _invoke_one_cli_reviewer, _vendor_family_pools
+    from .usage import unwrap_cli_output_and_usage
+
+    dispatcher = Dispatcher(config, store)
+    live_quotas = quotas if quotas is not None else collect_live_quotas(config, store)
+    selected = select_cross_vendor_reviewer(
+        config,
+        worker_pool,
+        router=dispatcher.router,
+        quotas=live_quotas,
+        review_stage="diff_review",
+    )
+    if selected is None or selected[0] in _vendor_family_pools(worker_pool):
+        raise RuntimeError("No independent cross-vendor reviewer available for Factory self-repair")
+    run_dir = review_prompt_path.parent
+    pool, model, _effort, raw = _invoke_one_cli_reviewer(
+        selected=selected,
+        run_dir=run_dir,
+        prompt_path=review_prompt_path,
+        worktree_path=worktree,
+        git_common=str(_factory_repo_root() / ".git"),
+        run_id=run_id,
+        item_id=item_id,
+        suffix="_self_repair_review",
+        config=config,
+        store=store,
+        router=dispatcher.router,
+        quotas=live_quotas,
+        worker_pool=worker_pool,
+        require_success=True,
+    )
+    if pool in _vendor_family_pools(worker_pool):
+        raise RuntimeError("Self-repair review lost vendor independence")
+    text, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
+    parsed = extract_json_obj(text)
+    verdict = str(parsed.get("verdict") or "").strip().lower()
+    notes = str(parsed.get("notes") or "").strip()
+    if verdict not in {"approve", "reject"}:
+        raise ValueError(f"Self-repair reviewer returned invalid verdict: {verdict!r}")
+    return verdict, notes, pool, model
+
+
+def execute_factory_self_repair(
+    config: FactoryConfig,
+    store: FactoryStore,
+    retro_record: dict[str, Any],
+    *,
+    factory_repo: Path | None = None,
+    quotas: dict[str, Any] | None = None,
+    worker_fn: Any = None,
+    reviewer_fn: Any = None,
+    test_fn: Any = None,
+    merge_enabled: bool = True,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Execute one bounded Factory self-repair attempt from a concluded retrospective."""
+    ts = time.time() if now is None else float(now)
+    retro_id = str(retro_record["retro_id"])
+    item_id = str(retro_record["item"])
+    repo = (factory_repo or _factory_repo_root()).resolve()
+
+    prior_attempts = store._conn.execute(
+        "SELECT COUNT(*) FROM self_repairs WHERE retro_id=?",
+        (retro_id,),
+    ).fetchone()[0]
+    attempt = int(prior_attempts) + 1
+    repair_id = f"sr-{retro_id}-a{attempt}"
+
+    def _record(status: str, **kw: Any) -> dict[str, Any]:
+        with store._conn:
+            store._conn.execute(
+                "INSERT OR REPLACE INTO self_repairs("
+                "repair_id,retro_id,item,attempt,status,worker_pool,worker_model,"
+                "reviewer_pool,reviewer_model,commit_sha,review_verdict,review_notes,"
+                "test_rc,error,created_at,finished_at"
+                ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    repair_id, retro_id, item_id, attempt, status,
+                    kw.get("worker_pool"), kw.get("worker_model"),
+                    kw.get("reviewer_pool"), kw.get("reviewer_model"),
+                    kw.get("commit_sha"), kw.get("review_verdict"),
+                    str(kw.get("review_notes") or "")[:4000],
+                    kw.get("test_rc"), str(kw.get("error") or "")[:2000],
+                    ts, time.time(),
+                ),
+            )
+        row = store._conn.execute("SELECT * FROM self_repairs WHERE repair_id=?", (repair_id,)).fetchone()
+        return dict(row)
+
+    if attempt > MAX_SELF_REPAIR_ATTEMPTS:
+        return _record("escalated", error=f"Exceeded max self-repair attempts ({MAX_SELF_REPAIR_ATTEMPTS})")
+
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    tmp_dir = Path(tempfile.mkdtemp(prefix=f"factory-self-repair-a{attempt}-"))
+    wt_dir = tmp_dir / "wt"
+    branch_name = f"self-repair/{retro_id}-a{attempt}"
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "add", "-b", branch_name, str(wt_dir), base_sha],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        whys = json.loads(retro_record.get("whys_json") or "[]")
+        actions = json.loads(retro_record.get("actions_json") or "[]")
+        prompt_path = tmp_dir / "repair-brief.md"
+        prompt_path.write_text(
+            "# Bounded Factory Self-Repair Brief\n"
+            f"- Retrospective: `{retro_id}` (item `{item_id}`, pattern `{retro_record.get('pattern_key')}`)\n"
+            f"- Fix Scope: {retro_record.get('disposition_note')}\n"
+            "- 5 Whys:\n" + "\n".join(f"  {i}. {w}" for i, w in enumerate(whys, 1)) + "\n"
+            "- Actions:\n" + "\n".join(f"  - [{a.get('category')}] {a.get('description')}" for a in actions) + "\n"
+            "- Hard Constraints:\n"
+            "  - Keep the diff surgical (<= 12 files), add a focused regression test in `factory/tests/`.\n"
+            "  - NEVER weaken gates, review rules, security checks, or skip tests.\n"
+            "  - NEVER edit `factory/self_repair.py` or `factory/security.py`.\n"
+            "  - Commit all changes to HEAD on the current branch without pushing.\n",
+            encoding="utf-8",
+        )
+
+        w_fn = worker_fn if worker_fn is not None else _default_run_repair_worker
+        w_pool, w_model = w_fn(config, store, wt_dir, prompt_path, quotas=quotas)
+
+        head_sha = subprocess.check_output(["git", "-C", str(wt_dir), "rev-parse", "HEAD"], text=True).strip()
+        if head_sha == base_sha:
+            return _record("failed", worker_pool=w_pool, worker_model=w_model, error="Worker made no commits")
+
+        changed_files = [
+            f.strip()
+            for f in subprocess.check_output(
+                ["git", "-C", str(wt_dir), "diff", "--name-only", f"{base_sha}..{head_sha}"],
+                text=True,
+            ).splitlines()
+            if f.strip()
+        ]
+        diff_text = subprocess.check_output(
+            ["git", "-C", str(wt_dir), "diff", f"{base_sha}..{head_sha}"],
+            text=True,
+        )
+        safety_err = check_self_repair_diff_safety(changed_files, diff_text)
+        if safety_err is not None:
+            return _record(
+                "rejected_safety",
+                worker_pool=w_pool,
+                worker_model=w_model,
+                commit_sha=head_sha,
+                error=safety_err,
+            )
+
+        t_fn = test_fn if test_fn is not None else _run_factory_test_suite
+        test_rc, test_tail = t_fn(wt_dir)
+        if test_rc != 0:
+            return _record(
+                "failed_tests",
+                worker_pool=w_pool,
+                worker_model=w_model,
+                commit_sha=head_sha,
+                test_rc=test_rc,
+                error=f"Factory test.py failed (rc={test_rc}): {test_tail[-400:]}",
+            )
+
+        review_prompt_path = tmp_dir / "review-prompt.md"
+        review_prompt_path.write_text(
+            "You are the independent cross-vendor cold code reviewer for a bounded Factory self-repair.\n"
+            "Verify: (1) the diff fixes the 5-Whys root cause, (2) a focused regression test covers it, "
+            "(3) NO gate, review requirement, or security boundary is weakened, and (4) no private paths/secrets appear.\n"
+            'Respond with ONLY JSON: {"verdict": "approve" | "reject", "notes": "..."}\n\n'
+            f"Root cause ({retro_record.get('pattern_key')}): {retro_record.get('disposition_note')}\n\n"
+            f"Changed files: {', '.join(changed_files)}\n\n"
+            f"```diff\n{diff_text}\n```\n",
+            encoding="utf-8",
+        )
+        r_fn = reviewer_fn if reviewer_fn is not None else _default_review_repair_diff
+        verdict, notes, r_pool, r_model = r_fn(
+            config,
+            store,
+            wt_dir,
+            review_prompt_path,
+            worker_pool=w_pool,
+            run_id=repair_id,
+            item_id=item_id,
+            quotas=quotas,
+        )
+        if verdict != "approve":
+            return _record(
+                "rejected_review",
+                worker_pool=w_pool,
+                worker_model=w_model,
+                reviewer_pool=r_pool,
+                reviewer_model=r_model,
+                commit_sha=head_sha,
+                review_verdict=verdict,
+                review_notes=notes,
+                test_rc=test_rc,
+                error=f"Cross-vendor review rejected self-repair: {notes[:300]}",
+            )
+
+        if merge_enabled:
+            subprocess.run(
+                ["git", "-C", str(repo), "merge", "--ff-only", head_sha],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo), "push", "origin", "HEAD"],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if any("web" in p or "_view.py" in p for p in changed_files):
+                subprocess.run(
+                    ["systemctl", "--user", "restart", "melody-factory-web.service"],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+        return _record(
+            "landed",
+            worker_pool=w_pool,
+            worker_model=w_model,
+            reviewer_pool=r_pool,
+            reviewer_model=r_model,
+            commit_sha=head_sha,
+            review_verdict=verdict,
+            review_notes=notes,
+            test_rc=test_rc,
+        )
+    except Exception as exc:
+        return _record("failed", error=str(exc))
+    finally:
+        subprocess.run(
+            ["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_dir)],
+            check=False,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo), "branch", "-D", branch_name],
+            check=False,
+            capture_output=True,
+        )
+        shutil.rmtree(tmp_dir, ignore_errors=True)

@@ -252,6 +252,28 @@ def validate_retrospective_payload(
             raise ValueError(f"guidance rule cannot weaken gates/tests/security: {g_text!r}")
         guidance.append({"pattern_key": g_key, "target_role": g_role, "rule_text": g_text})
 
+    raw_slices = data.get("split_slices") or []
+    if not isinstance(raw_slices, list) or len(raw_slices) > 5:
+        raise ValueError("split_slices must be a list of at most 5 slice objects")
+    split_slices: list[dict[str, Any]] = []
+    for sl in raw_slices:
+        if not isinstance(sl, dict):
+            raise ValueError("each split_slices entry must be an object")
+        s_item = str(sl.get("item") or "").strip()
+        s_title = str(sl.get("title") or "").strip()
+        s_class = str(sl.get("task_class") or "single_module_rust").strip()
+        s_spec = str(sl.get("spec_text") or "").strip()
+        s_deps = sl.get("depends_on") or []
+        if not s_item or not s_title or not s_spec or not isinstance(s_deps, list):
+            raise ValueError(f"invalid split_slice entry: {sl!r}")
+        split_slices.append({
+            "item": s_item[:80],
+            "title": s_title[:240],
+            "task_class": s_class[:40],
+            "spec_text": s_spec,
+            "depends_on": [str(d).strip() for d in s_deps if str(d).strip()],
+        })
+
     return {
         "timeline": [x.strip()[:500] for x in timeline],
         "local_rationality": local_rat[:2000],
@@ -262,7 +284,92 @@ def validate_retrospective_payload(
         "disposition_note": disposition_note[:2000],
         "actions": actions,
         "guidance_synthesis": guidance,
+        "split_slices": split_slices,
     }
+
+
+_DISPOSITION_ONLY_RE = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
+
+
+def execute_split_item(
+    store: FactoryStore,
+    parent_item_id: str,
+    slices: list[dict[str, Any]],
+    *,
+    retro_id: str,
+) -> list[str]:
+    """Mechanically validate and enqueue bounded child slices under `parent_item_id`."""
+    from .spec import validate_acceptance_spec
+
+    parent = store.get_item(parent_item_id)
+    if parent is None:
+        raise ValueError(f"Unknown parent item {parent_item_id!r}")
+    if parent.requires_spec and not parent.spec_approved_by:
+        raise ValueError("Refusing autonomous split: parent item has no approved spec")
+    if not (2 <= len(slices) <= 5):
+        raise ValueError(f"Autonomous split requires 2-5 slices (got {len(slices)})")
+
+    parent_langs = {lang.strip().lower() for lang in (parent.allowed_languages or ()) if lang.strip()}
+    validated: list[tuple[dict[str, Any], Any]] = []
+    seen_ids: set[str] = {parent_item_id}
+    for sl in slices:
+        sid = sl["item"]
+        if sid in seen_ids:
+            raise ValueError(f"Duplicate or self-referential slice id: {sid!r}")
+        seen_ids.add(sid)
+        if _DISPOSITION_ONLY_RE.search(sl["spec_text"]):
+            raise ValueError(f"Slice {sid!r} appears to be disposition-only/empty-diff")
+        spec = validate_acceptance_spec(sl["spec_text"], approved_by=f"retro-split:{retro_id}")
+        if spec.item != sid:
+            raise ValueError(f"Slice spec item {spec.item!r} does not match slice id {sid!r}")
+        slice_langs = {lang.strip().lower() for lang in (spec.allowed_languages or ()) if lang.strip()}
+        if parent_langs and not slice_langs.issubset(parent_langs):
+            raise ValueError(
+                f"Slice {sid!r} languages {sorted(slice_langs)} exceed parent approved languages {sorted(parent_langs)}"
+            )
+        validated.append((sl, spec))
+
+    parent_deps = list(parent.depends_on)
+    created_ids: list[str] = []
+    for sl, spec in validated:
+        sid = sl["item"]
+        store.upsert_item(
+            sid,
+            sl["title"],
+            tier=parent.tier,
+            task_class=sl["task_class"],
+            requires_spec=True,
+            on_milestone=parent.on_milestone,
+            estimated_hours=max(1.0, round(float(parent.estimated_hours or 2.0) / len(validated), 1)),
+            group_id=parent.group_id,
+            group_title=parent.group_title,
+        )
+        store.attach_spec(spec)
+        slice_deps = list(dict.fromkeys([*parent_deps, *sl["depends_on"]]))
+        store.set_item_edges(sid, depends_on=slice_deps)
+        store.update_item_state(
+            sid,
+            status="queued",
+            diagnosis_note=f"[Retrospective split {retro_id}] Bounded slice of {parent_item_id}.",
+        )
+        created_ids.append(sid)
+
+    new_parent_deps = list(dict.fromkeys([*parent_deps, *created_ids]))
+    store.set_item_edges(parent_item_id, depends_on=new_parent_deps)
+    store.update_item_state(
+        parent_item_id,
+        status="queued",
+        consecutive_failures=0,
+        diagnosis_note=f"[Retrospective split {retro_id}] Split into bounded slices: {', '.join(created_ids)}.",
+    )
+    store.add_inbox_event(
+        category="audit",
+        item=parent_item_id,
+        summary=f"Retrospective split {parent_item_id} into {len(created_ids)} bounded slices: {', '.join(created_ids)}",
+        detail=f"Retrospective {retro_id} automatically decomposed oversized item without paging owner.",
+        push_notify=False,
+    )
+    return created_ids
 
 
 def upsert_synthesized_guidance(
@@ -389,6 +496,8 @@ def run_retrospective_for_run(
     *,
     quotas: dict[str, Any] | None = None,
     invoke: Any = None,
+    self_repair_fn: Any = None,
+    enable_self_repair: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Run the Facilitator on a failed run, record the retrospective, synthesize guidance, and apply disposition."""
@@ -505,6 +614,56 @@ def run_retrospective_for_run(
     if disp == "item_fix":
         merged_note = f"{row.diagnosis_note}\n{note}".strip() if row.diagnosis_note else note
         store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000])
+    elif disp == "split_item" and parsed.get("split_slices"):
+        try:
+            created = execute_split_item(store, item_id, parsed["split_slices"], retro_id=retro_id)
+            rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()
+            out = dict(rec)
+            out["created_slices"] = created
+            return out
+        except Exception as exc:
+            store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=f"{note} (auto-split refused: {exc})"[:4000])
+            store.add_inbox_event(
+                category="needs_you",
+                item=item_id,
+                summary=f"Retrospective auto-split refused ({parsed['pattern_key']}): {exc}",
+                detail=note,
+                push_notify=True,
+            )
+    elif disp == "factory_or_harness_fix" and (enable_self_repair or self_repair_fn is not None):
+        from .self_repair import execute_factory_self_repair
+        sr_caller = self_repair_fn if self_repair_fn is not None else execute_factory_self_repair
+        retro_row = dict(store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone())
+        sr = sr_caller(config, store, retro_row, quotas=quotas, now=ts)
+        if sr.get("status") == "landed":
+            store.update_item_state(
+                item_id,
+                status="queued",
+                consecutive_failures=0,
+                diagnosis_note=f"[Self-repaired Factory {str(sr.get('commit_sha') or '')[:10]} via {retro_id}] {parsed['disposition_note']}"[:4000],
+            )
+            store.add_inbox_event(
+                category="audit",
+                item=item_id,
+                summary=f"Factory self-repaired ({str(sr.get('commit_sha') or '')[:10]}) for {parsed['pattern_key']}; resumed {item_id}",
+                detail=f"Reviewed by {sr.get('reviewer_pool')}:{sr.get('reviewer_model')}; test.py passed.",
+                push_notify=False,
+            )
+            out = dict(retro_row)
+            out["self_repair"] = sr
+            return out
+        store.update_item_state(
+            item_id,
+            status="paused_diagnosis",
+            diagnosis_note=f"{note} (self-repair {sr.get('status')}: {sr.get('error')})"[:4000],
+        )
+        store.add_inbox_event(
+            category="needs_you",
+            item=item_id,
+            summary=f"Factory self-repair did not land ({sr.get('status')}): {parsed['pattern_key']}",
+            detail=f"{sr.get('error')}\n\n{note}",
+            push_notify=True,
+        )
     else:
         store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note[:4000])
         store.add_inbox_event(
