@@ -401,44 +401,60 @@ def build_item_detail_payload(
                 "satisfied_for_start": d_ready,
             }
         )
-    # Build transitive downstream tree (active/non-cancelled dependents blocked by this item)
+    # Build transitive downstream DAG in actual execution order (longest-path topological waves)
     active_children: dict[str, list[str]] = {}
     for other in all_items:
-        if other.status in {"cancelled", "abandoned"}:
+        if other.status in {"cancelled", "abandoned", "parked"}:
             continue
         for dep_id in other.depends_on:
             active_children.setdefault(dep_id, []).append(other.item)
     for k in active_children:
         active_children[k].sort()
 
+    # Collect all reachable downstream nodes from item_id
+    reachable: set[str] = set()
+    stack = list(active_children.get(item_id, []))
+    while stack:
+        cur = stack.pop()
+        if cur == item_id or cur in reachable or cur not in all_by_id:
+            continue
+        reachable.add(cur)
+        stack.extend(active_children.get(cur, []))
+
+    # Longest-path depth from item_id within the reachable subgraph (so prerequisites always appear before dependents)
+    depth_map: dict[str, int] = {item_id: 0}
+    for _ in range(len(reachable) + 1):
+        changed = False
+        for nid in reachable:
+            n_row = all_by_id[nid]
+            best = 0
+            for dep_id in n_row.depends_on:
+                if dep_id in depth_map:
+                    best = max(best, depth_map[dep_id] + 1)
+            if best > depth_map.get(nid, 0):
+                depth_map[nid] = best
+                changed = True
+        if not changed:
+            break
+
     downstream_nodes: list[dict[str, Any]] = []
-    seen_down: set[str] = {item_id}
     terminal_milestones: list[str] = []
-
-    def _walk_down(parent_id: str, depth: int) -> None:
-        for cid in active_children.get(parent_id, []):
-            if cid in seen_down or len(downstream_nodes) >= 40:
-                continue
-            seen_down.add(cid)
-            c_row = all_by_id.get(cid)
-            if c_row is None:
-                continue
-            has_kids = any(k not in seen_down for k in active_children.get(cid, []))
-            if not active_children.get(cid):
-                terminal_milestones.append(cid)
-            downstream_nodes.append(
-                {
-                    "item": cid,
-                    "title": c_row.title,
-                    "status": c_row.status,
-                    "depth": depth,
-                    "is_leaf": not active_children.get(cid),
-                }
-            )
-            if has_kids:
-                _walk_down(cid, depth + 1)
-
-    _walk_down(item_id, 0)
+    ordered_ids = sorted(reachable, key=lambda x: (depth_map.get(x, 1), x))
+    for cid in ordered_ids[:40]:
+        c_row = all_by_id[cid]
+        has_active_kids = any(k in reachable for k in active_children.get(cid, []))
+        is_leaf = not has_active_kids
+        if is_leaf:
+            terminal_milestones.append(cid)
+        downstream_nodes.append(
+            {
+                "item": cid,
+                "title": c_row.title,
+                "status": c_row.status,
+                "depth": max(1, depth_map.get(cid, 1)),
+                "is_leaf": is_leaf,
+            }
+        )
     downstream_remaining = sum(1 for n in downstream_nodes if n["status"] != "landed")
     siblings: list[dict[str, Any]] = []
     if gid != "standalone":
@@ -771,16 +787,16 @@ def _render_milestone_tree_card(it: dict[str, Any], detail: dict[str, Any]) -> s
             ntitle = str(node.get("title") or "")
             if len(ntitle) > 72:
                 ntitle = ntitle[:69] + "..."
-            depth = min(int(node.get("depth") or 0), 8)
-            pad = 14 + depth * 16
+            step_num = max(1, int(node.get("depth") or 1))
             leaf_tag = ' <span class="badge badge-ok" style="font-size:10px;padding:1px 6px;">milestone</span>' if node.get("is_leaf") else ""
             rows.append(
-                f'<div style="padding:3px 0 3px {pad}px;border-left:1px solid rgba(148,163,184,0.22);margin-left:6px;font-size:13px;">'
+                f'<div style="padding:4px 0 4px 12px;border-left:2px solid rgba(148,163,184,0.28);margin-left:6px;font-size:13px;">'
+                f'<span class="muted" style="font-size:11px;margin-right:4px;">+{step_num}</span>'
                 f'<span>{_status_glyph(nst)}</span> '
                 f'<a class="item-link" href="{_esc(item_href(nid))}">{_esc(nid)}</a>'
                 f'{leaf_tag} '
                 f'<span class="muted">&middot; {_esc(nst.replace("_", " "))}</span>'
-                f'<div class="muted" style="font-size:12px;margin-left:14px;">{_esc(ntitle)}</div>'
+                f'<div class="muted" style="font-size:12px;margin-left:22px;">{_esc(ntitle)}</div>'
                 f'</div>'
             )
         parts.append('<div style="margin-top:6px;">' + "".join(rows) + "</div>")
