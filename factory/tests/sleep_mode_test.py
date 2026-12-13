@@ -349,6 +349,35 @@ class SleepModeTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_default_consolidator_call_imports_and_invokes_real_reviewer_helper(self) -> None:
+        from factory.sleep_mode import _default_consolidator_call
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stub_script = root / "stub_consolidator.py"
+            stub_script.write_text(
+                'import json\nprint(json.dumps({"retire_guidance_keys": [], "merge_guidance": [], "summary": "ok"}))\n',
+                encoding="utf-8",
+            )
+            cfg = FactoryConfig.default_for_root(root, repo_root=root)
+            cfg = FactoryConfig(
+                **{
+                    **cfg.__dict__,
+                    "reviewer_commands": {
+                        "codex": (sys.executable, str(stub_script)),
+                    },
+                    "reviewer_models": {"codex": ("astra", "medium")},
+                }
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                parsed = _default_consolidator_call(cfg, store, "hello prompt", cycle_id="sleep-test")
+                self.assertIsInstance(parsed, dict)
+                self.assertEqual(parsed["summary"], "ok")
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

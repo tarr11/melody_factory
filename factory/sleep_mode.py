@@ -242,40 +242,64 @@ def _default_consolidator_call(
     config: FactoryConfig,
     store: FactoryStore,
     prompt_text: str,
+    *,
+    cycle_id: str = "sleep-cycle",
 ) -> dict[str, Any] | None:
     """Invoke a configured reviewer pool for Phase 1 synthesis; returns None if unavailable."""
     if not config.reviewer_commands:
         return None
-    from .reviewer import invoke_configured_reviewer
+    from .dispatcher import Dispatcher
+    from .quota import collect_live_quotas
+    from .reviewer import _invoke_one_cli_reviewer, select_cross_vendor_reviewer
+    from .usage import unwrap_cli_output_and_usage
 
-    preferred_pools = [p for p in ("codex", "claude", "agy") if p in config.reviewer_commands]
-    if not preferred_pools:
-        preferred_pools = sorted(config.reviewer_commands.keys())
-    for pool in preferred_pools:
-        model, effort = config.reviewer_models.get(pool, ("astra", "medium"))
-        try:
-            res = invoke_configured_reviewer(
-                config=config,
-                pool=pool,
-                model=model,
-                effort=effort,
-                prompt=prompt_text,
-                worktree_path=config.repo_root if config.repo_root.is_dir() else Path.cwd(),
-                timeout_sec=180,
-            )
-            raw = str(res.get("raw_text") or res.get("stdout") or "")
-            parsed = extract_json_obj(raw)
-            if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            continue
-    return None
+    dispatcher = Dispatcher(config, store)
+    live_quotas = collect_live_quotas(config, store)
+    selected = select_cross_vendor_reviewer(
+        config,
+        None,
+        router=dispatcher.router,
+        quotas=live_quotas,
+        review_stage="diagnosis",
+    )
+    if selected is None:
+        return None
+    run_dir = config.effective_runs_dir / cycle_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    prompt_path = run_dir / "sleep-consolidator-prompt.md"
+    prompt_path.write_text(prompt_text, encoding="utf-8")
+    work_dir = config.repo_root if config.repo_root.is_dir() else Path.cwd()
+    try:
+        pool, model, _effort, raw = _invoke_one_cli_reviewer(
+            selected=selected,
+            run_dir=run_dir,
+            prompt_path=prompt_path,
+            worktree_path=work_dir,
+            git_common=str(config.repo_root / ".git"),
+            run_id=cycle_id,
+            item_id="_sleep",
+            suffix="_sleep_consolidator",
+            config=config,
+            store=store,
+            router=dispatcher.router,
+            quotas=live_quotas,
+            worker_pool=None,
+            require_success=False,
+        )
+        unwrapped, _usage = unwrap_cli_output_and_usage(
+            raw, pool=pool, model=model, cards=config.model_cards
+        )
+        parsed = extract_json_obj(unwrapped)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
 
 
 def _phase_consolidate_guidance_and_memory(
     config: FactoryConfig,
     store: FactoryStore,
     *,
+    cycle_id: str,
     prompt_audit: dict[str, Any],
     consolidator_fn: Callable[[str], dict[str, Any] | None] | None,
     ts: float,
@@ -359,7 +383,7 @@ def _phase_consolidate_guidance_and_memory(
         llm_out = (
             consolidator_fn(rendered)
             if consolidator_fn is not None
-            else _default_consolidator_call(config, store, rendered)
+            else _default_consolidator_call(config, store, rendered, cycle_id=cycle_id)
         )
         if isinstance(llm_out, dict):
             llm_summary = str(llm_out.get("summary") or "").strip()[:600]
@@ -838,6 +862,7 @@ def run_sleep_cycle(
         phase1, guidance_changes = _phase_consolidate_guidance_and_memory(
             config,
             store,
+            cycle_id=active_id,
             prompt_audit=phase2,
             consolidator_fn=consolidator_fn,
             ts=ts,
