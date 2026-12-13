@@ -311,3 +311,23 @@ class DevelopmentPlansTests(unittest.TestCase):
         self.assertEqual(reused['state'],'approved')
         self.assertEqual(reused['plan_sha'],first['plan_sha'])
         self.assertIn('REVIEWED DEVELOPMENT PLAN',(folder/'brief.md').read_text())
+
+    def test_worker_authored_plan_has_zero_preflight_delay_and_renders_progress(self):
+        rec=plans.init_worker_authored_plan(self.cfg,self.store,'run-1')
+        self.assertEqual(rec['state'],'approved')
+        self.assertEqual(rec['reviewer_pool'],'worker_self')
+        self.assertIn('PROGRESS CHECKLIST',(self.run_dir/'brief.md').read_text())
+        self.assertEqual(plans.review_context(self.store,self.cfg,'run-1'),'')
+        (self.run_dir/'development-progress.json').write_text(json.dumps({
+            'approach':'Edit live chords in place',
+            'steps':[
+                {'id':'s1','title':'Wire carrier','status':'done','evidence':'tests pass'},
+                {'id':'s2','title':'Run validation','status':'working','evidence':''},
+            ],
+        }))
+        plans.ingest_progress(self.store,self.cfg,'run-1')
+        updated=plans.get_plan(self.store,'run-1')
+        rendered=render_plan(updated,now=updated['updated_at'])
+        self.assertIn('1 of 2 steps done',rendered)
+        self.assertIn('Wire carrier',rendered)
+        self.assertIn('WORKER-AUTHORED PLAN',plans.review_context(self.store,self.cfg,'run-1'))

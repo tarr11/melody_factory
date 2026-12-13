@@ -112,6 +112,11 @@ def get_plan(store, run_id):
 def current(store, record, *, active=True):
     row = store.get_item(record['item'])
     run = store.get_run(record['run_id'])
+    if record.get('reviewer_pool') == 'worker_self':
+        return bool(row and run and run['item'] == row.item
+            and (row.spec_sha256 or digest(row.spec_text or '')) == record['spec_sha']
+            and (not active or (row.status == 'running' and run['status'] == 'running'))
+            and run['round_number'] == row.round_count)
     snapshot=context(store,row.item) if row else {}
     captured=json.loads(record['context_json'])
     # Existing runs keep their original context contract; newly planned runs pin scope evidence.
@@ -154,6 +159,54 @@ def validate_progress(value, record):
         raise ValueError('Unknown progress fields')
     return value
 
+def _ingest_worker_authored_progress(store, record, raw, run_id):
+    value = obj(raw)
+    raw_steps = value.get('steps')
+    if not isinstance(raw_steps, list) or not (1 <= len(raw_steps) <= 12):
+        return
+    plan_steps = []
+    prog_steps = []
+    for idx, st in enumerate(raw_steps, 1):
+        if not isinstance(st, dict):
+            continue
+        sid = str(st.get('id') or f's{idx}').strip()[:40] or f's{idx}'
+        title = str(st.get('title') or sid).strip()[:2000]
+        status = str(st.get('status') or 'waiting').strip().lower()
+        if status not in STATUSES:
+            status = 'working' if status in {'in_progress', 'active'} else 'waiting'
+        plan_steps.append({
+            'id': sid,
+            'title': title,
+            'deliverable': str(st.get('deliverable') or title).strip()[:2000],
+            'acceptance': str(st.get('acceptance') or 'Verified by focused tests').strip()[:2000],
+            'depends_on': [],
+            'estimate_minutes': 0,
+        })
+        prog_steps.append({
+            'id': sid,
+            'status': status,
+            'remaining_minutes': 0,
+            'evidence': str(st.get('evidence') or '').strip()[:2000],
+            'blocker': str(st.get('blocker') or '').strip()[:2000],
+            'owner': str(st.get('owner') or '').strip()[:2000],
+            'next_action': str(st.get('next_action') or '').strip()[:2000],
+        })
+    if not plan_steps:
+        return
+    plan_obj = {'approach': str(value.get('approach') or 'Worker-authored execution plan').strip()[:4000], 'steps': plan_steps}
+    plan_sha = digest(plan_obj)
+    prog_obj = {'sequence': int(value.get('sequence') or 1), 'run_id': run_id, 'plan_sha': plan_sha, 'steps': prog_steps}
+    enc_plan = canonical(plan_obj)
+    enc_prog = canonical(prog_obj)
+    if enc_plan == record.get('plan_json') and enc_prog == record.get('progress_json'):
+        return
+    with store._conn:
+        store._conn.execute(
+            "UPDATE development_plans SET plan_json=?, plan_sha=?, progress_json=?, progress_at=?, error='', progress_source='worker', updated_at=? WHERE run_id=?",
+            (enc_plan, plan_sha, enc_prog, time.time(), time.time(), run_id),
+        )
+
+
 def ingest_progress(store, config, run_id):
     record=get_plan(store,run_id)
     if not record or record['retrospective'] or record['state']!='approved' or not current(store,record,active=False):
@@ -165,6 +218,9 @@ def ingest_progress(store, config, run_id):
         if path.stat().st_size>65536:
             raise ValueError('Progress report exceeds 64 KiB')
         raw=path.read_text()
+        if record.get('reviewer_pool') == 'worker_self':
+            _ingest_worker_authored_progress(store, record, raw, run_id)
+            return
         value=validate_progress(obj(raw),record)
         encoded=canonical(value)
         if value['sequence']==0 and not record['progress_json']:
@@ -195,6 +251,11 @@ def review_context(store, config, run_id):
         raise ValueError('Development plan needs replanning as requested by worker')
     if record['state']!='approved' or not current(store,record,active=False):
         raise ValueError('Development plan is unreviewed, changed, or needs replanning')
+    if record.get('reviewer_pool') == 'worker_self':
+        if not record.get('plan_json') or record.get('plan_json') == '{}':
+            return ''
+        return ('\nWORKER-AUTHORED PLAN (observability only, not implementation approval):\n' + record['plan_json'] +
+                '\nWORKER-REPORTED PROGRESS (verify completion evidence against the candidate):\n' + (record['progress_json'] or 'No progress report supplied.'))
     notes=[]
     if not record['retrospective']:
         path=config.effective_runs_dir/run_id/'development-progress.json'
@@ -425,6 +486,37 @@ def monitor(config_path, run_id, state_db=None):
     finally:
         store.close()
 
+def init_worker_authored_plan(config, store, run_id):
+    """Initialize a zero-delay worker-authored progress slot (no pre-coding LLM planner/reviewer)."""
+    run = store.get_run(run_id)
+    if not run:
+        raise ValueError('Run has not been admitted')
+    if get_plan(store, run_id) is not None:
+        return get_plan(store, run_id)
+    snapshot = context(store, run['item'])
+    ts = time.time()
+    wt = config.worktrees_root / run['worktree_slug']
+    inspected_head = checkout_identity(wt).splitlines()[0]
+    with store._conn:
+        store._conn.execute(
+            "INSERT INTO development_plans(run_id,item,spec_sha,context_sha,context_json,inspected_head,plan_sha,plan_json,state,author_pool,reviewer_pool,review_notes,retrospective,created_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)",
+            (run_id, run['item'], snapshot['spec_sha'], digest(snapshot), canonical(snapshot), inspected_head,
+             '', '{}', 'approved', run.get('pool') or 'worker', 'worker_self',
+             'Worker-authored execution checklist (no pre-coding plan review delay).', ts, ts),
+        )
+    path = config.effective_runs_dir / run_id / 'development-progress.json'
+    brief = config.effective_runs_dir / run_id / 'brief.md'
+    with brief.open('a') as stream:
+        stream.write(
+            '\n--- PROGRESS CHECKLIST (OBSERVABILITY) ---\n'
+            f'After reading the relevant code, write your concise 3-8 step plan and update step statuses in {path} '
+            '(JSON: {"approach":"...", "steps":[{"id":"s1","title":"...","status":"waiting|working|verifying|done|blocked","evidence":"..."}]}). '
+            'Update it as you complete steps so progress is visible in the UI. This is observability only, not a blocking gate.\n'
+        )
+    return get_plan(store, run_id)
+
+
 def preflight(config_path,run_id,state_db=None):
     from .config import load_config
     from .state import FactoryStore
@@ -436,12 +528,10 @@ def preflight(config_path,run_id,state_db=None):
         for _ in range(100):
             if store.get_run(run_id):break
             time.sleep(.1)
-        prepare(config,store,run_id)
+        init_worker_authored_plan(config,store,run_id)
         config.ensure_current_source()
         record=get_plan(store,run_id)
-        if (not current(store,record) or record['state']!='approved'
-                or digest(json.loads(record['plan_json']))!=record['plan_sha']
-                or store.get_flag('global_hold')=='1'):
+        if not current(store,record) or record['state']!='approved' or store.get_flag('global_hold')=='1':
             raise ValueError('Run admission changed before implementation')
     finally:
         store.close()
