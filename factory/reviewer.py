@@ -749,6 +749,41 @@ def should_pipe_prompt_on_stdin(argv_template: tuple[str, ...] | list[str]) -> b
 
 
 _VERSIONED_DIR_RE = re.compile(r"^(?P<prefix>.+)-v(?P<maj>\d+)-(?P<min>\d+)/(?P<rel>.+)$")
+_WHOLE_FILE_DELETE_COMPACT_MIN_LINES = 40
+
+
+def _compact_whole_file_deletions(base_sha: str, unified_diff: str) -> str:
+    """Summarize large whole-file deletions so raw '-' lines don't truncate modified caller files."""
+    if not unified_diff or "deleted file mode " not in unified_diff:
+        return unified_diff
+    sections = re.split(r"(?m)(?=^diff --git )", unified_diff)
+    out: list[str] = []
+    short_base = (base_sha or "HEAD")[:12]
+    for sec in sections:
+        if not sec:
+            continue
+        head_probe = sec[:800]
+        if "deleted file mode " not in head_probe or "\n+++ /dev/null\n" not in head_probe:
+            out.append(sec)
+            continue
+        lines = sec.splitlines(keepends=True)
+        del_count = sum(1 for ln in lines if ln.startswith("-") and not ln.startswith("---"))
+        if del_count <= _WHOLE_FILE_DELETE_COMPACT_MIN_LINES:
+            out.append(sec)
+            continue
+        m_hdr = re.match(r"^diff --git a/(\S+) b/\S+", sec)
+        del_path = m_hdr.group(1) if m_hdr else "(unknown)"
+        hdr_lines: list[str] = []
+        for ln in lines:
+            hdr_lines.append(ln)
+            if ln.startswith("+++ /dev/null"):
+                break
+        hdr_lines.append(
+            f"[whole file deleted: {del_count} lines omitted so modified caller files stay untruncated; "
+            f"inspect original via `git show {short_base}:{del_path}`]\n"
+        )
+        out.append("".join(hdr_lines))
+    return "".join(out)
 
 
 def _compact_versioned_chord_diff(
@@ -1303,7 +1338,10 @@ def review_completed_run(
                 if len(downstream_slices) >= 10:
                     break
         frontier = next_frontier
-    review_diff = _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff)
+    review_diff = _compact_whole_file_deletions(
+        base_sha,
+        _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff),
+    )
     if len(review_diff) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
         truncated = len(review_diff) > MAX_REVIEW_DIFF_CHARS
         tag = f"large_diff:{item.item}:{diff_sha256[:12]}"

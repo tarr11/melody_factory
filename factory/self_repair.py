@@ -116,10 +116,10 @@ def _default_run_repair_worker(
 
     dispatcher = Dispatcher(config, store)
     live_quotas = quotas if quotas is not None else collect_live_quotas(config, store)
-    choice = dispatcher.router.select(
+    choice = dispatcher.router.select_arm(
         "single_module_rust",
-        quotas=live_quotas,
-        exclude_pools=set(),
+        live_quotas,
+        allowed_pools={"codex", "claude"},
     )
     pool = choice.arm.pool
     model = choice.arm.model

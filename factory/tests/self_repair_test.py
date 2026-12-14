@@ -226,3 +226,72 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         res_ext = run_duty_audit(disp, force=True, audit_fn=ext_audit, self_repair_fn=ext_repair, now=3000.0)
         self.assertEqual(ext_calls, 0)
         self.assertIn("External Host Bug", res_ext["applied_note"])
+
+    def test_compact_whole_file_deletions_preserves_modified_and_small_deletes(self) -> None:
+        from factory.reviewer import _compact_whole_file_deletions
+
+        big_body = "".join(f"-line {i}\n" for i in range(100))
+        small_body = "".join(f"-small {i}\n" for i in range(10))
+        diff = (
+            "diff --git a/big_dead.rs b/big_dead.rs\n"
+            "deleted file mode 100644\n"
+            "index 1111111..0000000\n"
+            "--- a/big_dead.rs\n"
+            "+++ /dev/null\n"
+            "@@ -1,100 +0,0 @@\n"
+            + big_body
+            + "diff --git a/tiny_dead.rs b/tiny_dead.rs\n"
+            "deleted file mode 100644\n"
+            "index 2222222..0000000\n"
+            "--- a/tiny_dead.rs\n"
+            "+++ /dev/null\n"
+            "@@ -1,10 +0,0 @@\n"
+            + small_body
+            + "diff --git a/src/lib.rs b/src/lib.rs\n"
+            "index 3333333..4444444 100644\n"
+            "--- a/src/lib.rs\n"
+            "+++ b/src/lib.rs\n"
+            "@@ -1,2 +1,1 @@\n"
+            "-mod big_dead;\n"
+            " pub fn live() {}\n"
+        )
+        compacted = _compact_whole_file_deletions("abcdef1234567890", diff)
+        self.assertIn("whole file deleted: 100 lines omitted", compacted)
+        self.assertIn("git show abcdef123456:big_dead.rs", compacted)
+        self.assertNotIn("-line 50\n", compacted)
+        # Small deletion and modified caller file remain verbatim
+        self.assertIn("-small 5\n", compacted)
+        self.assertIn("-mod big_dead;\n", compacted)
+        self.assertIn(" pub fn live() {}\n", compacted)
+
+    def test_default_run_repair_worker_uses_real_bandit_select_arm(self) -> None:
+        from unittest.mock import patch
+        from factory.bandit import PoolQuotaSnapshot
+
+        brief = self.root / "brief.md"
+        brief.write_text("Fix bug\n", encoding="utf-8")
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", 80.0, 4.0, 80.0),
+            "agy": PoolQuotaSnapshot("agy", 95.0, 4.0, 95.0),
+        }
+        seen_cmds: list[list[str]] = []
+
+        def fake_subproc_run(cmd, **kwargs):
+            seen_cmds.append(list(cmd))
+            class _R:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return _R()
+
+        with patch("factory.self_repair.subprocess.run", side_effect=fake_subproc_run):
+            pool, model = sr._default_run_repair_worker(
+                self.cfg,
+                self.store,
+                self.fake_factory,
+                brief,
+                quotas=quotas,
+            )
+        self.assertIn(pool, {"codex", "claude"})
+        self.assertTrue(bool(model))
+        self.assertEqual(len(seen_cmds), 1)
