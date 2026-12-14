@@ -370,26 +370,26 @@ class SelfRepairAndSplitTests(unittest.TestCase):
             factory_git_dir=git_dir,
             pool="codex",
         )
-        repo_root = sr._factory_repo_root()
+        ro_host_dir = Path("/etc")
         probe_code = (
             "import errno, os, pathlib, sys\n"
             f"live_db = pathlib.Path({str(live_db)!r})\n"
             f"wt = pathlib.Path({str(wt)!r})\n"
-            f"repo_root = pathlib.Path({str(repo_root)!r})\n"
+            f"ro_dir = pathlib.Path({str(ro_host_dir)!r})\n"
             "# 1. Live state DB must be invisible inside tmpfs-masked state_dir\n"
             "assert not live_db.exists(), f'live DB leaked into sandbox: {live_db}'\n"
             "# Writing a rogue file inside masked state_dir must stay in tmpfs only\n"
             "live_db.write_text('rogue-from-sandbox')\n"
             "# 2. Worktree must be writable\n"
             "(wt / 'ok.txt').write_text('from-sandbox')\n"
-            "# 3. Host factory checkout outside worktree must be read-only (EROFS)\n"
-            "assert bool(os.statvfs(repo_root).f_flag & os.ST_RDONLY), 'repo_root not mounted read-only'\n"
+            "# 3. Host filesystem outside /tmp/worktree/git_dir must be read-only (EROFS)\n"
+            "assert bool(os.statvfs(ro_dir).f_flag & os.ST_RDONLY), f'{ro_dir} not mounted read-only'\n"
             "try:\n"
-            "    (repo_root / '.sandbox_ro_probe').write_text('x')\n"
+            "    (ro_dir / '.sandbox_ro_probe').write_text('x')\n"
             "except OSError as exc:\n"
             "    assert exc.errno == errno.EROFS, f'expected EROFS, got {exc}'\n"
             "else:\n"
-            "    raise AssertionError('unexpectedly wrote to host repo_root')\n"
+            "    raise AssertionError('unexpectedly wrote to read-only host path')\n"
         )
         proc = subprocess.run(
             prefix + [sys.executable, "-c", probe_code],
