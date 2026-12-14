@@ -387,7 +387,7 @@ class Dispatcher:
                     master = default_base() if default_base else resolve_base_sha(
                         self.config.repo_root, fetch_origin=self.config.fetch_origin_on_worktree_setup)
                     base = self.resolve_item_base_sha(row, all_by_id, master)
-                    clean_suite.require_base_pass(self.store, base)
+                    clean_suite.admission_policy(self.store, row, base)
             except clean_suite.SuiteHold as exc:
                 logging.getLogger(__name__).warning("Holding %s: %s", row.item, exc)
                 continue
@@ -536,9 +536,7 @@ class Dispatcher:
             for dep in row.depends_on
         ):
             raise ValueError("contract prerequisites must land before dispatch")
-        suite_required = clean_suite.required(row)
-        if suite_required:
-            clean_suite.require_base_pass(self.store, base_sha)
+        suite_policy = clean_suite.admission_policy(self.store, row, base_sha)
         next_round = max(1, row.round_count) if allow_concurrent_race else (row.round_count + 1)
         slug = worktree_slug_override or item_id.lower().replace(".", "-")
         worktree_path = self.config.worktrees_root / slug
@@ -577,10 +575,8 @@ class Dispatcher:
                     "--- END APPROVED DESIGN ---\n"
                 )
 
-        if suite_required:
-            worker_packet += ("\nFactory independently runs these commands on the committed candidate "
-                              "with the 15-minute post-compile test limit:\n"
-                              + clean_suite.command_lines(self.config) + "\n")
+        if suite_policy:
+            worker_packet += suite_policy.brief(self.config)
 
         # Dependency designs are context, never approval of this item's spec.
         for dependency in row.depends_on:
@@ -620,8 +616,11 @@ class Dispatcher:
 
         def check_launch_admission():
             self.config.ensure_current_source()
-            if suite_required:
-                clean_suite.require_base_pass(self.store, base_sha)
+            current = self.store.get_item(item_id)
+            if not current or current.spec_sha256 != row.spec_sha256 or current.design_sha256 != row.design_sha256:
+                raise clean_suite.SuiteHold(f"Approved scope changed during setup for {item_id}")
+            if clean_suite.admission_policy(self.store, current, base_sha) != suite_policy:
+                raise clean_suite.SuiteHold(f"Suite evidence policy changed during setup for {item_id}")
 
         if launcher is not None:
             cmd = cmd_builder(row, routing, worktree_path) if cmd_builder else ["worker-launcher"]
@@ -667,6 +666,7 @@ class Dispatcher:
                 base_sha=base_sha,
                 fetch_origin=self.config.fetch_origin_on_worktree_setup,
                 preserve_ahead_commits=preserve_commits,
+                resume_checkpoint=suite_policy.checkpoint_sha if suite_policy else None,
             )
             if preserve_commits and row.allowed_languages:
                 prune_disallowed_paths_in_worktree(

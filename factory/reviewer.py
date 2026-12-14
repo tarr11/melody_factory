@@ -1379,16 +1379,28 @@ def review_completed_run(
         return ReviewOutcome(verdict="reject", rejection_reason="unverified_claim", notes=notes,
             reviewer_pool="mechanical", reviewer_model="development-plan-gate", diff_sha256=diff_sha256,
             changed_paths=changed_paths, duration_sec=0)
-    if review_stage == "diff_review" and clean_suite.required(item):
-        result, log = clean_suite.verify(config, store, head_sha, purpose=run_id)
-        evidence = f"open/melody suite on {head_sha}: {result}. Runner log: {log}"
-        if result != "passed":
+    if review_stage == "diff_review":
+        rejection = None
+        try:
+            suite_policy = clean_suite.admission_policy(store, item, base_sha)
+            if suite_policy:
+                result, log = clean_suite.verify(config, store, head_sha, purpose=run_id)
+                if clean_suite.admission_policy(store, item, base_sha) != suite_policy:
+                    raise clean_suite.SuiteHold(f"Suite evidence policy changed while reviewing {head_sha}. Runner log: {log}")
+                rejection = suite_policy.rejection(result)
+                ruling = " under Chair ruling 242" if suite_policy.failures else ""
+                evidence = f"open/melody suite on {head_sha}{ruling}: {result}. Runner log: {log}"
+                if rejection and rejection != result:
+                    evidence = f"{rejection}. {evidence}"
+                development_context += f"\n{suite_policy.requirement()}\n{evidence}"
+        except clean_suite.SuiteHold as exc:
+            rejection = evidence = str(exc)
+        if rejection:
             gate = dict(verdict="reject", rejection_reason="unverified_claim", notes=evidence,
                         reviewer_pool="mechanical", reviewer_model="clean-suite-gate",
                         diff_sha256=diff_sha256, duration_sec=time.time() - t0)
             store.record_review(run_id=run_id, item=item.item, spec_sha256=spec_sha, now=now, **gate)
             return ReviewOutcome(changed_paths=changed_paths, **gate)
-        development_context += "\n" + evidence
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,
