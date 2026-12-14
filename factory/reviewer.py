@@ -2044,9 +2044,12 @@ def review_completed_run(
             )
             return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
 
-        for index, (offset, location, body) in enumerate(
-            _review_parts(rename_compacted, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1
-        ):
+        parts = list(enumerate(_review_parts(rename_compacted, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1))
+        batch_size = 4 if reviewer_fn is None else 1
+
+        def _eval_part(
+            index: int, offset: int, location: str, body: str,
+        ) -> tuple[int, int, str, str, str, str, str, str, str, str, UsageMetrics, float, str | None]:
             receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
             part_prompt = build_cold_review_prompt(
                 unified_diff=body, receipt=receipt, **prompt_args
@@ -2076,6 +2079,7 @@ def review_completed_run(
                 part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
                 state = _part_receipt_state(reply, receipt) if part_verdict == "approve" else "ok"
             tag = ""
+            part_plumbing: str | None = None
             spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
             if part_verdict == "approve" and (state != "ok" or spot_checked):
                 part_verdict, part_reason = "reject", "unverified_claim"
@@ -2084,21 +2088,44 @@ def review_completed_run(
                     f"{part_notes}"
                 )
                 if state == "missing" and not spot_checked:
-                    plumbing_failure = REVIEW_RECEIPT_MISSING
-                    tag = f"[{plumbing_failure}] "
-            store.record_review(
-                run_id=run_id, item=item.item, stage=review_stage, reviewer_pool=pool, reviewer_model=model,
-                reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=receipt, verdict=part_verdict,
-                rejection_reason=part_reason, notes=f"{tag}Part {index} at {offset}: {part_notes}",
-                duration_sec=duration,
-                input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
-                output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd, update_item_verdict=False, now=now,
+                    part_plumbing = REVIEW_RECEIPT_MISSING
+                    tag = f"[{part_plumbing}] "
+            return (
+                index, offset, receipt, pool, model, effort,
+                part_verdict, part_reason, part_notes, tag, usage, duration, part_plumbing,
             )
-            if part_verdict != "approve":
-                verdict, reason, notes = part_verdict, part_reason, tag + part_notes
+
+        rejected_part = False
+        for batch_start in range(0, len(parts), batch_size):
+            batch = parts[batch_start : batch_start + batch_size]
+            if len(batch) > 1:
+                with ThreadPoolExecutor(max_workers=len(batch)) as pool_exec:
+                    batch_results = list(
+                        pool_exec.map(lambda p: _eval_part(p[0], p[1][0], p[1][1], p[1][2]), batch)
+                    )
+            else:
+                idx0, (off0, loc0, body0) = batch[0]
+                batch_results = [_eval_part(idx0, off0, loc0, body0)]
+            for (
+                index, offset, receipt, pool, model, effort,
+                part_verdict, part_reason, part_notes, tag, usage, duration, part_plumbing,
+            ) in batch_results:
+                store.record_review(
+                    run_id=run_id, item=item.item, stage=review_stage, reviewer_pool=pool, reviewer_model=model,
+                    reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=receipt, verdict=part_verdict,
+                    rejection_reason=part_reason, notes=f"{tag}Part {index} at {offset}: {part_notes}",
+                    duration_sec=duration,
+                    input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
+                    output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd, update_item_verdict=False, now=now,
+                )
+                if part_verdict != "approve" and not rejected_part:
+                    verdict, reason, notes = part_verdict, part_reason, tag + part_notes
+                    plumbing_failure = part_plumbing
+                    rejected_part = True
+            if rejected_part:
                 break
-        else:
-            notes = f"{notes} | Independent reviewers approved all {index} raw patch parts."
+        if not rejected_part and parts:
+            notes = f"{notes} | Independent reviewers approved all {len(parts)} raw patch parts."
 
     if verdict == "approve":
         current_head = subprocess.check_output(["git", "-C", str(worktree_path), "rev-parse", "HEAD"], text=True)
