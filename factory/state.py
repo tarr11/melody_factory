@@ -292,6 +292,15 @@ CREATE TABLE IF NOT EXISTS landings (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS suite_runs (
+    id INTEGER PRIMARY KEY,
+    sha TEXT NOT NULL,
+    configuration TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    result TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS suite_runs_lookup ON suite_runs(sha, configuration, purpose, id);
+
 CREATE TABLE IF NOT EXISTS factory_landing_receipts (
     candidate_sha TEXT PRIMARY KEY,
     tree_sha TEXT NOT NULL,

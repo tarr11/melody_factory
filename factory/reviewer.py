@@ -42,6 +42,7 @@ from .spec import (
     check_diff_against_sealed_languages,
     validate_acceptance_spec,
 )
+from . import clean_suite
 from .state import VALID_REJECTION_REASONS, VALID_REVIEW_VERDICTS, FactoryStore, WorkItemRow
 
 _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -1378,6 +1379,16 @@ def review_completed_run(
         return ReviewOutcome(verdict="reject", rejection_reason="unverified_claim", notes=notes,
             reviewer_pool="mechanical", reviewer_model="development-plan-gate", diff_sha256=diff_sha256,
             changed_paths=changed_paths, duration_sec=0)
+    if review_stage == "diff_review" and clean_suite.required(item):
+        result, log = clean_suite.verify(config, store, head_sha, purpose=run_id)
+        evidence = f"open/melody suite on {head_sha}: {result}. Runner log: {log}"
+        if result != "passed":
+            gate = dict(verdict="reject", rejection_reason="unverified_claim", notes=evidence,
+                        reviewer_pool="mechanical", reviewer_model="clean-suite-gate",
+                        diff_sha256=diff_sha256, duration_sec=time.time() - t0)
+            store.record_review(run_id=run_id, item=item.item, spec_sha256=spec_sha, now=now, **gate)
+            return ReviewOutcome(changed_paths=changed_paths, **gate)
+        development_context += "\n" + evidence
     prompt = build_cold_review_prompt(
         item=item,
         claude_md_text=claude_text,

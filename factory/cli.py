@@ -106,6 +106,8 @@ def build_parser() -> argparse.ArgumentParser:
     stop_p = sub.add_parser("stop-run", help="Stop a running lane strictly by recorded session run_id")
     stop_p.add_argument("--run-id", required=True)
 
+    suite_p = sub.add_parser("verify-base-suite", help="Run the bounded open/melody clean suite on an exact base")
+    suite_p.add_argument("sha")
     def_p = sub.add_parser("record-deferred-result", help="Record post-landing deferred suite pass/fail on master")
     def_p.add_argument("--exit-code", type=int, required=True)
 
@@ -225,6 +227,11 @@ def main(argv: list[str] | None = None) -> int:
 
     store = FactoryStore(cfg.state_db_path)
     try:
+        if args.command == "verify-base-suite":
+            from .clean_suite import verify
+            result, log = verify(cfg, store, args.sha, purpose="base")
+            print(f"{args.sha} {result} (log {log})")
+            return int(result != "passed")
         if args.command == "learning-periods":
             print(json.dumps(store.list_learning_periods(), indent=2))
             return 0
