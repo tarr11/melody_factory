@@ -1,6 +1,10 @@
 import json
+import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -63,10 +67,16 @@ class SelfRepairAndSplitTests(unittest.TestCase):
             "pattern_key": "prose_json_crash",
             "disposition_note": "Strip whitespace in helper.parse and add a regression test.",
             "whys_json": json.dumps(["Why 1", "Why 2", "Why 3"]),
-            "actions_json": json.dumps([{"category": "prevention", "owner": "factory", "description": "Fix helper.parse"}]),
+            "actions_json": json.dumps([
+                {"category": "mitigation", "owner": "factory", "description": "Hold queued retry in live SQLite DB"},
+                {"category": "prevention", "owner": "factory", "description": "Fix helper.parse"},
+            ]),
         }
 
+        seen_brief: list[str] = []
+
         def fake_worker(cfg, store, wt, prompt_path, quotas=None):
+            seen_brief.append(prompt_path.read_text(encoding="utf-8"))
             (wt / "factory" / "helper.py").write_text("def parse(x):\n    return x.strip()\n")
             (wt / "factory" / "tests" / "helper_test.py").write_text("from factory.helper import parse\nassert parse(' a ') == 'a'\n")
             subprocess.run(["git", "-C", str(wt), "add", "."], check=True, capture_output=True)
@@ -94,6 +104,11 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertEqual(result["status"], "landed")
         self.assertEqual(result["review_verdict"], "approve")
         self.assertIn("x.strip()", (self.fake_factory / "factory" / "helper.py").read_text())
+        self.assertEqual(len(seen_brief), 1)
+        self.assertIn("CODE-ONLY", seen_brief[0])
+        self.assertIn("NEVER touch, query, migrate, or mutate any live Factory SQLite DB", seen_brief[0])
+        self.assertIn("Fix helper.parse", seen_brief[0])
+        self.assertNotIn("Hold queued retry in live SQLite DB", seen_brief[0])
 
     def test_autonomous_split_item_enqueues_slices_and_rejects_language_escalation(self):
         self.store.upsert_item("big-item", "Big multi-layer feature", requires_spec=True)
@@ -275,16 +290,27 @@ class SelfRepairAndSplitTests(unittest.TestCase):
             "agy": PoolQuotaSnapshot("agy", 95.0, 4.0, 95.0),
         }
         seen_cmds: list[list[str]] = []
+        seen_envs: list[dict[str, str]] = []
+        orig_run = subprocess.run
 
         def fake_subproc_run(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                return orig_run(cmd, **kwargs)
             seen_cmds.append(list(cmd))
+            seen_envs.append(dict(kwargs.get("env") or {}))
             class _R:
                 returncode = 0
                 stdout = ""
                 stderr = ""
             return _R()
 
-        with patch("factory.self_repair.subprocess.run", side_effect=fake_subproc_run):
+        env_override = {
+            "MELODY_FACTORY_CONFIG": "/tmp/fake-factory.toml",
+            "MELODY_FACTORY_STATE_DIR": str(self.root),
+        }
+        with patch.dict(os.environ, env_override, clear=False), patch(
+            "factory.self_repair.subprocess.run", side_effect=fake_subproc_run
+        ):
             pool, model = sr._default_run_repair_worker(
                 self.cfg,
                 self.store,
@@ -295,3 +321,87 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIn(pool, {"codex", "claude"})
         self.assertTrue(bool(model))
         self.assertEqual(len(seen_cmds), 1)
+        cmd = seen_cmds[0]
+        self.assertTrue(Path(cmd[0]).name == "bwrap", f"expected bwrap wrapper, got {cmd[:3]}")
+        self.assertIn("--tmpfs", cmd)
+        self.assertIn(str(self.cfg.state_db_path.resolve().parent), cmd)
+        self.assertIn(str((self.fake_factory / ".git").resolve()), cmd)
+        self.assertIn("--", cmd)
+        sep = cmd.index("--")
+        self.assertIn(Path(cmd[sep + 1]).name, {"codex", "claude"})
+        self.assertNotIn("MELODY_FACTORY_CONFIG", seen_envs[0])
+        self.assertNotIn("MELODY_FACTORY_STATE_DIR", seen_envs[0])
+
+        # Fail closed when bwrap is missing
+        with patch("factory.self_repair.shutil.which", return_value=None):
+            with self.assertRaises(RuntimeError):
+                sr._build_self_repair_bwrap_prefix(
+                    self.cfg,
+                    worktree=self.fake_factory,
+                    factory_git_dir=self.fake_factory / ".git",
+                    pool="codex",
+                )
+
+    def test_self_repair_bwrap_sandbox_isolates_live_state_and_readonly_host(self) -> None:
+        if not shutil.which("bwrap"):
+            self.skipTest("bwrap not available in environment")
+        state_dir = self.root / "live_state"
+        state_dir.mkdir(parents=True)
+        live_db = state_dir / "factory.sqlite3"
+        conn = sqlite3.connect(live_db)
+        conn.execute("CREATE TABLE sentinel(val TEXT)")
+        conn.execute("INSERT INTO sentinel VALUES ('untouched')")
+        conn.commit()
+        conn.close()
+
+        wt = self.root / "repair_wt"
+        wt.mkdir()
+        git_dir = self.fake_factory / ".git"
+        cfg = FactoryConfig(
+            state_db_path=live_db,
+            worktrees_root=self.root / "wts",
+            score_gaps_dir=self.root / "gaps",
+            runs_dir=state_dir / "runs",
+            repo_root=self.root,
+        )
+        prefix = sr._build_self_repair_bwrap_prefix(
+            cfg,
+            worktree=wt,
+            factory_git_dir=git_dir,
+            pool="codex",
+        )
+        repo_root = sr._factory_repo_root()
+        probe_code = (
+            "import errno, os, pathlib, sys\n"
+            f"live_db = pathlib.Path({str(live_db)!r})\n"
+            f"wt = pathlib.Path({str(wt)!r})\n"
+            f"repo_root = pathlib.Path({str(repo_root)!r})\n"
+            "# 1. Live state DB must be invisible inside tmpfs-masked state_dir\n"
+            "assert not live_db.exists(), f'live DB leaked into sandbox: {live_db}'\n"
+            "# Writing a rogue file inside masked state_dir must stay in tmpfs only\n"
+            "live_db.write_text('rogue-from-sandbox')\n"
+            "# 2. Worktree must be writable\n"
+            "(wt / 'ok.txt').write_text('from-sandbox')\n"
+            "# 3. Host factory checkout outside worktree must be read-only (EROFS)\n"
+            "assert bool(os.statvfs(repo_root).f_flag & os.ST_RDONLY), 'repo_root not mounted read-only'\n"
+            "try:\n"
+            "    (repo_root / '.sandbox_ro_probe').write_text('x')\n"
+            "except OSError as exc:\n"
+            "    assert exc.errno == errno.EROFS, f'expected EROFS, got {exc}'\n"
+            "else:\n"
+            "    raise AssertionError('unexpectedly wrote to host repo_root')\n"
+        )
+        proc = subprocess.run(
+            prefix + [sys.executable, "-c", probe_code],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"bwrap sandbox probe failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+        self.assertEqual((wt / "ok.txt").read_text(encoding="utf-8"), "from-sandbox")
+        # Verify host live DB is completely untouched and still contains original SQLite row
+        conn2 = sqlite3.connect(live_db)
+        rows = conn2.execute("SELECT val FROM sentinel").fetchall()
+        conn2.close()
+        self.assertEqual(rows, [("untouched",)])

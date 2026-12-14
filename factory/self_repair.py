@@ -10,6 +10,7 @@ reserved gate/security boundary violation.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -102,6 +103,61 @@ def _run_factory_test_suite(worktree: Path) -> tuple[int, str]:
     return proc.returncode, tail
 
 
+def _build_self_repair_bwrap_prefix(
+    config: FactoryConfig,
+    *,
+    worktree: Path,
+    factory_git_dir: Path,
+    pool: str,
+) -> list[str]:
+    """Build a fail-closed bwrap sandbox prefix that isolates live Factory state/DB from repair workers."""
+    bwrap_bin = shutil.which("bwrap")
+    if not bwrap_bin:
+        raise RuntimeError("bwrap is required to sandbox Factory self-repair workers")
+    home = Path.home()
+    wt = worktree.resolve()
+    git_dir = factory_git_dir.resolve()
+    state_dir = config.state_db_path.resolve().parent
+    tmp_root = Path("/tmp").resolve()
+    if state_dir in {wt, git_dir}:
+        raise RuntimeError(f"Refusing self-repair sandbox: state_dir {state_dir} overlaps worktree/git dir")
+    prefix: list[str] = [
+        bwrap_bin,
+        "--ro-bind", "/", "/",
+        "--dev", "/dev",
+        "--proc", "/proc",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--die-with-parent",
+        "--bind", "/tmp", "/tmp",
+    ]
+    wt_inside_state = state_dir in wt.parents or state_dir in git_dir.parents
+    if wt_inside_state and state_dir != tmp_root:
+        prefix.extend(["--tmpfs", str(state_dir)])
+    prefix.extend([
+        "--bind", str(wt), str(wt),
+        "--bind", str(git_dir), str(git_dir),
+    ])
+    for extra in (
+        home / ".cache",
+        home / (".codex" if pool == "codex" else ".claude"),
+    ):
+        if extra.exists():
+            prefix.extend(["--bind", str(extra), str(extra)])
+    if not wt_inside_state:
+        if state_dir != tmp_root:
+            # Mount empty tmpfs over live state_dir LAST so later mount overrides / or /tmp bindings.
+            prefix.extend(["--tmpfs", str(state_dir)])
+        else:
+            db_path = config.state_db_path.resolve()
+            for suffix in ("", "-wal", "-shm"):
+                target = Path(f"{db_path}{suffix}")
+                if target.exists():
+                    prefix.extend(["--ro-bind", "/dev/null", str(target)])
+    prefix.extend(["--chdir", str(wt), "--"])
+    return prefix
+
+
 def _default_run_repair_worker(
     config: FactoryConfig,
     store: FactoryStore,
@@ -110,7 +166,7 @@ def _default_run_repair_worker(
     *,
     quotas: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Run a single bounded repair worker inside the isolated factory worktree."""
+    """Run a single bounded, bwrap-sandboxed repair worker inside the isolated factory worktree."""
     from .dispatcher import Dispatcher
     from .quota import collect_live_quotas
 
@@ -126,21 +182,38 @@ def _default_run_repair_worker(
     effort = choice.arm.effort
     cli_model = config.resolve_cli_model(model, effort=effort, pool=pool)
 
+    git_common_raw = subprocess.check_output(
+        ["git", "-C", str(worktree), "rev-parse", "--git-common-dir"],
+        text=True,
+    ).strip()
+    factory_git_dir = (worktree / git_common_raw).resolve()
+    bwrap_prefix = _build_self_repair_bwrap_prefix(
+        config,
+        worktree=worktree.resolve(),
+        factory_git_dir=factory_git_dir,
+        pool=pool,
+    )
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"MELODY_FACTORY_CONFIG", "MELODY_FACTORY_STATE_DIR"}
+    }
+
     if pool == "codex":
         codex_bin = shutil.which("codex") or "codex"
-        cmd = [
+        cmd = bwrap_prefix + [
             codex_bin, "exec",
             "--dangerously-bypass-approvals-and-sandbox",
             "-C", str(worktree),
             "-m", cli_model,
             "-c", f"model_reasoning_effort={effort}",
+            "-c", "shell_environment_policy.inherit=all",
             "-",
         ]
         stdin_text = prompt_path.read_text(encoding="utf-8")
-        subprocess.run(cmd, input=stdin_text, text=True, capture_output=True, timeout=900, check=True)
+        subprocess.run(cmd, input=stdin_text, env=clean_env, text=True, capture_output=True, timeout=900, check=True)
     elif pool == "claude":
         claude_bin = shutil.which("claude") or "claude"
-        cmd = [
+        cmd = bwrap_prefix + [
             claude_bin, "-p",
             f"Read and execute the bounded Factory self-repair brief at {prompt_path} inside {worktree}. Commit your fix to HEAD without pushing.",
             "--output-format", "json",
@@ -148,8 +221,9 @@ def _default_run_repair_worker(
             "--dangerously-skip-permissions",
             "--model", cli_model,
             "--effort", effort,
+            "--add-dir", str(factory_git_dir),
         ]
-        subprocess.run(cmd, cwd=str(worktree), text=True, capture_output=True, timeout=900, check=True)
+        subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=900, check=True)
     else:
         raise RuntimeError(f"Unsupported pool for self-repair worker: {pool}")
     return pool, model
@@ -273,15 +347,20 @@ def execute_factory_self_repair(
             text=True,
         )
         whys = json.loads(retro_record.get("whys_json") or "[]")
-        actions = json.loads(retro_record.get("actions_json") or "[]")
+        actions = [
+            a for a in json.loads(retro_record.get("actions_json") or "[]")
+            if isinstance(a, dict) and str(a.get("category") or "").lower() != "mitigation"
+        ]
         prompt_path = tmp_dir / "repair-brief.md"
         prompt_path.write_text(
-            "# Bounded Factory Self-Repair Brief\n"
+            "# Bounded Factory Self-Repair Brief (CODE-ONLY)\n"
             f"- Retrospective: `{retro_id}` (item `{item_id}`, pattern `{retro_record.get('pattern_key')}`)\n"
             f"- Fix Scope: {retro_record.get('disposition_note')}\n"
             "- 5 Whys:\n" + "\n".join(f"  {i}. {w}" for i, w in enumerate(whys, 1)) + "\n"
-            "- Actions:\n" + "\n".join(f"  - [{a.get('category')}] {a.get('description')}" for a in actions) + "\n"
+            "- Code Prevention/Detection Actions:\n" + "\n".join(f"  - [{a.get('category')}] {a.get('description')}" for a in actions) + "\n"
             "- Hard Constraints:\n"
+            "  - CODE-ONLY: Edit ONLY source/test files inside this isolated Factory worktree.\n"
+            "  - NEVER touch, query, migrate, or mutate any live Factory SQLite DB, config, or work items (tests must use tempfile DBs only).\n"
             "  - Keep the diff surgical (<= 12 files), add a focused regression test in `factory/tests/`.\n"
             "  - NEVER weaken gates, review rules, security checks, or skip tests.\n"
             "  - NEVER edit `factory/self_repair.py` or `factory/security.py`.\n"
