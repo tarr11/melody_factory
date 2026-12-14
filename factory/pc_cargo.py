@@ -31,9 +31,8 @@ def run_bounded_cargo(
     *,
     runner: list[str] | None = None,
     test_limit_sec: float = DEFAULT_TEST_LIMIT_SEC,
-    offload_script: str = "./dev/scripts/cargo-on-pc.sh",
 ) -> int:
-    cmd_prefix = list(runner) if runner is not None else [offload_script]
+    cmd_prefix = list(runner) if runner is not None else ["./dev/scripts/cargo-on-pc.sh"]
     full_cmd = [*cmd_prefix, *cargo_args]
     proc = subprocess.Popen(
         full_cmd,
@@ -130,13 +129,9 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     test_limit_sec = DEFAULT_TEST_LIMIT_SEC
     runner: list[str] | None = None
-    offload_script = "./dev/scripts/cargo-on-pc.sh"
     while args:
         if args[0] == "--test-limit" and len(args) >= 2:
             test_limit_sec = float(args[1])
-            args = args[2:]
-        elif args[0] == "--offload-script" and len(args) >= 2:
-            offload_script = args[1]
             args = args[2:]
         elif args[0] == "--runner" and len(args) >= 2:
             runner = [args[1]]
@@ -149,7 +144,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args:
         sys.stderr.write("usage: python3 -B -m factory.pc_cargo [--test-limit SEC] <cargo args...>\n")
         return 2
-    return run_bounded_cargo(args, runner=runner, test_limit_sec=test_limit_sec, offload_script=offload_script)
+    return run_bounded_cargo(args, runner=runner, test_limit_sec=test_limit_sec)
 
 
 if __name__ == "__main__":

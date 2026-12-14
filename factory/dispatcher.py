@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import logging
 import os
 from pathlib import Path
 import signal
@@ -19,7 +18,6 @@ import time
 from typing import Any, Callable
 import uuid
 
-from . import clean_suite
 from .bandit import BanditRouter, PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig, StaleConfigurationError
 from .exceptions import (
@@ -325,7 +323,6 @@ class Dispatcher:
         *,
         quotas: dict[str, PoolQuotaSnapshot],
         host_overloaded: bool = False,
-        default_base: Callable[[], str] | None = None,
     ) -> list[WorkItemRow]:
         if self.is_global_hold():
             return []
@@ -380,16 +377,6 @@ class Dispatcher:
             ):
                 continue
             if row.pipeline_stage != "design" and row.requires_spec and not row.spec_approved_by:
-                continue
-
-            try:
-                if clean_suite.required(row):
-                    master = default_base() if default_base else resolve_base_sha(
-                        self.config.repo_root, fetch_origin=self.config.fetch_origin_on_worktree_setup)
-                    base = self.resolve_item_base_sha(row, all_by_id, master)
-                    clean_suite.admission_policy(self.store, row, base)
-            except clean_suite.SuiteHold as exc:
-                logging.getLogger(__name__).warning("Holding %s: %s", row.item, exc)
                 continue
 
             saturated = self._saturated_pools(sim_pool_counts)
@@ -536,7 +523,6 @@ class Dispatcher:
             for dep in row.depends_on
         ):
             raise ValueError("contract prerequisites must land before dispatch")
-        suite_policy = clean_suite.admission_policy(self.store, row, base_sha)
         next_round = max(1, row.round_count) if allow_concurrent_race else (row.round_count + 1)
         slug = worktree_slug_override or item_id.lower().replace(".", "-")
         worktree_path = self.config.worktrees_root / slug
@@ -575,9 +561,6 @@ class Dispatcher:
                     "--- END APPROVED DESIGN ---\n"
                 )
 
-        if suite_policy:
-            worker_packet += suite_policy.brief(self.config)
-
         # Dependency designs are context, never approval of this item's spec.
         for dependency in row.depends_on:
             predecessor = self.store.get_item(dependency)
@@ -614,17 +597,9 @@ class Dispatcher:
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
 
-        def check_launch_admission():
-            self.config.ensure_current_source()
-            current = self.store.get_item(item_id)
-            if not current or current.spec_sha256 != row.spec_sha256 or current.design_sha256 != row.design_sha256:
-                raise clean_suite.SuiteHold(f"Approved scope changed during setup for {item_id}")
-            if clean_suite.admission_policy(self.store, current, base_sha) != suite_policy:
-                raise clean_suite.SuiteHold(f"Suite evidence policy changed during setup for {item_id}")
-
         if launcher is not None:
             cmd = cmd_builder(row, routing, worktree_path) if cmd_builder else ["worker-launcher"]
-            check_launch_admission()
+            self.config.ensure_current_source()
             pid, pgid = launcher(cmd, worktree_path, worker_packet)
             proc_start_ticks = self._read_proc_ticks(pid)
         elif cmd_builder is not None:
@@ -632,7 +607,7 @@ class Dispatcher:
             cmd = cmd_builder(row, routing, worktree_path)
             worker_env = dict(os.environ)
             self._apply_offload_host_env(worker_env, slug)
-            check_launch_admission()
+            self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -666,7 +641,6 @@ class Dispatcher:
                 base_sha=base_sha,
                 fetch_origin=self.config.fetch_origin_on_worktree_setup,
                 preserve_ahead_commits=preserve_commits,
-                resume_checkpoint=suite_policy.checkpoint_sha if suite_policy else None,
             )
             if preserve_commits and row.allowed_languages:
                 prune_disallowed_paths_in_worktree(
@@ -704,7 +678,7 @@ class Dispatcher:
             )
             worker_env = dict(os.environ)
             self._apply_offload_host_env(worker_env, slug)
-            check_launch_admission()
+            self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -773,12 +747,6 @@ class Dispatcher:
             pgid=pgid,
         )
 
-    def _default_dispatch_base(self, explicit_base: str | None, cached_base: list[str]) -> str:
-        if not cached_base:
-            cached_base.append(explicit_base or resolve_base_sha(
-                self.config.repo_root, fetch_origin=self.config.fetch_origin_on_worktree_setup))
-        return cached_base[0]
-
     def _dispatch_eligible_batch(
         self,
         *,
@@ -789,12 +757,20 @@ class Dispatcher:
         now: float | None,
     ) -> list[str]:
         eligible = self.select_dispatchable_items(
-            quotas=quotas, host_overloaded=host_overloaded,
-            default_base=lambda: self._default_dispatch_base(explicit_base_sha, cached_default_base),
+            quotas=quotas,
+            host_overloaded=host_overloaded,
         )
         if not eligible:
             return []
-        default_sha = self._default_dispatch_base(explicit_base_sha, cached_default_base)
+        if not cached_default_base:
+            cached_default_base.append(
+                explicit_base_sha
+                or resolve_base_sha(
+                    self.config.repo_root,
+                    fetch_origin=self.config.fetch_origin_on_worktree_setup,
+                )
+            )
+        default_base = cached_default_base[0]
         all_by_id = {it.item: it for it in self.store.list_items()}
         active_items = {str(r.get("item") or "") for r in self.store.list_active_runs()}
         dispatched_ids: list[str] = []
@@ -829,7 +805,7 @@ class Dispatcher:
                         if updated_row is not None:
                             all_by_id[row.item] = updated_row
                         continue
-            item_base = self.resolve_item_base_sha(row, all_by_id, default_sha)
+            item_base = self.resolve_item_base_sha(row, all_by_id, default_base)
             if item_base is None:
                 continue
             saturated = self._saturated_pools(self._active_pool_counts())
@@ -842,9 +818,6 @@ class Dispatcher:
                     quotas=quotas,
                     now=now,
                 )
-            except clean_suite.SuiteHold as exc:
-                logging.getLogger(__name__).warning("Holding %s: %s", row.item, exc)
-                continue
             except StaleConfigurationError:
                 break  # Next tick reloads config; this is not an item failure or a round.
             dispatched_ids.append(run.run_id)
@@ -871,10 +844,7 @@ class Dispatcher:
         budget = self.current_budget()
         if (budget.total_slots - len(active_runs)) < 1:
             return []
-        if self.select_dispatchable_items(
-            quotas=quotas, host_overloaded=host_overloaded,
-            default_base=lambda: self._default_dispatch_base(explicit_base_sha, cached_default_base),
-        ):
+        if self.select_dispatchable_items(quotas=quotas, host_overloaded=host_overloaded):
             return []
 
         runs_by_item: dict[str, list[dict[str, Any]]] = {}
@@ -920,7 +890,15 @@ class Dispatcher:
             primary_arm = str(primary.get("arm_key") or "")
             base_sha = str(primary.get("base_sha") or "").strip()
             if not base_sha:
-                base_sha = self._default_dispatch_base(explicit_base_sha, cached_default_base)
+                if not cached_default_base:
+                    cached_default_base.append(
+                        explicit_base_sha
+                        or resolve_base_sha(
+                            self.config.repo_root,
+                            fetch_origin=self.config.fetch_origin_on_worktree_setup,
+                        )
+                    )
+                base_sha = cached_default_base[0]
 
             # Prefer a different healthy pool first; fall back to a different strong arm on a healthy pool.
             other_healthy = healthy_pools - {primary_pool} - saturated
@@ -951,8 +929,6 @@ class Dispatcher:
                 )
                 dispatched.append(run.run_id)
                 break  # At most one race launch per tick
-            except clean_suite.SuiteHold as exc:
-                logging.getLogger(__name__).warning("Holding %s: %s", row.item, exc)
             except Exception:
                 continue
         return dispatched

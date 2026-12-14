@@ -25,7 +25,6 @@ import time
 from typing import Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
-from .clean_suite import SuiteHold
 from .config import FactoryConfig
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
@@ -127,7 +126,6 @@ def prepare_git_worktree(
     base_sha: str,
     fetch_origin: bool = False,
     preserve_ahead_commits: bool = False,
-    resume_checkpoint: str | None = None,
 ) -> float:
     """Create or cleanly reset a linked git worktree at `base_sha`. Returns elapsed seconds."""
     t0 = time.time()
@@ -138,12 +136,6 @@ def prepare_git_worktree(
             text=True,
             check=True,
         )
-    checkout_sha = resume_checkpoint or base_sha
-    if resume_checkpoint and subprocess.run(
-        ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", base_sha, resume_checkpoint],
-        capture_output=True, check=False,
-    ).returncode:
-        raise SuiteHold(f"Suite checkpoint {resume_checkpoint} is unavailable on base {base_sha}")
     worktree_path.parent.mkdir(parents=True, exist_ok=True)
     if (worktree_path / ".git").exists():
         subprocess.run(
@@ -206,23 +198,18 @@ def prepare_git_worktree(
                         )
         if not rebased_or_kept:
             subprocess.run(
-                ["git", "-C", str(worktree_path), "checkout", "-f", "-B", branch_name, checkout_sha],
+                ["git", "-C", str(worktree_path), "checkout", "-f", "-B", branch_name, base_sha],
                 capture_output=True,
                 text=True,
                 check=True,
             )
     else:
         subprocess.run(
-            ["git", "-C", str(repo_root), "worktree", "add", "-f", "-B", branch_name, str(worktree_path), checkout_sha],
+            ["git", "-C", str(repo_root), "worktree", "add", "-f", "-B", branch_name, str(worktree_path), base_sha],
             capture_output=True,
             text=True,
             check=True,
         )
-    if resume_checkpoint and subprocess.run(
-        ["git", "-C", str(worktree_path), "merge-base", "--is-ancestor", resume_checkpoint, "HEAD"],
-        capture_output=True, check=False,
-    ).returncode:
-        raise SuiteHold(f"Worktree {worktree_path} lacks suite checkpoint {resume_checkpoint}")
     return max(0.0, time.time() - t0)
 
 
@@ -655,19 +642,6 @@ def _retire_superseded_review(store: FactoryStore, run: dict[str, Any], *, now: 
     return row.status if row is not None else "stopped"
 
 
-def _reported_suite_block(plan: dict[str, Any] | None) -> dict[str, str] | None:
-    if (not plan or plan["retrospective"] or plan["state"] != "approved" or plan["error"]
-            or plan["progress_source"] != "worker"):
-        return None
-    for step in json.loads(plan["progress_json"] or "{}").get("steps", []):
-        blocker = step["blocker"] or step["evidence"]
-        if (step["status"] == "blocked" and re.search(r"\b(base|baseline|master)\b", blocker, re.I)
-                and re.search(r"\b(suite|tests?|receipt)\b", blocker, re.I)):
-            return dict(blocker=blocker, owner=step["owner"] or "the landing owner",
-                        next_action=step["next_action"] or "Resolve the base suite prerequisite.")
-    return None
-
-
 def poll_and_advance_runs(
     dispatcher: Any,
     *,
@@ -893,14 +867,6 @@ def poll_and_advance_runs(
         row = store.get_item(item_id)
         assert row is not None
         is_design_run = (str(run.get("stage") or row.pipeline_stage) == "design")
-        if not is_design_run and not run.get("head_sha"):
-            blocked = _reported_suite_block(development_plan)
-            if blocked:
-                new_state = store.finish_suite_prerequisite_block(
-                    run_id, head_sha=head_sha, usage=w_usage, quota_delta_pct=quota_delta, now=now, **blocked)
-                if new_state is not None:
-                    outcomes.append({"run_id": run_id, "item": item_id, "state": new_state})
-                    continue
         rev_stage = "design_review" if is_design_run else "diff_review"
         store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
             input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,

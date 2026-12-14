@@ -29,7 +29,6 @@ from .spec import (
     compute_spec_sha256,
     validate_acceptance_spec,
 )
-from .usage import UsageMetrics
 
 _UNSET: Any = object()
 
@@ -292,15 +291,6 @@ CREATE TABLE IF NOT EXISTS landings (
     rust_loc_delta INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS suite_runs (
-    id INTEGER PRIMARY KEY,
-    sha TEXT NOT NULL,
-    configuration TEXT NOT NULL,
-    purpose TEXT NOT NULL,
-    result TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS suite_runs_lookup ON suite_runs(sha, configuration, purpose, id);
 
 CREATE TABLE IF NOT EXISTS factory_landing_receipts (
     candidate_sha TEXT PRIMARY KEY,
@@ -1560,56 +1550,6 @@ class FactoryStore:
             (run_id,),
         ).fetchone()
         return dict(row) if row else None
-
-    def finish_suite_prerequisite_block(
-        self, run_id: str, *, head_sha: str, blocker: str, owner: str, next_action: str,
-        usage: UsageMetrics, quota_delta_pct: float, now: float | None = None,
-    ) -> str | None:
-        """Retain a rejected checkpoint and hand the hold to its prerequisite owner."""
-        ts = time.time() if now is None else now
-        with self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            run = self.get_run(run_id)
-            if not run or run["status"] != "running" or run["head_sha"] or run["stage"] != "build":
-                return None
-            row = self.get_item(run["item"])
-            if (not row or row.status != "running" or row.pipeline_stage != "build"
-                    or row.round_count != run["round_number"]):
-                return None
-            review = self.latest_review_for_item(row.item)
-            if (not review or review["verdict"] != "reject" or review["stage"] != "diff_review"
-                    or review["spec_sha256"] != row.spec_sha256 or review["created_at"] > run["started_at"]):
-                return None
-            rejected = self.get_run(review["run_id"])
-            if (not rejected or rejected["item"] != row.item or rejected["head_sha"] != head_sha
-                    or rejected["round_number"] >= run["round_number"]):
-                return None
-            if self._conn.execute(
-                "SELECT 1 FROM suite_runs WHERE purpose=? AND sha=? AND result!='pending'", (run_id, head_sha),
-            ).fetchone():
-                return None
-
-            self._conn.execute(
-                "UPDATE runs SET status='prerequisite_blocked', exit_code=0, head_sha=?, "
-                "quota_delta_pct=?, input_tokens=?, cached_tokens=?, cache_write_tokens=?, output_tokens=?, est_cost_usd=?, "
-                "failure_class='suite_prerequisite_blocked', current_phase='done', last_heartbeat_at=?, ended_at=? "
-                "WHERE run_id=?", (head_sha, quota_delta_pct, usage.uncached_input_tokens, usage.cached_tokens,
-                                    usage.cache_write_tokens, usage.output_tokens, usage.est_cost_usd, ts, ts, run_id),
-            )
-            self._conn.execute("DELETE FROM worktree_locks WHERE worktree_slug=? AND run_id=?",
-                               (run["worktree_slug"], run_id))
-            if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running'", (row.item,)).fetchone():
-                return "running"
-
-            summary = f"Suite prerequisite for {row.item} needs {owner}"
-            self._conn.execute(
-                "UPDATE work_items SET status='paused_escalated', round_count=?, park_reason=?, updated_at=? WHERE item=?",
-                (row.round_count - 1, summary, ts, row.item),
-            )
-            self._add_inbox_event_tx(category="needs_you", item=row.item, summary=summary, push_notify=True, now=ts,
-                detail=f"Run {run_id} retained rejected checkpoint {head_sha}. Base {run['base_sha']}.\n"
-                       f"Reported blocker: {blocker}\nPrerequisite owner: {owner}\nNext action: {next_action}")
-            return "paused_escalated"
 
     def list_runs(self, *, item: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         if item is not None:
