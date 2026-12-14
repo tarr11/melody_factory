@@ -1479,8 +1479,9 @@ def review_completed_run(
                 if clean_suite.admission_policy(store, item, base_sha) != suite_policy:
                     raise clean_suite.SuiteHold(f"Suite evidence policy changed while reviewing {head_sha}. Runner log: {log}")
                 rejection = suite_policy.rejection(result)
-                ruling = " under Chair ruling 242" if suite_policy.failures else ""
-                evidence = f"open/melody suite on {head_sha}{ruling}: {result}. Runner log: {log}"
+                ruling = f" under Chair ruling {suite_policy.ruling_id}" if suite_policy.ruling_id else ""
+                evidence = (f"open/melody suite on {head_sha} against base {suite_policy.base_sha}{ruling}: "
+                            f"{result}. Runner log: {log}")
                 if rejection and rejection != result:
                     evidence = f"{rejection}. {evidence}"
                 development_context += f"\n{suite_policy.requirement()}\n{evidence}"

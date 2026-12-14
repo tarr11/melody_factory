@@ -35,15 +35,18 @@ _FAILED_TARGETS = re.compile(r"error: (\d+) targets? failed:")
 @dataclass(frozen=True)
 class SuitePolicy:
     base_sha: str
+    configuration: str
     failures: tuple[str, ...] = ()
     checkpoint_sha: str | None = None
+    ruling_id: int | None = None  # Set only when a ruling authorizes comparing inherited failures.
 
     def requirement(self) -> str:
         if not self.failures:
-            return "Factory requires a passing candidate suite."
+            return (f"Factory requires a passing candidate suite and a passing receipt for base {self.base_sha} "
+                    f"under suite configuration {self.configuration}.")
         inherited = "\n".join(f"- `{name}`" for name in self.failures)
-        return (f"Chair ruling 242 authorizes repairing the upheld findings from checkpoint {self.checkpoint_sha} "
-                f"on base {self.base_sha}. "
+        return (f"Chair ruling {self.ruling_id} authorizes repairing the upheld findings from checkpoint "
+                f"{self.checkpoint_sha} on base {self.base_sha} under suite configuration {self.configuration}. "
                 "Proceed with the repairs while the landing owner handles the inherited master failures. "
                 "Factory accepts a passing candidate suite or the following inherited failures only, "
                 "with no new named failures. All landing gates still apply.\n" + inherited)
@@ -84,6 +87,7 @@ def required(row: WorkItemRow) -> bool:
         r"(?:must )?(?:pass|stay green|remain green)\b|"
         r"\bopen/melody`? (?:crate )?(?:test )?suite (?:must (?:be )?)?(?:pass|clean|green|stay green|remain green)|"
         r"\b(?:all|full) (?:existing )?tests (?:for|under|in) `?open/melody(?![\w/-])|"
+        r"\bopen/melody`?\s+(?:crate\s+)?tests\s+(?:must\s+)?pass\s+cleanly\b|"
         r"\b(?:cargo|pc-cargo\.sh|cargo-on-pc\.sh) test -p melody --no-fail-fast"
         r"(?: -- --test-threads=3)?(?=`|\s*$)", body, re.I | re.M)
     if not declarations and not (owner and full_suite):
@@ -123,16 +127,22 @@ def _named_result(result: str) -> tuple[str, ...]:
     return ()
 
 
+def _current_ruling(store: FactoryStore, item: str):
+    """The item's newest Chair ruling at any stage or seal; it supersedes every earlier allowance."""
+    return store._conn.execute(
+        "SELECT id, run_id, stage, spec_sha256, final_verdict FROM chair_rulings "
+        "WHERE item=? ORDER BY id DESC LIMIT 1", (item,),
+    ).fetchone()
+
+
 def _comparison_checkpoint(store: FactoryStore, row: WorkItemRow, base_sha: str) -> str | None:
     if (row.item != _RULING_242_ITEM or configuration() != _RULING_242_CONFIGURATION
             or not row.spec_approved_by or not row.spec_text
             or compute_spec_sha256(row.spec_text) != row.spec_sha256):
         return None
-    ruling = store._conn.execute(
-        "SELECT id, run_id, final_verdict FROM chair_rulings WHERE item=? AND spec_sha256=? "
-        "AND stage='diff_review' ORDER BY id DESC LIMIT 1", (row.item, row.spec_sha256),
-    ).fetchone()
+    ruling = _current_ruling(store, row.item)
     if (not ruling or ruling["id"] != 242 or ruling["run_id"] != _RULING_242_RUN
+            or ruling["stage"] != "diff_review" or ruling["spec_sha256"] != row.spec_sha256
             or ruling["final_verdict"] != "reject"):
         return None
     run = store.get_run(ruling["run_id"])
@@ -164,9 +174,15 @@ def admission_policy(store: FactoryStore, row: WorkItemRow, base_sha: str) -> Su
                 # An inconsistent reproduction cannot replace the named baseline at this SHA.
                 reproduced = {frozenset(names) for receipt in receipts if (names := _named_result(receipt["result"]))}
                 if reproduced == {frozenset(failures)}:
-                    return SuitePolicy(base_sha, tuple(sorted(failures)), checkpoint)
-    require_base_pass(store, base_sha)
-    return SuitePolicy(base_sha)
+                    return SuitePolicy(base_sha, configuration(), tuple(sorted(failures)), checkpoint, 242)
+    try:
+        require_base_pass(store, base_sha)
+    except SuiteHold as exc:
+        ruling = _current_ruling(store, row.item)
+        if not ruling:
+            raise
+        raise SuiteHold(f"{exc}. No failure comparison applies; current Chair ruling is {ruling['id']}") from exc
+    return SuitePolicy(base_sha, configuration())
 
 
 def require_base_pass(store: FactoryStore, sha: str) -> None:
@@ -218,7 +234,8 @@ def _cargo_failures(log: Path, *, start: int) -> tuple[str, ...]:
                 expected_targets = int(match[1])
             elif line.startswith(("error:", "error[")):
                 return ()
-    if names or summary_seen or len(failures) != (expected_targets if expected_targets is not None else 1):
+    # Cargo prints the target count after the last target; without it the run did not finish.
+    if names or summary_seen or len(failures) != expected_targets:
         return ()
     return tuple(sorted(f"{target}: {name}" for target, tests in failures.items() for name in tests))
 

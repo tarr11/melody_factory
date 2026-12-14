@@ -17,6 +17,9 @@ from factory.state import FactoryStore
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
 from factory.worker import poll_and_advance_runs
 
+# Verbatim acceptance sentence from the incident item's seal. Do not paraphrase it.
+SEALED_SENTENCE = "`cargo check --workspace --tests` and `open/melody` tests pass cleanly"
+
 
 class CleanSuiteTests(unittest.TestCase):
     def setUp(self):
@@ -151,28 +154,31 @@ class CleanSuiteTests(unittest.TestCase):
         item = "debt-melody-tiny-unlink-dead"
         self.store.update_item_state("delete", status="cancelled")
         self.store.upsert_item(item, "Remove dead code and retain live coverage")
-        # Model the validation requirement in prose so the recognition path is exercised.
         spec = validate_acceptance_spec(
-            _python_spec_text(item) + "\nValidation: All existing tests under `open/melody` must stay green.",
-            approved_by="owner",
-        )
+            _python_spec_text(item) + f"\n{SEALED_SENTENCE}", approved_by="owner")
         self.store.attach_spec(spec)
         self.cfg = replace(self.cfg, worker_commands={pool: ("worker", "{brief_path}") for pool in self.cfg.pools})
         self.dispatcher = Dispatcher(self.cfg, self.store, is_pgid_alive=lambda _: False,
                                      read_proc_ticks=lambda _: None, killpg_fn=Mock())
         script = self.repo / "dev/scripts/cargo-on-pc.sh"
         script.write_text(
-            '#!/bin/sh\n[ "$1" = test ] || exit 0\n'
-            'if [ "$(cat rc.py)" != 0 ]; then exit 101; fi\n'
+            '#!/bin/sh\nif [ "$1" != test ]; then exit "$(cat check_rc.py)"; fi\n'
+            'if [ "$(cat rc.py)" != 0 ]; then exit "$(cat rc.py)"; fi\n'
             'if [ ! -s failures.py ]; then exit 0; fi\n'
             "sed 's/^# /test /; s/$/ ... FAILED/' failures.py\n"
             'count=$(wc -l < failures.py)\n'
             'echo "test result: FAILED. 0 passed; $count failed; 0 ignored; 0 measured; 0 filtered out"\n'
             "echo 'error: test failed, to rerun pass `--lib`'\n"
+            'case "$(cat tail.py)" in\n'
+            "crash) echo 'error: test failed, to rerun pass `--test other`' ;;\n"
+            'cut) exit 101 ;;\n'
+            'esac\n'
             "echo 'error: 1 target failed:'\n"
             "echo '    `--lib`'\n"
             'exit 101\n'
         )
+        (self.repo / "check_rc.py").write_text("0")
+        (self.repo / "tail.py").write_text("complete")
         (self.repo / "failures.py").write_text("".join(f"# inherited::failure_{i}\n" for i in range(9)))
         self.base = self.commit("reproduced baseline")
         return item, spec.spec_sha256
@@ -289,3 +295,80 @@ class CleanSuiteTests(unittest.TestCase):
         self.assertIsNone(self.store._conn.execute("SELECT 1 FROM worktree_locks WHERE run_id='blocked'").fetchone())
         self.assertEqual(self.store.latest_review_for_item(item)["run_id"], "rejected-1")
         self.assertIn("Restore master suite health", self.store.list_open_needs_you()[0]["detail"])
+
+    def test_sealed_sentence_requires_the_suite(self):
+        row = self.store.get_item("delete")
+        for text in (SEALED_SENTENCE, f"- {SEALED_SENTENCE}.",
+                     SEALED_SENTENCE.replace("tests pass", "tests\n  pass")):
+            with self.subTest(text=text):
+                self.assertTrue(clean_suite.required(replace(row, spec_text=text)))
+        self.assertFalse(clean_suite.required(replace(row, spec_text=f"Non-goals: {SEALED_SENTENCE}")))
+
+    def reproduced_comparison(self):
+        item, seal = self.prepare_incident()
+        (self.repo / "app.py").write_text("VALUE = 2\n")
+        checkpoint = self.commit("checkpoint")
+        self.prior_rejection(item, seal, checkpoint=checkpoint, ruling_id=242, round_number=2)
+        return item, seal, checkpoint
+
+    def test_mismatched_receipts_block_launch(self):
+        item, _, _ = self.reproduced_comparison()
+        baseline, _ = clean_suite.verify(self.cfg, self.store, self.base, purpose="base")
+        launch = Mock()
+        for column, value in (("sha", "c" * 40), ("configuration", "other"), ("purpose", "candidate-run")):
+            with self.subTest(column=column):
+                with self.store._conn:
+                    self.store._conn.execute("UPDATE suite_runs SET sha=?, configuration=?, purpose='base', result=?",
+                                             (self.base, clean_suite.configuration(), baseline))
+                    self.store._conn.execute(f"UPDATE suite_runs SET {column}=?", (value,))
+                with self.assertRaisesRegex(clean_suite.SuiteHold, "missing matching"):
+                    self.dispatcher.dispatch_one(item, base_sha=self.base, quotas={}, launcher=launch)
+                launch.assert_not_called()
+
+    def test_later_ruling_cannot_reuse_the_ruling_242_comparison(self):
+        item, seal, checkpoint = self.reproduced_comparison()
+        clean_suite.verify(self.cfg, self.store, self.base, purpose="base")
+        policy = clean_suite.admission_policy(self.store, self.store.get_item(item), self.base)
+        self.assertEqual((policy.ruling_id, policy.base_sha, policy.configuration),
+                         (242, self.base, clean_suite.configuration()))
+        rounds = self.store.get_item(item).round_count
+        worktree = self.cfg.worktrees_root / item
+        for stage, spec_sha in (("diff_review", seal), ("design_review", seal), ("diff_review", "b" * 64)):
+            with self.subTest(stage=stage, spec_sha=spec_sha):
+                generated = self.store.record_chair_ruling(run_id="later", item=item, stage=stage,
+                    spec_sha256=spec_sha, chair_pool="agy", chair_model="test", final_verdict="reject",
+                    rejection_reason="bug", upheld=[], out_of_bounds=[], escalate_question=None,
+                    escalate_recommendation=None, chair_summary="Later", duration_sec=0, now=4)
+                with self.store._conn:
+                    self.store._conn.execute("UPDATE chair_rulings SET id=245 WHERE id=?", (generated,))
+                launch = Mock()
+                with self.assertRaisesRegex(clean_suite.SuiteHold, "current Chair ruling is 245"):
+                    self.dispatcher.dispatch_one(item, base_sha=self.base, quotas={}, launcher=launch)
+                launch.assert_not_called()
+                self.assertEqual(self.store.get_item(item).round_count, rounds)
+                self.assertEqual(self.store.list_active_runs(), [])
+                self.assertFalse(worktree.exists())  # Held before any worktree or checkpoint is touched.
+                with self.store._conn:
+                    self.store._conn.execute("DELETE FROM chair_rulings WHERE id=245")
+        self.assertEqual(clean_suite.admission_policy(self.store, self.store.get_item(item), self.base), policy)
+
+    def test_review_rejects_incomplete_suite_runs_under_comparison(self):
+        item, _, checkpoint = self.reproduced_comparison()
+        clean_suite.verify(self.cfg, self.store, self.base, purpose="base")
+        run = self.dispatcher.dispatch_one(item, base_sha=self.base, quotas={}, launcher=lambda *_: (999, 999))
+        reviewer = Mock()
+        for name, value in (("tail.py", "cut"), ("tail.py", "crash"), ("rc.py", "124"),
+                            ("rc.py", "101"), ("check_rc.py", "101")):
+            with self.subTest(name=name, value=value):
+                subprocess.run(["git", "-C", str(self.repo), "reset", "-q", "--hard", checkpoint], check=True)
+                (self.repo / name).write_text(value)
+                candidate = self.commit("incomplete candidate")
+                result = review_completed_run(config=self.cfg, store=self.store, run_id=run.run_id,
+                    item=self.store.get_item(item), base_sha=self.base, head_sha=candidate,
+                    worktree_path=self.repo, worker_pool="codex", reviewer_fn=reviewer)
+                self.assertFalse(result.approved)
+                self.assertEqual(result.reviewer_model, "clean-suite-gate")
+                self.assertIn(f"exited {124 if value == '124' else 101}", result.notes)
+                self.assertIn(self.base, result.notes)
+                self.assertIn(candidate, result.notes)
+                reviewer.assert_not_called()
