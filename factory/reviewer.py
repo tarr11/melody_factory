@@ -1981,9 +1981,10 @@ def review_completed_run(
                 notes = f"[Chair Upheld ({len(chair_decision.upheld)} in-bounds, {len(chair_decision.out_of_bounds)} ruled out of bounds)] {directives}"
 
     # A compacted overview (including a Chair ruling) cannot attest to omitted bodies.
-    # Ask a cold reviewer to assess bounded, lossless parts before recording approval.
+    # Git-SHA-verified byte-identical moves/copies (`rename_compacted`) omit zero changed lines,
+    # so only require chunked part review when substantive hunks were omitted, truncated, or spot-checked.
     needs_part_review = (
-        review_diff != unified_diff
+        review_diff != rename_compacted
         or len(review_diff) > MAX_REVIEW_DIFF_CHARS
         or any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
     )
@@ -1996,7 +1997,7 @@ def review_completed_run(
             if part_reviewer is None:
                 raise RuntimeError("no independent reviewer for omitted changes")
         for index, (offset, location, body) in enumerate(
-            _review_parts(unified_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1
+            _review_parts(rename_compacted, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1
         ):
             receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
             part_prompt = build_cold_review_prompt(unified_diff=body, **prompt_args) + development_context + (

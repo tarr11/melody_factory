@@ -116,3 +116,52 @@ class ReviewCoverageTests(unittest.TestCase):
             self.assertIn('  FINAL', parts[-1])
             self.assertEqual(''.join(parts), subprocess.check_output(
                 ['git', '-C', str(repo), 'diff', '--no-renames', base, head], text=True))
+
+    def test_exact_r100_rename_does_not_trigger_raw_chunk_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _, _ = _init_repo(root)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True)
+
+            moved = repo / 'src_old.py'
+            moved.write_text(''.join(f'line_{i} = {i}\n' for i in range(150)))
+            (repo / 'wire.py').write_text('x = 1\n')
+            git('add', '.')
+            git('commit', '-m', 'base')
+            base = git('rev-parse', 'HEAD').strip()
+
+            git('mv', 'src_old.py', 'src_new.py')
+            (repo / 'wire.py').write_text('x = 2\n')
+            git('commit', '-am', 'move verbatim and edit wire')
+            head = git('rev-parse', 'HEAD').strip()
+
+            cfg = FactoryConfig.default_for_root(root / 'state', repo_root=repo)
+            store = FactoryStore(cfg.state_db_path)
+            self.addCleanup(store.close)
+            store.upsert_item('r100', 'R100 move', requires_spec=False)
+            store.record_run_start(
+                run_id='r100-run', item='r100', worktree_slug='repo', stage='build',
+                round_number=1, arm_key='standard:astra:high:codex', pid=10, pgid=10, base_sha=base,
+            )
+            item = replace(store.get_item('r100'), head_sha=head)
+            calls = []
+
+            def review(prompt, _, _body):
+                calls.append(prompt)
+                return json.dumps(dict(verdict='approve', notes='Verified R100 move and wire edit.'))
+
+            with patch('factory.reviewer.MAX_REVIEW_DIFF_CHARS', 1500):
+                outcome = review_completed_run(
+                    config=cfg, store=store, run_id='r100-run', item=item,
+                    base_sha=base, head_sha=head, worktree_path=repo, worker_pool='codex', reviewer_fn=review,
+                )
+
+            self.assertTrue(outcome.approved, outcome.notes)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('R100', calls[0])
+            self.assertIn('+x = 2', calls[0])
+            store.finish_run_record('r100-run', status='succeeded', exit_code=0, head_sha=head)
+            receipt = store.landing_review(item)
+            self.assertIsNotNone(receipt)
+            self.assertEqual((receipt['review_base_sha'], receipt['review_head_sha']), (base, head))
