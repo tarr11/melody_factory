@@ -405,3 +405,71 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         rows = conn2.execute("SELECT val FROM sentinel").fetchall()
         conn2.close()
         self.assertEqual(rows, [("untouched",)])
+
+    def test_reviewer_passes_compacted_diff_to_chair_and_warns_on_raw_size(self) -> None:
+        from factory.reviewer import review_completed_run
+
+        repo = self.root / "diff_repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        # Create a >400k dead file + small live caller file
+        (repo / "big_dead.rs").write_text("".join(f"fn dead_{i}() {{ /* {'x' * 70} */ }}\n" for i in range(6000)))
+        (repo / "caller.rs").write_text("mod big_dead;\npub fn live() {}\n")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "base"],
+            check=True,
+            capture_output=True,
+        )
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        (repo / "big_dead.rs").unlink()
+        (repo / "caller.rs").write_text("pub fn live() { /* updated */ }\n")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "delete"],
+            check=True,
+            capture_output=True,
+        )
+        head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        self.store.upsert_item("big-del", "Delete dead file", requires_spec=True)
+        spec = validate_acceptance_spec(
+            "item: big-del\nallowed_languages: rust\n## Outcome\nDelete big_dead.rs.\n## Non-goals\nNone.\n## Sketch\nRemove dead module.\n",
+            approved_by="Doug",
+        )
+        self.store.attach_spec(spec)
+        item = self.store.get_item("big-del")
+
+        chair_prompts: list[str] = []
+
+        def fake_reviewer(_prompt, _item, _diff):
+            return json.dumps({"verdict": "reject", "rejection_reason": "bug", "notes": "Check caller.rs"})
+
+        def fake_chair(prompt_text, _item):
+            chair_prompts.append(prompt_text)
+            return json.dumps({
+                "upheld": [],
+                "out_of_bounds": [{"topic": "check", "finding": "Check caller.rs", "why_out_of_bounds": "Verified"}],
+                "summary": "OK",
+            })
+
+        review_completed_run(
+            config=self.cfg,
+            store=self.store,
+            item=item,
+            run_id="run-big-del-1",
+            worktree_path=repo,
+            base_sha=base_sha,
+            head_sha=head_sha,
+            worker_pool="codex",
+            reviewer_fn=fake_reviewer,
+            chair_fn=fake_chair,
+        )
+        # Chair prompt must receive compacted diff (not raw >400k diff) so caller.rs stays visible
+        self.assertEqual(len(chair_prompts), 1)
+        self.assertIn("whole file deleted: 6000 lines omitted", chair_prompts[0])
+        self.assertIn("pub fn live() { /* updated */ }", chair_prompts[0])
+        # Large diff warning must still fire based on raw diff size (>200k) even when compacted <200k and <25 files
+        warnings = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["item"] == "big-del"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("raw /", warnings[0]["summary"])

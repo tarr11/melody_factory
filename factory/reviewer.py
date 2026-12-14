@@ -1338,11 +1338,13 @@ def review_completed_run(
                 if len(downstream_slices) >= 10:
                     break
         frontier = next_frontier
-    review_diff = _compact_whole_file_deletions(
-        base_sha,
-        _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff),
+    chord_compacted = _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff)
+    review_diff = (
+        _compact_whole_file_deletions(base_sha, chord_compacted)
+        if len(chord_compacted) > MAX_REVIEW_DIFF_CHARS
+        else chord_compacted
     )
-    if len(review_diff) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
+    if max(len(unified_diff), len(review_diff)) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
         truncated = len(review_diff) > MAX_REVIEW_DIFF_CHARS
         tag = f"large_diff:{item.item}:{diff_sha256[:12]}"
         existing_ev = any(
@@ -1354,7 +1356,7 @@ def review_completed_run(
                 category="factory_plumbing",
                 item=item.item,
                 summary=(
-                    f"Large review diff ({len(changed_paths)} files, {len(review_diff):,} chars"
+                    f"Large review diff ({len(changed_paths)} files, {len(unified_diff):,} raw / {len(review_diff):,} review chars"
                     + (", TRUNCATED" if truncated else "")
                     + ") — risk of missed defects; consider splitting"
                 ),
@@ -1696,7 +1698,7 @@ def review_completed_run(
             claude_md_text=claude_text,
             memory_index_text=mem_index_text,
             diff_stat=stat_proc.stdout,
-            unified_diff=unified_diff,
+            unified_diff=review_diff,
             worktree_path=worktree_path,
             changed_paths=changed_paths,
             base_sha=base_sha,
