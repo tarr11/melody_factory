@@ -207,6 +207,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     reviewer_effort TEXT NOT NULL DEFAULT 'high',
     spec_sha256 TEXT NOT NULL,
     diff_sha256 TEXT NOT NULL,
+    review_base_sha TEXT,
+    review_head_sha TEXT,
     verdict TEXT NOT NULL,
     rejection_reason TEXT NOT NULL,
     notes TEXT NOT NULL,
@@ -632,6 +634,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "changed_files_count", "INTEGER"),
     ("runs", "changed_crates_count", "INTEGER"),
     ("runs", "failure_class", "TEXT"),
+    ("reviews", "review_base_sha", "TEXT"),
+    ("reviews", "review_head_sha", "TEXT"),
     ("reviews", "stage", "TEXT NOT NULL DEFAULT 'diff_review'"),
     ("reviews", "reviewer_effort", "TEXT NOT NULL DEFAULT 'high'"),
     ("runs", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -1690,6 +1694,8 @@ class FactoryStore:
         rejection_reason: str,
         notes: str,
         duration_sec: float,
+        review_base_sha: str | None = None,
+        review_head_sha: str | None = None,
         stage: str = "diff_review",
         reviewer_effort: str = "high",
         input_tokens: int = 0,
@@ -1716,8 +1722,9 @@ class FactoryStore:
                 INSERT INTO reviews (
                     run_id, item, stage, reviewer_pool, reviewer_model, reviewer_effort,
                     spec_sha256, diff_sha256, verdict, rejection_reason, notes,
-                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at,
+                    review_base_sha, review_head_sha
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1737,6 +1744,8 @@ class FactoryStore:
                     int(output_tokens),
                     float(est_cost_usd),
                     ts,
+                    review_base_sha,
+                    review_head_sha,
                 ),
             )
             if update_item_verdict:
@@ -1749,6 +1758,22 @@ class FactoryStore:
                     (verdict, rejection_reason, ts, item),
                 )
             return int(cur.lastrowid or 0)
+
+    def landing_review(self, item: WorkItemRow) -> dict[str, Any] | None:
+        """Use the final review of the successful run that owns this exact patch."""
+        row = self._conn.execute("""
+            WITH winner AS (
+                SELECT * FROM runs WHERE item = ? AND head_sha = ? AND status IN ('succeeded', 'plumbing_ready')
+                ORDER BY ended_at DESC, rowid DESC LIMIT 1
+            )
+            SELECT v.*, r.worktree_slug FROM winner r JOIN reviews v ON v.run_id = r.run_id
+            WHERE v.item = r.item AND v.review_base_sha = r.base_sha AND v.review_head_sha = r.head_sha
+              AND v.verdict = 'approve' AND (v.spec_sha256 = ? OR ? IS NULL)
+              AND v.stage = CASE r.stage WHEN 'design' THEN 'design_review' ELSE 'diff_review' END
+              AND v.id = (SELECT MAX(last.id) FROM reviews last WHERE last.run_id = r.run_id)
+            ORDER BY v.id DESC LIMIT 1
+        """, (item.item, item.head_sha, item.spec_sha256, item.spec_sha256)).fetchone()
+        return dict(row) if row else None
 
     def list_reviews(self, *, item: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         if item is not None:

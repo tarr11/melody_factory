@@ -17,7 +17,7 @@ from factory.dispatcher import Dispatcher
 from factory.exceptions import EscalateAction
 from factory.hosts import is_any_build_host_overloaded
 from factory.quota import read_usage_history_tsv_quota
-from factory.reviewer import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES
+from factory.reviewer import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.web_detail import build_item_detail_payload, render_item_detail_page
@@ -226,6 +226,9 @@ class ArchitectureGapsTest(unittest.TestCase):
                 subprocess.run(["git", "-C", str(wt_pred), "commit", "-m", "pred work"], capture_output=True, check=True)
                 pred_sha = subprocess.run(["git", "-C", str(wt_pred), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
                 store.record_run_start(run_id="r-pred", item="PRED-1", worktree_slug="pred-1", round_number=1, arm_key="single_module_rust:astra:high:codex", pid=10, pgid=10, pool="codex", model="astra", effort="high", base_sha=base_sha)
+                review_completed_run(config=cfg, store=store, run_id="r-pred", item=store.get_item("PRED-1"),
+                    base_sha=base_sha, head_sha=pred_sha, worktree_path=wt_pred, worker_pool="codex",
+                    reviewer_fn=lambda *_: '{"verdict":"approve","notes":"checked"}')
                 store.finish_run_record("r-pred", status="succeeded", exit_code=0, head_sha=pred_sha)
                 store.update_item_state("PRED-1", status="ready_to_land", branch_ref="refs/heads/factory/pred-1", head_sha=pred_sha, round_count=1)
 
@@ -251,6 +254,9 @@ class ArchitectureGapsTest(unittest.TestCase):
                 subprocess.run(["git", "-C", str(wt_succ), "commit", "-m", "succ work"], capture_output=True, check=True)
                 succ_sha = subprocess.run(["git", "-C", str(wt_succ), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
                 store.record_run_start(run_id="r-succ", item="SUCC-2", worktree_slug="succ-2", round_number=1, arm_key="single_module_rust:astra:high:codex", pid=11, pgid=11, pool="codex", model="astra", effort="high", base_sha=pred_sha)
+                review_completed_run(config=cfg, store=store, run_id="r-succ", item=store.get_item("SUCC-2"),
+                    base_sha=pred_sha, head_sha=succ_sha, worktree_path=wt_succ, worker_pool="codex",
+                    reviewer_fn=lambda *_: '{"verdict":"approve","notes":"checked"}')
                 store.finish_run_record("r-succ", status="succeeded", exit_code=0, head_sha=succ_sha)
                 store.update_item_state("SUCC-2", status="ready_to_land", branch_ref="refs/heads/factory/succ-2", head_sha=succ_sha, round_count=1)
 
@@ -269,6 +275,9 @@ class ArchitectureGapsTest(unittest.TestCase):
                 subprocess.run(["git", "-C", str(wt_conf), "commit", "-m", "worker edit"], capture_output=True, check=True)
                 conf_sha = subprocess.run(["git", "-C", str(wt_conf), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
                 store.record_run_start(run_id="r-conf", item="CONFLICT-1", worktree_slug="conflict-1", round_number=1, arm_key="single_module_rust:astra:high:codex", pid=12, pgid=12, pool="codex", model="astra", effort="high", base_sha=base_sha)
+                review_completed_run(config=cfg, store=store, run_id="r-conf", item=store.get_item("CONFLICT-1"),
+                    base_sha=base_sha, head_sha=conf_sha, worktree_path=wt_conf, worker_pool="codex",
+                    reviewer_fn=lambda *_: '{"verdict":"approve","notes":"checked"}')
                 store.finish_run_record("r-conf", status="succeeded", exit_code=0, head_sha=conf_sha)
                 store.update_item_state("CONFLICT-1", status="ready_to_land", branch_ref="refs/heads/factory/conflict-1", head_sha=conf_sha, round_count=1)
 

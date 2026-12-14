@@ -1272,46 +1272,28 @@ def build_real_merge_and_gate_fn(
             fetch_origin=False,
         )
 
-        # Precompute each item's diff paths against merge-base
+        # Apply exactly the patch covered by the winning run's final approval.
+        reviews = {}
         item_diffs: dict[str, tuple[str, bytes, list[str]]] = {}
         for row in ready_rows:
             if not row.head_sha:
                 return (1, None, [], 0, 0)
-            slug = row.item.lower().replace(".", "-")
-            winning_slug = slug
-            for r_rec in store.list_runs(item=row.item, limit=5):
-                if r_rec.get("status") in {"succeeded", "plumbing_ready"} and r_rec.get("worktree_slug"):
-                    winning_slug = str(r_rec["worktree_slug"]).strip() or slug
-                    break
-            item_wt = config.worktrees_root / winning_slug
+            review = store.landing_review(row)
+            if review is None:
+                return (1, None, [], 0, 0)
+            reviews[row.item] = review
+            item_wt = config.worktrees_root / review["worktree_slug"]
             src_git_dir = item_wt if (item_wt / ".git").exists() else config.repo_root
-            mb_proc = subprocess.run(
-                ["git", "-C", str(src_git_dir), "merge-base", base_sha, row.head_sha],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            diff_base = mb_proc.stdout.strip() if mb_proc.returncode == 0 and mb_proc.stdout.strip() else base_sha
-            # If this item started on an unlanded ready_to_land predecessor (`run_base` above `diff_base`),
-            # extract ONLY this item's own commit delta (`run_base..row.head_sha`) so predecessor changes
-            # (already squashed onto master or applied earlier in this batch) are never applied twice.
-            for r_rec in store.list_runs(item=row.item, limit=5):
-                if r_rec.get("status") in {"succeeded", "plumbing_ready"} and r_rec.get("base_sha"):
-                    run_base = str(r_rec["base_sha"]).strip()
-                    if run_base and run_base != row.head_sha and run_base != diff_base:
-                        anc1 = subprocess.run(
-                            ["git", "-C", str(src_git_dir), "merge-base", "--is-ancestor", run_base, row.head_sha],
-                            capture_output=True,
-                            check=False,
-                        )
-                        anc2 = subprocess.run(
-                            ["git", "-C", str(src_git_dir), "merge-base", "--is-ancestor", diff_base, run_base],
-                            capture_output=True,
-                            check=False,
-                        )
-                        if anc1.returncode == 0 and anc2.returncode == 0:
-                            diff_base = run_base
-                    break
+            diff_base = review["review_base_sha"]
+            # Preserve the start-on-predecessor ancestry fence. If master already
+            # contains part of this patch, a narrower delta needs its own review.
+            git = ["git", "-C", str(src_git_dir)]
+            shared = subprocess.run(git + ["merge-base", base_sha, row.head_sha], capture_output=True, text=True)
+            if shared.returncode or (diff_base != shared.stdout.strip() and (
+                subprocess.run(git + ["merge-base", "--is-ancestor", shared.stdout.strip(), diff_base]).returncode
+                or subprocess.run(git + ["merge-base", "--is-ancestor", diff_base, row.head_sha]).returncode
+            )):
+                return (REBASE_CONFLICT_RC, None, [], 0, 0)
             names_out = subprocess.run(
                 ["git", "-C", str(src_git_dir), "diff", "--name-only", "--no-renames", diff_base, row.head_sha],
                 capture_output=True,
@@ -1350,12 +1332,11 @@ def build_real_merge_and_gate_fn(
                     reviewer_label = _read_existing_reviewer_label(target_review)
                 else:
                     target_review.parent.mkdir(parents=True, exist_ok=True)
-                    rev_rec = store.latest_review_for_item(row.item)
                     reviewer_label, md_text = render_minted_plan_review_markdown(
                         row=row,
                         review_stem=stem,
-                        base_sha=base_sha,
-                        review_record=rev_rec,
+                        base_sha=_diff_base,
+                        review_record=reviews[row.item],
                         changed_paths=item_paths,
                     )
                     target_review.write_text(md_text, encoding="utf-8")

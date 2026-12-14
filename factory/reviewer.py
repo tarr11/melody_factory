@@ -11,6 +11,7 @@ Enforces three independent layers before any worker branch can reach `ready_to_l
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -53,6 +54,7 @@ _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
+_SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -956,6 +958,27 @@ def _compact_versioned_chord_diff(
     return "".join(out)
 
 
+def _review_parts(diff: str, limit: int) -> Iterator[tuple[int, str, str]]:
+    """Partition raw patch text losslessly, retaining location across file/hunk splits."""
+    start = 0
+    file_header = hunk_header = ""
+    while start < len(diff):
+        end = min(start + limit, len(diff))
+        if end < len(diff):
+            newline = diff.rfind("\n", start, end)
+            if newline >= start:
+                end = newline + 1
+        body = diff[start:end]
+        yield start, file_header + "\n" + hunk_header, body
+        for match in re.finditer(r"^(diff --git [^\n]*|@@ [^\n]*)", body, re.MULTILINE):
+            header = match.group()
+            if header.startswith("diff --git "):
+                file_header, hunk_header = header, ""
+            else:
+                hunk_header = header
+        start = end
+
+
 def build_cold_review_prompt(
     *,
     item: WorkItemRow,
@@ -1022,7 +1045,7 @@ def build_cold_review_prompt(
         memory_section=memory_section,
         worktree_header=wt_header,
         diff_stat=diff_stat.strip(),
-        clipped_diff=clipped_diff.strip(),
+        clipped_diff=clipped_diff,
     )
 
 def review_completed_run(
@@ -1049,7 +1072,8 @@ def review_completed_run(
             f"Factory bypass blocked: store.db_path ({store.db_path}) != canonical config.state_db_path "
             f"({config.state_db_path}). Run reviews exclusively via Dispatcher.tick()."
         )
-    if reviewer_fn is None and config.reviewer_commands and store.get_run(run_id) is None:
+    run = store.get_run(run_id)
+    if reviewer_fn is None and config.reviewer_commands and run is None:
         raise RuntimeError(
             f"Factory bypass blocked: run_id {run_id!r} is not a Dispatcher-recorded run in {store.db_path}. "
             "Never invoke review_completed_run from ad-hoc scripts outside Dispatcher."
@@ -1100,6 +1124,13 @@ def review_completed_run(
             duration_sec=t_dirty - t0,
         )
 
+    base_sha, head_sha = subprocess.check_output(
+        ["git", "-C", str(worktree_path), "rev-parse", f"{base_sha}^{{commit}}", f"{head_sha}^{{commit}}"],
+        text=True,
+    ).splitlines()
+    if run and (run["item"] != item.item or run["base_sha"] not in (None, base_sha)
+                or run["head_sha"] not in (None, head_sha)):
+        raise RuntimeError("requested review revisions do not match the recorded run")
     names_proc = subprocess.run(
         ["git", "-C", str(worktree_path), "diff", "--name-only", "--no-renames", base_sha, head_sha],
         capture_output=True,
@@ -1123,7 +1154,7 @@ def review_completed_run(
             raise ValueError(f"SQLite spec_sha256 mismatch on {item.item}")
 
     # Layer 1: Non-empty diff + Sealed SQLite allowed_languages + docs/plan-reviews tamper check
-    if not changed_paths:
+    if not changed_paths or not unified_diff:
         t1 = time.time()
         store.record_phase_span(
             run_id=run_id,
@@ -1469,11 +1500,11 @@ def review_completed_run(
         return ReviewOutcome(verdict="reject", rejection_reason="unverified_claim", notes=notes,
             reviewer_pool="mechanical", reviewer_model="development-plan-gate", diff_sha256=diff_sha256,
             changed_paths=changed_paths, duration_sec=0)
-    prompt = build_cold_review_prompt(
+    prompt_args = dict(
+        max_diff_chars=MAX_REVIEW_DIFF_CHARS,
         item=item,
         claude_md_text=claude_text,
         diff_stat=stat_proc.stdout,
-        unified_diff=review_diff,
         review_stage=review_stage,
         shared_memory_dir=config.shared_memory_dir,
         memory_index_text=mem_index_text,
@@ -1487,7 +1518,7 @@ def review_completed_run(
         proxy_decisions=proxy_decs,
     )
 
-    prompt += development_context
+    prompt = build_cold_review_prompt(unified_diff=review_diff, **prompt_args) + development_context
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
 
@@ -1949,6 +1980,78 @@ def review_completed_run(
                 directives = "; ".join(f"({i}) {u.directive}" for i, u in enumerate(chair_decision.upheld, 1))
                 notes = f"[Chair Upheld ({len(chair_decision.upheld)} in-bounds, {len(chair_decision.out_of_bounds)} ruled out of bounds)] {directives}"
 
+    # A compacted overview (including a Chair ruling) cannot attest to omitted bodies.
+    # Ask a cold reviewer to assess bounded, lossless parts before recording approval.
+    needs_part_review = (
+        review_diff != unified_diff
+        or len(review_diff) > MAX_REVIEW_DIFF_CHARS
+        or any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
+    )
+    if verdict == "approve" and needs_part_review:
+        if reviewer_fn is None:
+            part_reviewer = select_cross_vendor_reviewer(
+                config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+                round_number=round_number,
+            )
+            if part_reviewer is None:
+                raise RuntimeError("no independent reviewer for omitted changes")
+        for index, (offset, location, body) in enumerate(
+            _review_parts(unified_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1
+        ):
+            receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
+            part_prompt = build_cold_review_prompt(unified_diff=body, **prompt_args) + development_context + (
+                f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
+                "Review every change in this part, including deleted lines. In the verdict JSON add "
+                f'\n"reviewed_part": "{receipt}"\nonly after inspecting the entire part. '
+                "If you only sampled it, leave that field empty."
+            )
+            if reviewer_fn is None:
+                part_path = run_dir / f"review_part_{index}.md"
+                part_path.write_text(part_prompt, encoding="utf-8")
+                pool, model, effort, reply, usage, duration = _invoke_tracked_reviewer(
+                    part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
+                    role_cls=review_stage, suffix=f"_part_{index}",
+                )
+            else:
+                pool, model, effort = reviewer_pool, reviewer_model, reviewer_effort
+                started = time.monotonic()
+                reply, usage = unwrap_cli_output_and_usage(
+                    reviewer_fn(part_prompt, item, body), pool=pool, model=model, cards=config.model_cards,
+                )
+                duration = time.monotonic() - started
+            part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
+            if part_verdict == "approve":
+                try:
+                    evidence = json.loads(reply)
+                except ValueError:
+                    evidence = None
+                if (
+                    not isinstance(evidence, dict)
+                    or evidence.get("verdict") != "approve"
+                    or evidence.get("reviewed_part") != receipt
+                    or _SPOT_CHECK_RE.search(part_notes)
+                ):
+                    part_verdict, part_reason = "reject", "unverified_claim"
+                    part_notes = f"Incomplete independent review of part {index}: {part_notes}"
+            store.record_review(
+                run_id=run_id, item=item.item, stage=review_stage, reviewer_pool=pool, reviewer_model=model,
+                reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=receipt, verdict=part_verdict,
+                rejection_reason=part_reason, notes=f"Part {index} at {offset}: {part_notes}", duration_sec=duration,
+                input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
+                output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd, update_item_verdict=False, now=now,
+            )
+            if part_verdict != "approve":
+                verdict, reason, notes = part_verdict, part_reason, part_notes
+                break
+        else:
+            notes = f"{notes} | Independent reviewers approved all {index} raw patch parts."
+
+    if verdict == "approve":
+        current_head = subprocess.check_output(["git", "-C", str(worktree_path), "rev-parse", "HEAD"], text=True)
+        dirty = subprocess.check_output(["git", "-C", str(worktree_path), "status", "--porcelain"])
+        if current_head.strip() != head_sha or dirty:
+            raise RuntimeError("candidate changed during independent review")
+
     final_end = time.time()
     store.record_review(
         run_id=run_id,
@@ -1959,6 +2062,8 @@ def review_completed_run(
         reviewer_effort=reviewer_effort,
         spec_sha256=spec_sha,
         diff_sha256=diff_sha256,
+        review_base_sha=base_sha,
+        review_head_sha=head_sha,
         verdict=verdict,
         rejection_reason=reason,
         notes=notes,
