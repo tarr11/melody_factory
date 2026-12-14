@@ -33,6 +33,8 @@ from .spec import (
 _UNSET: Any = object()
 
 VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
+# Review-plumbing failure class; also tags (as "[...]") the review rows it produced.
+REVIEW_RECEIPT_MISSING = "review_receipt_missing"
 VALID_REJECTION_REASONS: frozenset[str] = frozenset(
     {"none", "workaround", "overengineering", "stub_or_mock", "language_violation", "unverified_claim", "bug"}
 )
@@ -1789,8 +1791,12 @@ class FactoryStore:
         return [dict(r) for r in rows]
 
     def latest_review_for_item(self, item: str) -> dict[str, Any] | None:
-        rows = self.list_reviews(item=item, limit=1)
-        return rows[0] if rows else None
+        """Latest candidate review; receipt-only plumbing rows are not findings to repair."""
+        row = self._conn.execute(
+            "SELECT * FROM reviews WHERE item = ? AND notes NOT LIKE ? ORDER BY id DESC LIMIT 1",
+            (item, f"[{REVIEW_RECEIPT_MISSING}]%"),
+        ).fetchone()
+        return dict(row) if row else None
 
     def record_chair_ruling(
         self,

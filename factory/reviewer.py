@@ -43,7 +43,13 @@ from .spec import (
     check_diff_against_sealed_languages,
     validate_acceptance_spec,
 )
-from .state import VALID_REJECTION_REASONS, VALID_REVIEW_VERDICTS, FactoryStore, WorkItemRow
+from .state import (
+    REVIEW_RECEIPT_MISSING,
+    VALID_REJECTION_REASONS,
+    VALID_REVIEW_VERDICTS,
+    FactoryStore,
+    WorkItemRow,
+)
 
 _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("stub /bin/true or /bin/false runner command", re.compile(r"""['"]/bin/(?:true|false)['"]""")),
@@ -69,6 +75,8 @@ class ReviewOutcome:
     duration_sec: float
     escalated_question: str | None = None
     escalated_recommendation: str | None = None
+    # Set when the gate refused only because review plumbing failed; not a candidate finding.
+    plumbing_failure: str | None = None
 
     @property
     def approved(self) -> bool:
@@ -979,6 +987,27 @@ def _review_parts(diff: str, limit: int) -> Iterator[tuple[int, str, str]]:
         start = end
 
 
+def _part_receipt_state(reply: str, receipt: str) -> str:
+    """Classify an approving part reply's attestation.
+
+    "empty" means the reviewer sent the key but declined to attest; "missing" means
+    the key is absent or malformed, so the reviewer can be asked once more.
+    """
+    try:
+        evidence = json.loads(reply)
+    except ValueError:
+        evidence = None
+    if not isinstance(evidence, dict):
+        return "empty" if re.search(r'"reviewed_part"\s*:\s*(?:"\s*"|null\b|false\b)', reply) else "missing"
+    if "reviewed_part" in evidence:
+        value = evidence["reviewed_part"]
+        if not value or (isinstance(value, str) and not value.strip()):
+            return "empty"
+    if evidence.get("verdict") == "approve" and evidence.get("reviewed_part") == receipt:
+        return "ok"
+    return "missing"
+
+
 def build_cold_review_prompt(
     *,
     item: WorkItemRow,
@@ -997,6 +1026,7 @@ def build_cold_review_prompt(
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    receipt: str = "",
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -1033,6 +1063,7 @@ def build_cold_review_prompt(
     return render_prompt(
         template_name,
         reason_enum=reason_enum,
+        receipt_field=f', "reviewed_part": "{receipt}"' if receipt else "",
         review_stage=review_stage,
         allowed_languages=allowed,
         spec_sha256=item.spec_sha256 or "none",
@@ -1988,6 +2019,7 @@ def review_completed_run(
         or len(review_diff) > MAX_REVIEW_DIFF_CHARS
         or any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
     )
+    plumbing_failure: str | None = None
     if verdict == "approve" and needs_part_review:
         if reviewer_fn is None:
             part_reviewer = select_cross_vendor_reviewer(
@@ -1996,53 +2028,74 @@ def review_completed_run(
             )
             if part_reviewer is None:
                 raise RuntimeError("no independent reviewer for omitted changes")
+
+        def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
+            if reviewer_fn is None:
+                part_path = run_dir / f"review_{label}.md"
+                part_path.write_text(part_prompt, encoding="utf-8")
+                return _invoke_tracked_reviewer(
+                    part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
+                    role_cls=review_stage, suffix=f"_{label}",
+                )
+            started = time.monotonic()
+            reply, usage = unwrap_cli_output_and_usage(
+                reviewer_fn(part_prompt, item, body), pool=reviewer_pool, model=reviewer_model,
+                cards=config.model_cards,
+            )
+            return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
+
         for index, (offset, location, body) in enumerate(
             _review_parts(rename_compacted, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1
         ):
             receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
-            part_prompt = build_cold_review_prompt(unified_diff=body, **prompt_args) + development_context + (
+            part_prompt = build_cold_review_prompt(
+                unified_diff=body, receipt=receipt, **prompt_args
+            ) + development_context + (
                 f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
-                "Review every change in this part, including deleted lines. In the verdict JSON add "
-                f'\n"reviewed_part": "{receipt}"\nonly after inspecting the entire part. '
-                "If you only sampled it, leave that field empty."
+                "Review every change in this part, including deleted lines. `reviewed_part` is a required key "
+                "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
+                'If you only sampled it, set it to "".'
             )
-            if reviewer_fn is None:
-                part_path = run_dir / f"review_part_{index}.md"
-                part_path.write_text(part_prompt, encoding="utf-8")
-                pool, model, effort, reply, usage, duration = _invoke_tracked_reviewer(
-                    part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
-                    role_cls=review_stage, suffix=f"_part_{index}",
-                )
-            else:
-                pool, model, effort = reviewer_pool, reviewer_model, reviewer_effort
-                started = time.monotonic()
-                reply, usage = unwrap_cli_output_and_usage(
-                    reviewer_fn(part_prompt, item, body), pool=pool, model=model, cards=config.model_cards,
-                )
-                duration = time.monotonic() - started
+            pool, model, effort, reply, usage, duration = _ask_part(part_prompt, body, f"part_{index}")
             part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
-            if part_verdict == "approve":
-                try:
-                    evidence = json.loads(reply)
-                except ValueError:
-                    evidence = None
-                if (
-                    not isinstance(evidence, dict)
-                    or evidence.get("verdict") != "approve"
-                    or evidence.get("reviewed_part") != receipt
-                    or _SPOT_CHECK_RE.search(part_notes)
-                ):
-                    part_verdict, part_reason = "reject", "unverified_claim"
-                    part_notes = f"Incomplete independent review of part {index}: {part_notes}"
+            state = _part_receipt_state(reply, receipt) if part_verdict == "approve" else "ok"
+            if state == "missing" and not _SPOT_CHECK_RE.search(part_notes):
+                # The CLI reviewers are stateless, so re-run this part once with the same selection.
+                pool, model, effort, reply, again, again_duration = _ask_part(
+                    part_prompt + "\nYour previous reply for this part omitted or garbled `reviewed_part`. "
+                    "Review the part again and respond with ONLY the JSON object, including that key.",
+                    body, f"part_{index}_reask",
+                )
+                usage = UsageMetrics(
+                    usage.uncached_input_tokens + again.uncached_input_tokens,
+                    usage.cached_tokens + again.cached_tokens,
+                    usage.output_tokens + again.output_tokens,
+                    round(usage.est_cost_usd + again.est_cost_usd, 6),
+                )
+                duration += again_duration
+                part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
+                state = _part_receipt_state(reply, receipt) if part_verdict == "approve" else "ok"
+            tag = ""
+            spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
+            if part_verdict == "approve" and (state != "ok" or spot_checked):
+                part_verdict, part_reason = "reject", "unverified_claim"
+                part_notes = (
+                    f"[gate rewrote reviewer approve -> reject] Incomplete independent review of part {index}: "
+                    f"{part_notes}"
+                )
+                if state == "missing" and not spot_checked:
+                    plumbing_failure = REVIEW_RECEIPT_MISSING
+                    tag = f"[{plumbing_failure}] "
             store.record_review(
                 run_id=run_id, item=item.item, stage=review_stage, reviewer_pool=pool, reviewer_model=model,
                 reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=receipt, verdict=part_verdict,
-                rejection_reason=part_reason, notes=f"Part {index} at {offset}: {part_notes}", duration_sec=duration,
+                rejection_reason=part_reason, notes=f"{tag}Part {index} at {offset}: {part_notes}",
+                duration_sec=duration,
                 input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
                 output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd, update_item_verdict=False, now=now,
             )
             if part_verdict != "approve":
-                verdict, reason, notes = part_verdict, part_reason, part_notes
+                verdict, reason, notes = part_verdict, part_reason, tag + part_notes
                 break
         else:
             notes = f"{notes} | Independent reviewers approved all {index} raw patch parts."
@@ -2073,9 +2126,11 @@ def review_completed_run(
         cached_tokens=rev_usage.cached_tokens,
         output_tokens=rev_usage.output_tokens,
         est_cost_usd=rev_usage.est_cost_usd,
+        update_item_verdict=plumbing_failure is None,
         now=now,
     )
     return ReviewOutcome(
+        plumbing_failure=plumbing_failure,
         verdict=verdict,
         rejection_reason=reason,
         notes=notes,

@@ -9,9 +9,43 @@ import unittest
 from unittest.mock import patch
 
 from factory.config import FactoryConfig
+from factory.dispatcher import Dispatcher
 from factory.reviewer import review_completed_run
 from factory.state import FactoryStore
 from factory.tests.chair_test import _init_repo
+from factory.worker import poll_and_advance_runs
+
+# The receipt is a key of the required verdict schema, not trailing prose.
+RECEIPT_RE = re.compile(r'exact schema:\n\{.*"reviewed_part": "([0-9a-f]{64})"\}')
+OMIT = object()
+
+
+def _long_candidate(root):
+    repo, _, base = _init_repo(root)
+    (repo / 'long.txt').write_text(''.join(f'line {i}\n' for i in range(300)))
+    subprocess.run(['git', '-C', str(repo), 'add', '.'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-qm', 'long file'], check=True)
+    head = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', 'HEAD'], text=True).strip()
+    raw = subprocess.check_output(['git', '-C', str(repo), 'diff', '--no-renames', base, head], text=True)
+    return repo, base, head, raw
+
+
+def _part_reviewer(calls, attest):
+    """Approve everything; `attest(receipt, attempt)` picks part 2's receipt field."""
+    def review(prompt, _, body):
+        match = RECEIPT_RE.search(prompt)
+        reply = dict(verdict='approve', rejection_reason='none', notes='checked')
+        if not match:
+            return json.dumps(reply)
+        calls.append((match[1], body))
+        receipts = list(dict.fromkeys(r for r, _ in calls))
+        value = match[1]
+        if len(receipts) > 1 and match[1] == receipts[1]:
+            value = attest(match[1], sum(r == match[1] for r, _ in calls))
+        if value is not OMIT:
+            reply['reviewed_part'] = value
+        return json.dumps(reply)
+    return review
 
 
 class ReviewCoverageTests(unittest.TestCase):
@@ -44,7 +78,7 @@ class ReviewCoverageTests(unittest.TestCase):
                     previous = None
                     def review(prompt, _, body):
                         nonlocal previous
-                        match = re.search(r'^"reviewed_part": "(\w+)"', prompt, re.M)
+                        match = RECEIPT_RE.search(prompt)
                         if not match:
                             self.assertIn('whole file deleted', prompt)
                             return '{"verdict":"approve","notes":"spot-checked omitted files"}'
@@ -94,7 +128,7 @@ class ReviewCoverageTests(unittest.TestCase):
             parts = []
 
             def reviewer(prompt, _, body):
-                match = re.search(r'^"reviewed_part": "(\w+)"', prompt, re.M)
+                match = RECEIPT_RE.search(prompt)
                 if not match:
                     self.assertIn('diff truncated', prompt)
                     return '{"verdict":"reject","rejection_reason":"bug","notes":"overview issue"}'
@@ -114,7 +148,10 @@ class ReviewCoverageTests(unittest.TestCase):
             self.assertFalse(outcome.approved)
             self.assertGreater(len(parts), 2)
             self.assertIn('  FINAL', parts[-1])
-            self.assertEqual(''.join(parts), subprocess.check_output(
+            # The receipt-less final part is re-asked exactly once, then refused.
+            self.assertEqual(parts[-1], parts[-2])
+            self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
+            self.assertEqual(''.join(parts[:-1]), subprocess.check_output(
                 ['git', '-C', str(repo), 'diff', '--no-renames', base, head], text=True))
 
     def test_exact_r100_rename_does_not_trigger_raw_chunk_review(self):
@@ -165,3 +202,85 @@ class ReviewCoverageTests(unittest.TestCase):
             receipt = store.landing_review(item)
             self.assertIsNotNone(receipt)
             self.assertEqual((receipt['review_base_sha'], receipt['review_head_sha']), (base, head))
+
+    def _review_long(self, root, attest):
+        repo, base, head, raw = _long_candidate(root)
+        cfg = FactoryConfig.default_for_root(root / 'state', repo_root=repo)
+        store = FactoryStore(cfg.state_db_path)
+        self.addCleanup(store.close)
+        store.upsert_item('s1', 'S1', requires_spec=False)
+        store.record_run_start(run_id='run', item='s1', worktree_slug='repo', stage='build',
+            round_number=1, arm_key='standard:astra:high:codex', pid=10, pgid=10, base_sha=base)
+        calls = []
+        with patch('factory.reviewer.MAX_REVIEW_DIFF_CHARS', 800):
+            outcome = review_completed_run(config=cfg, store=store, run_id='run', item=store.get_item('s1'),
+                base_sha=base, head_sha=head, worktree_path=repo, worker_pool='codex',
+                reviewer_fn=_part_reviewer(calls, attest))
+        return outcome, store, calls, raw
+
+    def test_omitted_receipt_is_reasked_once_and_every_part_is_reviewed(self):
+        for first in (OMIT, 'wrong'):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
+                outcome, store, calls, raw = self._review_long(
+                    Path(tmp), lambda receipt, attempt: first if attempt == 1 else receipt)
+                self.assertTrue(outcome.approved, outcome.notes)
+                self.assertIsNone(outcome.plumbing_failure)
+                parts = dict(calls)
+                self.assertGreater(len(parts), 2)
+                self.assertEqual(len(calls), len(parts) + 1)
+                self.assertEqual(''.join(parts.values()), raw)
+                self.assertIn(f'approved all {len(parts)} raw patch parts', outcome.notes)
+                rows = [r for r in store.list_reviews(item='s1') if r['diff_sha256'] in parts]
+                self.assertEqual([r['verdict'] for r in rows], ['approve'] * len(parts))
+
+    def test_empty_receipt_rejects_the_candidate_without_reask(self):
+        for empty in ('', None):
+            with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
+                outcome, store, calls, _ = self._review_long(Path(tmp), lambda *_: empty)
+                self.assertFalse(outcome.approved)
+                self.assertEqual(outcome.rejection_reason, 'unverified_claim')
+                self.assertIsNone(outcome.plumbing_failure)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(store.get_item('s1').review_reason, 'unverified_claim')
+
+    def test_receipt_missing_after_reask_is_not_charged_to_the_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outcome, store, calls, _ = self._review_long(Path(tmp), lambda *_: OMIT)
+            self.assertFalse(outcome.approved)
+            self.assertEqual(outcome.rejection_reason, 'unverified_claim')
+            self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
+            self.assertEqual(len(calls), 3)
+            self.assertIsNone(store.get_item('s1').review_verdict)
+            self.assertEqual(store.latest_review_for_item('s1')['verdict'], 'approve')
+
+    def test_worker_keeps_the_round_and_bounds_receipt_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base, head, _ = _long_candidate(root)
+            cfg = FactoryConfig.default_for_root(root / 'state', repo_root=repo)
+            cfg = replace(cfg, worktrees_root=root, runs_dir=root / 'runs')
+            store = FactoryStore(cfg.state_db_path)
+            self.addCleanup(store.close)
+            store.upsert_item('s1', 'S1', requires_spec=False)
+            store.record_run_start(run_id='run', item='s1', worktree_slug='repo', stage='build',
+                round_number=1, arm_key='standard:astra:high:codex', pid=999999, pgid=999999,
+                proc_start_ticks=1, pool='codex', base_sha=base)
+            store.acquire_worktree_lock(worktree_slug='repo', item='s1', run_id='run',
+                pid=999999, pgid=999999, proc_start_ticks=1)
+            run_dir = cfg.effective_runs_dir / 'run'
+            run_dir.mkdir(parents=True)
+            (run_dir / 'exit.json').write_text(json.dumps(dict(exit_code=0)))
+            disp = Dispatcher(cfg, store, read_proc_ticks=lambda _: None)
+            reviewer = _part_reviewer([], lambda *_: OMIT)
+            with patch('factory.reviewer.MAX_REVIEW_DIFF_CHARS', 800):
+                for state, status in (('reviewing', 'running'), ('paused_diagnosis', 'reviewer_error')):
+                    outcome = poll_and_advance_runs(disp, reviewer_fn=reviewer)
+                    self.assertEqual(outcome[0]['state'], state)
+                    run = store.get_run('run')
+                    self.assertEqual((run['status'], run['head_sha']), (status, head))
+                    self.assertEqual(store.get_item('s1').round_count, 1)
+                    self.assertIsNone(store.get_item('s1').review_verdict)
+            self.assertEqual(run['failure_class'], 'review_receipt_missing')
+            self.assertEqual(store.get_item('s1').status, 'paused_diagnosis')
+            self.assertEqual(store._conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0], 1)
+            self.assertEqual(store._conn.execute('SELECT COUNT(*) FROM worktree_locks').fetchone()[0], 0)

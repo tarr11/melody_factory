@@ -26,7 +26,7 @@ Note: Workers do not create in-repo review files; cold reviews and landing recei
 
 Populate all four first-principles arrays FIRST, then set `verdict` (if ANY array is non-empty,
 `verdict` MUST be `"reject"`). Respond with ONLY a single JSON object matching this exact schema:
-{"multiply_n_and_rtt_flaws": ["..."], "concurrency_and_crash_bugs": ["..."], "redundant_layers_or_stepping_stones": ["..."], "spec_or_thesis_conflicts": ["..."], "verdict": "approve" | "reject", "rejection_reason": {{reason_enum}}, "notes": "<concise specific evidence citing file paths and line numbers>"}
+{"multiply_n_and_rtt_flaws": ["..."], "concurrency_and_crash_bugs": ["..."], "redundant_layers_or_stepping_stones": ["..."], "spec_or_thesis_conflicts": ["..."], "verdict": "approve" | "reject", "rejection_reason": {{reason_enum}}, "notes": "<concise specific evidence citing file paths and line numbers>"{{receipt_field}}}
 
 Review stage: {{review_stage}}
 Sealed SQLite allowed_languages: {{allowed_languages}}

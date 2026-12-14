@@ -34,6 +34,8 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, is_proc_zombie
 
 REBASE_CONFLICT_RC = 74
+# Review passes on one pinned candidate before a missing part receipt pauses it for diagnosis.
+MAX_RECEIPT_REVIEW_ATTEMPTS = 2
 
 _JOB_ID_RE = re.compile(
     r"(?<![A-Za-z0-9._-])(job-[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![A-Za-z0-9._-])"
@@ -974,6 +976,34 @@ def poll_and_advance_runs(
             )
             continue
         rev = rev_opt
+        if rev.plumbing_failure:
+            # No candidate verdict: keep the pinned run so no new round or worker is spent.
+            attempts = sum(
+                1 for r in store.list_reviews(item=item_id)
+                if r["run_id"] == run_id and r["review_head_sha"]
+                and str(r["notes"]).startswith(f"[{rev.plumbing_failure}]")
+            )
+            state = "reviewing"
+            if attempts < MAX_RECEIPT_REVIEW_ATTEMPTS:
+                store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
+            else:
+                state = "paused_diagnosis"
+                note = (
+                    f"Review plumbing failed {attempts} times ({rev.plumbing_failure}) on {head_sha}; "
+                    "re-review this candidate unchanged, do not relaunch the worker"
+                )
+                store.finish_run_record(run_id, status="reviewer_error", exit_code=-2,
+                    head_sha=head_sha, failure_class=rev.plumbing_failure, now=now)
+                store.release_worktree_lock(slug, run_id=run_id)
+                if row.status in {"running", "reviewing"} and not any(
+                    str(r.get("item")) == item_id for r in store.list_active_runs()
+                ):
+                    store.update_item_state(item_id, status=state, diagnosis_note=note, now=now)
+                store.add_inbox_event(category="factory_plumbing", item=item_id,
+                    summary=note, detail=f"run={run_id} {rev.notes}", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state,
+                             "reviewer_error": rev.notes[:200]})
+            continue
 
         files_cnt, crates_cnt = summarize_diff_footprint(rev.changed_paths)
         if not rev.approved and rev.escalated_question:

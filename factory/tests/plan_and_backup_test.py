@@ -281,6 +281,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "rejection_reason": "bug",
             "body": "Fix off-by-one.",
             "reason_enum": '"none" | "bug"',
+            "receipt_field": "",
             "review_stage": "diff_review",
             "spec_sha256": "a" * 64,
             "spec_block": "item: R5-90.01",
