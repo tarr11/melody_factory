@@ -753,6 +753,92 @@ _VERSIONED_DIR_RE = re.compile(r"^(?P<prefix>.+)-v(?P<maj>\d+)-(?P<min>\d+)/(?P<
 _WHOLE_FILE_DELETE_COMPACT_MIN_LINES = 40
 
 
+def _compact_exact_renames(
+    worktree_path: Path,
+    base_sha: str,
+    head_sha: str,
+    unified_diff: str,
+) -> str:
+    """Replace 100%-identical file moves (R100, identical git blob SHA) with a 1-line move summary."""
+    if not unified_diff or not base_sha or not head_sha:
+        return unified_diff
+    raw = subprocess.run(
+        ["git", "-C", str(worktree_path), "diff", "--raw", "-z", "--find-renames=100%", "--no-abbrev", base_sha, head_sha],
+        capture_output=True,
+        check=False,
+    )
+    if raw.returncode != 0 or not raw.stdout:
+        return unified_diff
+    tokens = raw.stdout.split(b"\x00")
+    exact_old: dict[str, tuple[str, str]] = {}
+    exact_new: set[str] = set()
+    i = 0
+    while i < len(tokens):
+        meta_b = tokens[i]
+        i += 1
+        if not meta_b.startswith(b":"):
+            continue
+        parts = meta_b[1:].decode("utf-8", errors="replace").split()
+        if len(parts) < 5:
+            continue
+        old_blob, new_blob, status = parts[2], parts[3], parts[4]
+        if status.startswith(("R", "C")):
+            if i + 1 >= len(tokens):
+                break
+            old_p = tokens[i].decode("utf-8", errors="replace")
+            new_p = tokens[i + 1].decode("utf-8", errors="replace")
+            i += 2
+            if status == "R100" and old_blob == new_blob and old_blob != "0" * len(old_blob):
+                exact_old[old_p] = (new_p, old_blob)
+                exact_new.add(new_p)
+        else:
+            i += 1
+    if not exact_old:
+        return unified_diff
+
+    sections = re.split(r"(?m)(?=^diff --git )", unified_diff)
+    out: list[str] = []
+    emitted_moves: set[str] = set()
+    for sec in sections:
+        if not sec:
+            continue
+        m_hdr = re.match(r"^diff --git a/(\S+) b/(\S+)", sec)
+        if not m_hdr:
+            out.append(sec)
+            continue
+        old_p, new_p = m_hdr.group(1), m_hdr.group(2)
+        head_probe = sec[:800]
+        if old_p in exact_old and "deleted file mode " in head_probe:
+            dst_p, blob = exact_old[old_p]
+            if dst_p not in emitted_moves:
+                emitted_moves.add(dst_p)
+                out.append(
+                    f"diff --git a/{old_p} b/{dst_p}\n"
+                    f"similarity index 100%\n"
+                    f"rename from {old_p}\n"
+                    f"rename to {dst_p}\n"
+                    f"[exact byte-identical move (R100, blob {blob[:12]}): 0 lines changed]\n"
+                )
+            continue
+        if new_p in exact_new and "new file mode " in head_probe:
+            if new_p not in emitted_moves:
+                # Emit summary if addition appeared before deletion in diff order
+                src_match = next(((o, b) for o, (d, b) in exact_old.items() if d == new_p), None)
+                if src_match is not None:
+                    src_p, blob = src_match
+                    emitted_moves.add(new_p)
+                    out.append(
+                        f"diff --git a/{src_p} b/{new_p}\n"
+                        f"similarity index 100%\n"
+                        f"rename from {src_p}\n"
+                        f"rename to {new_p}\n"
+                        f"[exact byte-identical move (R100, blob {blob[:12]}): 0 lines changed]\n"
+                    )
+            continue
+        out.append(sec)
+    return "".join(out)
+
+
 def _compact_whole_file_deletions(base_sha: str, unified_diff: str) -> str:
     """Summarize large whole-file deletions so raw '-' lines don't truncate modified caller files."""
     if not unified_diff or "deleted file mode " not in unified_diff:
@@ -1340,10 +1426,15 @@ def review_completed_run(
                     break
         frontier = next_frontier
     chord_compacted = _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff)
-    review_diff = (
-        _compact_whole_file_deletions(base_sha, chord_compacted)
+    rename_compacted = (
+        _compact_exact_renames(worktree_path, base_sha, head_sha, chord_compacted)
         if len(chord_compacted) > MAX_REVIEW_DIFF_CHARS
         else chord_compacted
+    )
+    review_diff = (
+        _compact_whole_file_deletions(base_sha, rename_compacted)
+        if len(rename_compacted) > MAX_REVIEW_DIFF_CHARS
+        else rename_compacted
     )
     if max(len(unified_diff), len(review_diff)) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
         truncated = len(review_diff) > MAX_REVIEW_DIFF_CHARS

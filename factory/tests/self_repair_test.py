@@ -473,3 +473,44 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         warnings = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["item"] == "big-del"]
         self.assertEqual(len(warnings), 1)
         self.assertIn("raw /", warnings[0]["summary"])
+
+    def test_compact_exact_renames_collapses_r100_moves_and_keeps_edited_moves(self) -> None:
+        from factory.reviewer import _compact_exact_renames
+
+        repo = self.root / "rename_repo"
+        (repo / "old").mkdir(parents=True)
+        (repo / "old" / "gen.rs").write_text("".join(f"pub const X_{i}: u32 = {i};\n" for i in range(120)))
+        (repo / "old" / "mod_edit.rs").write_text("pub fn f() -> u32 { 1 }\n")
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "base"],
+            check=True,
+            capture_output=True,
+        )
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+        (repo / "new").mkdir(parents=True)
+        (repo / "new" / "gen.rs").write_text((repo / "old" / "gen.rs").read_text())
+        (repo / "old" / "gen.rs").unlink()
+        (repo / "new" / "mod_edit.rs").write_text("pub fn f() -> u32 { 2 }\n")
+        (repo / "old" / "mod_edit.rs").unlink()
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "move"],
+            check=True,
+            capture_output=True,
+        )
+        head_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        raw_diff = subprocess.check_output(
+            ["git", "-C", str(repo), "diff", "--no-renames", base_sha, head_sha],
+            text=True,
+        )
+        compacted = _compact_exact_renames(repo, base_sha, head_sha, raw_diff)
+        self.assertIn("exact byte-identical move (R100, blob ", compacted)
+        self.assertIn("rename from old/gen.rs", compacted)
+        self.assertIn("rename to new/gen.rs", compacted)
+        self.assertNotIn("pub const X_50: u32 = 50;", compacted)
+        # Non-identical moved file stays completely verbatim
+        self.assertIn("+pub fn f() -> u32 { 2 }", compacted)
+        self.assertIn("-pub fn f() -> u32 { 1 }", compacted)
