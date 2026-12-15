@@ -527,23 +527,6 @@ class GapRecoveryTests(unittest.TestCase):
             self.disp.dispatch_one("successor", base_sha=self.base, quotas=self.quotas,
                                   launcher=lambda *_: (900002,900002))
 
-    def test_disk_refusal_preserves_reviewed_candidate(self):
-        attempt_started = time.time()
-        self.store.update_item_state("app", status="ready_to_land", head_sha=self.base)
-        self.cfg.effective_runs_dir.mkdir(parents=True,exist_ok=True)
-        (self.cfg.effective_runs_dir/"land-app-candidate.log").write_text(
-            "DISK GUARD: only 49GB free (floor 50GB) on the filesystem holding this checkout.\n")
-        import os
-        os.utime(self.cfg.effective_runs_dir/"land-app-candidate.log", (attempt_started + 1, attempt_started + 1))
-        row = self.store.get_item("app")
-        self.disp._requeue_after_gate_failure(row, 1, ts=attempt_started)
-        retained = self.store.get_item("app")
-        self.assertEqual(retained.status, "ready_to_land")
-        self.assertEqual(retained.head_sha, self.base)
-        self.assertEqual(retained.round_count, row.round_count)
-        self.assertEqual(retained.consecutive_failures, row.consecutive_failures)
-
-
     def test_old_disk_log_does_not_classify_new_failure(self):
         self.store.update_item_state("app", status="ready_to_land", head_sha=self.base)
         self.cfg.effective_runs_dir.mkdir(parents=True, exist_ok=True)

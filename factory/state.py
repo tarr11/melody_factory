@@ -2015,6 +2015,7 @@ class FactoryStore:
         step_timings: dict[str, float] | None = None,
         score_loc_delta: int = 0,
         rust_loc_delta: int = 0,
+        capacity_refusal: str | None = None,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
@@ -2038,6 +2039,17 @@ class FactoryStore:
                     ts,
                 ),
             )
+            if capacity_refusal is not None:
+                updated = self._conn.execute(
+                    "UPDATE inbox_events SET detail = ? WHERE category = 'landing_capacity' AND resolved = 0",
+                    (capacity_refusal,),
+                )
+                if not updated.rowcount:
+                    self._add_inbox_event_tx(
+                        category="landing_capacity", item=items[0],
+                        summary="Landing paused for checkout disk capacity", detail=capacity_refusal,
+                        push_notify=False, now=ts,
+                    )
             return int(cur.lastrowid or 0)
 
     def set_item_edges(
@@ -2779,6 +2791,11 @@ class FactoryStore:
                 """,
                 (resolution, ts, item),
             )
+
+    def open_landing_capacity_incident(self) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT id, detail FROM inbox_events WHERE category = 'landing_capacity' AND resolved = 0"
+        ).fetchone()
 
     def list_inbox_events(self, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
         if unresolved_only:

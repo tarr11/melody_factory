@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -40,6 +41,8 @@ if TYPE_CHECKING:
     from .proxy import ProxyDecision
 
 REBASE_CONFLICT_RC = 74
+LANDING_WORKTREE = "_batch_land"
+LANDING_DISK_GUARD = re.compile(r"^DISK GUARD: only \d+GB free \(floor ([1-9]\d*)GB\)[^\r\n]*", re.MULTILINE)
 # Review passes on one pinned candidate before a missing part receipt pauses it for diagnosis.
 MAX_RECEIPT_REVIEW_ATTEMPTS = 2
 MAX_CONCURRENT_REVIEWS = 4
@@ -1447,6 +1450,54 @@ def _read_existing_reviewer_label(review_file: Path) -> str:
     return "factory-cold-reviewer"
 
 
+class LandingDiskRefusal(Exception):
+    """The checkout disk floor prevented a landing gate from running."""
+
+    def __init__(self, reason: str, *, gate_exit_code: int) -> None:
+        super().__init__(reason)
+        self.gate_exit_code = gate_exit_code
+
+
+def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool:
+    incident = store.open_landing_capacity_incident()
+    if incident is None:
+        return False
+    refusal = LANDING_DISK_GUARD.match(incident["detail"])
+    if refusal is None:
+        return True
+
+    checkout = config.worktrees_root / LANDING_WORKTREE
+    # If the disposable checkout was reclaimed, probe where it will be recreated.
+    for path in (checkout, *checkout.parents):
+        try:
+            free_bytes = shutil.disk_usage(path).free
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        return free_bytes < int(refusal[1]) * 1024**3
+    return True
+
+
+def _reclaim_landing_checkout(config: FactoryConfig, checkout: Path) -> None:
+    # The refused candidate can be rebuilt from the approved commits. Only
+    # discard a clean scratch checkout whose contents are all tracked by Git.
+    try:
+        if checkout.is_symlink() or checkout.is_mount():
+            return
+        status = subprocess.run(
+            ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
+            capture_output=True, timeout=10,
+        )
+        if status.returncode == 0 and not status.stdout:
+            subprocess.run(
+                ["git", "-C", str(config.repo_root), "worktree", "remove", "--", str(checkout)],
+                capture_output=True, timeout=30,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def build_real_merge_and_gate_fn(
     config: FactoryConfig,
     store: FactoryStore,
@@ -1460,7 +1511,7 @@ def build_real_merge_and_gate_fn(
     def _merge_and_gate(ready_rows: list[WorkItemRow]) -> tuple[int, str | None, list[str], int, int]:
         t0 = time.time()
         base_sha = resolve_base_sha(config.repo_root, fetch_origin=config.fetch_origin_on_worktree_setup)
-        cand_wt = config.worktrees_root / "_batch_land"
+        cand_wt = config.worktrees_root / LANDING_WORKTREE
         prepare_git_worktree(
             repo_root=config.repo_root,
             worktree_path=cand_wt,
@@ -1625,6 +1676,9 @@ def build_real_merge_and_gate_fn(
         ).stdout.strip()
 
         # Step 3: Run push-gate.sh and record per-step timings in SQLite
+        incident = store.open_landing_capacity_incident()
+        if incident and landing_capacity_blocked(config, store):
+            raise LandingDiskRefusal("landing waits for disk capacity", gate_exit_code=0)
         gate_env = {**os.environ, "MELODY_FACTORY_DB": str(config.state_db_path.resolve())}
         gate_start = time.time()
         gate_proc = subprocess.run(
@@ -1637,6 +1691,9 @@ def build_real_merge_and_gate_fn(
         )
         gate_end = time.time()
         combined_gate_out = gate_proc.stdout + "\n" + gate_proc.stderr
+        disk_refusal = LANDING_DISK_GUARD.search(combined_gate_out) if gate_proc.returncode == 1 else None
+        if incident and not disk_refusal:
+            store.resolve_inbox_event(incident["id"], "Checkout disk floor met", now=gate_end)
         step_timings = {
             m.group(1): float(m.group(2))
             for m in _GATE_STEP_TIME_RE.finditer(combined_gate_out)
@@ -1678,7 +1735,11 @@ def build_real_merge_and_gate_fn(
                 step_timings=step_timings,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
+                capacity_refusal=disk_refusal[0] if disk_refusal else None,
             )
+            if disk_refusal:
+                _reclaim_landing_checkout(config, cand_wt)
+                raise LandingDiskRefusal(disk_refusal[0], gate_exit_code=gate_proc.returncode)
             return (gate_proc.returncode, None, changed, score_loc, rust_loc)
 
         # Step 4: Seal Factory landing receipt in SQLite (checked by dev/hooks/pre-push) and push HEAD:<push_target_ref>

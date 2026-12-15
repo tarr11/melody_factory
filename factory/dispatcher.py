@@ -45,8 +45,10 @@ from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
     REBASE_CONFLICT_RC,
+    LandingDiskRefusal,
     build_configured_worker_command,
     build_real_merge_and_gate_fn,
+    landing_capacity_blocked,
     poll_and_advance_runs,
     prepare_git_worktree,
     prune_disallowed_paths_in_worktree,
@@ -968,6 +970,8 @@ class Dispatcher:
                 gate_exit_code=0,
                 reason="async_land_already_running",
             )
+        if landing_capacity_blocked(self.config, self.store):
+            return BatchLandOutcome(False, names, None, 0, "landing waits for disk capacity")
         land_run_id = f"land-batch-{uuid.uuid4().hex[:8]}"
         cmd = [sys.executable, "-B", "-m", "factory.cli"]
         if config_path is not None:
@@ -1875,13 +1879,6 @@ class Dispatcher:
                     gate_tail = "\n".join(lines[-25:])[-2200:]
                 except OSError:
                     gate_tail = ""
-        if rc == 1 and "DISK GUARD: only " in gate_tail:
-            self.store.update_item_state(
-                item.item, status="ready_to_land",
-                diagnosis_note="[Landing waits for disk capacity; reviewed candidate retained]\n" + gate_tail,
-                now=ts,
-            )
-            return
         diag_note = f"[push-gate failed (rc={rc})]\n{gate_tail}" if gate_tail else item.diagnosis_note
         new_fails = item.consecutive_failures + 1
         next_status = "paused_diagnosis" if new_fails >= self.config.diagnosis_pause_failures else "queued"
@@ -1917,10 +1914,16 @@ class Dispatcher:
                 reason="no eligible ready_to_land items",
             )
 
-        t0 = time.monotonic()
-        gate_rc, pushed_sha, changed_paths, score_loc, rust_loc = merge_and_gate_fn(ready)
-        gate_wait_min = max(0.01, (time.monotonic() - t0) / 60.0)
         names = tuple(r.item for r in ready)
+        if landing_capacity_blocked(self.config, self.store):
+            return BatchLandOutcome(False, names, None, 0, "landing waits for disk capacity")
+
+        t0 = time.monotonic()
+        try:
+            gate_rc, pushed_sha, changed_paths, score_loc, rust_loc = merge_and_gate_fn(ready)
+        except LandingDiskRefusal as exc:
+            return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
+        gate_wait_min = max(0.01, (time.monotonic() - t0) / 60.0)
 
         if gate_rc == 75:
             return BatchLandOutcome(
@@ -1956,7 +1959,12 @@ class Dispatcher:
                     ):
                         continue
                     s_t0 = time.monotonic()
-                    s_rc, s_sha, s_paths, s_score, s_rust = merge_and_gate_fn(unit)
+                    try:
+                        s_rc, s_sha, s_paths, s_score, s_rust = merge_and_gate_fn(unit)
+                    except LandingDiskRefusal as exc:
+                        if landed_items:
+                            break
+                        return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
                     s_wait = max(0.01, (time.monotonic() - s_t0) / 60.0)
                     if s_rc == 75:
                         last_rc = 75
