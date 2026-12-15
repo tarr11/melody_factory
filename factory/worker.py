@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
+from .offload_archive import recover_space
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
@@ -1475,7 +1477,16 @@ def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool
             continue
         except OSError:
             return True
-        return free_bytes < int(refusal[1]) * 1024**3
+        floor = int(refusal[1]) * 1024**3
+        if free_bytes < floor and config.cargo_log_archive_dir is not None:
+            root = config.cargo_offload_dir or Path.home() / ".cache/melody-cargo-offload"
+            try:
+                recover_space(root / "local-host/cache/jobs", path, config.cargo_log_archive_dir, floor)
+                free_bytes = shutil.disk_usage(path).free
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Landing capacity recovery unavailable: %s", exc)
+                return True
+        return free_bytes < floor
     return True
 
 
@@ -1692,8 +1703,6 @@ def build_real_merge_and_gate_fn(
         gate_end = time.time()
         combined_gate_out = gate_proc.stdout + "\n" + gate_proc.stderr
         disk_refusal = LANDING_DISK_GUARD.search(combined_gate_out) if gate_proc.returncode == 1 else None
-        if incident and not disk_refusal:
-            store.resolve_inbox_event(incident["id"], "Checkout disk floor met", now=gate_end)
         step_timings = {
             m.group(1): float(m.group(2))
             for m in _GATE_STEP_TIME_RE.finditer(combined_gate_out)

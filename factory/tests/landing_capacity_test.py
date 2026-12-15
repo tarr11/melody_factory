@@ -1,5 +1,8 @@
 """Landing capacity recovery with a tempfile database and local Git remote."""
 
+import fcntl
+import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -10,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from factory.bandit import PoolQuotaSnapshot
-from factory.config import FactoryConfig
+from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
@@ -18,8 +21,31 @@ from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_
 from factory.worker import _reclaim_landing_checkout, build_real_merge_and_gate_fn, prepare_git_worktree
 
 
+def make_receipt(jobs: Path, name: str) -> Path:
+    receipt = jobs / "cargo-offload-test" / name
+    receipt.mkdir(parents=True)
+    locks = jobs.parent / "locks"
+    locks.mkdir(exist_ok=True)
+    (locks / "jobs-cargo-offload-test.lock").touch()
+    fields = {
+        "status": "0\n",
+        "result.json": json.dumps({"code": 0, "outcome": "completed", "incomplete": False}),
+        "cleanup-finished": "1\n",
+        "log": "Cargo output\n",
+        "evidence.log": "Cargo evidence\n",
+        "job.lock": "",
+        "cleanup.lock": "",
+        "lifecycle.lock": "",
+    }
+    for name, value in fields.items():
+        path = receipt / name
+        path.write_text(value)
+        os.utime(path, (1, 1))
+    return receipt
+
+
 class LandingCapacityTests(unittest.TestCase):
-    def test_disk_refusal_uses_one_incident_and_retries_full_batch_at_floor(self):
+    def refused_batch(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -78,6 +104,11 @@ class LandingCapacityTests(unittest.TestCase):
         for item in items:
             self.assertTrue((config.worktrees_root / item / f"{item}.py").is_file())
 
+        return root, repo, origin, config, store, quotas, items, before, gate_script, launches, started
+
+    def test_disk_refusal_uses_one_incident_and_retries_full_batch_at_floor(self):
+        (root, repo, origin, config, store, quotas, items, before,
+         gate_script, launches, started) = self.refused_batch()
         # The next ticks may run in a new dispatcher process, including the detached landing path.
         restarted_store = FactoryStore(config.state_db_path)
         self.addCleanup(restarted_store.close)
@@ -141,6 +172,74 @@ class LandingCapacityTests(unittest.TestCase):
         self.assertTrue(events[0]["resolved"])
         landed_head = subprocess.check_output(["git", "--git-dir", str(origin), "rev-parse", "master"], text=True).strip()
         self.assertEqual(landed_head, recovered.candidate_sha)
+
+    def test_tick_archives_verified_logs_and_lands_after_scratch_reclaim(self):
+        (root, repo, origin, config, store, quotas, items, _, gate_script,
+         launches, started) = self.refused_batch()
+        incident = store.open_landing_capacity_incident()["id"]
+        jobs = root / "cargo/local-host/cache/jobs"
+        corrupt, leased, pinned, recent, incomplete, expired, surplus = [
+            make_receipt(jobs, name) for name in ("a-conflict", "b-leased", "c-pinned", "d-recent",
+                                                  "e-incomplete", "f-expired", "g-surplus")
+        ]
+        (pinned / "retain-attempt").touch()
+        (recent / "status").touch()
+        (incomplete / "cleanup-finished").unlink()
+        archive = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/dev/shm")))
+        bad_copy = archive / corrupt.relative_to(jobs) / "evidence.log"
+        bad_copy.parent.mkdir(parents=True)
+        bad_copy.write_bytes(b"wrong evidence")
+
+        config_file = root / "factory.json"
+
+        def restart(destination):
+            config_file.write_text(json.dumps({
+                "repo_root": str(repo), "worktrees_root": str(config.worktrees_root),
+                "state_db_path": str(config.state_db_path), "cargo_offload_dir": "cargo",
+                "cargo_log_archive_dir": str(destination),
+            }))
+            loaded = load_config(config_file)
+            return Dispatcher(loaded, store), build_real_merge_and_gate_fn(
+                loaded, store, gate_cmd=(sys.executable, "-B", str(gate_script), str(launches)))
+
+        floor = 50 * 1024**3
+
+        def disk_usage(path):
+            path.stat()  # The refused scratch checkout was removed.
+            self.assertIn(path, (config.worktrees_root, config.worktrees_root / "_batch_land"))
+            return SimpleNamespace(free=floor - 1 if (expired / "log").exists() else floor + 1)
+
+        lock = self.enterContext((leased / "job.lock").open("rb"))
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with patch("factory.worker.shutil.disk_usage", side_effect=disk_usage):
+            dispatcher, gate = restart(root)
+            blocked = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + 60)
+            self.assertEqual(blocked.land_outcome.reason, "landing waits for disk capacity")
+            self.assertTrue((expired / "log").exists())
+            dispatcher, gate = restart(archive)
+            # Observe the incident at the remote while the push is still in flight.
+            hook = origin / "hooks/pre-receive"
+            hook.write_text(
+                f"#!{sys.executable}\nimport sqlite3\n"
+                f"db = sqlite3.connect({str(config.state_db_path)!r})\n"
+                f"assert db.execute('SELECT resolved FROM inbox_events WHERE id = ?', "
+                f"({incident},)).fetchone() == (0,)\n"
+            )
+            hook.chmod(0o755)
+            outcome = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + 120).land_outcome
+            self.assertGreater(disk_usage(config.worktrees_root).free, floor)
+        self.assertTrue(outcome.landed)
+        self.assertCountEqual(outcome.items, items)
+        self.assertIsNone(store.open_landing_capacity_incident())
+        self.assertEqual(launches.read_text().splitlines(), ["gate", "gate"])
+        for name in ("log", "evidence.log"):
+            self.assertEqual((archive / expired.relative_to(jobs) / name).read_bytes(),
+                             (leased / name).read_bytes())
+            self.assertFalse((expired / name).exists())
+            for job in (corrupt, leased, pinned, recent, incomplete, surplus):
+                self.assertTrue((job / name).is_file())
+        self.assertEqual(bad_copy.read_bytes(), b"wrong evidence")
+        self.assertTrue((expired / "result.json").is_file())
 
     def test_reclaim_preserves_checkout_with_ignored_content(self):
         with tempfile.TemporaryDirectory() as tmp:

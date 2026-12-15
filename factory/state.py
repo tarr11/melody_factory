@@ -2050,6 +2050,12 @@ class FactoryStore:
                         summary="Landing paused for checkout disk capacity", detail=capacity_refusal,
                         push_notify=False, now=ts,
                     )
+            elif landed_sha and gate_exit_code == 0:
+                self._conn.execute(
+                    """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+                       WHERE category = 'landing_capacity' AND resolved = 0""",
+                    (f"Checkout disk floor met; landed {landed_sha}", ts),
+                )
             return int(cur.lastrowid or 0)
 
     def set_item_edges(
