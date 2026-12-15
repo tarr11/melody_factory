@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import html
 import json
+from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any
 
@@ -16,6 +18,7 @@ from .config import FactoryConfig
 from .development_plans import obj as extract_json_obj
 from .prompts import render_prompt
 from .retrospective_split import execute_split_item
+from .reviewer import LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES
 from .state import FactoryStore
 
 SCHEMA = """
@@ -273,6 +276,7 @@ def validate_retrospective_payload(
             "task_class": s_class[:40],
             "spec_text": s_spec,
             "depends_on": [str(d).strip() for d in s_deps if str(d).strip()],
+            "scope": sl.get("scope"),
         })
 
     return {
@@ -406,6 +410,26 @@ def _default_invoke_facilitator(
     return result, pool, model
 
 
+def _failed_patch_context(repo: Path, run: dict[str, Any]) -> str:
+    """Measure the recorded candidate against its own base, even if master has moved."""
+    base, head = (str(run.get(key) or "") for key in ("base_sha", "head_sha"))
+    unavailable = "Failed run's patch footprint is unavailable"
+    if not all(re.fullmatch(r"(?:[a-f0-9]{40}|[a-f0-9]{64})", sha) for sha in (base, head)):
+        return f"{unavailable} (no pinned base and head)."
+    git_diff = ["git", "-C", str(repo), "diff", "--no-renames", "--no-ext-diff", "--no-textconv"]
+    revisions = [f"{base}^{{commit}}", f"{head}^{{commit}}", "--"]
+    try:
+        names = subprocess.check_output(git_diff + ["--name-only", "-z"] + revisions,
+                                        stderr=subprocess.PIPE, timeout=10)
+        patch = subprocess.check_output(git_diff + revisions, stderr=subprocess.PIPE, timeout=10,
+                                        encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return f"{unavailable} (could not diff {base} to {head})."
+    paths = names.decode("utf-8", errors="surrogateescape").split("\0")[:-1]
+    return (f"Failed run's patch ({base} to {head}): {len(paths)} files, {len(patch):,} raw diff characters.\n"
+            f"Changed paths (JSON): {json.dumps(paths)}")
+
+
 def run_retrospective_for_run(
     config: FactoryConfig,
     store: FactoryStore,
@@ -455,7 +479,8 @@ def run_retrospective_for_run(
         evidence_bits.append(f"Item diagnosis_note: {row.diagnosis_note[:600]}")
     if dp:
         evidence_bits.append(f"Development plan: state={dp['state']} err={(dp['error'] or '')[:300]}")
-    evidence_text = "\n".join(evidence_bits) or "(see reviews and run metadata)"
+    evidence_bits.append(_failed_patch_context(config.repo_root, run))
+    evidence_text = "\n".join(evidence_bits)
 
     prompt = render_prompt(
         "retrospective_facilitator",
@@ -479,9 +504,21 @@ def run_retrospective_for_run(
 
     prompt += (
         "\nFor a split_item, provide 2–5 ordered, independently reviewable code slices in split_slices "
-        "when the evidence supports a bounded plan. Factory dispatches each slice after its predecessor "
-        "lands. It holds the rejected parent and its dependents for full-spec verification at the final "
-        "landing. Use depends_on for additional prerequisites and preserve all existing holds.\n"
+        "when the evidence supports a bounded plan. Inspect the failed patch's changed paths and size "
+        "above and trace the affected definitions, their callers, and relevant tests in the repository. "
+        "Add a scope object to each slice with changed_paths (all repo-relative paths expected to change, "
+        "including caller and test edits), owners (source paths and modules or symbols that own the behavior), "
+        "callers (paths and entry points that rely on it, or [] after verifying there are none), "
+        "tests (focused test paths or commands), and estimated_diff_chars (positive integer for the raw patch). "
+        "Reflect the mapped ownership boundaries and test coverage in each child spec. "
+        "Count both paths of a rename as in the raw review diff. "
+        f"At {LARGE_REVIEW_FLAG_FILES} or more files or {LARGE_REVIEW_FLAG_CHARS:,} or more characters, "
+        "prefer a smaller slice that builds and passes tests on its assigned base. For any remaining "
+        "oversized proposal, add scope.split_recommendation with a concrete smaller independently buildable "
+        "slice or explain why its changes must land together. Leave split_slices empty if the evidence "
+        "cannot support the scope map. Factory dispatches each slice after its predecessor lands and "
+        "holds the rejected parent and its dependents for full-spec verification at the final landing. "
+        "Use depends_on for additional prerequisites and preserve all existing holds.\n"
     )
     caller = invoke if invoke is not None else _default_invoke_facilitator
     raw_reply, fac_pool, fac_model = caller(config, store, prompt, run, quotas=quotas)
@@ -542,6 +579,7 @@ def run_retrospective_for_run(
         try:
             created = execute_split_item(
                 store, item_id, parsed["split_slices"], retro_id=retro_id, expected_parent=row,
+                rejected_head=run.get("head_sha"), require_scope=True,
             )
             rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()
             out = dict(rec)

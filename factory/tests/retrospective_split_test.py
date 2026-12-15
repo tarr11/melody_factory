@@ -9,8 +9,8 @@ from unittest.mock import patch
 from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig
 from factory.dispatcher import Dispatcher
-from factory.retrospective import execute_split_item
-from factory.retrospective_split import complete_split, get_split
+from factory.retrospective import execute_split_item, run_retrospective_for_run
+from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
@@ -69,6 +69,100 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
     def eligible(self):
         return [row.item for row in self.dispatcher.select_dispatchable_items(quotas=self.quotas)]
+
+    def rejected_run(self, item, head):
+        self.store.record_run_start(
+            run_id="failed-slice", item=item, worktree_slug=item, round_number=1,
+            arm_key="standard:terra:high:codex", pid=123, pgid=123, base_sha=self.master,
+        )
+        self.dispatcher.complete_run("failed-slice", exit_code=1, head_sha=head,
+                                     failure_signature="review_reject:unverified_claim")
+        return self.store.get_run("failed-slice")
+
+    def split_response(self, slices):
+        return json.dumps({
+            "timeline": ["The first slice was rejected in review."],
+            "local_rationality": "The worker followed a spec that crossed multiple compiler boundaries.",
+            "whys": ["The slice touched multiple owners.", "The split omitted callers.", "There was no footprint check."],
+            "root_cause_class": "spec_too_large",
+            "pattern_key": "split_footprint",
+            "disposition": "split_item",
+            "disposition_note": "Separate signature changes from the closure refactor.",
+            "actions": [{"category": "prevention", "owner": "factory", "description": "Map the affected callers first."}],
+            "split_slices": slices,
+        })
+
+    def proposed_slice(self, item, file_count, chars):
+        return {
+            "item": item, "title": item, "depends_on": [],
+            "spec_text": f"item: {item}\nallowed_languages: rust\nOutcome: Extract helper\n"
+                         "Non-goals: Change behavior\nSketch: Move helper\nAcceptance: Tests pass",
+            "scope": {
+                "changed_paths": [f"affected_{i}.rs" for i in range(file_count)],
+                "owners": ["compiler.rs::closure"],
+                "callers": ["driver.rs::compile"],
+                "tests": ["cargo test compiler_closure"],
+                "estimated_diff_chars": chars,
+            },
+        }
+
+    def test_nested_split_uses_failed_patch_and_flags_both_inclusive_size_limits(self):
+        child, *_ = recover_event_570(self.store)
+        outer_hold = self.store.get_item(PARENT)
+        self.commit("compiler.rs", "fn rejected() {} // é\n")
+        head = self.commit("candidate tests.rs", "fn test_candidate() {}\n")
+        self.commit("later.rs", "fn later() {}\n")
+        run = self.rejected_run(child, head)
+        patch_text = subprocess.check_output(
+            ["git", "-C", str(self.repo), "diff", "--no-renames", self.master, head], text=True,
+        )
+        small, many_files, many_chars = [
+            self.proposed_slice("small", 24, 199_999),
+            self.proposed_slice("many-files", 25, 80_000),
+            self.proposed_slice("many-chars", 2, 200_000),
+        ]
+        many_files["scope"]["split_recommendation"] = "Extract and test the caller adapter first."
+        many_chars["scope"]["split_recommendation"] = "The generated interface and its owner must change together."
+
+        def facilitate(_cfg, _store, prompt, _run, **_kwargs):
+            self.assertIn(f"{self.master} to {head}): 2 files, {len(patch_text)} raw diff characters", prompt)
+            self.assertIn('Changed paths (JSON): ["candidate tests.rs", "compiler.rs"]', prompt)
+            self.assertNotIn("later.rs", prompt)
+            self.assertIn("25 or more files or 200,000 or more characters", prompt)
+            return self.split_response([small, many_files, many_chars]), "codex", "terra"
+
+        result = run_retrospective_for_run(self.cfg, self.store, run, invoke=facilitate)
+        self.assertEqual(result["created_slices"], ["small", "many-files", "many-chars"])
+        events = self.store.list_inbox_events()
+        warnings = {ev["item"]: ev for ev in events if ev["summary"].startswith("Large retrospective slice")}
+        self.assertEqual(set(warnings), {"many-files", "many-chars"})
+        self.assertIn("25 files, 80,000", warnings["many-files"]["summary"])
+        self.assertIn("2 files, 200,000", warnings["many-chars"]["summary"])
+        self.assertIn(many_files["scope"]["split_recommendation"], warnings["many-files"]["detail"])
+        hold = next(ev for ev in events if ev["item"] == child and ev["summary"] == COMPLETION_HOLD)
+        for entry in ("compiler.rs::closure", "driver.rs::compile", "cargo test compiler_closure"):
+            self.assertIn(entry, hold["detail"])
+        self.assertEqual(self.store.get_item(PARENT), outer_hold)
+        self.assertEqual(self.store.get_item(child).park_reason, COMPLETION_HOLD)
+        self.assertEqual(get_split(self.store, child)["rejected_head"], head)
+        self.assertEqual(self.eligible(), ["small"])
+
+    def test_unmapped_slice_keeps_the_entire_proposal_from_dispatch(self):
+        child, *_ = recover_event_570(self.store)
+        run = self.rejected_run(child, self.master)
+        first = self.proposed_slice("mapped", 2, 10_000)
+        second = self.proposed_slice("unmapped", 2, 10_000)
+        del second["scope"]["callers"]
+        result = run_retrospective_for_run(
+            self.cfg, self.store, run,
+            invoke=lambda *_args, **_kwargs: (self.split_response([first, second]), "codex", "terra"),
+        )
+        self.assertNotIn("created_slices", result)
+        self.assertIn("scope.callers", self.store.get_item(child).diagnosis_note)
+        self.assertIsNone(get_split(self.store, child))
+        self.assertIsNone(self.store.get_item("mapped"))
+        self.assertIsNone(self.store.get_item("unmapped"))
+        self.assertEqual(self.eligible(), [])
 
     def test_event_570_dispatches_only_from_landed_bases_and_closes_only_after_review(self):
         for item in ("html", "testgen", "stage-2", "postgres", "throughput"):

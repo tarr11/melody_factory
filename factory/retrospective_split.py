@@ -10,6 +10,7 @@ import subprocess
 import time
 from typing import Any
 
+from .reviewer import LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES
 from .spec import classify_melody_task, validate_acceptance_spec, verify_untouched_spec
 from .state import FactoryStore, WorkItemRow
 
@@ -50,10 +51,35 @@ def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def _assess_slice_scope(item: str, scope: Any) -> tuple[str, str | None, str]:
+    if not isinstance(scope, dict):
+        raise ValueError(f"Slice {item!r} requires a scope map")
+    fields = {}
+    for key in ("changed_paths", "owners", "callers", "tests"):
+        values = scope.get(key)
+        if (not isinstance(values, list) or (not values and key != "callers")
+                or any(not isinstance(value, str) or not value.strip() for value in values)):
+            raise ValueError(f"Slice {item!r} requires a valid scope.{key} list")
+        fields[key] = list(dict.fromkeys(value.strip() for value in values))
+    chars = scope.get("estimated_diff_chars")
+    if type(chars) is not int or chars <= 0:
+        raise ValueError(f"Slice {item!r} requires a positive scope.estimated_diff_chars")
+    files = len(fields["changed_paths"])
+    size = f"{files} files, {chars:,} raw diff characters"
+    scope_note = f"- {item} ({size}): {json.dumps(fields)}"
+    if files < LARGE_REVIEW_FLAG_FILES and chars < LARGE_REVIEW_FLAG_CHARS:
+        return scope_note, None, ""
+    recommendation = scope.get("split_recommendation")
+    if not isinstance(recommendation, str) or not recommendation.strip():
+        raise ValueError(f"Slice {item!r} is oversized ({size}) and requires a smaller buildable slice "
+                         "recommendation or a reason the changes must land together")
+    return scope_note, f"Large retrospective slice estimate ({size})", recommendation.strip()
+
+
 def execute_split_item(
     store: FactoryStore, parent_item_id: str, slices: list[dict[str, Any]], *, retro_id: str,
     expected_parent: WorkItemRow | None = None, source_event: int | None = None,
-    rejected_head: str | None = None,
+    rejected_head: str | None = None, require_scope: bool = False,
 ) -> list[str]:
     """Validate and install the entire split before exposing any child to dispatch."""
     if not 2 <= len(slices) <= 5:
@@ -100,6 +126,8 @@ def execute_split_item(
         occupied_slugs = {item.lower().replace(".", "-") for item in known}
         ids = [sl["item"] for sl in slices]
         validated = []
+        scope_notes = []
+        scope_flags = []
         for position, sl in enumerate(slices):
             item = ids[position]
             slug = item.lower().replace(".", "-")
@@ -123,6 +151,11 @@ def execute_split_item(
                     raise ValueError(f"Slice {item!r} has a missing or circular prerequisite {dep!r}")
                 visited.add(dep)
                 frontier.extend(known[dep].depends_on)
+            if require_scope or sl.get("scope") is not None:
+                scope_note, warning, recommendation = _assess_slice_scope(item, sl.get("scope"))
+                scope_notes.append(scope_note)
+                if warning:
+                    scope_flags.append((item, warning, recommendation))
             validated.append((sl, spec, json.dumps(deps)))
 
         store._conn.execute(
@@ -161,10 +194,18 @@ def execute_split_item(
              json.dumps(list(dict.fromkeys([*parent.depends_on, *ids]))), ts, parent_item_id),
         )
         store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
+        for item, warning, recommendation in scope_flags:
+            store._add_inbox_event_tx(
+                category="factory_plumbing", item=item, summary=warning,
+                detail=f"Retrospective {retro_id} for {parent_item_id}. Split assessment: {recommendation}",
+                push_notify=False, now=ts,
+            )
+        scope_detail = "\n\nPlanned slice footprints:\n" + "\n".join(scope_notes) if scope_notes else ""
         store._add_inbox_event_tx(
             category="needs_you", item=parent_item_id, summary=COMPLETION_HOLD,
             detail=f"Retrospective {retro_id}. After {ids[-1]} lands, independently review the entire sealed "
-                   f"parent spec ({parent.spec_sha256}) at that landing SHA and record it with complete-split.",
+                   f"parent spec ({parent.spec_sha256}) at that landing SHA and record it with complete-split."
+                   + scope_detail,
             push_notify=True, now=ts,
         )
     return ids
