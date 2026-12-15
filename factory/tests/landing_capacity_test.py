@@ -15,9 +15,11 @@ from unittest.mock import patch
 from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
+from factory.duty_officer import run_duty_audit
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
+from factory.web import build_status_payload, render_moving_tab, render_needs_you_card
 from factory.worker import _reclaim_landing_checkout, build_real_merge_and_gate_fn, prepare_git_worktree
 
 
@@ -190,18 +192,26 @@ class LandingCapacityTests(unittest.TestCase):
         bad_copy.parent.mkdir(parents=True)
         bad_copy.write_bytes(b"wrong evidence")
 
-        config_file = root / "factory.json"
+        config_file = root / "factory.toml"
 
-        def restart(destination):
-            config_file.write_text(json.dumps({
+        def restart(destination=None):
+            settings = {
                 "repo_root": str(repo), "worktrees_root": str(config.worktrees_root),
                 "state_db_path": str(config.state_db_path), "cargo_offload_dir": "cargo",
-                "cargo_log_archive_dir": str(destination),
-            }))
+            }
+            if destination is not None:
+                settings["cargo_log_archive_dir"] = str(destination)
+            config_file.write_text("\n".join(f"{key} = {json.dumps(value)}" for key, value in settings.items()))
             loaded = load_config(config_file)
             return Dispatcher(loaded, store), build_real_merge_and_gate_fn(
                 loaded, store, gate_cmd=(sys.executable, "-B", str(gate_script), str(launches)))
 
+        operator_action = (
+            f"Provision a private directory writable by the Factory tick under {archive.parent}. "
+            f"Set its absolute path as the top-level cargo_log_archive_dir in {config_file}."
+        )
+        endpoint = "https://push.example.test/landing-capacity"
+        store.upsert_push_subscription(endpoint=endpoint, p256dh="key", auth="auth", max_subscriptions=1)
         floor = 50 * 1024**3
 
         def disk_usage(path):
@@ -211,9 +221,36 @@ class LandingCapacityTests(unittest.TestCase):
 
         lock = self.enterContext((leased / "job.lock").open("rb"))
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with patch("factory.worker.shutil.disk_usage", side_effect=disk_usage):
-            dispatcher, gate = restart(root)
+        with patch("factory.worker.shutil.disk_usage", side_effect=disk_usage), patch("factory.push.spawn_delivery"):
+            dispatcher, gate = restart()
+            for offset, trigger in ((10, "zero_landings_in_3h"), (20, "periodic_90m_audit")):
+                def audit(*_):
+                    return json.dumps({
+                        "action": "flag_factory_bug",
+                        "diagnosis": f"Landing blocked; audit at +{offset}",
+                        "fix_scope": f"{operator_action} Then let the normal tick retry."
+                        if offset == 20 else operator_action,
+                        "evidence": f"Incident #{incident}; checkout below its 50 GiB floor",
+                    })
+
+                run_duty_audit(dispatcher, force=True, audit_fn=audit, trigger_reason_override=trigger,
+                               self_repair_fn=lambda *_: self.fail("Host fix entered repository self-repair"),
+                               now=started + offset)
+            pending = store.list_pending_decision_pushes(endpoint)
+            self.assertEqual(len(pending), 1)
+            notice = pending[0]
+            self.assertIn(f"#{incident}", notice["summary"])
+            self.assertIn(operator_action, notice["detail"])
+            self.assertIn(operator_action, render_moving_tab(build_status_payload(dispatcher.config, store)))
+            self.assertIn(operator_action, render_needs_you_card(store))
+            self.assertEqual([event["id"] for event in store.list_inbox_events()
+                              if event["category"] == "needs_you"], [notice["id"]])
+
             blocked = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + 60)
+            self.assertEqual(blocked.land_outcome.reason, "landing waits for disk capacity")
+            self.assertEqual([event["id"] for event in store.list_open_needs_you()], [notice["id"]])
+            dispatcher, gate = restart(root)
+            blocked = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + 90)
             self.assertEqual(blocked.land_outcome.reason, "landing waits for disk capacity")
             self.assertTrue((expired / "log").exists())
             dispatcher, gate = restart(archive)
@@ -230,7 +267,11 @@ class LandingCapacityTests(unittest.TestCase):
             self.assertGreater(disk_usage(config.worktrees_root).free, floor)
         self.assertTrue(outcome.landed)
         self.assertCountEqual(outcome.items, items)
+        landed_head = subprocess.check_output(["git", "--git-dir", str(origin), "rev-parse", "master"], text=True).strip()
+        self.assertEqual(landed_head, outcome.candidate_sha)
         self.assertIsNone(store.open_landing_capacity_incident())
+        self.assertEqual(store.list_pending_decision_pushes(endpoint), [])
+        self.assertTrue(next(event for event in store.list_inbox_events() if event["id"] == notice["id"])["resolved"])
         self.assertEqual(launches.read_text().splitlines(), ["gate", "gate"])
         for name in ("log", "evidence.log"):
             self.assertEqual((archive / expired.relative_to(jobs) / name).read_bytes(),

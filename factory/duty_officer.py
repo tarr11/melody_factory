@@ -402,6 +402,7 @@ def run_duty_audit(
         return None
 
     store.set_flag("last_duty_audit_started_at", str(ts))
+    capacity_incident = store.open_landing_capacity_incident()
     items_before = {item.item: item for item in store.list_items()}
     runs_before: dict[str, set[str]] = {}
     for run in store.list_active_runs():
@@ -482,6 +483,7 @@ def run_duty_audit(
     dur = max(0.1, time.time() - t0)
     applied_note = ""
     applied_action = decision.action
+    external_host_bug = decision.action == "flag_factory_bug" and _is_external_to_factory_repo(decision.fix_scope)
 
     self_repair_result: dict[str, Any] | None = None
     if decision.action == "enqueue_master_fix":
@@ -522,6 +524,12 @@ def run_duty_audit(
                 summary=f"Duty Officer restart of gap {decision.gap_id} refused: {exc}",
                 detail=note, push_notify=False, now=ts)
 
+    elif external_host_bug and capacity_incident is not None and "cargo_log_archive_dir" in decision.fix_scope:
+        incident_id = capacity_incident["id"]
+        notice_id = store.notify_landing_capacity_host(incident_id, detail=decision.fix_scope, now=ts)
+        applied_note = (f"Landing capacity incident #{incident_id} routed to Needs You (#{notice_id})"
+                        if notice_id is not None else f"Landing capacity incident #{incident_id} already closed")
+
     elif decision.action == "flag_factory_bug":
         applied_note = f"[Factory Bug] {decision.diagnosis}"
         summary_txt = f"Duty Officer flagged Factory bug ({trigger_reason}): {decision.diagnosis[:140]}"
@@ -552,7 +560,7 @@ def run_duty_audit(
         # Autonomously attempt bounded Factory self-repair (up to MAX_SELF_REPAIR_ATTEMPTS)
         # when the bug is inside the Factory repo and an execution path is available.
         bug_key = _duty_bug_key(decision.diagnosis, decision.fix_scope)
-        if _is_external_to_factory_repo(decision.fix_scope):
+        if external_host_bug:
             applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
         elif self_repair_fn is not None or (audit_fn is None and bool(cfg.reviewer_commands)):
             from .self_repair import MAX_SELF_REPAIR_ATTEMPTS, execute_factory_self_repair

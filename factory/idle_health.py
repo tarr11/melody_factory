@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from .state import is_proc_zombie, read_proc_start_ticks
+from .state import is_landing_capacity_notice, is_proc_zombie, read_proc_start_ticks
 
 IDLE_GRACE_SEC = 60
 AUDIT_DEADLINE_SEC = 17 * 60
@@ -99,13 +99,6 @@ def reconcile(store, *, now=None, diagnosis_available=True):
     ts = time.time() if now is None else now
     snapshot = _snapshot(store,ts)
     old = read(store)
-    events = [e for e in store.list_open_needs_you() if e['id'] != old.get('event_id')]
-    covered = {e['item'] for e in events}
-    for event in events:
-        handoff = store._conn.execute('SELECT payload_json FROM reviewed_handoffs WHERE event_id=?', (event['id'],)).fetchone()
-        if handoff:
-            payload = json.loads(handoff['payload_json'])
-            covered.update(p['item'] for p in payload['candidates'] + payload['amendments'])
     with store._conn:
         store._conn.execute('BEGIN IMMEDIATE')
         if not snapshot or old.get('key') != snapshot[0]:
@@ -118,6 +111,17 @@ def reconcile(store, *, now=None, diagnosis_available=True):
             _save(store,incident,ts)
             return incident
         key, roots = snapshot
+        events = [e for e in store.list_open_needs_you() if e['id'] != old.get('event_id')]
+        covered = {e['item'] for e in events}
+        for event in events:
+            handoff = store._conn.execute('SELECT payload_json FROM reviewed_handoffs WHERE event_id=?', (event['id'],)).fetchone()
+            if handoff:
+                payload = json.loads(handoff['payload_json'])
+                covered.update(p['item'] for p in payload['candidates'] + payload['amendments'])
+        if any(is_landing_capacity_notice(e) for e in events):
+            covered.update(row.item for row in store.list_items()
+                           if row.item in roots and row.status == 'ready_to_land'
+                           and not row.hold_landing and store.landing_review(row))
         incident = old or {'key':key,'since':ts,'roots':roots,'state':'investigating',
                           'summary':'Factory is idle with unfinished work. Diagnosis is requested from the Duty Officer.'}
         if incident.get('state') == 'needs_owner':

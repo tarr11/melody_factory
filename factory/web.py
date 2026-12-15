@@ -36,7 +36,7 @@ from .config import FactoryConfig
 from .dispatcher import Dispatcher
 from . import push
 from .quota import collect_live_quotas, load_persisted_quotas
-from .state import FactoryStore
+from .state import FactoryStore, is_landing_capacity_notice
 from .web_builds import build_builds_payload, render_builds_tab
 from .web_bandit import build_bandit_payload, render_bandit_story, task_name, model_name
 from .markdown_render import render_markdown
@@ -994,6 +994,12 @@ def _overview_link(entry: dict[str, Any]) -> str:
     return f"<a class='item-link' href='{_esc(item_href(str(entry['item'])))}'>{_esc(label)}</a>"
 
 
+def _render_capacity_instruction(event: dict[str, Any]) -> str:
+    if is_landing_capacity_notice(event):
+        return f"<p style='white-space:pre-wrap;overflow-wrap:anywhere;'>{_esc(event['detail'])}</p>"
+    return ""
+
+
 def render_moving_tab(payload: dict[str, Any]) -> str:
     """Separate actual worker activity from finished candidates and explicit blockers."""
     inbox = payload["inbox"]
@@ -1051,7 +1057,9 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
         parts.append("<div class='card'><h2>Factory needs attention</h2><p>" + _esc(idle.get('summary')) + "</p></div>")
     if inbox.get('needs_you'):
         parts.append("<div class='card'><h2>Needs your decision</h2>" + "".join(
-            f"<div><p>{_esc(e['summary'])}</p><a class='item-link' href='{_esc(push.decision_url(e))}'>Read the decision</a></div>"
+            f"<div><p>{_esc(e['summary'])}</p>"
+            + (_render_capacity_instruction(e) or f"<a class='item-link' href='{_esc(push.decision_url(e))}'>Read the decision</a>")
+            + "</div>"
             for e in inbox['needs_you']) + "</div>")
     if held:
         cards = []
@@ -1141,7 +1149,7 @@ def render_needs_you_card(store: FactoryStore) -> str:
         rows.append(
             f"<div class='feed-entry'><div class='muted' style='font-size:12px;'>{_esc(when)}</div>"
             f"<div style='margin-top:3px;font-size:14px;color:#e2e8f0;overflow-wrap:anywhere;'>"
-            f"{body}</div>{link}</div>"
+            f"{body}</div>{_render_capacity_instruction(event)}{link}</div>"
         )
     if not rows:
         return '<div class="card"><h2>Needs Your Decision</h2><p>No decisions are blocking active work.</p></div>'

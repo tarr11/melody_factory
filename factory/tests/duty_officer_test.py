@@ -342,6 +342,41 @@ class DutyOfficerTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_external_archive_audit_does_not_retarget_a_replaced_capacity_incident(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _cfg, store, disp = self._make_env(root)
+        self.addCleanup(store.close)
+
+        def refuse_landing():
+            store.record_landing(candidate_sha="candidate", landed_sha=None, items=["approved"],
+                                 gate_exit_code=1, duration_sec=0, capacity_refusal="DISK GUARD: floor 50GB")
+            return store.open_landing_capacity_incident()["id"]
+
+        first = refuse_landing()
+        unrelated = json.dumps({"action": "flag_factory_bug", "diagnosis": "Host wrapper drops args",
+                                "fix_scope": "Repair args in /opt/host/pc-cargo.sh"})
+        run_duty_audit(disp, force=True, audit_fn=lambda *_: unrelated)
+        self.assertEqual(store.list_open_needs_you(), [])
+
+        report = json.dumps({"action": "flag_factory_bug", "diagnosis": "Archive directory is unset",
+                             "fix_scope": "Set cargo_log_archive_dir in /srv/melody/factory.toml"})
+
+        def replace_incident(*_):
+            store.resolve_inbox_event(first, "Capacity recovered")
+            refuse_landing()
+            return report
+
+        run_duty_audit(disp, force=True, audit_fn=replace_incident)
+        self.assertEqual(store.list_open_needs_you(), [])
+
+        second = store.open_landing_capacity_incident()["id"]
+        run_duty_audit(disp, force=True, audit_fn=lambda *_: report)
+        notice, = store.list_open_needs_you(notify_only=True)
+        self.assertTrue(notice["summary"].endswith(f"#{second}"))
+        store.resolve_inbox_event(notice["id"], "Acknowledged")
+        run_duty_audit(disp, force=True, audit_fn=lambda *_: report)
+        self.assertEqual([e["id"] for e in store.list_inbox_events() if e["category"] == "needs_you"], [notice["id"]])
+
     def test_prune_refilled_pool_cooldowns_clears_stale_multi_hour_only(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

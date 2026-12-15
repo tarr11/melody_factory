@@ -33,6 +33,11 @@ from .spec import (
 )
 
 _UNSET: Any = object()
+_LANDING_CAPACITY_NOTICE_PREFIX = "Configure Cargo log archiving for landing capacity incident #"
+
+
+def is_landing_capacity_notice(event: dict[str, Any]) -> bool:
+    return event["item"] == "_fleet" and event["summary"].startswith(_LANDING_CAPACITY_NOTICE_PREFIX)
 
 
 @contextmanager
@@ -2051,10 +2056,18 @@ class FactoryStore:
                         push_notify=False, now=ts,
                     )
             elif landed_sha and gate_exit_code == 0:
+                resolution = f"Checkout disk floor met; landed {landed_sha}"
+                self._conn.execute(
+                    """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+                       WHERE category = 'needs_you' AND item = '_fleet' AND resolved = 0 AND summary IN (
+                           SELECT ? || id FROM inbox_events WHERE category = 'landing_capacity' AND resolved = 0
+                       )""",
+                    (resolution, ts, _LANDING_CAPACITY_NOTICE_PREFIX),
+                )
                 self._conn.execute(
                     """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
                        WHERE category = 'landing_capacity' AND resolved = 0""",
-                    (f"Checkout disk floor met; landed {landed_sha}", ts),
+                    (resolution, ts),
                 )
             return int(cur.lastrowid or 0)
 
@@ -2407,6 +2420,9 @@ class FactoryStore:
         current = self._conn.execute("SELECT resolved FROM inbox_events WHERE id=?", (event["id"],)).fetchone()
         if not current or current["resolved"]:
             return False
+        if is_landing_capacity_notice(event):
+            incident = self.open_landing_capacity_incident()
+            return incident is not None and event["summary"] == f"{_LANDING_CAPACITY_NOTICE_PREFIX}{incident['id']}"
         from .idle_health import decision_is_current as idle_decision_is_current
         idle_current = idle_decision_is_current(self, event["id"])
         if idle_current is not None:
@@ -2802,6 +2818,24 @@ class FactoryStore:
         return self._conn.execute(
             "SELECT id, detail FROM inbox_events WHERE category = 'landing_capacity' AND resolved = 0"
         ).fetchone()
+
+    def notify_landing_capacity_host(self, incident_id: int, *, detail: str, now: float) -> int | None:
+        """Publish one owner notification per capacity incident, while that incident is open."""
+        summary = f"{_LANDING_CAPACITY_NOTICE_PREFIX}{incident_id}"
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            incident = self.open_landing_capacity_incident()
+            if incident is None or incident["id"] != incident_id:
+                return None
+            existing = self._conn.execute(
+                "SELECT id FROM inbox_events WHERE category = 'needs_you' AND item = '_fleet' AND summary = ?",
+                (summary,),
+            ).fetchone()
+            if existing is not None:
+                return existing["id"]
+            return self._add_inbox_event_tx(
+                category="needs_you", item="_fleet", summary=summary, detail=detail, push_notify=True, now=now,
+            )
 
     def list_inbox_events(self, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
         if unresolved_only:
