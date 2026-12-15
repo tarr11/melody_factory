@@ -706,7 +706,13 @@ def _invoke_one_cli_reviewer(
             unwrapped_probe, _ = unwrap_cli_output_and_usage(
                 raw_reply, pool=reviewer_pool, model=reviewer_model, cards=config.model_cards,
             )
-            valid_json_reply = isinstance(decode_reviewer_json(unwrapped_probe, strict=False), dict)
+            probe_text = unwrapped_probe.strip()
+            try:
+                parsed_probe = json.loads(probe_text)
+            except ValueError:
+                m_probe = _JSON_OBJECT_RE.search(probe_text)
+                parsed_probe = json.loads(m_probe.group(0)) if m_probe else None
+            valid_json_reply = isinstance(parsed_probe, dict) and bool(parsed_probe)
         except Exception:
             valid_json_reply = False
     combined_probe = f"{raw_reply}\n{stderr_text}"

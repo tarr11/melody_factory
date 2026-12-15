@@ -5,6 +5,19 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
+
+
+def _commit_tree(repo: Path, rev: str) -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "--verify", f"{rev}^{{tree}}"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
 
 
 def _capture_fingerprint(root: Path) -> str:
@@ -32,16 +45,28 @@ def _capture_fingerprint(root: Path) -> str:
 
 
 def matching_cargo_results(offload_dir: Path, checkout: Path, head: str) -> list[dict]:
-    """Read terminal runner receipts bound to both the commit and captured bytes."""
+    """Read terminal runner receipts bound to the commit tree and captured source bytes."""
     results = []
     fingerprint = None
+    head_tree = _commit_tree(checkout, head)
+    tree_cache: dict[str, str | None] = {head: head_tree}
     for path in sorted((offload_dir / "requests").glob("*/*/request.json")):
         try:
             request = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(request, dict) or request.get("phase") != "terminal" or request.get("head") != head:
+        if not isinstance(request, dict) or request.get("phase") != "terminal":
             continue
+        req_head = request.get("head")
+        if not isinstance(req_head, str) or not req_head:
+            continue
+        if req_head != head:
+            if head_tree is None:
+                continue
+            if req_head not in tree_cache:
+                tree_cache[req_head] = _commit_tree(checkout, req_head)
+            if tree_cache[req_head] != head_tree:
+                continue
         args, rc = request.get("args"), request.get("result")
         if (not isinstance(args, list) or not args or not all(isinstance(arg, str) for arg in args)
                 or type(rc) is not int):
@@ -54,7 +79,7 @@ def matching_cargo_results(offload_dir: Path, checkout: Path, head: str) -> list
         result, submission = receipt.get("result"), receipt.get("submission")
         if (not isinstance(result, dict) or result.get("outcome") != "completed"
                 or result.get("incomplete") is not False or type(result.get("code")) is not int or result["code"] != rc
-                or not isinstance(submission, dict) or submission.get("head") != head
+                or not isinstance(submission, dict) or submission.get("head") != req_head
                 or submission.get("args") != args):
             continue
         if fingerprint is None:
