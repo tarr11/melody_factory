@@ -8,11 +8,14 @@ import re
 import sqlite3
 import subprocess
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .reviewer import LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES
 from .spec import classify_melody_task, validate_acceptance_spec, verify_untouched_spec
 from .state import FactoryStore, WorkItemRow
+
+if TYPE_CHECKING:
+    from .config import FactoryConfig
 
 
 SCHEMA = """
@@ -295,10 +298,13 @@ def landed_chain(store: FactoryStore, repo: Path, parent_id: str) -> tuple[tuple
 
 
 def complete_split(
-    store: FactoryStore, repo: Path, parent_id: str, review: dict[str, Any], *, now: float | None = None,
+    store: FactoryStore, config: FactoryConfig, parent_id: str, review: dict[str, Any], *, now: float | None = None,
 ) -> str:
-    """Record a trusted operator's independent review of the full spec at the final landing."""
-    if (review.get("verdict") != "approve" or review.get("full_spec_verified") is not True
+    """Record a validated independent review of the full spec at the final landing."""
+    from .split_review import validate_split_approval
+
+    if (not isinstance(review, dict) or review.get("verdict") != "approve"
+            or review.get("full_spec_verified") is not True
             or any(not isinstance(review.get(key), str) or not review[key].strip()
                    for key in ("reviewer", "verification_evidence"))):
         raise ValueError("An independent approval with full-spec verification evidence is required")
@@ -309,19 +315,21 @@ def complete_split(
         parent = store.get_item(parent_id)
         if not split or not parent or split["spec_sha"] != review.get("spec_sha256"):
             raise ValueError("Review must cover this split's sealed parent spec")
-        if split["completion_review_json"]:
-            if review == json.loads(split["completion_review_json"]):
-                return str(review["landed_sha"])
+        completed = split["completion_review_json"]
+        if completed and review != json.loads(completed):
             raise ValueError("Completion decision already recorded")
-        if (parent.status != "paused_escalated" or parent.park_reason != COMPLETION_HOLD
-                or parent.spec_sha256 != split["spec_sha"]
-                or not parent.spec_text or not parent.spec_approved_by):
+        if (parent.spec_sha256 != split["spec_sha"] or not parent.spec_text or not parent.spec_approved_by
+                or (not completed and (parent.status != "paused_escalated"
+                                       or parent.park_reason != COMPLETION_HOLD or parent.hold_landing))):
             raise ValueError("Parent hold or sealed spec changed")
         verify_untouched_spec(split["spec_sha"], parent.spec_text)
-        chain = landed_chain(store, repo, parent_id)
+        chain = landed_chain(store, config.repo_root, parent_id)
         if not chain or chain[-1][1] != review.get("landed_sha"):
             raise ValueError("Review must cover the final landed SHA of the complete slice chain")
         final = chain[-1][1]
+        validate_split_approval(store, config, split["spec_sha"], chain, review)
+        if completed:
+            return final
         store._conn.execute(
             "UPDATE retrospective_splits SET completion_review_json=? WHERE parent=?",
             (json.dumps(review, sort_keys=True), parent_id),

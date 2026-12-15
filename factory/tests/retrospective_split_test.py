@@ -1,6 +1,7 @@
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from dataclasses import replace
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -11,15 +12,19 @@ import unittest
 from unittest.mock import patch
 
 from factory.bandit import PoolQuotaSnapshot
-from factory.config import FactoryConfig
+from factory.cli import main
+from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.retrospective import execute_split_item, run_retrospective_for_run
-from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split
+from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split, landed_chain
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
-from factory.split_review import _claim_path, run_claimed_split_review, schedule_split_review
+from factory.split_review import _claim_path, _review, run_claimed_split_review, schedule_split_review
 from factory.state import FactoryStore
+
+
+EVENT_588_PARENT = "debt-score-split-ir-stage-a-closure-S1-S2"
 
 
 class RetrospectiveSplitTests(unittest.TestCase):
@@ -42,24 +47,28 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.dispatcher = Dispatcher(self.cfg, self.store)
         self.quotas = {"codex": PoolQuotaSnapshot("codex", 80.0, 4.0), "agy": PoolQuotaSnapshot("agy", 80.0, 4.0)}
-        self.store.upsert_item(PARENT, "Extract compiler layers")
-        self.spec = validate_acceptance_spec(
-            f"item: {PARENT}\nallowed_languages: rust\nOutcome: Extract compiler layers\n"
-            "Non-goals: Preserve equality semantics\nSketch: Separate symbolic, IR, Stage A and closure\n"
-            "Acceptance: Verify the original compiler behavior at the final landing\n",
-            approved_by="Doug",
-        )
-        self.store.attach_spec(self.spec)
-        self.store.update_item_state(
-            PARENT, status="paused_diagnosis", round_count=2, consecutive_failures=2,
-            branch_ref=f"factory/{PARENT}", head_sha=REJECTED_HEAD, review_verdict="reject",
-        )
+        self.spec = self.install_parent(PARENT)
         with self.store._conn:
             self.store._conn.execute(
                 """INSERT INTO inbox_events(id,category,item,summary,detail,created_at)
                    VALUES(570,'audit','_fleet','Compiler split decision',?,0)""",
                 (f"Five ordered slices for {PARENT}",),
             )
+
+    def install_parent(self, item):
+        self.store.upsert_item(item, "Extract compiler layers")
+        spec = validate_acceptance_spec(
+            f"item: {item}\nallowed_languages: rust\nOutcome: Extract compiler layers\n"
+            "Non-goals: Preserve equality semantics\nSketch: Separate symbolic, IR, Stage A and closure\n"
+            "Acceptance: Verify compiler behavior, reverse dependencies and failure owners at the final landing\n",
+            approved_by="Doug",
+        )
+        self.store.attach_spec(spec)
+        self.store.update_item_state(
+            item, status="paused_diagnosis", round_count=2, consecutive_failures=2,
+            branch_ref=f"factory/{item}", head_sha=REJECTED_HEAD, review_verdict="reject",
+        )
+        return spec
 
     def git(self, *args):
         return subprocess.check_output(
@@ -170,6 +179,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(self.eligible(), [])
 
     def test_event_570_dispatches_only_from_landed_bases_and_closes_only_after_review(self):
+        self.cfg = replace(self.cfg, pools={"codex": PoolConfig("codex")}, arms=())
+        self.dispatcher = Dispatcher(self.cfg, self.store)
         for item in ("html", "testgen", "stage-2", "postgres", "throughput"):
             self.store.upsert_item(item, item, requires_spec=False, hold_landing=item == "postgres")
         for item in ("html", "testgen", "stage-2"):
@@ -214,8 +225,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.store.update_item_state(child, status="ready_to_land", head_sha=sha)
             self.assertEqual(self.eligible(), [])
             with self.assertRaisesRegex(ValueError, "final landed SHA"):
-                complete_split(self.store, self.repo, PARENT, {**review, "landed_sha": sha})
+                complete_split(self.store, self.cfg, PARENT, {**review, "landed_sha": sha})
 
+            self.store.record_landing_receipt(candidate_sha=sha, tree_sha=self.git("rev-parse", "HEAD^{tree}"),
+                                              base_sha=expected_base, items=[child])
             self.store.record_landing(candidate_sha=sha, landed_sha=sha, items=[child], gate_exit_code=0, duration_sec=1)
             self.store.update_item_state(child, status="landed", head_sha=sha)
             if index < len(children) - 1:
@@ -228,12 +241,13 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
         self.assertEqual(self.eligible(), [])
         with self.assertRaisesRegex(ValueError, "verification evidence"):
-            complete_split(self.store, self.repo, PARENT, {**review, "full_spec_verified": False})
+            complete_split(self.store, self.cfg, PARENT, {**review, "full_spec_verified": False})
         with self.assertRaisesRegex(ValueError, "sealed parent spec"):
-            complete_split(self.store, self.repo, PARENT, {**review, "spec_sha256": "stale"})
+            complete_split(self.store, self.cfg, PARENT, {**review, "spec_sha256": "stale"})
         with self.assertRaisesRegex(ValueError, "final landed SHA"):
-            complete_split(self.store, self.repo, PARENT, {**review, "landed_sha": later})
-        self.assertEqual(complete_split(self.store, self.repo, PARENT, {**review, "landed_sha": sha}), sha)
+            complete_split(self.store, self.cfg, PARENT, {**review, "landed_sha": later})
+        dispatcher = Dispatcher(replace(self.cfg, reviewer_commands={"claude": ("unused",)}), self.store)
+        self.assertEqual(complete_split(self.store, dispatcher.config, PARENT, self.review_decision(dispatcher)), sha)
         self.assertEqual(set(self.eligible()), {"html", "testgen"})
         self.assertEqual(get_split(self.store, PARENT)["rejected_head"], REJECTED_HEAD)
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
@@ -273,7 +287,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual(calls[-1].strip(), self.git("diff", "--no-renames", self.master, sha))
 
-    def landed_review_fixture(self):
+    def landed_review_fixture(self, parent=PARENT):
         self.cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
         self.dispatcher = Dispatcher(self.cfg, self.store)
         for item, status, hold in (
@@ -282,16 +296,16 @@ class RetrospectiveSplitTests(unittest.TestCase):
         ):
             self.store.upsert_item(item, item, requires_spec=False, hold_landing=hold)
             self.store.update_item_state(item, status=status)
-        self.store.set_item_edges("successor", depends_on=[PARENT])
+        self.store.set_item_edges("successor", depends_on=[parent])
         holds = {item: self.store.get_item(item) for item in ("stage-2", "postgres", "throughput")}
         with self.store._conn:
             self.store._conn.execute(
                 """INSERT INTO inbox_events(id,category,item,summary,detail,created_at)
-                   VALUES(581,'audit',?,'Split fixture','Three slices',0)""", (PARENT,),
+                   VALUES(587,'audit',?,'Split fixture','Three slices',0)""", (parent,),
             )
         slices = [self.proposed_slice(f"slice-{i}", 17, 45_000) for i in range(3)]
         children = execute_split_item(
-            self.store, PARENT, [{**spec, "task_class": "standard"} for spec in slices], retro_id="fixture",
+            self.store, parent, [{**spec, "task_class": "standard"} for spec in slices], retro_id="fixture",
         )
         base = self.master
         for index, item in enumerate(children):
@@ -318,6 +332,76 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.store.update_item_state(item, status="landed", head_sha=head)
             base = head
         return holds, children[-1], head
+
+    def review_decision(self, dispatcher, parent=PARENT):
+        def reviewer(**kwargs):
+            schema = json.loads(kwargs["prompt_path"].read_text().rsplit("Return JSON with this schema: ", 1)[1])
+            return kwargs["selected"][0], "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none",
+                "notes": "Verified the extraction, reverse dependencies and failure owners at the pinned SHA.",
+            })
+
+        run_dir = dispatcher.config.effective_runs_dir / "manual-review-fixture"
+        run_dir.mkdir(parents=True)
+        with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
+            return _review(dispatcher, self.store.get_item(parent), landed_chain(self.store, self.repo, parent), run_dir)
+
+    def test_event_588_manual_completion_requires_bound_full_parent_review(self):
+        item = EVENT_588_PARENT
+        spec = self.install_parent(item)
+        _, last, head = self.landed_review_fixture(item)
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        legacy = {
+            "verdict": "approve", "full_spec_verified": True, "reviewer": "Independent reviewer",
+            "spec_sha256": spec.spec_sha256, "landed_sha": head,
+            "verification_evidence": "Checked the three child reviews and inspected draft.rs.",
+        }
+        review_path = self.repo.parent / "review.json"
+
+        def submit(review):
+            review_path.write_text(json.dumps(review))
+            with patch("factory.cli.load_config", return_value=self.cfg), redirect_stdout(io.StringIO()):
+                return main(["complete-split", "--item", item, "--review", str(review_path)])
+
+        parent = self.store.get_item(item)
+        decision = self.review_decision(self.dispatcher, item)
+        self.assertEqual(decision["completion_event_id"], 588)
+        parts = decision["parts"]
+        self.assertGreaterEqual(len(parts), 3)
+        for review, error in (
+            (legacy, "gated base"),
+            ({**decision, "base_sha": head}, "gated base"),
+            ({**decision, "diff_sha256": "0" * 64}, "diff SHA-256"),
+            ({**decision, "parts": parts[:-1]}, "every patch part"),
+            ({**decision, "parts": list(reversed(parts))}, "patch part 1"),
+            ({**decision, "parts": [{**parts[0], "verdict": "reject"}, *parts[1:]]}, "approval evidence"),
+            ({**decision, "parts": [{**parts[0], "reviewer": "codex:reviewer:high"}, *parts[1:]]}, "independent"),
+            ({**decision, "reviewer": "unknown:reviewer:high"}, "configured"),
+            ({**decision, "receipt": parts[-1]["receipt"]}, "full-spec verdict"),
+            ({**decision, "full_spec_verified": False}, "full-spec verification"),
+            ({**decision, "verification_evidence": legacy["verification_evidence"]}, "final review notes"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                submit(review)
+            self.assertEqual(self.store.get_item(item), parent)
+            self.assertIsNone(get_split(self.store, item)["completion_review_json"])
+
+        self.store.set_item_hold_landing(item, True)
+        with self.assertRaisesRegex(ValueError, "Parent hold"):
+            submit(decision)
+        self.store.set_item_hold_landing(item, False)
+        self.assertEqual(submit(decision), 0)
+        self.assertEqual(submit(decision), 0)
+        self.assertEqual(json.loads(get_split(self.store, item)["completion_review_json"]), decision)
+        self.assertEqual(self.eligible(), ["successor"])
+        self.assertTrue(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
+
+        # Resubmitting the already-stored historical approval must also fail validation.
+        with self.store._conn:
+            self.store._conn.execute("UPDATE retrospective_splits SET completion_review_json=? WHERE parent=?",
+                                     (json.dumps(legacy), item))
+        with self.assertRaisesRegex(ValueError, "gated base"):
+            submit(legacy)
 
     def run_split_review(self, dispatcher, head, reviewer):
         with _claim_path(dispatcher).open("a") as lock:
@@ -349,7 +433,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                              head)
             self.assertFalse((checkout / "unrelated.rs").exists())
             prompt = kwargs["prompt_path"].read_text()
-            self.assertIn("Completion hold inbox event: 582", prompt)
+            self.assertIn("Completion hold inbox event: 588", prompt)
             self.assertIn(self.spec.raw_text, prompt)
             self.assertIn("Complete changed paths (51)", prompt)
             schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
@@ -374,12 +458,12 @@ class RetrospectiveSplitTests(unittest.TestCase):
         review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
         self.assertEqual(review["landed_sha"], head)
         self.assertEqual(review["spec_sha256"], self.spec.spec_sha256)
-        self.assertEqual(review["completion_event_id"], 582)
+        self.assertEqual(review["completion_event_id"], 588)
         self.assertEqual(len(review["parts"]), len(bodies))
         self.assertEqual(self.eligible(), ["successor"])
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
         self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
-        self.assertTrue(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 582))
+        self.assertTrue(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
 
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
@@ -398,6 +482,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.run_split_review(self.dispatcher, head, reviewer)
         event = next(ev for ev in self.store.list_inbox_events() if ev["summary"].startswith("Repair required by"))
         self.assertIn(finding, event["detail"])
+        self.assertFalse(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
         self.store.resolve_inbox_event(event["id"], "Repair requested")
         self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)

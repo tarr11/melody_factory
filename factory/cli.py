@@ -77,7 +77,8 @@ def build_parser() -> argparse.ArgumentParser:
     split_p.add_argument("--item", required=True)
     split_p.add_argument(
         "--review", required=True,
-        help="Review JSON with verdict, full_spec_verified, reviewer, verification_evidence, spec_sha256 and landed_sha",
+        help="Independent parent review JSON with the sealed spec, gated base and head, combined diff hash, "
+             "every patch-part receipt, and a bound full-spec approval",
     )
 
     edge_p = sub.add_parser("set-edges", help="Set depends_on and/or atomic_group DAG edges on a work item")
@@ -307,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
             from .split_event_570 import recover_event_570
             with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 result = (recover_event_570(store) if args.command == "recover-split-570"
-                          else complete_split(store, cfg.repo_root, args.item, json.loads(Path(args.review).read_text())))
+                          else complete_split(store, cfg, args.item, json.loads(Path(args.review).read_text())))
             print(json.dumps(result))
             return 0
 
