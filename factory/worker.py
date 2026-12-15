@@ -12,7 +12,10 @@ Replaces Phase B's stub placeholder with:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -22,7 +25,7 @@ import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
@@ -31,11 +34,15 @@ from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
-from .state import FactoryStore, WorkItemRow, is_proc_zombie
+from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
+
+if TYPE_CHECKING:
+    from .proxy import ProxyDecision
 
 REBASE_CONFLICT_RC = 74
 # Review passes on one pinned candidate before a missing part receipt pauses it for diagnosis.
 MAX_RECEIPT_REVIEW_ATTEMPTS = 2
+MAX_CONCURRENT_REVIEWS = 4
 
 _JOB_ID_RE = re.compile(
     r"(?<![A-Za-z0-9._-])(job-[A-Za-z0-9_-]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![A-Za-z0-9._-])"
@@ -644,11 +651,119 @@ def _retire_superseded_review(store: FactoryStore, run: dict[str, Any], *, now: 
     return row.status if row is not None else "stopped"
 
 
+@dataclass(frozen=True)
+class ReviewClaim:
+    run_id: str
+    item: str
+    slug: str
+    stage: str
+    round_number: int
+    spec_identity: str
+    base_sha: str
+    head_sha: str
+    branch_ref: str
+    wall_minutes: float
+    score_loc: int
+    rust_loc: int
+
+    @property
+    def review_stage(self) -> str:
+        return "design_review" if self.stage == "design" else "diff_review"
+
+    def lock_path(self, config: FactoryConfig) -> Path:
+        return config.effective_runs_dir / self.run_id / "review.lock"
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    outcome: ReviewOutcome | None
+    error: Exception | None
+    final_review: dict[str, Any]
+    final_chair: dict[str, Any]
+    proxy: ProxyDecision | None
+    started_at: float
+    ended_at: float
+
+
+def _spec_identity(row: WorkItemRow) -> str:
+    sealed = (
+        row.spec_sha256, row.spec_text, row.requires_spec, row.allowed_languages, row.spec_approved_by,
+        row.spec_approved_at, row.design_sha256, row.design_text, row.design_approved_by,
+    )
+    return hashlib.sha256(json.dumps(sealed).encode()).hexdigest()
+
+
+def _review_in_flight(run_dir: Path) -> bool:
+    try:
+        with (run_dir / "review.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        return False
+    except BlockingIOError:
+        return True
+    return False
+
+
+def _launch_review(config: FactoryConfig, claim: ReviewClaim, config_path: Path | None) -> bool:
+    path = claim.lock_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        cmd = [sys.executable, "-B", "-m", "factory.cli", "--state-db", str(config.state_db_path)]
+        if config_path is not None:
+            cmd.extend(["--config", str(config_path)])
+        cmd.extend(["review-run", "--claim-fd", str(lock.fileno()), "--claim", json.dumps(asdict(claim))])
+        env = dict(os.environ)
+        package_root = str(Path(__file__).resolve().parents[1])
+        pythonpath = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = os.pathsep.join((package_root, pythonpath)) if pythonpath else package_root
+        # The child retains only the run claim. The tick's lock is closed across exec.
+        with (path.parent / "review-session.log").open("ab") as log:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                             env=env, start_new_session=True, pass_fds=(lock.fileno(),))
+    return True
+
+
+def _pause_changed_candidate(store: FactoryStore, run: dict[str, Any], detail: str, *, now=None) -> str:
+    note = "Completed review identity or candidate changed; inspect before resuming"
+    store.finish_run_record(run["run_id"], status="reviewer_error", exit_code=-2,
+        failure_class="review_candidate_changed", now=now)
+    store.release_worktree_lock(run["worktree_slug"], run_id=run["run_id"])
+    row = store.get_item(run["item"])
+    if row is not None and row.status in {"running", "reviewing"}:
+        store.update_item_state(row.item, status="paused_diagnosis", diagnosis_note=note, now=now)
+    store.add_inbox_event(category="factory_plumbing", item=run["item"], summary=note,
+        detail=f"run={run['run_id']} {detail}", now=now)
+    return "paused_diagnosis"
+
+
+def _review_is_stale(dispatcher, claim: ReviewClaim, *, now=None) -> str | None:
+    store = dispatcher.store
+    run = store.get_run(claim.run_id)
+    if run is None:
+        return "stopped"
+    retired = _retire_superseded_review(store, run, now=now)
+    if retired is not None:
+        return retired
+    row = store.get_item(claim.item)
+    if (row is None or _spec_identity(row) != claim.spec_identity
+            or (run["item"], run["worktree_slug"], run["stage"], run["round_number"],
+                run["base_sha"], run["head_sha"]) != (claim.item, claim.slug, claim.stage,
+                claim.round_number, claim.base_sha, claim.head_sha)):
+        return _pause_changed_candidate(store, run, "sealed spec or run revisions changed", now=now)
+    return None
+
+
 def poll_and_advance_runs(
     dispatcher: Any,
     *,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
+    background_reviews: bool = False,
+    config_path: Path | None = None,
     now: float | None = None,
 ) -> list[dict[str, Any]]:
     """Update heartbeats for running sessions and reap/review completed sessions."""
@@ -657,8 +772,13 @@ def poll_and_advance_runs(
     store = dispatcher.store
     outcomes: list[dict[str, Any]] = []
 
-    pending_reviews: list[dict[str, Any]] = []
-    for run in store.list_active_runs():
+    pending_reviews: list[tuple[ReviewClaim, WorkItemRow]] = []
+    active_runs = store.list_active_runs()
+    reviewing = {
+        run["run_id"] for run in active_runs
+        if run["head_sha"] and _review_in_flight(cfg.effective_runs_dir / run["run_id"])
+    }
+    for run in active_runs:
         run_id = str(run["run_id"])
         item_id = str(run["item"])
         slug = str(run["worktree_slug"])
@@ -666,6 +786,8 @@ def poll_and_advance_runs(
         log_path = Path(run["log_path"]) if run.get("log_path") else (cfg.worktrees_root / f"{run_id}.log")
         wt_path = cfg.worktrees_root / slug
         exit_file = cfg.effective_runs_dir / run_id / "exit.json"
+        if run_id in reviewing:
+            continue
 
         from .development_plans import ingest_progress, get_plan
         ingest_progress(store, cfg, run_id)
@@ -741,16 +863,9 @@ def poll_and_advance_runs(
                 capture_output=True, text=True, check=False)
             dirty_review = status.returncode != 0 or bool(status.stdout.strip())
         if run.get("head_sha") and (head_sha != run["head_sha"] or exit_code != 0 or dirty_review):
-            note = "Completed review candidate or exit receipt changed; inspect before resuming"
-            store.finish_run_record(run_id, status="reviewer_error", exit_code=-2,
-                failure_class="review_candidate_changed", now=now)
-            store.release_worktree_lock(slug, run_id=run_id)
-            row = store.get_item(item_id)
-            if row is not None and row.status in {"running", "reviewing"}:
-                store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note, now=now)
-            store.add_inbox_event(category="factory_plumbing", item=item_id,
-                summary=note, detail=f"run={run_id} pinned={run['head_sha']} observed={head_sha}", now=now)
-            outcomes.append({"run_id": run_id, "item": item_id, "state": "paused_diagnosis"})
+            state = _pause_changed_candidate(store, run,
+                f"pinned={run['head_sha']} observed={head_sha} exit={exit_code} dirty={dirty_review}", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state})
             continue
         base_sha = str(run.get("base_sha") or "")
         wall_minutes = max(0.1, total_exec / 60.0)
@@ -868,121 +983,169 @@ def poll_and_advance_runs(
 
         row = store.get_item(item_id)
         assert row is not None
-        is_design_run = (str(run.get("stage") or row.pipeline_stage) == "design")
-        rev_stage = "design_review" if is_design_run else "diff_review"
         store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
             input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,
             cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
             est_cost_usd=w_usage.est_cost_usd, now=now)
-        store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
-        pending_reviews.append(
-            {
-                "run": run,
-                "run_id": run_id,
-                "item_id": item_id,
-                "slug": slug,
-                "wt_path": wt_path,
-                "head_sha": head_sha,
-                "branch_ref": branch_ref,
-                "base_sha": base_sha,
-                "wall_minutes": wall_minutes,
-                "pool_id": pool_id,
-                "w_usage": w_usage,
-                "quota_delta": quota_delta,
-                "score_loc": score_loc,
-                "rust_loc": rust_loc,
-                "row": row,
-                "is_design_run": is_design_run,
-                "rev_stage": rev_stage,
-            }
-        )
+        claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
+                            _spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
+        if background_reviews and reviewer_fn is None:
+            if len(reviewing) >= MAX_CONCURRENT_REVIEWS:
+                outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing"})
+                continue
+            try:
+                if _launch_review(cfg, claim, config_path):
+                    reviewing.add(run_id)
+                    outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing"})
+            except OSError as exc:
+                outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing",
+                                 "reviewer_error": str(exc)[:200]})
+        else:
+            pending_reviews.append((claim, row))
 
-    def _exec_review_job(job: dict[str, Any], use_thread_store: bool) -> tuple[ReviewOutcome | None, Exception | None, float, float]:
-        rev_t0 = time.time()
-        local_store = FactoryStore(cfg.state_db_path) if use_thread_store else store
+    def run_review(job, *, separate_store=False):
+        claim, row = job
+        local_store = FactoryStore(cfg.state_db_path) if separate_store else store
         try:
-            res_rev = review_completed_run(
-                config=cfg,
-                store=local_store,
-                run_id=job["run_id"],
-                item=job["row"],
-                base_sha=job["base_sha"],
-                head_sha=job["head_sha"],
-                worktree_path=job["wt_path"],
-                worker_pool=job["pool_id"] or None,
-                router=dispatcher.router,
-                quotas=quotas,
-                review_stage=job["rev_stage"],
-                round_number=int(job["run"].get("round_number") or job["row"].round_count or 1),
-                reviewer_fn=reviewer_fn,
-                now=now,
-            )
-            return (res_rev, None, rev_t0, time.time())
-        except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-            return (None, exc, rev_t0, time.time())
+            return _execute_review(dispatcher, local_store, claim, row,
+                                   quotas=quotas, reviewer_fn=reviewer_fn, now=now)
         finally:
-            if use_thread_store:
+            if separate_store:
                 local_store.close()
 
-    use_parallel_reviews = len(pending_reviews) >= 2 and reviewer_fn is None
-    if use_parallel_reviews:
-        with ThreadPoolExecutor(max_workers=min(4, len(pending_reviews))) as ex:
-            futs = [ex.submit(_exec_review_job, j, True) for j in pending_reviews]
-            review_results = [f.result() for f in futs]
+    if len(pending_reviews) >= 2 and reviewer_fn is None:
+        with ThreadPoolExecutor(max_workers=min(MAX_CONCURRENT_REVIEWS, len(pending_reviews))) as executor:
+            futures = [executor.submit(run_review, job, separate_store=True) for job in pending_reviews]
+            results = [future.result() for future in futures]
     else:
-        review_results = [_exec_review_job(j, False) for j in pending_reviews]
+        results = [run_review(job) for job in pending_reviews]
+    for (claim, _), result in zip(pending_reviews, results):
+        outcomes.append(_apply_review_result(dispatcher, claim, result, now=now))
+    return outcomes
 
-    for job, (rev_opt, rev_exc, rev_t0, rev_t1) in zip(pending_reviews, review_results):
-        run = job["run"]
-        run_id = job["run_id"]
-        item_id = job["item_id"]
-        slug = job["slug"]
-        wt_path = job["wt_path"]
-        head_sha = job["head_sha"]
-        branch_ref = job["branch_ref"]
-        base_sha = job["base_sha"]
-        wall_minutes = job["wall_minutes"]
-        w_usage = job["w_usage"]
-        quota_delta = job["quota_delta"]
-        score_loc = job["score_loc"]
-        rust_loc = job["rust_loc"]
-        row = store.get_item(item_id) or job["row"]
-        is_design_run = job["is_design_run"]
-        superseded = _retire_superseded_review(store, run, now=now)
+
+def _execute_review(dispatcher, store, claim, row, *, quotas, reviewer_fn=None, now=None) -> ReviewResult:
+    started = time.time()
+    final_review: dict[str, Any] = {}
+    final_chair: dict[str, Any] = {}
+    proxy = None
+    try:
+        run = store.get_run(claim.run_id)
+        rev = review_completed_run(
+            config=dispatcher.config,
+            store=store,
+            run_id=claim.run_id,
+            item=row,
+            base_sha=claim.base_sha,
+            head_sha=claim.head_sha,
+            worktree_path=dispatcher.config.worktrees_root / claim.slug,
+            worker_pool=run["pool"] or None,
+            router=dispatcher.router,
+            quotas=quotas,
+            review_stage=claim.review_stage,
+            round_number=claim.round_number,
+            reviewer_fn=reviewer_fn,
+            record_final_review=lambda **record: final_review.update(record),
+            record_final_chair=lambda **record: final_chair.update(record),
+            now=now,
+        )
+        if not rev.approved and rev.escalated_question:
+            from .proxy import adjudicate_escalation_via_proxy
+
+            proxy = adjudicate_escalation_via_proxy(
+                config=dispatcher.config, store=store, router=dispatcher.router, quotas=quotas,
+                item=row, run_id=claim.run_id, source_role="review_chair",
+                question=rev.escalated_question, recommendation=rev.escalated_recommendation or "",
+                defer_publication=True, now=now,
+            )
+        return ReviewResult(rev, None, final_review, final_chair, proxy, started, time.time())
+    except (subprocess.SubprocessError, RuntimeError, ValueError, OSError) as exc:
+        return ReviewResult(None, exc, {}, {}, None, started, time.time())
+
+
+def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *, now=None):
+    rev_opt, final_review, final_chair = result.outcome, result.final_review, result.final_chair
+    cfg, store = dispatcher.config, dispatcher.store
+    with store.review_application():
+        run_id, item_id, slug = claim.run_id, claim.item, claim.slug
+        wt_path = cfg.worktrees_root / slug
+        head_sha, branch_ref, base_sha = claim.head_sha, claim.branch_ref, claim.base_sha
+        superseded = _review_is_stale(dispatcher, claim, now=now)
         if superseded is not None:
-            outcomes.append({"run_id": run_id, "item": item_id, "state": superseded})
-            continue
+            return {"run_id": run_id, "item": item_id, "state": superseded}
+        run = store.get_run(run_id)
+        row = store.get_item(item_id)
+        observed_head = subprocess.run(
+            ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            capture_output=True, text=True, check=False,
+        )
+        if observed_head.returncode or observed_head.stdout.strip() != head_sha:
+            state = _pause_changed_candidate(store, run,
+                f"pinned={head_sha} observed={observed_head.stdout.strip()}", now=now)
+            return {"run_id": run_id, "item": item_id, "state": state}
+        if rev_opt is not None:
+            spec_sha = row.spec_sha256 or hashlib.sha256(item_id.encode()).hexdigest()
+            expected = (run_id, item_id, spec_sha, rev_opt.diff_sha256, rev_opt.verdict, rev_opt.rejection_reason)
+            actual = tuple(final_review.get(key) for key in
+                           ("run_id", "item", "spec_sha256", "diff_sha256", "verdict", "rejection_reason"))
+            mechanical_rejection = rev_opt.reviewer_pool == "mechanical" and not rev_opt.approved
+            exact_patch = (final_review.get("review_base_sha"), final_review.get("review_head_sha"),
+                           final_review.get("stage")) == (base_sha, head_sha, claim.review_stage)
+            if actual != expected or not (exact_patch or mechanical_rejection):
+                state = _pause_changed_candidate(store, run, "verdict does not match the claimed patch", now=now)
+                return {"run_id": run_id, "item": item_id, "state": state}
+            status = subprocess.run(["git", "-C", str(wt_path), "status", "--porcelain"],
+                                    capture_output=True, text=True, check=False)
+            branch = subprocess.run(["git", "-C", str(wt_path), "symbolic-ref", "-q", "HEAD"],
+                                    capture_output=True, text=True, check=False)
+            observed_branch = branch.stdout.strip() if branch.returncode == 0 else f"refs/heads/factory/{slug}"
+            expected_dirty = mechanical_rejection and rev_opt.reviewer_model == "clean-worktree-gate"
+            observed_dirty_matches = (
+                hashlib.sha256(status.stdout.encode()).hexdigest() == rev_opt.diff_sha256
+                if expected_dirty else not status.stdout.strip()
+            )
+            if status.returncode or not observed_dirty_matches or observed_branch != branch_ref:
+                state = _pause_changed_candidate(store, run,
+                    "worktree or branch changed before review application", now=now)
+                return {"run_id": run_id, "item": item_id, "state": state}
+        # Parts and cost are visible during review. Verdict and Chair guidance
+        # become authoritative only after the claim has been revalidated.
+        if final_chair:
+            store.record_chair_ruling(**final_chair)
+        if final_review:
+            store.record_review(**final_review)
+        w_usage = UsageMetrics(
+            uncached_input_tokens=int(run.get("input_tokens") or 0),
+            cached_tokens=int(run.get("cached_tokens") or 0),
+            cache_write_tokens=int(run.get("cache_write_tokens") or 0),
+            output_tokens=int(run.get("output_tokens") or 0),
+            est_cost_usd=float(run.get("est_cost_usd") or 0.0),
+        )
+        quota_delta = float(run.get("quota_delta_pct") or 0.0)
 
-        if rev_exc is not None or rev_opt is None:
-            exc = rev_exc or RuntimeError("missing review result")
+        if rev_opt is None:
+            exc = result.error or RuntimeError("missing review result")
             store.record_phase_span(
                 run_id=run_id,
                 item=item_id,
                 phase="adversarial_review",
-                started_at=rev_t0,
-                ended_at=rev_t1,
+                started_at=result.started_at,
+                ended_at=result.ended_at,
                 detail=f"reviewer_error:{type(exc).__name__}",
             )
             # Keep the completed candidate owned by this run. A review outage is
             # not a new implementation round; the next tick retries its review.
             store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
-            outcomes.append(
-                {
-                    "run_id": run_id,
-                    "item": item_id,
-                    "state": "reviewing",
-                    "reviewer_error": str(exc)[:200],
-                }
-            )
-            continue
+            return {"run_id": run_id, "item": item_id, "state": "reviewing", "reviewer_error": str(exc)[:200]}
         rev = rev_opt
         if rev.plumbing_failure:
             # No candidate verdict: keep the pinned run so no new round or worker is spent.
-            attempts = sum(
-                1 for r in store.list_reviews(item=item_id)
-                if r["run_id"] == run_id and r["review_head_sha"]
-                and str(r["notes"]).startswith(f"[{rev.plumbing_failure}]")
-            )
+            attempts = store._conn.execute(
+                """SELECT COUNT(*) FROM reviews
+                   WHERE run_id=? AND item=? AND review_head_sha=? AND review_base_sha=? AND spec_sha256=?
+                     AND instr(notes, ?) = 1""",
+                (run_id, item_id, head_sha, base_sha, final_review["spec_sha256"], f"[{rev.plumbing_failure}]"),
+            ).fetchone()[0]
             state = "reviewing"
             if attempts < MAX_RECEIPT_REVIEW_ATTEMPTS:
                 store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
@@ -1001,26 +1164,16 @@ def poll_and_advance_runs(
                     store.update_item_state(item_id, status=state, diagnosis_note=note, now=now)
                 store.add_inbox_event(category="factory_plumbing", item=item_id,
                     summary=note, detail=f"run={run_id} {rev.notes}", now=now)
-            outcomes.append({"run_id": run_id, "item": item_id, "state": state,
-                             "reviewer_error": rev.notes[:200]})
-            continue
+            return {"run_id": run_id, "item": item_id, "state": state, "reviewer_error": rev.notes[:200]}
 
         files_cnt, crates_cnt = summarize_diff_footprint(rev.changed_paths)
-        if not rev.approved and rev.escalated_question:
-            from .proxy import adjudicate_escalation_via_proxy
-
-            p_dec = adjudicate_escalation_via_proxy(
-                config=cfg,
-                store=store,
-                router=dispatcher.router,
-                quotas=quotas,
-                item=row,
-                run_id=run_id,
-                source_role="review_chair",
-                question=rev.escalated_question,
-                recommendation=rev.escalated_recommendation or "",
-                now=now,
-            )
+        if result.proxy is not None:
+            p_dec = result.proxy
+            if p_dec.record_id is not None:
+                with store._conn:
+                    store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                        ("proxy_decided" if p_dec.action == "decide_and_continue" else "parked_for_doug",
+                         p_dec.record_id))
             store.finish_run_record(
                 run_id,
                 status="failed",
@@ -1037,6 +1190,7 @@ def poll_and_advance_runs(
                 est_cost_usd=w_usage.est_cost_usd,
                 now=now,
             )
+            store.release_worktree_lock(slug, run_id=run_id)
             if p_dec.action == "decide_and_continue":
                 store.update_item_state(
                     item_id,
@@ -1056,16 +1210,13 @@ def poll_and_advance_runs(
                     now=now,
                 )
                 next_st = "parked_for_doug"
-            outcomes.append(
-                {
-                    "run_id": run_id,
-                    "item": item_id,
-                    "state": next_st,
-                    "review_verdict": "proxy_decided" if next_st == "queued" else "parked_for_doug",
-                    "rejection_reason": rev.rejection_reason,
-                }
-            )
-            continue
+            return {
+                "run_id": run_id,
+                "item": item_id,
+                "state": next_st,
+                "review_verdict": "proxy_decided" if next_st == "queued" else "parked_for_doug",
+                "rejection_reason": rev.rejection_reason,
+            }
 
         if not rev.approved:
             new_state = dispatcher.complete_run(
@@ -1073,32 +1224,26 @@ def poll_and_advance_runs(
                 exit_code=1,
                 failure_signature=f"review_reject:{rev.rejection_reason}",
                 quota_delta_pct=quota_delta,
-                wall_minutes=wall_minutes,
+                wall_minutes=claim.wall_minutes,
                 input_tokens=w_usage.uncached_input_tokens,
                 cached_tokens=w_usage.cached_tokens,
                 cache_write_tokens=w_usage.cache_write_tokens,
                 output_tokens=w_usage.output_tokens,
                 est_cost_usd=w_usage.est_cost_usd,
-                score_loc_delta=score_loc,
-                rust_loc_delta=rust_loc,
+                score_loc_delta=claim.score_loc,
+                rust_loc_delta=claim.rust_loc,
                 changed_files_count=files_cnt,
                 changed_crates_count=crates_cnt,
                 now=now,
             )
-            outcomes.append(
-                {
-                    "run_id": run_id,
-                    "item": item_id,
-                    "state": new_state,
-                    "review_verdict": rev.verdict,
-                    "rejection_reason": rev.rejection_reason,
-                }
-            )
-            continue
+            return {
+                "run_id": run_id, "item": item_id, "state": new_state,
+                "review_verdict": rev.verdict, "rejection_reason": rev.rejection_reason,
+            }
 
         completed_design_text: str | None = None
         design_approver: str | None = None
-        if is_design_run:
+        if claim.stage == "design":
             md_chunks: list[str] = []
             for cpath in rev.changed_paths:
                 if cpath.endswith(".md"):
@@ -1127,30 +1272,47 @@ def poll_and_advance_runs(
             branch_ref=branch_ref,
             head_sha=head_sha,
             quota_delta_pct=quota_delta,
-            wall_minutes=wall_minutes,
+            wall_minutes=claim.wall_minutes,
             input_tokens=w_usage.uncached_input_tokens,
             cached_tokens=w_usage.cached_tokens,
             cache_write_tokens=w_usage.cache_write_tokens,
             output_tokens=w_usage.output_tokens,
             est_cost_usd=w_usage.est_cost_usd,
-            score_loc_delta=score_loc,
-            rust_loc_delta=rust_loc,
+            score_loc_delta=claim.score_loc,
+            rust_loc_delta=claim.rust_loc,
             changed_files_count=files_cnt,
             changed_crates_count=crates_cnt,
             completed_design_text=completed_design_text,
             design_approved_by=design_approver,
             now=now,
         )
-        outcomes.append(
-            {
-                "run_id": run_id,
-                "item": item_id,
-                "state": new_state,
-                "review_verdict": "approve",
-            }
-        )
+        return {"run_id": run_id, "item": item_id, "state": new_state, "review_verdict": "approve"}
 
-    return outcomes
+
+def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
+    """Run a detached claim, waiting for the launching tick before starting cold review."""
+    from .quota import collect_live_quotas, load_persisted_quotas
+
+    cfg, store = dispatcher.config, dispatcher.store
+    # The inherited open file description keeps ownership through execution and
+    # publication. Process exit releases it even after an abrupt interruption.
+    with os.fdopen(claim_fd, "a") as lock:
+        if not os.path.samestat(os.fstat(claim_fd), claim.lock_path(cfg).stat()):
+            raise ValueError("review claim descriptor does not match the run")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.set_inheritable(claim_fd, False)
+        with dispatch_lock(cfg.state_db_path, legacy_tick=True), store.review_application():
+            if _review_is_stale(dispatcher, claim) is not None:
+                return
+            row = store.get_item(claim.item)
+        quotas = {pool: PoolQuotaSnapshot(**snapshot) for pool, snapshot in load_persisted_quotas(store).items()}
+        if not quotas:
+            quotas = collect_live_quotas(cfg)
+        result = _execute_review(dispatcher, store, claim, row, quotas=quotas)
+        with dispatch_lock(cfg.state_db_path, legacy_tick=True):
+            dispatcher.router.hydrate_from_live_rows(store.query_live_arm_stats())
+            outcome = _apply_review_result(dispatcher, claim, result)
+        print(json.dumps(outcome), flush=True)
 
 
 def review_stem_for_item(item_id: str, repo_root: Path | None = None) -> str:

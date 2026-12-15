@@ -237,9 +237,13 @@ def detect_steward_incidents(
     }
 
     # 1. Runaway / wedged active lanes (inactivity-based for build + hard ceiling backstop)
+    reviewing_items = set()
     for run in store.list_active_runs():
         rid = str(run["run_id"])
         item_id = str(run["item"])
+        if run.get("head_sha"):
+            reviewing_items.add(item_id)
+            continue
         if rid in recently_handled_runs:
             continue
         if (config.effective_runs_dir / rid / "exit.json").is_file():
@@ -329,6 +333,7 @@ def detect_steward_incidents(
         # Never re-run Steward on an item already parked for `[Factory Plumbing]` or whose latest run_id was already diagnosed.
         if (
             row.status == "paused_diagnosis"
+            and row.item not in reviewing_items
             and not (row.park_reason or "").startswith("[Factory Plumbing]")
             and (row.item, "paused_diagnosis") not in recently_handled_items
         ):

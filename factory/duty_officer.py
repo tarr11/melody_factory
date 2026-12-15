@@ -9,7 +9,6 @@ asks the open-ended question: "Are we actually shipping cleanly, and if not, why
 from __future__ import annotations
 
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import json
 import os
@@ -22,7 +21,7 @@ from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
-from .state import FactoryStore
+from .state import FactoryStore, dispatch_lock
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
@@ -291,28 +290,30 @@ def parse_duty_json(
 def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=None) -> tuple[bool, str]:
     """Apply only to the item/run generation inspected before the slow audit."""
     store = dispatcher.store
-    with (dispatcher.config.state_db_path.parent / "tick.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False, f"Deferred pause of {decision.item}: dispatcher tick is busy"
-        target = store.get_item(decision.item)
-        active = [r for r in store.list_active_runs() if r["item"] == decision.item]
-        active_ids = {r["run_id"] for r in active}
-        if target is None or target != items_before.get(decision.item) or active_ids != runs_before.get(decision.item, set()):
-            return False, f"Skipped pause of {decision.item}: item or active runs changed during audit"
-        if target.status == "parked_score_gap":
-            return False, f"Kept {decision.item} in parked_score_gap (avoided superseding active gap recovery)"
-        if target.status not in {"queued", "running", "reviewing", "ready_to_land", "paused_diagnosis"}:
-            return False, f"Skipped pause of {decision.item}: status is {target.status}"
-        if any((dispatcher.config.effective_runs_dir / r["run_id"] / "exit.json").is_file() for r in active):
-            return False, f"Deferred pause of {decision.item}: completed worker awaits review"
-        for run in active:
-            if not dispatcher.stop_run_by_session_id(run["run_id"], now=now):
-                return False, f"Deferred pause of {decision.item}: worker completed before stop"
-        store.update_item_state(decision.item, status="paused_diagnosis",
-            diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}", now=now)
-        return True, f"Paused {decision.item} for intervention"
+    try:
+        with dispatch_lock(dispatcher.config.state_db_path, legacy_tick=True, blocking=False):
+            target = store.get_item(decision.item)
+            active = [r for r in store.list_active_runs() if r["item"] == decision.item]
+            active_ids = {r["run_id"] for r in active}
+            if target is None or target != items_before.get(decision.item) or active_ids != runs_before.get(decision.item, set()):
+                return False, f"Skipped pause of {decision.item}: item or active runs changed during audit"
+            if target.status == "parked_score_gap":
+                return False, f"Kept {decision.item} in parked_score_gap (avoided superseding active gap recovery)"
+            if target.status not in {"queued", "running", "reviewing", "ready_to_land", "paused_diagnosis"}:
+                return False, f"Skipped pause of {decision.item}: status is {target.status}"
+            workers = [run for run in active if not run["head_sha"]]
+            if any((dispatcher.config.effective_runs_dir / r["run_id"] / "exit.json").is_file() for r in workers):
+                return False, f"Deferred pause of {decision.item}: worker exit has not been collected"
+            # Pinned runs have exited. Their review process retains the worktree
+            # until it can discard its verdict against this paused generation.
+            for run in workers:
+                if not dispatcher.stop_run_by_session_id(run["run_id"], now=now):
+                    return False, f"Deferred pause of {decision.item}: worker completed before stop"
+            store.update_item_state(decision.item, status="paused_diagnosis",
+                diagnosis_note=f"[Duty Officer] {decision.diagnosis} | evidence: {decision.evidence}", now=now)
+            return True, f"Paused {decision.item} for intervention"
+    except BlockingIOError:
+        return False, f"Deferred pause of {decision.item}: dispatcher tick is busy"
 
 
 def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *, now=None):
@@ -323,35 +324,34 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
                 store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
                     ("proxy_decided" if proxy.action == "decide_and_continue" else "parked_for_doug", proxy.record_id))
         return True, f"Fleet Proxy decision: {proxy.decision_made}"
-    with (dispatcher.config.state_db_path.parent / "tick.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return False, "Deferred escalation: dispatcher tick is busy"
-        target = store.get_item(decision.item)
-        active = [r for r in store.list_active_runs() if r["item"] == decision.item]
-        if (target is None or target != items_before.get(decision.item)
-                or {r["run_id"] for r in active} != runs_before.get(decision.item, set())
-                or target.status not in {"queued", "paused_diagnosis", "parked_for_doug"}
-                or active):
-            return False, f"Deferred escalation of {decision.item}: item or active runs changed or remain active"
-        continuing = proxy.action == "decide_and_continue"
-        with store._conn:
-            store._conn.execute("BEGIN IMMEDIATE")
-            if store.get_item(decision.item) != target:
-                return False, "Deferred escalation: item changed before commit"
-            store._conn.execute(
-                """UPDATE work_items SET status=?, consecutive_failures=?, park_reason=?,
-                   diagnosis_note=?, updated_at=? WHERE item=?""",
-                ("queued" if continuing else "parked_for_doug",
-                 0 if continuing else target.consecutive_failures,
-                 None if continuing else proxy.decision_made,
-                 f"[Duty Officer -> Proxy]: {proxy.decision_made}",
-                 time.time() if now is None else now, decision.item))
-            if proxy.record_id is not None:
-                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
-                    ("proxy_decided" if continuing else "parked_for_doug", proxy.record_id))
-        return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
+    try:
+        with dispatch_lock(dispatcher.config.state_db_path, legacy_tick=True, blocking=False):
+            target = store.get_item(decision.item)
+            active = [r for r in store.list_active_runs() if r["item"] == decision.item]
+            if (target is None or target != items_before.get(decision.item)
+                    or {r["run_id"] for r in active} != runs_before.get(decision.item, set())
+                    or target.status not in {"queued", "paused_diagnosis", "parked_for_doug"}
+                    or active):
+                return False, f"Deferred escalation of {decision.item}: item or active runs changed or remain active"
+            continuing = proxy.action == "decide_and_continue"
+            with store._conn:
+                store._conn.execute("BEGIN IMMEDIATE")
+                if store.get_item(decision.item) != target:
+                    return False, "Deferred escalation: item changed before commit"
+                store._conn.execute(
+                    """UPDATE work_items SET status=?, consecutive_failures=?, park_reason=?,
+                       diagnosis_note=?, updated_at=? WHERE item=?""",
+                    ("queued" if continuing else "parked_for_doug",
+                     0 if continuing else target.consecutive_failures,
+                     None if continuing else proxy.decision_made,
+                     f"[Duty Officer -> Proxy]: {proxy.decision_made}",
+                     time.time() if now is None else now, decision.item))
+                if proxy.record_id is not None:
+                    store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
+                        ("proxy_decided" if continuing else "parked_for_doug", proxy.record_id))
+            return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
+    except BlockingIOError:
+        return False, "Deferred escalation: dispatcher tick is busy"
 
 
 def _duty_bug_key(diagnosis: str, fix_scope: str) -> str:

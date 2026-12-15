@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 from dataclasses import asdict, replace
 import json
 import os
@@ -16,7 +15,7 @@ from .config import load_config
 from .dispatcher import Dispatcher, _default_is_pgid_alive
 from .quota import collect_live_quotas
 from .spec import validate_acceptance_spec
-from .state import FactoryStore, read_proc_start_ticks
+from .state import FactoryStore, dispatch_lock, read_proc_start_ticks
 from .web import build_status_payload, create_web_server
 
 
@@ -122,6 +121,10 @@ def build_parser() -> argparse.ArgumentParser:
     tick_p.add_argument("--host-overloaded", action=argparse.BooleanOptionalAction, default=None)
     tick_p.add_argument("--sync-land", action="store_true", help="Run batch landing inline instead of backgrounding")
 
+    review_p = sub.add_parser("review-run")
+    review_p.add_argument("--claim-fd", type=int, required=True)
+    review_p.add_argument("--claim", required=True)
+
     land_p = sub.add_parser("land-batch", help="Run serial batch merge + push-gate under SQLite _batch_land lock")
     land_p.add_argument("--lock-run-id", default=None)
 
@@ -221,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
             store = FactoryStore(cfg.state_db_path)
             try:
                 disp = Dispatcher(cfg, store)
-                summary = disp.tick(async_land=True, config_path=resolved_cfg_path)
+                with dispatch_lock(cfg.state_db_path):
+                    summary = disp.tick(async_land=True, background_reviews=True, config_path=resolved_cfg_path)
                 print(json.dumps(asdict(summary), sort_keys=True), flush=True)
             finally:
                 store.close()
@@ -238,8 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "start-learning-period":
             # Serialize the boundary with the deployed dispatcher tick.
-            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 period = store.start_learning_period(args.name, args.reason)
             print(json.dumps(period, indent=2))
             return 0
@@ -251,8 +254,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command in {"register-handoff", "decide-handoff"}:
             from .reviewed_handoffs import register, decide
-            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 if args.command == "register-handoff":
                     result = register(store, json.loads(Path(args.manifest).read_text()),
                                       json.loads(Path(args.review).read_text()))
@@ -263,8 +265,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "retry-gap-recovery":
             from .gap_recovery_state import restart
-            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 restart(store, args.gap_id, args.note, authority_item=args.authority)
             print(f"recovery {args.gap_id} returned to drafting; fresh approvals required")
             return 0
@@ -299,8 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command in {"recover-split-570", "complete-split"}:
             from .retrospective_split import complete_split
             from .split_event_570 import recover_event_570
-            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 result = (recover_event_570(store) if args.command == "recover-split-570"
                           else complete_split(store, cfg.repo_root, args.item, json.loads(Path(args.review).read_text())))
             print(json.dumps(result))
@@ -308,8 +308,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "approve-diagnosis":
             from .retrospective_split import get_split
-            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
+            with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 if get_split(store, args.item):
                     raise ValueError("A split parent requires reviewed completion")
                 store.update_item_state(
@@ -342,7 +341,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "attach-spec":
             raw = Path(args.spec_file).read_text(encoding="utf-8")
             spec = validate_acceptance_spec(raw, approved_by=args.approved_by)
-            store.attach_spec(spec)
+            with dispatch_lock(cfg.state_db_path):
+                store.attach_spec(spec)
             row = store.get_item(spec.item)
             print(
                 f"attached spec: item={spec.item} class={row.task_class if row else spec.melody_class} "
@@ -352,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "attach-design":
             raw_design = Path(args.design_file).read_text(encoding="utf-8")
-            d_sha = store.attach_design(args.item, raw_design, approved_by=args.approved_by)
+            with dispatch_lock(cfg.state_db_path):
+                d_sha = store.attach_design(args.item, raw_design, approved_by=args.approved_by)
             row = store.get_item(args.item)
             print(
                 f"attached design: item={args.item} class={row.task_class if row else ''} "
@@ -366,7 +367,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "approve-spec":
-            spec = store.approve_spec(args.item, args.approved_by)
+            with dispatch_lock(cfg.state_db_path):
+                spec = store.approve_spec(args.item, args.approved_by)
             print(f"approved spec: item={spec.item} by={spec.approved_by} sha256={spec.spec_sha256}")
             return 0
 
@@ -468,12 +470,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "tick":
-            summary = dispatcher.tick(
-                base_sha=args.base_sha,
-                host_overloaded=args.host_overloaded,
-                async_land=not args.sync_land,
-                config_path=resolved_cfg_path,
-            )
+            with dispatch_lock(cfg.state_db_path):
+                summary = dispatcher.tick(
+                    base_sha=args.base_sha,
+                    host_overloaded=args.host_overloaded,
+                    async_land=not args.sync_land,
+                    background_reviews=True,
+                    config_path=resolved_cfg_path,
+                )
             if cfg.piql is not None and cfg.piql.enabled:
                 try:
                     from .piql_share import share_pending_runs_to_piql
@@ -487,6 +491,12 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as p_exc:
                     print(f"warning: piql share failed: {p_exc}", file=sys.stderr)
             print(json.dumps(asdict(summary), indent=2, sort_keys=True))
+            return 0
+
+        if args.command == "review-run":
+            from .worker import ReviewClaim, run_claimed_review
+
+            run_claimed_review(dispatcher, ReviewClaim(**json.loads(args.claim)), args.claim_fd)
             return 0
 
         if args.command == "share-piql":

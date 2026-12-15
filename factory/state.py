@@ -12,7 +12,9 @@ Owns every live and historical fact of the factory:
 
 from __future__ import annotations
 
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+import fcntl
 import json
 from pathlib import Path
 import re
@@ -31,6 +33,19 @@ from .spec import (
 )
 
 _UNSET: Any = object()
+
+
+@contextmanager
+def dispatch_lock(db_path: Path, *, legacy_tick: bool = False, blocking: bool = True):
+    """Serialize dispatch and result application, including ticks launched without flock."""
+    mode = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+    with ExitStack() as stack:
+        # The deployed launcher already holds tick.lock when entering the CLI tick.
+        # External actions take that lock first, then the lock shared by all Python ticks.
+        for name in (("tick.lock", "dispatch.lock") if legacy_tick else ("dispatch.lock",)):
+            lock = stack.enter_context((db_path.parent / name).open("a"))
+            fcntl.flock(lock, mode)
+        yield
 
 VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
 # Review-plumbing failure class; also tags (as "[...]") the review rows it produced.
@@ -716,13 +731,23 @@ CREATE TABLE IF NOT EXISTS completion_handoffs (
 """
 
 
+class _StoreConnection(sqlite3.Connection):
+    defer_transaction_exit = False
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # Review publication commits the verdict and the run transition together.
+        if self.defer_transaction_exit:
+            return False
+        return super().__exit__(exc_type, exc_value, traceback)
+
+
 class FactoryStore:
     """Transactional SQLite store for all factory state."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        self._conn = sqlite3.connect(str(self.db_path), timeout=30.0, factory=_StoreConnection)
         self._conn.row_factory = sqlite3.Row
         from .development_plans import SCHEMA as DEVELOPMENT_PLAN_SCHEMA
         from .retrospective import SCHEMA as RETROSPECTIVE_SCHEMA
@@ -735,6 +760,16 @@ class FactoryStore:
         )
         self._migrate_columns()
         self._conn.commit()
+
+    @contextmanager
+    def review_application(self):
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.defer_transaction_exit = True
+            try:
+                yield
+            finally:
+                self._conn.defer_transaction_exit = False
 
     def _migrate_columns(self) -> None:
         existing_by_table: dict[str, set[str]] = {}
@@ -1793,9 +1828,13 @@ class FactoryStore:
         return [dict(r) for r in rows]
 
     def latest_review_for_item(self, item: str) -> dict[str, Any] | None:
-        """Latest candidate review; receipt-only plumbing rows are not findings to repair."""
+        """Return candidate findings whose run completed review."""
         row = self._conn.execute(
-            "SELECT * FROM reviews WHERE item = ? AND notes NOT LIKE ? ORDER BY id DESC LIMIT 1",
+            """SELECT v.* FROM reviews v LEFT JOIN runs r ON r.run_id = v.run_id
+               WHERE v.item = ? AND v.notes NOT LIKE ?
+                 AND (r.status IS NULL OR (r.status NOT IN ('stopped', 'reviewer_error')
+                      AND (r.status != 'running' OR r.head_sha IS NULL)))
+               ORDER BY v.id DESC LIMIT 1""",
             (item, f"[{REVIEW_RECEIPT_MISSING}]%"),
         ).fetchone()
         return dict(row) if row else None

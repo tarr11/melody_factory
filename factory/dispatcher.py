@@ -532,6 +532,8 @@ class Dispatcher:
             raise ValueError("split slice must dispatch from its required landed base")
         next_round = max(1, row.round_count) if allow_concurrent_race else (row.round_count + 1)
         slug = worktree_slug_override or item_id.lower().replace(".", "-")
+        if any(run["worktree_slug"] == slug and run["head_sha"] for run in self.store.list_active_runs()):
+            raise ValueError(f"worktree {slug!r} is reserved by a completed run")
         worktree_path = self.config.worktrees_root / slug
         if row.pipeline_stage == "design":
             worker_packet = (
@@ -779,11 +781,13 @@ class Dispatcher:
             )
         default_base = cached_default_base[0]
         all_by_id = {it.item: it for it in self.store.list_items()}
-        active_items = {str(r.get("item") or "") for r in self.store.list_active_runs()}
+        active_runs = self.store.list_active_runs()
+        active_items = {r["item"] for r in active_runs}
+        review_worktrees = {r["worktree_slug"] for r in active_runs if r["head_sha"]}
         dispatched_ids: list[str] = []
         from .retrospective import needs_retrospective, run_retrospective_for_run
         for row in eligible:
-            if row.item in active_items:
+            if row.item in active_items or row.item.lower().replace(".", "-") in review_worktrees:
                 continue
             if self.config.reviewer_commands:
                 pending_retro_run = needs_retrospective(self.store, row.item)
@@ -1021,6 +1025,7 @@ class Dispatcher:
         reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
         merge_and_gate_fn: Callable[[list[WorkItemRow]], tuple[int, str | None, list[str], int, int]] | None = None,
         async_land: bool = False,
+        background_reviews: bool = False,
         config_path: Path | None = None,
         now: float | None = None,
     ) -> TickSummary:
@@ -1078,11 +1083,13 @@ class Dispatcher:
                 )
             )
 
-        # Pass 2: Reap exited runs and run cold reviews (concurrently when >= 2 runs finished together).
+        # Pass 2: Reap exited runs and hand off cold reviews in CLI ticks.
         reaped = poll_and_advance_runs(
             self,
             quotas=effective_quotas,
             reviewer_fn=reviewer_fn,
+            background_reviews=background_reviews,
+            config_path=config_path,
             now=now,
         )
 

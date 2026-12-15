@@ -1096,6 +1096,8 @@ def review_completed_run(
     reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
     chair_fn: Callable[[str, WorkItemRow], str] | None = None,
     now: float | None = None,
+    record_final_review: Callable[..., None] | None = None,
+    record_final_chair: Callable[..., None] | None = None,
 ) -> ReviewOutcome:
     """Run mechanical diff checks + cold adversarial diff review and persist to SQLite."""
     if store.db_path.resolve() != config.state_db_path.resolve():
@@ -1109,6 +1111,7 @@ def review_completed_run(
             f"Factory bypass blocked: run_id {run_id!r} is not a Dispatcher-recorded run in {store.db_path}. "
             "Never invoke review_completed_run from ad-hoc scripts outside Dispatcher."
         )
+    finish_review = record_final_review or store.record_review
     t0 = time.time()
     spec_sha = item.spec_sha256 or hashlib.sha256(item.item.encode("utf-8")).hexdigest()
 
@@ -1131,7 +1134,7 @@ def review_completed_run(
             detail="rejected:dirty_worktree",
         )
         notes = "Worker left uncommitted/untracked files in worktree: " + ", ".join(dirty_lines[:8])
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             reviewer_pool="mechanical",
@@ -1196,7 +1199,7 @@ def review_completed_run(
             detail="rejected:empty_diff",
         )
         notes = "Worker produced zero file changes between base_sha and head_sha."
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             reviewer_pool="mechanical",
@@ -1249,7 +1252,7 @@ def review_completed_run(
             detail=f"rejected:{lang_reason}",
         )
         notes = "; ".join(lang_errors)
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             reviewer_pool="mechanical",
@@ -1286,7 +1289,7 @@ def review_completed_run(
     )
     if stub_hits:
         notes = "Static anti-stub gate refused diff: " + "; ".join(stub_hits[:5])
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             reviewer_pool="mechanical",
@@ -1324,7 +1327,7 @@ def review_completed_run(
             ended_at=t_cit1,
             detail="rejected:overengineering",
         )
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             stage=review_stage,
@@ -1360,7 +1363,7 @@ def review_completed_run(
     )
     if citation_errors:
         notes = "Deterministic citation/link gate refused diff: " + "; ".join(citation_errors[:8])
-        store.record_review(
+        finish_review(
             run_id=run_id,
             item=item.item,
             stage=review_stage,
@@ -1423,7 +1426,7 @@ def review_completed_run(
         if eq_rc != 0:
             err_lines = [ln.strip() for ln in eq_out.splitlines() if ln.strip()][:8]
             notes = "Extended quality ratchet refused diff before cold review: " + "; ".join(err_lines)
-            store.record_review(
+            finish_review(
                 run_id=run_id,
                 item=item.item,
                 stage=review_stage,
@@ -1525,7 +1528,7 @@ def review_completed_run(
         development_context = development_review_context(store, config, run_id)
     except ValueError as error:
         notes = str(error)
-        store.record_review(run_id=run_id, item=item.item, reviewer_pool="mechanical",
+        finish_review(run_id=run_id, item=item.item, reviewer_pool="mechanical",
             reviewer_model="development-plan-gate", spec_sha256=spec_sha, diff_sha256=diff_sha256,
             verdict="reject", rejection_reason="unverified_claim", notes=notes, duration_sec=0, now=now)
         return ReviewOutcome(verdict="reject", rejection_reason="unverified_claim", notes=notes,
@@ -1937,7 +1940,7 @@ def review_completed_run(
                 detail=f"{chair_decision.chair_pool}:{chair_decision.chair_model}:{chair_decision.final_verdict}"
                 f"(+{len(chair_decision.upheld)}/-{len(chair_decision.out_of_bounds)})",
             )
-            store.record_chair_ruling(
+            (record_final_chair or store.record_chair_ruling)(
                 run_id=run_id,
                 item=item.item,
                 stage=review_stage,
@@ -2140,7 +2143,7 @@ def review_completed_run(
             raise RuntimeError("candidate changed during independent review")
 
     final_end = time.time()
-    store.record_review(
+    finish_review(
         run_id=run_id,
         item=item.item,
         stage=review_stage,
