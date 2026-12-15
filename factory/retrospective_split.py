@@ -1,0 +1,290 @@
+"""Ordered retrospective slices and the review that closes their parent."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+from typing import Any
+
+from .spec import classify_melody_task, validate_acceptance_spec, verify_untouched_spec
+from .state import FactoryStore, WorkItemRow
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS retrospective_splits (
+    parent TEXT PRIMARY KEY REFERENCES work_items(item),
+    retro_id TEXT NOT NULL,
+    spec_sha TEXT NOT NULL,
+    rejected_head TEXT,
+    rejected_branch TEXT,
+    source_event INTEGER,
+    completion_review_json TEXT
+);
+CREATE TABLE IF NOT EXISTS retrospective_slices (
+    item TEXT PRIMARY KEY REFERENCES work_items(item),
+    parent TEXT NOT NULL REFERENCES retrospective_splits(parent),
+    position INTEGER NOT NULL,
+    spec_sha TEXT NOT NULL,
+    depends_on_json TEXT NOT NULL,
+    UNIQUE(parent, position)
+);
+"""
+
+COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
+_DISPOSITION_ONLY = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
+
+
+def get_slice(store: FactoryStore, item: str) -> sqlite3.Row | None:
+    return store._conn.execute(
+        "SELECT * FROM retrospective_slices WHERE item=?", (item,)
+    ).fetchone()
+
+
+def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
+    return store._conn.execute(
+        "SELECT * FROM retrospective_splits WHERE parent=?", (parent,)
+    ).fetchone()
+
+
+def execute_split_item(
+    store: FactoryStore, parent_item_id: str, slices: list[dict[str, Any]], *, retro_id: str,
+    expected_parent: WorkItemRow | None = None, source_event: int | None = None,
+    rejected_head: str | None = None,
+) -> list[str]:
+    """Validate and install the entire split before exposing any child to dispatch."""
+    if not 2 <= len(slices) <= 5:
+        raise ValueError("A split requires 2–5 slices")
+    ts = time.time()
+    with store._conn:
+        store._conn.execute("BEGIN IMMEDIATE")
+        parent = store.get_item(parent_item_id)
+        prior = get_split(store, parent_item_id)
+        if prior:
+            pins = store._conn.execute(
+                "SELECT item, spec_sha FROM retrospective_slices WHERE parent=? ORDER BY position",
+                (parent_item_id,),
+            ).fetchall()
+            supplied = [(sl["item"], validate_acceptance_spec(sl["spec_text"]).spec_sha256) for sl in slices]
+            if prior["retro_id"] == retro_id and supplied == [(p["item"], p["spec_sha"]) for p in pins]:
+                store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
+                return [p["item"] for p in pins]
+            raise ValueError("Parent already has a recorded split")
+        if (not parent or parent.status not in {"queued", "paused_diagnosis", "paused_escalated", "parked"}
+                or parent.pipeline_stage != "build" or parent.atomic_group
+                or (expected_parent is not None and parent != expected_parent)
+                or store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (parent_item_id,)).fetchone()
+                or store._conn.execute(
+                    "SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')", (parent_item_id,),
+                ).fetchone()):
+            raise ValueError("Split requires an idle, current build parent outside an atomic landing group")
+        if not parent.spec_approved_by or not parent.spec_sha256 or not parent.spec_text:
+            raise ValueError("Split requires the approved parent spec")
+        from .reviewed_handoffs import admission_allowed as handoff_allows
+        if not handoff_allows(store, parent_item_id, landing=False):
+            raise ValueError("A reviewed handoff still controls this parent")
+        verify_untouched_spec(parent.spec_sha256, parent.spec_text)
+        if source_event is not None:
+            event = store._conn.execute("SELECT * FROM inbox_events WHERE id=?", (source_event,)).fetchone()
+            if (not event or not (event["item"] == parent_item_id
+                                  or (event["item"] == "_fleet" and parent_item_id in event["detail"]))
+                    or not re.search(r"\bsplit\b", f"{event['summary']} {event['detail']}", re.IGNORECASE)
+                    or parent.status not in {"paused_diagnosis", "paused_escalated", "parked"}
+                    or not rejected_head or (parent.head_sha and not parent.head_sha.startswith(rejected_head))):
+                raise ValueError("Recovery requires the recorded split decision and rejected parent")
+
+        known = {row.item: row for row in store.list_items()}
+        occupied_slugs = {item.lower().replace(".", "-") for item in known}
+        ids = [sl["item"] for sl in slices]
+        validated = []
+        for position, sl in enumerate(slices):
+            item = ids[position]
+            slug = item.lower().replace(".", "-")
+            if slug in occupied_slugs:
+                raise ValueError(f"Slice {item!r} reuses an existing item or worktree slug")
+            occupied_slugs.add(slug)
+            if _DISPOSITION_ONLY.search(sl["spec_text"]):
+                raise ValueError(f"Slice {item!r} appears to be disposition-only")
+            spec = validate_acceptance_spec(sl["spec_text"], approved_by=f"retro-split:{retro_id}")
+            if spec.item != item or not set(spec.allowed_languages).issubset(parent.allowed_languages):
+                raise ValueError(f"Slice {item!r} changed its item identity or exceeds the parent languages")
+            preceding = [ids[position - 1]] if position else []
+            deps = list(dict.fromkeys([*parent.depends_on, *sl["depends_on"], *preceding]))
+            frontier = list(deps)
+            visited: set[str] = set()
+            while frontier:
+                dep = frontier.pop()
+                if dep in visited or dep in ids[:position]:
+                    continue
+                if dep == parent_item_id or dep not in known:
+                    raise ValueError(f"Slice {item!r} has a missing or circular prerequisite {dep!r}")
+                visited.add(dep)
+                frontier.extend(known[dep].depends_on)
+            validated.append((sl, spec, json.dumps(deps)))
+
+        store._conn.execute(
+            """INSERT INTO retrospective_splits(parent, retro_id, spec_sha, rejected_head, rejected_branch, source_event)
+               VALUES(?,?,?,?,?,?)""",
+            (parent_item_id, retro_id, parent.spec_sha256, parent.head_sha or rejected_head,
+             parent.branch_ref, source_event),
+        )
+        for position, (sl, spec, deps_json) in enumerate(validated):
+            # As in attach_spec, preserve deliberate task classes and classify the generic default.
+            task_class = sl["task_class"]
+            if task_class in {"standard", "single_module_rust"} or "melody_class:" in spec.raw_text:
+                task_class = classify_melody_task(
+                    spec_text=spec.raw_text, allowed_languages=spec.allowed_languages, title=sl["title"],
+                )
+            store._conn.execute(
+                """INSERT INTO work_items(
+                       item,title,tier,task_class,on_milestone,estimated_hours,max_rounds,group_id,group_title,
+                       spec_text,spec_sha256,allowed_languages,spec_approved_by,spec_approved_at,depends_on_json,
+                       requires_landed_dependencies,hold_landing,created_at,updated_at
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""",
+                (spec.item, sl["title"], parent.tier, task_class, parent.on_milestone,
+                 max(1.0, round(parent.estimated_hours / len(slices), 1)), parent.max_rounds, parent.group_id,
+                 parent.group_title, spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages),
+                 spec.approved_by, ts, deps_json, parent.hold_landing, ts, ts),
+            )
+            store._conn.execute(
+                "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
+                (spec.item, parent_item_id, position, spec.spec_sha256, deps_json),
+            )
+
+        store._conn.execute(
+            """UPDATE work_items SET status='paused_escalated', park_reason=?, diagnosis_note=?,
+               depends_on_json=?, updated_at=? WHERE item=?""",
+            (COMPLETION_HOLD, f"[Retrospective split {retro_id}] Ordered slices: {', '.join(ids)}.",
+             json.dumps(list(dict.fromkeys([*parent.depends_on, *ids]))), ts, parent_item_id),
+        )
+        store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
+        store._add_inbox_event_tx(
+            category="needs_you", item=parent_item_id, summary=COMPLETION_HOLD,
+            detail=f"Retrospective {retro_id}. After {ids[-1]} lands, independently review the entire sealed "
+                   f"parent spec ({parent.spec_sha256}) at that landing SHA and record it with complete-split.",
+            push_notify=True, now=ts,
+        )
+    return ids
+
+
+def admission_allowed(store: FactoryStore, item: str) -> bool:
+    # The rejected parent can only be closed via the completion path.
+    if get_split(store, item):
+        return False
+    slice_pin = get_slice(store, item)
+    if not slice_pin:
+        return True
+    row = store.get_item(item)
+    parent = store.get_item(slice_pin["parent"])
+    split = get_split(store, slice_pin["parent"])
+    return bool(
+        row and row.spec_approved_by == f"retro-split:{split['retro_id']}"
+        and row.spec_sha256 == slice_pin["spec_sha"] and row.requires_landed_dependencies
+        and list(row.depends_on) == json.loads(slice_pin["depends_on_json"])
+        and parent and parent.status == "paused_escalated" and parent.park_reason == COMPLETION_HOLD
+        and parent.spec_sha256 == split["spec_sha"] and parent.spec_approved_by
+    )
+
+
+def _master(repo: Path) -> str | None:
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "refs/remotes/origin/master^{commit}"],
+        capture_output=True, text=True,
+    )
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _is_ancestor(repo: Path, ancestor: str, tip: str) -> bool:
+    return subprocess.run(
+        ["git", "-C", str(repo), "merge-base", "--is-ancestor", ancestor, tip],
+        capture_output=True,
+    ).returncode == 0
+
+
+def _landed_sha(store: FactoryStore, pin: sqlite3.Row) -> str | None:
+    child = store.get_item(pin["item"])
+    if not child or child.status != "landed" or child.spec_sha256 != pin["spec_sha"] or not child.head_sha:
+        return None
+    nested = get_split(store, child.item)
+    if nested and nested["completion_review_json"]:
+        review = json.loads(nested["completion_review_json"])
+        if review["landed_sha"] == child.head_sha and review["spec_sha256"] == child.spec_sha256:
+            return child.head_sha
+    receipt = store._conn.execute(
+        """SELECT 1 FROM landings AS l, json_each(l.items_json) AS i
+           WHERE l.gate_exit_code=0 AND l.landed_sha=? AND i.value=? LIMIT 1""",
+        (child.head_sha, child.item),
+    ).fetchone()
+    return child.head_sha if receipt else None
+
+
+def dispatch_base(store: FactoryStore, repo: Path, slice_pin: sqlite3.Row) -> str | None:
+    master = _master(repo)
+    if master is None or slice_pin["position"] == 0:
+        return master
+    predecessor = store._conn.execute(
+        "SELECT * FROM retrospective_slices WHERE parent=? AND position=?",
+        (slice_pin["parent"], slice_pin["position"] - 1),
+    ).fetchone()
+    landed = _landed_sha(store, predecessor) if predecessor else None
+    return landed if landed and _is_ancestor(repo, landed, master) else None
+
+
+def complete_split(
+    store: FactoryStore, repo: Path, parent_id: str, review: dict[str, Any], *, now: float | None = None,
+) -> str:
+    """Record a trusted operator's independent review of the full spec at the final landing."""
+    if (review.get("verdict") != "approve" or review.get("full_spec_verified") is not True
+            or any(not isinstance(review.get(key), str) or not review[key].strip()
+                   for key in ("reviewer", "verification_evidence"))):
+        raise ValueError("An independent approval with full-spec verification evidence is required")
+    ts = time.time() if now is None else now
+    with store._conn:
+        store._conn.execute("BEGIN IMMEDIATE")
+        split = get_split(store, parent_id)
+        parent = store.get_item(parent_id)
+        if not split or not parent or split["spec_sha"] != review.get("spec_sha256"):
+            raise ValueError("Review must cover this split's sealed parent spec")
+        if split["completion_review_json"]:
+            if review == json.loads(split["completion_review_json"]):
+                return str(review["landed_sha"])
+            raise ValueError("Completion decision already recorded")
+        if (parent.status != "paused_escalated" or parent.park_reason != COMPLETION_HOLD
+                or parent.spec_sha256 != split["spec_sha"]
+                or not parent.spec_text or not parent.spec_approved_by):
+            raise ValueError("Parent hold or sealed spec changed")
+        verify_untouched_spec(split["spec_sha"], parent.spec_text)
+        pins = store._conn.execute(
+            "SELECT * FROM retrospective_slices WHERE parent=? ORDER BY position", (parent_id,),
+        ).fetchall()
+        landings = [_landed_sha(store, pin) for pin in pins]
+        final = landings[-1] if landings else None
+        master = _master(repo)
+        if (not final or not master or final != review.get("landed_sha")
+                or not _is_ancestor(repo, final, master)
+                or any(not earlier or not later or earlier == later or not _is_ancestor(repo, earlier, later)
+                       for earlier, later in zip(landings, landings[1:]))):
+            raise ValueError("Review must cover the final landed SHA of the complete slice chain")
+        store._conn.execute(
+            "UPDATE retrospective_splits SET completion_review_json=? WHERE parent=?",
+            (json.dumps(review, sort_keys=True), parent_id),
+        )
+        store._conn.execute(
+            """UPDATE work_items SET status='landed', head_sha=?, park_reason=NULL,
+               diagnosis_note=?, updated_at=? WHERE item=?""",
+            (final, f"Full parent spec verified at {final} by {review['reviewer']}.", ts, parent_id),
+        )
+        store._mark_plan_items_done_tx([parent_id], landed_sha=final, now=ts)
+        store._conn.execute(
+            "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
+            "WHERE item=? AND summary=? AND resolved=0",
+            (f"Verified at {final}", ts, parent_id, COMPLETION_HOLD),
+        )
+        store._add_inbox_event_tx(
+            category="audit", item=parent_id, summary=f"Reviewed split completion at {final}",
+            detail=review["verification_evidence"], push_notify=False, now=ts,
+        )
+    return final

@@ -73,6 +73,14 @@ def build_parser() -> argparse.ArgumentParser:
     diag_p.add_argument("--item", required=True)
     diag_p.add_argument("--note", required=True)
 
+    sub.add_parser("recover-split-570", help="Record the five ordered slices approved in inbox event 570")
+    split_p = sub.add_parser("complete-split", help="Close a split after independent verification of the full parent spec")
+    split_p.add_argument("--item", required=True)
+    split_p.add_argument(
+        "--review", required=True,
+        help="Review JSON with verdict, full_spec_verified, reviewer, verification_evidence, spec_sha256 and landed_sha",
+    )
+
     edge_p = sub.add_parser("set-edges", help="Set depends_on and/or atomic_group DAG edges on a work item")
     edge_p.add_argument("--item", required=True)
     edge_p.add_argument("--depends-on", default=None, help="Comma-separated prerequisite item IDs")
@@ -288,13 +296,28 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hold_landing={not args.release} for {args.item}")
             return 0
 
+        if args.command in {"recover-split-570", "complete-split"}:
+            from .retrospective_split import complete_split
+            from .split_event_570 import recover_event_570
+            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                result = (recover_event_570(store) if args.command == "recover-split-570"
+                          else complete_split(store, cfg.repo_root, args.item, json.loads(Path(args.review).read_text())))
+            print(json.dumps(result))
+            return 0
+
         if args.command == "approve-diagnosis":
-            store.update_item_state(
-                args.item,
-                status="queued",
-                consecutive_failures=0,
-                diagnosis_note=args.note,
-            )
+            from .retrospective_split import get_split
+            with (cfg.state_db_path.parent / "tick.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if get_split(store, args.item):
+                    raise ValueError("A split parent requires reviewed completion")
+                store.update_item_state(
+                    args.item,
+                    status="queued",
+                    consecutive_failures=0,
+                    diagnosis_note=args.note,
+                )
             print(f"re-queued {args.item} with diagnosis_note")
             return 0
 

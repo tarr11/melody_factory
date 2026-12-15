@@ -15,6 +15,7 @@ from typing import Any
 from .config import FactoryConfig
 from .development_plans import obj as extract_json_obj
 from .prompts import render_prompt
+from .retrospective_split import execute_split_item
 from .state import FactoryStore
 
 SCHEMA = """
@@ -288,96 +289,6 @@ def validate_retrospective_payload(
     }
 
 
-_DISPOSITION_ONLY_RE = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
-
-
-def execute_split_item(
-    store: FactoryStore,
-    parent_item_id: str,
-    slices: list[dict[str, Any]],
-    *,
-    retro_id: str,
-) -> list[str]:
-    """Mechanically validate and enqueue bounded child slices under `parent_item_id`."""
-    from .spec import validate_acceptance_spec
-
-    parent = store.get_item(parent_item_id)
-    if parent is None:
-        raise ValueError(f"Unknown parent item {parent_item_id!r}")
-    if parent.requires_spec and not parent.spec_approved_by:
-        raise ValueError("Refusing autonomous split: parent item has no approved spec")
-    if not (2 <= len(slices) <= 5):
-        raise ValueError(f"Autonomous split requires 2-5 slices (got {len(slices)})")
-
-    parent_langs = {lang.strip().lower() for lang in (parent.allowed_languages or ()) if lang.strip()}
-    validated: list[tuple[dict[str, Any], Any]] = []
-    seen_ids: set[str] = {parent_item_id}
-    for sl in slices:
-        sid = sl["item"]
-        if sid in seen_ids:
-            raise ValueError(f"Duplicate or self-referential slice id: {sid!r}")
-        seen_ids.add(sid)
-        if _DISPOSITION_ONLY_RE.search(sl["spec_text"]):
-            raise ValueError(f"Slice {sid!r} appears to be disposition-only/empty-diff")
-        spec = validate_acceptance_spec(sl["spec_text"], approved_by=f"retro-split:{retro_id}")
-        if spec.item != sid:
-            raise ValueError(f"Slice spec item {spec.item!r} does not match slice id {sid!r}")
-        slice_langs = {lang.strip().lower() for lang in (spec.allowed_languages or ()) if lang.strip()}
-        if parent_langs and not slice_langs.issubset(parent_langs):
-            raise ValueError(
-                f"Slice {sid!r} languages {sorted(slice_langs)} exceed parent approved languages {sorted(parent_langs)}"
-            )
-        validated.append((sl, spec))
-
-    parent_deps = list(parent.depends_on)
-    created_ids: list[str] = []
-    for sl, spec in validated:
-        sid = sl["item"]
-        store.upsert_item(
-            sid,
-            sl["title"],
-            tier=parent.tier,
-            task_class=sl["task_class"],
-            requires_spec=True,
-            on_milestone=parent.on_milestone,
-            estimated_hours=max(1.0, round(float(parent.estimated_hours or 2.0) / len(validated), 1)),
-            group_id=parent.group_id,
-            group_title=parent.group_title,
-        )
-        store.attach_spec(spec)
-        slice_deps = list(dict.fromkeys([*parent_deps, *sl["depends_on"]]))
-        store.set_item_edges(sid, depends_on=slice_deps)
-        if parent.requires_landed_dependencies:
-            with store._conn:
-                store._conn.execute(
-                    "UPDATE work_items SET requires_landed_dependencies=1 WHERE item=?",
-                    (sid,),
-                )
-        store.update_item_state(
-            sid,
-            status="queued",
-            diagnosis_note=f"[Retrospective split {retro_id}] Bounded slice of {parent_item_id}.",
-        )
-        created_ids.append(sid)
-
-    new_parent_deps = list(dict.fromkeys([*parent_deps, *created_ids]))
-    store.set_item_edges(parent_item_id, depends_on=new_parent_deps)
-    store.update_item_state(
-        parent_item_id,
-        status="queued",
-        consecutive_failures=0,
-        diagnosis_note=f"[Retrospective split {retro_id}] Split into bounded slices: {', '.join(created_ids)}.",
-    )
-    store.add_inbox_event(
-        category="audit",
-        item=parent_item_id,
-        summary=f"Retrospective split {parent_item_id} into {len(created_ids)} bounded slices: {', '.join(created_ids)}",
-        detail=f"Retrospective {retro_id} automatically decomposed oversized item without paging owner.",
-        push_notify=False,
-    )
-    return created_ids
-
-
 def upsert_synthesized_guidance(
     store: FactoryStore,
     entries: list[dict[str, str]],
@@ -566,6 +477,12 @@ def run_retrospective_for_run(
         active_guidance_text=guidance_text,
     )
 
+    prompt += (
+        "\nFor a split_item, provide 2–5 ordered, independently reviewable code slices in split_slices "
+        "when the evidence supports a bounded plan. Factory dispatches each slice after its predecessor "
+        "lands. It holds the rejected parent and its dependents for full-spec verification at the final "
+        "landing. Use depends_on for additional prerequisites and preserve all existing holds.\n"
+    )
     caller = invoke if invoke is not None else _default_invoke_facilitator
     raw_reply, fac_pool, fac_model = caller(config, store, prompt, run, quotas=quotas)
 
@@ -587,7 +504,7 @@ def run_retrospective_for_run(
             "timeline_json,local_rationality,whys_json,recurrence_count,prior_retro_ids_json,"
             "disposition,disposition_note,actions_json,synthesized_guidance_json,"
             "facilitator_pool,facilitator_model,status,created_at"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'concluded',?)",
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 retro_id,
                 run_id,
@@ -607,6 +524,7 @@ def run_retrospective_for_run(
                 json.dumps(parsed["guidance_synthesis"]),
                 fac_pool,
                 fac_model,
+                "pending_split" if parsed["disposition"] == "split_item" and parsed["split_slices"] else "concluded",
                 ts,
             ),
         )
@@ -622,20 +540,28 @@ def run_retrospective_for_run(
         store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000])
     elif disp == "split_item" and parsed.get("split_slices"):
         try:
-            created = execute_split_item(store, item_id, parsed["split_slices"], retro_id=retro_id)
+            created = execute_split_item(
+                store, item_id, parsed["split_slices"], retro_id=retro_id, expected_parent=row,
+            )
             rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()
             out = dict(rec)
             out["created_slices"] = created
             return out
-        except Exception as exc:
-            store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=f"{note} (auto-split refused: {exc})"[:4000])
-            store.add_inbox_event(
-                category="needs_you",
-                item=item_id,
-                summary=f"Retrospective auto-split refused ({parsed['pattern_key']}): {exc}",
-                detail=note,
-                push_notify=True,
-            )
+        except ValueError as exc:
+            with store._conn:
+                store._conn.execute("BEGIN IMMEDIATE")
+                if store.get_item(item_id) != row:
+                    raise
+                store._conn.execute(
+                    "UPDATE work_items SET status='paused_diagnosis', diagnosis_note=?, updated_at=? WHERE item=?",
+                    (f"{note} (auto-split refused: {exc})"[:4000], ts, item_id),
+                )
+                store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
+                store._add_inbox_event_tx(
+                    category="needs_you", item=item_id,
+                    summary=f"Retrospective auto-split refused ({parsed['pattern_key']}): {exc}",
+                    detail=note, push_notify=True, now=ts,
+                )
     elif disp == "factory_or_harness_fix" and (enable_self_repair or self_repair_fn is not None):
         from .self_repair import execute_factory_self_repair
         sr_caller = self_repair_fn if self_repair_fn is not None else execute_factory_self_repair

@@ -224,6 +224,9 @@ def _approved_build(store, current):
 
 def admission_allowed(store, item, *, landing):
     """Managed authority is additional to ordinary holds, review and DAG gates."""
+    from .retrospective_split import admission_allowed as split_allows
+    if not split_allows(store, item):
+        return False
     for row in store._conn.execute("SELECT * FROM reviewed_handoffs WHERE state NOT IN ('done','superseded')"):
         payload = json.loads(row['payload_json'])
         candidate_ids = [p['item'] for p in payload['candidates']]

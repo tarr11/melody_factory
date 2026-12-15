@@ -39,6 +39,7 @@ from .metrics import (
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .quota import collect_live_quotas
+from .retrospective_split import dispatch_base as split_dispatch_base, get_slice
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
@@ -291,7 +292,10 @@ class Dispatcher:
         all_by_id: dict[str, WorkItemRow],
         default_base_sha: str,
     ) -> str | None:
-        """Return `base_sha` for `row`, or `None` if `>= 2` unlanded predecessors sit on divergent branches."""
+        """Resolve the required start commit, including exact landed bases for split slices."""
+        slice_pin = get_slice(self.store, row.item)
+        if slice_pin:
+            return split_dispatch_base(self.store, self.config.repo_root, slice_pin)
         unlanded_shas: list[str] = []
         for dep in row.depends_on:
             pred = all_by_id.get(dep)
@@ -523,6 +527,9 @@ class Dispatcher:
             for dep in row.depends_on
         ):
             raise ValueError("contract prerequisites must land before dispatch")
+        slice_pin = get_slice(self.store, item_id)
+        if slice_pin and base_sha != split_dispatch_base(self.store, self.config.repo_root, slice_pin):
+            raise ValueError("split slice must dispatch from its required landed base")
         next_round = max(1, row.round_count) if allow_concurrent_race else (row.round_count + 1)
         slug = worktree_slug_override or item_id.lower().replace(".", "-")
         worktree_path = self.config.worktrees_root / slug

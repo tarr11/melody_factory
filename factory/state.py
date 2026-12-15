@@ -726,10 +726,12 @@ class FactoryStore:
         self._conn.row_factory = sqlite3.Row
         from .development_plans import SCHEMA as DEVELOPMENT_PLAN_SCHEMA
         from .retrospective import SCHEMA as RETROSPECTIVE_SCHEMA
+        from .retrospective_split import SCHEMA as RETROSPECTIVE_SPLIT_SCHEMA
         from .self_repair import SELF_REPAIR_SCHEMA
         from .sleep_mode import SLEEP_SCHEMA
         self._conn.executescript(
-            SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA + RETROSPECTIVE_SCHEMA + SELF_REPAIR_SCHEMA + SLEEP_SCHEMA
+            SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA + RETROSPECTIVE_SCHEMA + RETROSPECTIVE_SPLIT_SCHEMA
+            + SELF_REPAIR_SCHEMA + SLEEP_SCHEMA
         )
         self._migrate_columns()
         self._conn.commit()
@@ -4007,23 +4009,28 @@ class FactoryStore:
         if not items:
             return 0
         ts = time.time() if now is None else now
+        with self._conn:
+            return self._mark_plan_items_done_tx(items, landed_sha=landed_sha, now=ts)
+
+    def _mark_plan_items_done_tx(
+        self, items: list[str] | tuple[str, ...], *, landed_sha: str | None, now: float,
+    ) -> int:
         note = f"landed {landed_sha[:10]}" if landed_sha else "landed"
         updated = 0
-        with self._conn:
-            for item_id in items:
-                cur = self._conn.execute(
-                    """
-                    UPDATE plan_items
-                    SET state = 'done',
-                        remaining_low = 0,
-                        remaining_high = 0,
-                        plan_review_cell = CASE WHEN plan_review_cell = '' THEN ? ELSE plan_review_cell END,
-                        updated_at = ?
-                    WHERE item_id = ?
-                    """,
-                    (note, ts, item_id),
-                )
-                updated += int(cur.rowcount or 0)
+        for item_id in items:
+            cur = self._conn.execute(
+                """
+                UPDATE plan_items
+                SET state = 'done',
+                    remaining_low = 0,
+                    remaining_high = 0,
+                    plan_review_cell = CASE WHEN plan_review_cell = '' THEN ? ELSE plan_review_cell END,
+                    updated_at = ?
+                WHERE item_id = ?
+                """,
+                (note, now, item_id),
+            )
+            updated += int(cur.rowcount or 0)
         return updated
 
     def plan_registry_counts(self) -> dict[str, int]:

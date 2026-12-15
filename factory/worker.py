@@ -1397,12 +1397,15 @@ def build_real_merge_and_gate_fn(
                     return (1, None, [], 0, 0)
 
         # Step 2: Apply each ready item's verified diff onto the candidate branch
+        from .retrospective_split import get_slice
         for row in ready_rows:
             _diff_base, patch_bytes, _item_paths = item_diffs[row.item]
             if not patch_bytes.strip():
                 return (1, None, [], 0, 0)
+            # A split slice's landed hunks must match its independently reviewed patch.
+            apply_args = [] if get_slice(store, row.item) else ["--3way"]
             apply_proc = subprocess.run(
-                ["git", "-C", str(cand_wt), "apply", "--index", "--3way", "-"],
+                ["git", "-C", str(cand_wt), "apply", "--index", *apply_args, "-"],
                 input=patch_bytes,
                 capture_output=True,
                 check=False,

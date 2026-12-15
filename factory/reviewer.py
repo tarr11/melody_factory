@@ -2014,8 +2014,11 @@ def review_completed_run(
     # A compacted overview (including a Chair ruling) cannot attest to omitted bodies.
     # Git-SHA-verified byte-identical moves/copies (`rename_compacted`) omit zero changed lines,
     # so only require chunked part review when substantive hunks were omitted, truncated, or spot-checked.
+    from .retrospective_split import get_slice
+    split_slice = get_slice(store, item.item) is not None
     needs_part_review = (
-        review_diff != rename_compacted
+        split_slice
+        or review_diff != rename_compacted
         or len(review_diff) > MAX_REVIEW_DIFF_CHARS
         or any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
     )
@@ -2026,7 +2029,7 @@ def review_completed_run(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
                 round_number=round_number,
             )
-            if part_reviewer is None:
+            if part_reviewer is None or (split_slice and part_reviewer[0] in _vendor_family_pools(worker_pool)):
                 raise RuntimeError("no independent reviewer for omitted changes")
 
         def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
@@ -2035,7 +2038,7 @@ def review_completed_run(
                 part_path.write_text(part_prompt, encoding="utf-8")
                 return _invoke_tracked_reviewer(
                     part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
-                    role_cls=review_stage, suffix=f"_{label}",
+                    role_cls=review_stage, suffix=f"_{label}", in_worker_thread=True,
                 )
             started = time.monotonic()
             reply, usage = unwrap_cli_output_and_usage(
@@ -2044,7 +2047,8 @@ def review_completed_run(
             )
             return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
 
-        parts = list(enumerate(_review_parts(rename_compacted, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1))
+        part_diff = unified_diff if split_slice else rename_compacted
+        parts = list(enumerate(_review_parts(part_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1))
         batch_size = 4 if reviewer_fn is None else 1
 
         def _eval_part(
@@ -2081,6 +2085,8 @@ def review_completed_run(
             tag = ""
             part_plumbing: str | None = None
             spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
+            if split_slice and pool in _vendor_family_pools(worker_pool):
+                raise RuntimeError("split slice part review requires a different vendor from the worker")
             if part_verdict == "approve" and (state != "ok" or spot_checked):
                 part_verdict, part_reason = "reject", "unverified_claim"
                 part_notes = (

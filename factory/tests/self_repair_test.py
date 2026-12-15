@@ -140,7 +140,7 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         created = retro.execute_split_item(self.store, "big-item", good_slices, retro_id="retro-1")
         self.assertEqual(created, ["big-item-S1", "big-item-S2"])
         parent = self.store.get_item("big-item")
-        self.assertEqual(parent.status, "queued")
+        self.assertEqual(parent.status, "paused_escalated")
         self.assertIn("big-item-S1", parent.depends_on)
         self.assertIn("big-item-S2", parent.depends_on)
         s1 = self.store.get_item("big-item-S1")
