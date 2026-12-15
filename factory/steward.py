@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
+from .cargo_placement import find_local_cargo_bypass
 from .config import FactoryConfig
 from .prompts import render_prompt
 from .reviewer import _invoke_one_cli_reviewer
@@ -218,17 +219,18 @@ def detect_steward_incidents(
     build_max_min: float = 180.0,
     build_idle_max_min: float = 20.0,
 ) -> list[StewardIncident]:
-    """Scan SQLite in <1ms for anomalies requiring Steward intervention."""
+    """Find anomalies requiring Steward intervention in Factory state and local process evidence."""
     ts = time.time() if now is None else now
     incidents: list[StewardIncident] = []
     seen_items: set[str] = set()
 
     # Cooldown guard: do not re-trigger Steward on the exact same run_id or item within 120s
     recent_actions = store.list_steward_actions(limit=40)
+    # Fleet actions use a separate cooldown even when they cite a particular run.
     recently_handled_runs = {
         str(a["run_id"])
         for a in recent_actions
-        if a.get("run_id") and (ts - float(a.get("created_at") or 0.0)) < 600.0
+        if a.get("run_id") and a["item"] != "_fleet" and (ts - float(a.get("created_at") or 0.0)) < 600.0
     }
     recently_handled_items = {
         (str(a["item"]), str(a["incident_kind"]))
@@ -483,7 +485,7 @@ def detect_steward_incidents(
                     )
                 )
 
-        # 5c. Local coordinator VM overloaded while SSH offload hosts sit idle (workers bypassing cargo-on-pc.sh)
+        # 5c. Confirm an SSH-assigned worker is compiling on the overloaded coordinator.
         local_samp = host_samples.get("local")
         if (
             active_runs
@@ -499,15 +501,20 @@ def detect_steward_incidents(
                 if float(host_samples[s.host_id].get("load_1m") or 0.0) < 2.0
             ]
             if l_load >= max(8.0, l_cpus * 0.75) and idle_ssh:
-                incidents.append(
-                    StewardIncident(
-                        kind="local_cargo_bleed",
-                        item="_fleet",
-                        run_id=None,
-                        summary=f"Local host load_1m={l_load:.1f} ({int(l_cpus)} CPUs) while SSH offload host(s) {idle_ssh} sit idle (<2.0 load)",
-                        severity_round=2,
+                bypass = find_local_cargo_bypass(config.effective_runs_dir, active_runs)
+                if bypass is not None:
+                    incidents.append(
+                        StewardIncident(
+                            kind="local_cargo_bleed",
+                            item="_fleet",
+                            run_id=bypass.run_id,
+                            summary=(f"rustc PID {bypass.compiler_pid} is compiling on the coordinator for "
+                                     f"{bypass.item} (run {bypass.run_id}). Its placement receipt "
+                                     f"{bypass.placement_receipt} specifies SSH-only via {bypass.hosts_config}. "
+                                     f"Local load_1m={l_load:.1f} ({int(l_cpus)} CPUs), idle SSH hosts {idle_ssh}"),
+                            severity_round=2,
+                        )
                     )
-                )
 
     # 5d. Systemic wall-limit churn (>= 4 runaway_lane stops in 6h across the fleet, with >=1 new since last churn)
     if "wall_limit_churn" not in recently_handled_fleet:

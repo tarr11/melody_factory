@@ -19,6 +19,7 @@ from typing import Any, Callable
 import uuid
 
 from .bandit import BanditRouter, PoolQuotaSnapshot, RoutingChoice
+from .cargo_placement import record_cargo_placement
 from .config import FactoryConfig, StaleConfigurationError
 from .exceptions import (
     EscalateAction,
@@ -605,6 +606,7 @@ class Dispatcher:
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
+        selected_hosts = None
 
         if launcher is not None:
             cmd = cmd_builder(row, routing, worktree_path) if cmd_builder else ["worker-launcher"]
@@ -615,7 +617,7 @@ class Dispatcher:
             worktree_path.mkdir(parents=True, exist_ok=True)
             cmd = cmd_builder(row, routing, worktree_path)
             worker_env = dict(os.environ)
-            self._apply_offload_host_env(worker_env, slug)
+            selected_hosts = self._apply_offload_host_env(worker_env, slug)
             self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
@@ -686,7 +688,7 @@ class Dispatcher:
                 brief_path=brief_path,
             )
             worker_env = dict(os.environ)
-            self._apply_offload_host_env(worker_env, slug)
+            selected_hosts = self._apply_offload_host_env(worker_env, slug)
             self.config.ensure_current_source()
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
@@ -724,6 +726,8 @@ class Dispatcher:
                 detail=base_sha[:12],
             )
 
+        if selected_hosts:
+            record_cargo_placement(log_path.parent, selected_hosts)
         snap_q = quotas.get(routing.arm.pool)
         self.store.record_run_start(
             run_id=run_id,
