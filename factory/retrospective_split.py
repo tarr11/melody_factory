@@ -302,6 +302,7 @@ def complete_split(
 ) -> str:
     """Record a validated independent review of the full spec at the final landing."""
     from .split_review import validate_split_approval
+    from .split_review_cargo import required_cargo_checks
 
     if (not isinstance(review, dict) or review.get("verdict") != "approve"
             or review.get("full_spec_verified") is not True
@@ -327,7 +328,8 @@ def complete_split(
         if not chain or chain[-1][1] != review.get("landed_sha"):
             raise ValueError("Review must cover the final landed SHA of the complete slice chain")
         final = chain[-1][1]
-        validate_split_approval(store, config, split["spec_sha"], chain, review)
+        required = required_cargo_checks(parent_id, parent.spec_text) if not completed else ()
+        validate_split_approval(store, config, split["spec_sha"], chain, review, required_checks=required)
         if completed:
             return final
         store._conn.execute(

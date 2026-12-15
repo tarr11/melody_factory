@@ -5,12 +5,15 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import fcntl
+from functools import lru_cache
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from typing import TYPE_CHECKING
 
@@ -24,7 +27,10 @@ from .reviewer import (
     decode_reviewer_json, select_cross_vendor_reviewer, validate_reviewer_verdict, warn_large_review_diff,
 )
 from .spec import verify_untouched_spec
-from .split_review_cargo import ensure_required_cargo_checks, matching_cargo_results
+from .split_review_cargo import (
+    CLOSURE_PARENT, _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
+    missing_cargo_checks, required_cargo_checks,
+)
 from .state import FactoryStore, dispatch_lock
 from .usage import unwrap_cli_output_and_usage
 from .worker import file_claim_held, launch_claimed_role
@@ -51,6 +57,25 @@ def _review_enabled(dispatcher: Dispatcher) -> bool:
             and not dispatcher.is_global_hold() and not dispatcher.is_sleep_active())
 
 
+@lru_cache(maxsize=16)
+def _landed_fingerprint(repo: Path, head: str) -> str:
+    with TemporaryDirectory(prefix="split-review-fingerprint-") as tmp:
+        with _pinned_worktree(repo, Path(tmp) / "checkout", head) as checkout:
+            _verify_checkout(checkout, head)
+            return _capture_fingerprint(checkout)
+
+
+def _has_new_cargo_evidence(config, parent, head, rejection):
+    required = required_cargo_checks(parent.item, parent.spec_text)
+    candidates = [receipt for receipt in cargo_receipts(
+        cargo_offload_dir(config), config.repo_root, head, after=rejection["created_at"],
+    ) if receipt.exit_code == 0 and (not required or receipt.args in required)]
+    if not candidates:
+        return False
+    fingerprint = _landed_fingerprint(config.repo_root, head)
+    return any(receipt.fingerprint == fingerprint for receipt in candidates)
+
+
 def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None, replay: bool = False):
     if not _review_enabled(dispatcher):
         return
@@ -73,26 +98,31 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         if not chain:
             continue
         head = chain[-1][1]
-        if store._conn.execute(
-            "SELECT 1 FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=?",
+        reviews = store._conn.execute(
+            "SELECT id, verdict, notes, created_at FROM reviews "
+            "WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id LIMIT 2",
             (parent, STAGE, spec, head),
-        ).fetchone():
-            continue
+        ).fetchall()
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
-        if replay or now >= float(retry_at):
-            yield store.get_item(parent), chain
+        if not replay and now < float(retry_at):
+            continue
+        item = store.get_item(parent)
+        if len(reviews) > 1 or (reviews and (replay or reviews[0]["verdict"] != "reject"
+                                            or not _has_new_cargo_evidence(dispatcher.config, item, head, reviews[0]))):
+            continue
+        yield item, chain, reviews[0] if reviews else None
 
 
 def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, now: float | None = None) -> bool:
     """Reconcile persisted landings each tick, including after a dispatcher restart."""
-    ready = next(_pending(dispatcher, time.time() if now is None else now), None)
-    if ready is None:
-        return False
-    parent, chain = ready
     try:
+        ready = next(_pending(dispatcher, time.time() if now is None else now), None)
+        if ready is None:
+            return False
+        parent, chain, _ = ready
         return launch_claimed_role(dispatcher.config, config_path, _claim_path(dispatcher.store),
                                    ["review-split", "--parent", parent.item, "--landed-sha", chain[-1][1]])
-    except OSError as exc:
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"warning: split review launch failed: {exc}", file=sys.stderr, flush=True)
         return False
 
@@ -172,8 +202,9 @@ def _part_receipt(spec, head, diff_sha, offset, body):
     return hashlib.sha256(f"{spec}:{head}:{diff_sha}:{offset}:{body}".encode()).hexdigest()
 
 
-def _full_spec_receipt(parts):
-    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+def _full_spec_receipt(parts, cargo_results=()):
+    payload = {"parts": parts, "cargo_results": cargo_results} if cargo_results else parts
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
@@ -196,7 +227,7 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
             "notes": notes, "receipt": receipt}
 
 
-def validate_split_approval(store, config, spec, chain, review):
+def validate_split_approval(store, config, spec, chain, review, *, required_checks=()):
     """Check an approval against the same patch and receipts used by the independent reviewer."""
     repo = config.repo_root
     gates = list(_gate_ranges(store, repo, chain))
@@ -231,7 +262,18 @@ def validate_split_approval(store, config, spec, chain, review):
         check_receipt(part, _part_receipt(spec, head, diff_sha, offset, body), label)
         if type(part.get("offset")) is not int or part["offset"] != offset:
             raise ValueError(f"Incorrect offset for {label}")
-    check_receipt(review, _full_spec_receipt(parts), "full-spec verdict")
+    cargo_results = review.get("cargo_results", [])
+    if not isinstance(cargo_results, list) or any(
+        not isinstance(result, dict) or result.get("head") != head
+        or not re.fullmatch(r"[0-9a-f]{64}", str(result.get("source_fingerprint", "")))
+        for result in cargo_results
+    ):
+        raise ValueError("Invalid Cargo evidence for the pinned landed revision")
+    if missing_cargo_checks(required_checks, cargo_results):
+        raise ValueError("Full-spec approval requires matching Cargo receipts and named test results")
+    if required_checks and {r["source_fingerprint"] for r in cargo_results} != {_landed_fingerprint(repo, head)}:
+        raise ValueError("Full-spec approval requires Cargo evidence from the clean landed source")
+    check_receipt(review, _full_spec_receipt(parts, cargo_results), "full-spec verdict")
     if review.get("verification_evidence") != review["notes"]:
         raise ValueError("Full-spec verification evidence must match the final review notes")
 
@@ -269,7 +311,7 @@ def _verify_checkout(checkout, revision):
         raise ValueError("Pinned checkout changed during split review")
 
 
-def _review(dispatcher, parent, chain, run_dir):
+def _review(dispatcher, parent, chain, run_dir, *, prior=None):
     store, repo = dispatcher.store, dispatcher.config.repo_root
     cfg, gates, diff_sha, chunks, paths = _review_inputs(dispatcher, parent, chain, run_dir.name)
     base, head = gates[0]["base"], chain[-1][1]
@@ -301,11 +343,20 @@ def _review(dispatcher, parent, chain, run_dir):
         (parent.item, COMPLETION_HOLD),
     ).fetchone()
     event_context = f"Completion hold inbox event: {event['id']}\n" if event else ""
-    with (_pinned_worktree(repo, run_dir / "candidate", head) as checkout,
+    prior_context = (f"Prior rejected review #{prior['id']} (historical finding): {prior['notes']}\n"
+                     "Verify the finding directly against current evidence and the pinned source.\n") if prior else ""
+    # The production runner admits linked worktrees under .claude/worktrees.
+    candidate = run_dir / ".claude" / "worktrees" / run_dir.name
+    with (_pinned_worktree(repo, candidate, head) as checkout,
           _pinned_worktree(repo, run_dir / "base", base) as base_checkout):
+        _verify_checkout(checkout, head)
+        required = required_cargo_checks(parent.item, parent.spec_text)
+        cargo_results = ensure_required_cargo_checks(cfg, checkout, head, required, run_dir / "cargo-logs")
+        _verify_checkout(checkout, head)
+        (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context = (
             f"Independent retrospective split completion review of {parent.item}.\n"
-            f"{event_context}"
+            f"{event_context}{prior_context}"
             f"Sealed spec SHA-256: {parent.spec_sha256}\nReview base: {base}\nLanded SHA: {head}\n"
             f"Combined patch SHA-256: {diff_sha}\nRead-only checkout of landed SHA: {checkout}\n"
             f"Ordered slices and landing SHAs: {json.dumps(chain)}\n"
@@ -346,17 +397,18 @@ def _review(dispatcher, parent, chain, run_dir):
                 f"{body}\n"
             ), receipt)
             parts.append({"offset": offset, **result})
-            if result["verdict"] == "reject":
-                break
+        rejection = next((part for part in parts if part["verdict"] == "reject"), None)
+        if rejection:
+            result = rejection
         else:
             _verify_checkout(base_checkout, base)
             _verify_checkout(checkout, head)
-            offload_dir = cfg.cargo_offload_dir or Path.home() / ".cache" / "melody-cargo-offload"
-            cargo_results = matching_cargo_results(offload_dir, checkout, head)
-            cargo_results = ensure_required_cargo_checks(
-                offload_dir, checkout, head, parent.spec_text, cargo_results,
-            )
             part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
+            privacy_checks = (
+                "Check the named refs.rs compile-fail doctest results against the claimed skips. "
+                "Check separately for the OccurrenceDeclarationId sibling probe and rewrite privacy probes "
+                "in source, and identify any uncovered privacy boundary.\n"
+            ) if parent.item == CLOSURE_PARENT else ""
             result = ask("full-spec", (
                 "Verify every parent acceptance criterion and non-goal against the slices in combination "
                 "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "
@@ -367,13 +419,14 @@ def _review(dispatcher, parent, chain, run_dir):
                 f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
+                f"{privacy_checks}"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-            ), _full_spec_receipt(parts), full=True)
+            ), _full_spec_receipt(parts, cargo_results), full=True)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
     return {**result, "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
-            "diff_sha256": diff_sha, "parts": parts, "gated_ranges": gates,
+            "diff_sha256": diff_sha, "parts": parts, "gated_ranges": gates, "cargo_results": cargo_results,
             "completion_event_id": event["id"] if event else None,
             "full_spec_verified": result["verdict"] == "approve",
             "verification_evidence": result["notes"]}
@@ -389,8 +442,18 @@ def _resolve_unavailable(store, parent_id, head):
         )
 
 
-def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result):
+def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
     pool, model, effort = result["reviewer"].split(":", 2)
+    detail = f"Sealed spec {parent.spec_sha256}\n{result['notes']}"
+    if cargo_evidence:
+        detail += f"\nSource-matched Cargo evidence: {cargo_evidence}"
+    if parent.item == CLOSURE_PARENT:
+        detail += (
+            "\nRoute uncovered privacy cases to one independently reviewed test-only slice. "
+            "Cover OccurrenceDeclarationId alongside ExportDeclarationId in canonical/refs.rs and add "
+            "privacy probes for any uncovered rewrite boundaries. Verify the intended privacy errors and "
+            "the existing authorized callers. The full parent spec still requires approval."
+        )
     with store.review_application():
         store.record_review(run_id=run_id, item=parent.item, stage=STAGE,
                             reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
@@ -400,7 +463,7 @@ def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result):
                             notes=result["notes"], duration_sec=0, update_item_verdict=False)
         store.add_inbox_event(category="needs_you", item=parent.item,
                               summary=f"{COMPLETION_REPAIR} {head}",
-                              detail=f"Sealed spec {parent.spec_sha256}\n{result['notes']}", push_notify=True)
+                              detail=detail, push_notify=True)
         _resolve_unavailable(store, parent.item, head)
 
 
@@ -413,7 +476,7 @@ def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
             target = next(_pending(dispatcher, time.time(), parent_id=parent_id, replay=True), None)
             if target is None or target[1][-1][1] != landed_sha:
                 raise ValueError("Replay requires a pending split review at the pinned landed SHA")
-            parent, chain = target
+            parent, chain, _ = target
             run_id = f"split-review-{parent.spec_sha256}-{landed_sha}"
             cfg, gates, diff_sha, chunks, _ = _review_inputs(dispatcher, parent, chain, run_id)
             saved_parts = responses.get("parts") if isinstance(responses, dict) else None
@@ -450,15 +513,16 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
             target = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
         if target is None:
             return
-        parent, chain = target
+        parent, chain, prior = target
         spec, head = parent.spec_sha256, chain[-1][1]
         if head != landed_sha:
             return
-        run_dir = dispatcher.config.effective_runs_dir / f"split-review-{spec}-{head}"
+        suffix = f"-after-{prior['id']}" if prior else ""
+        run_dir = dispatcher.config.effective_runs_dir / f"split-review-{spec}-{head}{suffix}"
         unavailable = f"Split completion review unavailable at {head}"
         try:
             run_dir.mkdir(parents=True, exist_ok=True)
-            decision = _review(dispatcher, parent, chain, run_dir)
+            decision = _review(dispatcher, parent, chain, run_dir, prior=prior)
 
             with dispatch_lock(store.db_path, legacy_tick=True):
                 current = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
@@ -469,7 +533,8 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
                     _resolve_unavailable(store, parent_id, head)
                 else:
                     _record_rejection(store, parent, run_dir.name, head=head, base=decision["base_sha"],
-                                      diff_sha=decision["diff_sha256"], result=decision)
+                                      diff_sha=decision["diff_sha256"], result=decision,
+                                      cargo_evidence=run_dir / "cargo-evidence.json")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             with dispatch_lock(store.db_path, legacy_tick=True):
                 with store.review_application():

@@ -102,6 +102,7 @@ class FactoryConfig:
     reviewer_models: dict[str, tuple[str, str]] = field(default_factory=dict)
     piql: PiqlConfig | None = None
     cargo_log_archive_dir: Path | None = None
+    cargo_runner: Path | None = None
     _source_path: Path | None = field(default=None, repr=False, compare=False)
     _source_sha256: str | None = field(default=None, repr=False, compare=False)
 
@@ -439,6 +440,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         sleep_max_cleanup_items=max(0, min(2, int(data.get("sleep_max_cleanup_items", 2)))),
         cargo_offload_dir=resolve_optional_path("cargo_offload_dir"),
         cargo_log_archive_dir=resolve_optional_path("cargo_log_archive_dir"),
+        cargo_runner=resolve_optional_path("cargo_runner"),
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),
         deferred_check_cmd=tuple(raw_def_cmd),

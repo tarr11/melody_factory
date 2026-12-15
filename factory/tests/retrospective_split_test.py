@@ -8,12 +8,13 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 from factory.bandit import PoolQuotaSnapshot
 from factory.cli import main
-from factory.config import FactoryConfig, PoolConfig
+from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split, landed_chain
@@ -21,7 +22,7 @@ from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
 from factory.split_review import STAGE, _claim_path, _review, run_claimed_split_review, schedule_split_review
-from factory.split_review_cargo import _capture_fingerprint
+from factory.split_review_cargo import WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks
 from factory.state import FactoryStore
 
 
@@ -289,7 +290,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertEqual(calls[-1].strip(), self.git("diff", "--no-renames", self.master, sha))
 
-    def landed_review_fixture(self, parent=PARENT):
+    def landed_review_fixture(self, parent=PARENT, *, files_per_slice=(17, 17, 17)):
         self.cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
         self.dispatcher = Dispatcher(self.cfg, self.store)
         for item, status, hold in (
@@ -313,7 +314,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         for index, item in enumerate(children):
             self.store.record_run_start(run_id=item, item=item, worktree_slug=item, round_number=1,
                                         arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123)
-            for path in range(17):
+            for path in range(files_per_slice[index]):
                 (self.repo / f"slice-{index}-{path:02}.rs").write_text(
                     f"// slice {index}, file {path}\n" + "// covered change\n" * 150
                 )
@@ -412,6 +413,19 @@ class RetrospectiveSplitTests(unittest.TestCase):
             with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
                 run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
 
+    def cargo_receipt(self, job, head, fingerprint, args, *, checkout=None, incomplete=False, exit_code=0):
+        path = self.cfg.cargo_offload_dir / "requests" / "caller" / job / "request.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "phase": "terminal", "head": head, "args": list(args), "result": exit_code,
+            "fingerprint": fingerprint, "repo": str(checkout) if checkout is not None else None,
+            "receipt": {
+                "cleanup": "finished", "status_code": exit_code, "evidence": {"retained_at": time.time()},
+                "result": {"code": exit_code, "outcome": "completed", "incomplete": incomplete},
+                "submission": {"head": head, "args": list(args), "fingerprint": fingerprint},
+            },
+        }))
+
     def test_final_landing_and_restart_schedule_a_single_full_review(self):
         holds, last, head = self.landed_review_fixture()
         fingerprint = _capture_fingerprint(self.repo)
@@ -422,16 +436,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             ("dirty-capture", head, "0" * 64, False),
             ("interrupted", head, fingerprint, True),
         ):
-            path = self.cfg.cargo_offload_dir / "requests" / "caller" / job / "request.json"
-            path.parent.mkdir(parents=True)
-            path.write_text(json.dumps({
-                "phase": "terminal", "head": revision, "args": args, "result": 0, "fingerprint": capture,
-                "receipt": {
-                    "cleanup": "finished", "status_code": 0,
-                    "result": {"code": 0, "outcome": "completed", "incomplete": incomplete},
-                    "submission": {"head": revision, "args": args, "fingerprint": capture},
-                },
-            }))
+            self.cargo_receipt(job, revision, capture, args, incomplete=incomplete)
         with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
             result = self.dispatcher.tick(
                 quotas=self.quotas, merge_and_gate_fn=lambda rows: (0, head, [], 0, 0),
@@ -461,11 +466,12 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertEqual("".join(bodies), expected)
                 self.assertGreaterEqual(len(bodies), 3)
                 self.assertIn("Verify every parent acceptance criterion", prompt)
-                base_checkout = checkout.parent / "base"
+                run_dir = kwargs["prompt_path"].parent
+                base_checkout = run_dir / "base"
                 self.assertIn(str(base_checkout), prompt)
                 self.assertEqual((base_checkout / "compiler.rs").read_text(), "fn before() {}\n")
                 self.assertFalse((base_checkout / "slice-0-00.rs").exists())
-                self.assertIn(str(checkout.parent / "part-1.md"), prompt)
+                self.assertIn(str(run_dir / "part-1.md"), prompt)
                 cargo = next(line for line in prompt.splitlines() if line.startswith("Completed Cargo runner results"))
                 self.assertEqual(json.loads(cargo.split(": ", 1)[1]), [
                     {"job": "matched", "head": head, "args": args, "exit_code": 0,
@@ -524,6 +530,67 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
+    def test_new_source_matched_evidence_permits_one_fresh_review_of_all_28_files(self):
+        holds, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        args = ["test", "-p", "compiler", "--doc"]
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("old", head, fingerprint, args)
+        prior = self.store.record_review(
+            run_id="original", item=PARENT, stage=STAGE, reviewer_pool="agy", reviewer_model="reviewer",
+            spec_sha256=self.spec.spec_sha256, diff_sha256="original-diff", review_base_sha=self.master,
+            review_head_sha=head, verdict="reject", rejection_reason="unverified_claim", duration_sec=0,
+            notes="The compile-fail example was unverified.", update_item_verdict=False,
+        )
+        original, = self.store.list_reviews(item=PARENT)
+        self.cargo_receipt("wrong-capture", head, "0" * 64, args)
+        self.cargo_receipt("interrupted", head, fingerprint, args, incomplete=True)
+        self.cargo_receipt("failed", head, fingerprint, args, exit_code=101)
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+            launch.assert_not_called()
+            self.cargo_receipt("new-docs", head, fingerprint, args)
+            self.assertTrue(schedule_split_review(self.dispatcher, config_path=None))
+            launch.assert_called_once()
+
+        log = self.cfg.cargo_offload_dir / "jobs" / "caller" / "new-docs" / "evidence.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("test canonical::refs (line 8) - compile fail ... ok\n")
+        expected = self.git("diff", "--binary", "--no-renames", self.master, head)
+        bodies = []
+
+        def reviewer(**kwargs):
+            self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+            self.assertNotIn("successor", self.eligible())
+            self.assertIn(f"-after-{prior}", kwargs["run_dir"].name)
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn(f"Prior rejected review #{prior}", prompt)
+            self.assertIn("Complete changed paths (28)", prompt)
+            body, raw_schema = prompt.rsplit("\n\nReturn JSON with this schema: ", 1)
+            schema = json.loads(raw_schema)
+            if kwargs["suffix"] == "_full-spec":
+                self.assertEqual(len(bodies), 2)
+                self.assertEqual("".join(bodies).rstrip(), expected)
+                self.assertIn('"name": "canonical::refs (line 8) - compile fail", "status": "ok"', prompt)
+                schema.update(verdict="reject", rejection_reason="bug", full_spec_verified=False,
+                              notes="The existing doctest passed. A sibling occurrence-ID probe is still absent.")
+            else:
+                bodies.append(body.split("final full-spec decision.\n\n", 1)[1])
+                schema.update(verdict="approve", rejection_reason="none", notes="Reviewed all changes in this part.")
+            return "agy", "reviewer", "high", json.dumps(schema)
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        followup, preserved = self.store.list_reviews(item=PARENT)
+        self.assertEqual(preserved, original)
+        self.assertIn("sibling occurrence-ID probe", followup["notes"])
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertNotIn("successor", self.eligible())
+        self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+        self.cargo_receipt("another-result", head, fingerprint, args)
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+            launch.assert_not_called()
 
     def test_saved_fenced_rejection_replays_against_pins_and_resolves_parse_error(self):
         _, last, head = self.landed_review_fixture()
@@ -598,29 +665,52 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(any(ev["category"] == "factory_plumbing" and "Missing bound review" in ev["detail"]
                             for ev in events))
 
-    def test_ensure_required_cargo_checks_runs_missing_workspace_check(self):
-        from factory.split_review_cargo import ensure_required_cargo_checks
+    def test_required_cargo_runs_through_configured_pc_cargo_and_binds_named_results(self):
+        root = self.repo.parent
+        config_file = root / "runner-test.json"
+        config_file.write_text(json.dumps({"cargo_runner": "coordination/pc-cargo.sh",
+                                           "cargo_offload_dir": str(self.cfg.cargo_offload_dir)}))
+        config = load_config(config_file)
+        runner = root / "coordination" / "pc-cargo.sh"
+        focused = ("test", "-p", "compiler", "closure")
+        required = (WORKSPACE_CHECK, focused)
+        logs = root / "cargo-logs"
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("dirty", self.master, "0" * 64, WORKSPACE_CHECK)
+        self.cargo_receipt("other-run", self.master, fingerprint, focused)
+        run = subprocess.run
+        commands = []
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            checkout = root / "checkout"
-            script = checkout / "dev" / "scripts" / "cargo-offload.sh"
-            script.parent.mkdir(parents=True, exist_ok=True)
-            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            offload_dir = root / "offload"
-            spec = "Acceptance: Pass cargo check --workspace --tests and focused tests."
-            existing = [{"job": "j1", "head": "abc", "args": ["test", "-p", "foo"], "exit_code": 0}]
-            expected = [*existing, {"job": "j2", "head": "abc", "args": ["check", "--workspace", "--tests"], "exit_code": 0}]
+        def simulate(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            self.assertEqual(kwargs["cwd"], self.repo)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            self.cargo_receipt(f"job-{args[0]}", self.master, fingerprint, args, checkout=self.repo)
+            if args == focused:
+                kwargs["stdout"].write(b"test canonical::closure::rewrites_occurrence ... ok\n")
+            return subprocess.CompletedProcess(argv, 0)
 
-            with (patch("factory.split_review_cargo.subprocess.run") as mock_run,
-                  patch("factory.split_review_cargo.matching_cargo_results", return_value=expected) as mock_match):
-                got = ensure_required_cargo_checks(offload_dir, checkout, "abc", spec, existing)
-                self.assertEqual(got, expected)
-                mock_run.assert_called_once()
-                self.assertEqual(mock_run.call_args.args[0], [str(script), "check", "--workspace", "--tests"])
-                mock_match.assert_called_once_with(offload_dir, checkout, "abc")
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=simulate):
+            results = ensure_required_cargo_checks(config, self.repo, self.master, required, logs)
+            self.assertEqual(commands, list(required))
+            named, = [result for result in results if result["job"] == "job-test"]
+            self.assertEqual(named["tests"], [{"name": "canonical::closure::rewrites_occurrence", "status": "ok"}])
+            self.assertEqual(named["source_fingerprint"], fingerprint)
+            self.assertEqual(results, ensure_required_cargo_checks(config, self.repo, self.master, required, logs))
+            self.assertEqual(commands, list(required))
 
-            with patch("factory.split_review_cargo.subprocess.run") as mock_run:
-                got = ensure_required_cargo_checks(offload_dir, checkout, "abc", spec, expected)
-                self.assertEqual(got, expected)
-                mock_run.assert_not_called()
+    def test_cargo_failure_and_exit_zero_without_receipt_block_review(self):
+        root = self.repo.parent
+        runner = root / "pc-cargo.sh"
+        cfg = replace(self.cfg, cargo_runner=runner)
+        logs = root / "cargo-logs"
+        for outcome, message in [(101, r"runner failed .*exit 101"), (0, "unique source-matched receipt")]:
+            with self.subTest(outcome=outcome):
+                runner.write_text(f"#!/bin/sh\necho runner-detail >&2\nexit {outcome}\n")
+                runner.chmod(0o700)
+                with self.assertRaisesRegex(ValueError, message):
+                    ensure_required_cargo_checks(cfg, self.repo, self.master, (WORKSPACE_CHECK,), logs)
+                self.assertEqual((logs / "step-1.log").read_text(), "runner-detail\n")
