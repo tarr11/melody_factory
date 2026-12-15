@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
-from .offload_archive import recover_space
+from .offload_archive import prune_stale_requests, recover_space
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run
@@ -1478,14 +1478,19 @@ def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool
         except OSError:
             return True
         floor = int(refusal[1]) * 1024**3
+        root = config.cargo_offload_dir or Path.home() / ".cache/melody-cargo-offload"
         if free_bytes < floor and config.cargo_log_archive_dir is not None:
-            root = config.cargo_offload_dir or Path.home() / ".cache/melody-cargo-offload"
             try:
                 recover_space(root / "local-host/cache/jobs", path, config.cargo_log_archive_dir, floor)
                 free_bytes = shutil.disk_usage(path).free
             except (OSError, ValueError) as exc:
                 logging.getLogger(__name__).warning("Landing capacity recovery unavailable: %s", exc)
-                return True
+        if free_bytes < floor:
+            try:
+                prune_stale_requests(root / "requests", path, floor)
+                free_bytes = shutil.disk_usage(path).free
+            except (OSError, ValueError) as exc:
+                logging.getLogger(__name__).warning("Stale Cargo request prune unavailable: %s", exc)
         return free_bytes < floor
     return True
 

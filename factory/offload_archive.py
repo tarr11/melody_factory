@@ -160,3 +160,42 @@ def recover_space(jobs: Path, checkout: Path, archive: Path, floor_bytes: int) -
             continue
         if shutil.disk_usage(checkout).free > floor_bytes:
             break
+
+
+def prune_stale_requests(
+    requests_dir: Path,
+    checkout: Path,
+    floor_bytes: int,
+    *,
+    min_age_sec: float = 86_400.0,
+) -> int:
+    """Prune stale (>min_age_sec) completed cargo-offload request dirs on the checkout filesystem."""
+    if not requests_dir.exists() or requests_dir.is_symlink():
+        return 0
+    device = _directory_device(checkout)
+    if _directory_device(requests_dir) != device:
+        return 0
+    cutoff = time.time() - min_age_sec
+    candidates: list[tuple[float, Path, bool]] = []
+    for entry in requests_dir.iterdir():
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or info.st_dev != device or info.st_mtime > cutoff:
+            continue
+        candidates.append((info.st_mtime, entry, stat.S_ISDIR(info.st_mode)))
+    candidates.sort(key=lambda item: item[0])
+    removed = 0
+    for _, entry, is_dir in candidates:
+        if shutil.disk_usage(checkout).free > floor_bytes:
+            break
+        try:
+            if is_dir:
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError as exc:
+            logging.getLogger(__name__).warning("Cannot prune stale Cargo request %s: %s", entry, exc)
+    return removed

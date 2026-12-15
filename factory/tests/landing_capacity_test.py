@@ -297,3 +297,30 @@ class LandingCapacityTests(unittest.TestCase):
             _reclaim_landing_checkout(config, checkout)
 
             self.assertEqual(artifact.read_text(), "unverified content")
+
+    def test_prune_stale_requests_reclaims_old_entries_only(self):
+        from factory.offload_archive import prune_stale_requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            req = root / "requests"
+            req.mkdir()
+            old_dir = req / "req-old"
+            old_dir.mkdir()
+            (old_dir / "payload").write_text("stale")
+            fresh_dir = req / "req-fresh"
+            fresh_dir.mkdir()
+            (fresh_dir / "payload").write_text("fresh")
+            old_ts = time.time() - 90_000
+            os.utime(old_dir, (old_ts, old_ts))
+
+            floor = 50 * 1024**3
+            with patch(
+                "factory.offload_archive.shutil.disk_usage",
+                side_effect=lambda _: SimpleNamespace(free=floor - 1 if old_dir.exists() else floor + 1),
+            ):
+                removed = prune_stale_requests(req, root, floor)
+
+            self.assertEqual(removed, 1)
+            self.assertFalse(old_dir.exists())
+            self.assertTrue(fresh_dir.exists())

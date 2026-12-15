@@ -210,7 +210,7 @@ def execute_split_item(
             detail=f"Retrospective {retro_id}. Factory will schedule independent review of the entire sealed "
                    f"parent spec ({parent.spec_sha256}) after {ids[-1]} lands."
                    + scope_detail,
-            push_notify=True, now=ts,
+            push_notify=False, now=ts,
         )
     return ids
 
