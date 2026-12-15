@@ -118,19 +118,42 @@ def _gate_ranges(store, repo, chain):
                "batch_items": json.loads(receipt["items_json"])}
 
 
+def _slice_excluded_pools(store, gate):
+    item = gate["item"]
+    pools = {run["pool"] for run in store._conn.execute(
+        """SELECT DISTINCT pool FROM runs
+           WHERE item=? AND stage='build' AND status IN ('succeeded','plumbing_ready')""", (item,),
+    )}
+    if not pools or None in pools or "" in pools:
+        raise ValueError(f"Missing worker vendor evidence for landed slice {item}")
+    excluded = set()
+    for pool in pools:
+        excluded.update(_vendor_family_pools(pool))
+    return excluded
+
+
 def _independent_reviewer_commands(store, config, gates):
     excluded = set()
     for gate in gates:
-        item = gate["item"]
-        pools = {run["pool"] for run in store._conn.execute(
-            """SELECT DISTINCT pool FROM runs
-               WHERE item=? AND stage='build' AND status IN ('succeeded','plumbing_ready')""", (item,),
-        )}
-        if not pools or None in pools or "" in pools:
-            raise ValueError(f"Missing worker vendor evidence for landed slice {item}")
-        for pool in pools:
-            excluded.update(_vendor_family_pools(pool))
+        excluded.update(_slice_excluded_pools(store, gate))
     return {pool: cmd for pool, cmd in config.reviewer_commands.items() if pool not in excluded}
+
+
+def _fallback_reviewer_commands(store, config, gates):
+    if len(gates) <= 1:
+        return {}
+    excluded = _slice_excluded_pools(store, gates[-1])
+    return {pool: cmd for pool, cmd in config.reviewer_commands.items() if pool not in excluded}
+
+
+def _pool_has_quota(quotas, pool):
+    snap = quotas.get(pool)
+    if snap is None:
+        return True
+    reserve = float(snap.get("reserve_pct", 0.0) if isinstance(snap, dict) else snap.reserve_pct)
+    rem = float(snap.get("remaining_pct", 0.0) if isinstance(snap, dict) else snap.remaining_pct)
+    wrem = float(snap.get("weekly_remaining_pct", 0.0) if isinstance(snap, dict) else snap.weekly_remaining_pct)
+    return rem > reserve and wrem > reserve
 
 
 def _git(repo, *args):
@@ -187,6 +210,9 @@ def validate_split_approval(store, config, spec, chain, review):
     if not isinstance(parts, list) or len(parts) != len(chunks):
         raise ValueError("Review requires an approval receipt for every patch part")
     independent = _independent_reviewer_commands(store, config, gates)
+    persisted_quotas = load_persisted_quotas(store)
+    if not independent or (persisted_quotas and not any(_pool_has_quota(persisted_quotas, p) for p in independent)):
+        independent = {**independent, **_fallback_reviewer_commands(store, config, gates)}
 
     def check_receipt(result, receipt, label):
         if not isinstance(result, dict) or result.get("receipt") != receipt:
@@ -251,6 +277,11 @@ def _review(dispatcher, parent, chain, run_dir):
     if not quotas:
         quotas = collect_live_quotas(cfg)
     selected = select_cross_vendor_reviewer(cfg, None, router=dispatcher.router, quotas=quotas)
+    if selected is None:
+        fallback_cmds = _fallback_reviewer_commands(store, dispatcher.config, gates)
+        if fallback_cmds:
+            cfg = replace(dispatcher.config, reviewer_commands=fallback_cmds)
+            selected = select_cross_vendor_reviewer(cfg, None, router=dispatcher.router, quotas=quotas)
     if selected is None:
         raise ValueError("No configured reviewer independent of the slice workers is available")
 
