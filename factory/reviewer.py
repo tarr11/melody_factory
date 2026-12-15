@@ -700,8 +700,17 @@ def _invoke_one_cli_reviewer(
     if proc.stderr:
         (run_dir / f"review_stderr{tag}.txt").write_bytes(proc.stderr)
     stderr_text = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+    valid_json_reply = False
+    if proc.returncode == 0 and raw_reply.strip():
+        try:
+            unwrapped_probe, _ = unwrap_cli_output_and_usage(
+                raw_reply, pool=reviewer_pool, model=reviewer_model, cards=config.model_cards,
+            )
+            valid_json_reply = isinstance(decode_reviewer_json(unwrapped_probe, strict=False), dict)
+        except Exception:
+            valid_json_reply = False
     combined_probe = f"{raw_reply}\n{stderr_text}"
-    cooldown_s = parse_429_cooldown_seconds(combined_probe, now=now)
+    cooldown_s = None if valid_json_reply else parse_429_cooldown_seconds(combined_probe, now=now)
     if cooldown_s is not None:
         if store is not None:
             store.record_model_cooldown(reviewer_pool, reviewer_model, cooldown_s, now=now)

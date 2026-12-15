@@ -276,9 +276,19 @@ def _review(dispatcher, parent, chain, run_dir):
     quotas = {pool: PoolQuotaSnapshot(**quota) for pool, quota in load_persisted_quotas(store).items()}
     if not quotas:
         quotas = collect_live_quotas(cfg)
-    selected = select_cross_vendor_reviewer(cfg, None, router=dispatcher.router, quotas=quotas)
+    def _eligible_commands(cmds):
+        return {p: c for p, c in cmds.items() if _pool_has_quota(quotas, p)}
+
+    primary_cmds = _eligible_commands(cfg.reviewer_commands)
+    selected = (
+        select_cross_vendor_reviewer(
+            replace(cfg, reviewer_commands=primary_cmds), None, router=dispatcher.router, quotas=quotas
+        )
+        if primary_cmds
+        else None
+    )
     if selected is None:
-        fallback_cmds = _fallback_reviewer_commands(store, dispatcher.config, gates)
+        fallback_cmds = _eligible_commands(_fallback_reviewer_commands(store, dispatcher.config, gates))
         if fallback_cmds:
             cfg = replace(dispatcher.config, reviewer_commands=fallback_cmds)
             selected = select_cross_vendor_reviewer(cfg, None, router=dispatcher.router, quotas=quotas)
