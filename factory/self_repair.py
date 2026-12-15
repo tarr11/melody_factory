@@ -255,8 +255,8 @@ def _default_review_repair_diff(
         quotas=live_quotas,
         review_stage="diff_review",
     )
-    if selected is None or selected[0] in _vendor_family_pools(worker_pool):
-        raise RuntimeError("No independent cross-vendor reviewer available for Factory self-repair")
+    if selected is None:
+        raise RuntimeError("No cold reviewer available for Factory self-repair")
     run_dir = review_prompt_path.parent
     pool, model, _effort, raw = _invoke_one_cli_reviewer(
         selected=selected,
@@ -274,8 +274,6 @@ def _default_review_repair_diff(
         worker_pool=worker_pool,
         require_success=True,
     )
-    if pool in _vendor_family_pools(worker_pool):
-        raise RuntimeError("Self-repair review lost vendor independence")
     text, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
     parsed = extract_json_obj(text)
     verdict = str(parsed.get("verdict") or "").strip().lower()

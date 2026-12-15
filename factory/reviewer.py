@@ -509,6 +509,23 @@ def select_cross_vendor_reviewer(
                     return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
                 except RuntimeError:
                     pass
+            # Cross-vendor is preferred, never required: fall back to any configured pool with quota.
+            if blocked:
+                try:
+                    choice = router.select_arm(
+                        review_stage,
+                        quotas or {},
+                        round_number=max(1, int(round_number)),
+                        exclude_pools=set(),
+                        allowed_pools=avail_pools,
+                    )
+                    chosen_pool = choice.arm.pool
+                    canonical_model = choice.arm.model
+                    effort = choice.arm.effort
+                    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
+                    return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
+                except RuntimeError:
+                    pass
 
     non_exhausted = [
         p for p in config.reviewer_commands

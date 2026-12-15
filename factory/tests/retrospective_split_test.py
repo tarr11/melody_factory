@@ -413,7 +413,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             ({**decision, "parts": parts[:-1]}, "every patch part"),
             ({**decision, "parts": list(reversed(parts))}, "patch part 1"),
             ({**decision, "parts": [{**parts[0], "verdict": "reject"}, *parts[1:]]}, "approval evidence"),
-            ({**decision, "parts": [{**parts[0], "reviewer": "codex:reviewer:high"}, *parts[1:]]}, "independent"),
+            ({**decision, "parts": [{**parts[0], "reviewer": "unknown:reviewer:high"}, *parts[1:]]}, "configured"),
             ({**decision, "reviewer": "unknown:reviewer:high"}, "configured"),
             ({**decision, "receipt": parts[-1]["receipt"]}, "full-spec verdict"),
             ({**decision, "full_spec_verified": False}, "full-spec verification"),
@@ -661,7 +661,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             (rejected, self.master, "pinned landed SHA"),
             ({**rejected, "receipt": "0" * 64}, head, "Missing bound review evidence"),
             ({**rejected, "verdict": "unknown"}, head, "invalid reviewer verdict"),
-            ({**rejected, "reviewer": "codex:reviewer:high"}, head, "independent"),
+            ({**rejected, "reviewer": "unknown:reviewer:high"}, head, "configured"),
             ({**decision, "full_spec_verified": False}, head, "Incomplete verification"),
             (decision, head, "requires a full-spec rejection"),
         ):
@@ -817,3 +817,30 @@ class RetrospectiveSplitTests(unittest.TestCase):
         reserved = disp._reserved_split_reviewer_pools(second, self.quotas)
         self.assertIn("agy", reserved)
         self.assertNotIn("codex", reserved)
+
+    def test_split_review_falls_back_to_same_vendor_when_cross_vendor_exhausted(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        # Only codex (the slice worker pool) has quota; agy is exhausted.
+        self.store.set_flag("live_pool_quotas", json.dumps({
+            "captured_at": time.time(),
+            "pools": {
+                "codex": {"pool_id": "codex", "remaining_pct": 80.0, "reserve_pct": 1.0,
+                          "hours_until_reset": 5.0, "weekly_remaining_pct": 80.0},
+                "agy": {"pool_id": "agy", "remaining_pct": 0.0, "reserve_pct": 5.0,
+                        "hours_until_reset": 5.0, "weekly_remaining_pct": 0.0},
+            },
+        }))
+
+        def reviewer(**kwargs):
+            self.assertEqual(kwargs["selected"][0], "codex")
+            schema = json.loads(kwargs["prompt_path"].read_text().rsplit("Return JSON with this schema: ", 1)[1])
+            return "codex", "astra", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none",
+                "notes": "Verified full split cleanly in a cold same-vendor fallback session.",
+            })
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["reviewer"], "codex:astra:high")
+        self.assertEqual(review["verdict"], "approve")

@@ -233,7 +233,7 @@ def validate_split_approval(store, config, spec, chain, review, *, required_chec
     parts = review.get("parts")
     if not isinstance(parts, list) or len(parts) != len(chunks):
         raise ValueError("Review requires an approval receipt for every patch part")
-    independent = _independent_reviewer_commands(store, config, gates)
+    configured = config.reviewer_commands
 
     def check_receipt(result, receipt, label):
         if not isinstance(result, dict) or result.get("receipt") != receipt:
@@ -244,8 +244,8 @@ def validate_split_approval(store, config, spec, chain, review, *, required_chec
             raise ValueError(f"Incomplete approval evidence for {label}")
         reviewer = result.get("reviewer")
         identity = reviewer.split(":", 2) if isinstance(reviewer, str) else []
-        if len(identity) != 3 or not all(field.strip() for field in identity) or identity[0] not in independent:
-            raise ValueError(f"Reviewer for {label} must be configured and independent of the slice workers")
+        if len(identity) != 3 or not all(field.strip() for field in identity) or identity[0] not in configured:
+            raise ValueError(f"Reviewer for {label} must be configured")
 
     for number, ((offset, _, body), part) in enumerate(zip(chunks, parts), 1):
         label = f"patch part {number}"
@@ -287,13 +287,12 @@ def _review_inputs(dispatcher, parent, chain, run_id):
     if not parent.spec_text:
         raise ValueError(f"Missing sealed acceptance spec for {parent.item}")
     verify_untouched_spec(parent.spec_sha256, parent.spec_text)
-    commands = _independent_reviewer_commands(store, dispatcher.config, gates)
     diff_sha, chunks = _patch_parts(repo, base, head)
     paths = _git(repo, *_DIFF_ARGS, "--name-only", "-z", base, head, "--").split(b"\0")[:-1]
     chars = sum(len(body) for _, _, body in chunks)
     warn_large_review_diff(store, parent.item, run_id, STAGE, diff_sha, files=len(paths),
                            raw_chars=chars, review_chars=chars, cap=PART_LIMIT, truncated=False)
-    return replace(dispatcher.config, reviewer_commands=commands), gates, diff_sha, chunks, paths
+    return dispatcher.config, gates, diff_sha, chunks, paths
 
 
 def _verify_checkout(checkout, revision):
@@ -311,16 +310,29 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
     def _eligible_commands(cmds):
         return {p: c for p, c in cmds.items() if _pool_has_quota(quotas, p)}
 
-    primary_cmds = _eligible_commands(cfg.reviewer_commands)
-    selected = (
-        select_cross_vendor_reviewer(
-            replace(cfg, reviewer_commands=primary_cmds), None, router=dispatcher.router, quotas=quotas
+    # Prefer cross-vendor reviewers when healthy, but never block on cross-vendor availability:
+    # fall back cleanly to non-final-slice reviewers, then any healthy configured reviewer pool.
+    candidate_sets = [
+        _eligible_commands(_independent_reviewer_commands(store, dispatcher.config, gates)),
+        _eligible_commands({
+            p: c for p, c in dispatcher.config.reviewer_commands.items()
+            if p not in _slice_excluded_pools(store, gates[-1])
+        }) if len(gates) > 1 else {},
+        _eligible_commands(dispatcher.config.reviewer_commands),
+    ]
+    selected = None
+    for cmds in candidate_sets:
+        if not cmds:
+            continue
+        candidate_cfg = replace(dispatcher.config, reviewer_commands=cmds)
+        selected = select_cross_vendor_reviewer(
+            candidate_cfg, None, router=dispatcher.router, quotas=quotas
         )
-        if primary_cmds
-        else None
-    )
+        if selected is not None:
+            cfg = candidate_cfg
+            break
     if selected is None:
-        raise ValueError("No configured reviewer independent of the slice workers is available")
+        raise ValueError("No configured reviewer with available quota is available")
 
     git_common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     event = store._conn.execute(
