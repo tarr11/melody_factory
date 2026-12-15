@@ -597,3 +597,30 @@ class RetrospectiveSplitTests(unittest.TestCase):
         events = self.store.list_inbox_events()
         self.assertTrue(any(ev["category"] == "factory_plumbing" and "Missing bound review" in ev["detail"]
                             for ev in events))
+
+    def test_ensure_required_cargo_checks_runs_missing_workspace_check(self):
+        from factory.split_review_cargo import ensure_required_cargo_checks
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            checkout = root / "checkout"
+            script = checkout / "dev" / "scripts" / "cargo-offload.sh"
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            offload_dir = root / "offload"
+            spec = "Acceptance: Pass cargo check --workspace --tests and focused tests."
+            existing = [{"job": "j1", "head": "abc", "args": ["test", "-p", "foo"], "exit_code": 0}]
+            expected = [*existing, {"job": "j2", "head": "abc", "args": ["check", "--workspace", "--tests"], "exit_code": 0}]
+
+            with (patch("factory.split_review_cargo.subprocess.run") as mock_run,
+                  patch("factory.split_review_cargo.matching_cargo_results", return_value=expected) as mock_match):
+                got = ensure_required_cargo_checks(offload_dir, checkout, "abc", spec, existing)
+                self.assertEqual(got, expected)
+                mock_run.assert_called_once()
+                self.assertEqual(mock_run.call_args.args[0], [str(script), "check", "--workspace", "--tests"])
+                mock_match.assert_called_once_with(offload_dir, checkout, "abc")
+
+            with patch("factory.split_review_cargo.subprocess.run") as mock_run:
+                got = ensure_required_cargo_checks(offload_dir, checkout, "abc", spec, expected)
+                self.assertEqual(got, expected)
+                mock_run.assert_not_called()

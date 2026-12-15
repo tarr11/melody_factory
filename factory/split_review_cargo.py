@@ -88,3 +88,34 @@ def matching_cargo_results(offload_dir: Path, checkout: Path, head: str) -> list
             results.append({"job": path.parent.name, "head": head, "args": args,
                             "exit_code": rc, "source_fingerprint": fingerprint})
     return results
+
+
+def ensure_required_cargo_checks(
+    offload_dir: Path,
+    checkout: Path,
+    head: str,
+    spec_text: str,
+    results: list[dict],
+) -> list[dict]:
+    """Run missing standard workspace check via the repo's Cargo offload runner on the pinned checkout."""
+    required_args = ["check", "--workspace", "--tests"]
+    if "cargo check --workspace --tests" not in (spec_text or ""):
+        return results
+    if any(r.get("exit_code") == 0 and r.get("args") == required_args for r in results):
+        return results
+    script = checkout / "dev" / "scripts" / "cargo-offload.sh"
+    if not script.is_file():
+        return results
+    try:
+        subprocess.run(
+            [str(script), *required_args],
+            cwd=str(checkout),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=900,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return results
+    return matching_cargo_results(offload_dir, checkout, head)

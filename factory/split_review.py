@@ -24,7 +24,7 @@ from .reviewer import (
     decode_reviewer_json, select_cross_vendor_reviewer, validate_reviewer_verdict, warn_large_review_diff,
 )
 from .spec import verify_untouched_spec
-from .split_review_cargo import matching_cargo_results
+from .split_review_cargo import ensure_required_cargo_checks, matching_cargo_results
 from .state import FactoryStore, dispatch_lock
 from .usage import unwrap_cli_output_and_usage
 from .worker import file_claim_held, launch_claimed_role
@@ -353,6 +353,9 @@ def _review(dispatcher, parent, chain, run_dir):
             _verify_checkout(checkout, head)
             offload_dir = cfg.cargo_offload_dir or Path.home() / ".cache" / "melody-cargo-offload"
             cargo_results = matching_cargo_results(offload_dir, checkout, head)
+            cargo_results = ensure_required_cargo_checks(
+                offload_dir, checkout, head, parent.spec_text, cargo_results,
+            )
             part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
             result = ask("full-spec", (
                 "Verify every parent acceptance criterion and non-goal against the slices in combination "
