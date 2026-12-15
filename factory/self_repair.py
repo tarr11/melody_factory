@@ -295,11 +295,12 @@ def execute_factory_self_repair(
     worker_fn: Any = None,
     reviewer_fn: Any = None,
     test_fn: Any = None,
-    merge_enabled: bool = True,
+    merge_enabled: bool | None = None,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Factory self-repair attempt from a concluded retrospective."""
     ts = time.time() if now is None else float(now)
+    should_merge = bool(config.self_repair_auto_merge) if merge_enabled is None else bool(merge_enabled)
     retro_id = str(retro_record["retro_id"])
     item_id = str(retro_record["item"])
     repo = (factory_repo or _factory_repo_root()).resolve()
@@ -339,6 +340,7 @@ def execute_factory_self_repair(
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"factory-self-repair-a{attempt}-"))
     wt_dir = tmp_dir / "wt"
     branch_name = f"self-repair/{retro_id}-a{attempt}"
+    keep_staged_branch = False
     try:
         subprocess.run(
             ["git", "-C", str(repo), "worktree", "add", "-b", branch_name, str(wt_dir), base_sha],
@@ -445,7 +447,7 @@ def execute_factory_self_repair(
                 error=f"Cross-vendor review rejected self-repair: {notes[:300]}",
             )
 
-        if merge_enabled:
+        if should_merge:
             subprocess.run(
                 ["git", "-C", str(repo), "merge", "--ff-only", head_sha],
                 check=True,
@@ -465,9 +467,21 @@ def execute_factory_self_repair(
                     capture_output=True,
                     text=True,
                 )
+            return _record(
+                "landed",
+                worker_pool=w_pool,
+                worker_model=w_model,
+                reviewer_pool=r_pool,
+                reviewer_model=r_model,
+                commit_sha=head_sha,
+                review_verdict=verdict,
+                review_notes=notes,
+                test_rc=test_rc,
+            )
 
+        keep_staged_branch = True
         return _record(
-            "landed",
+            "staged",
             worker_pool=w_pool,
             worker_model=w_model,
             reviewer_pool=r_pool,
@@ -476,6 +490,7 @@ def execute_factory_self_repair(
             review_verdict=verdict,
             review_notes=notes,
             test_rc=test_rc,
+            error=f"Staged on branch {branch_name} ({head_sha[:12]}) awaiting operator promotion (self_repair_auto_merge=false)",
         )
     except Exception as exc:
         return _record("failed", error=str(exc))
@@ -485,9 +500,10 @@ def execute_factory_self_repair(
             check=False,
             capture_output=True,
         )
-        subprocess.run(
-            ["git", "-C", str(repo), "branch", "-D", branch_name],
-            check=False,
-            capture_output=True,
-        )
+        if not keep_staged_branch:
+            subprocess.run(
+                ["git", "-C", str(repo), "branch", "-D", branch_name],
+                check=False,
+                capture_output=True,
+            )
         shutil.rmtree(tmp_dir, ignore_errors=True)

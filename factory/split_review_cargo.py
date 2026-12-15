@@ -14,49 +14,12 @@ from .config import FactoryConfig
 
 
 WORKSPACE_CHECK = ("check", "--workspace", "--tests")
-CLOSURE_PARENT = "debt-score-split-ir-stage-a-closure-S1-S4"
-_TEST_STACK = 'env.RUST_MIN_STACK.value="16777216"'
-_CLOSURE_LIB = ("test", "-p", "melody-score", "--lib", "--config", _TEST_STACK, "--no-fail-fast",
-                "--", "--test-threads=3")
-_CLOSURE_CHECKS = (
-    WORKSPACE_CHECK,
-    _CLOSURE_LIB + (
-        "canonical::draft::", "canonical::draft_rewrite::", "canonical::identity::",
-        "canonical::identity_vectors::", "canonical::identity_source::", "canonical::refs::",
-        "canonical::issuance_tests::", "canonical::import_schema::tests::", "canonical::accepted_context::tests::",
-        "source_occurrences_", "provides_across_parts_issue_package_owned_exports_and_preserve_source_ranges",
-        "mounted_chord_models_compile_keys_rows_and_function_calls",
-        "default_safe_projection_rejects_per_function_maps_and_node_keyed_cache",
-        "capability_export_retains_exact_direct_dependency_contract", "filtered_current_state_rejects_publicity_requirement",
-        "mounted_model_key_feed_provider_rebinds_contracts", "composition_requirements_bind_nested_chord_local_providers_per_mount",
-        "occurrence_value_and_outcome_use_the_exact_accepted_witness",
-        "mixed_nested_type_preserves_shared_identity_and_rewrites_source_identity", "occurrence_issuance_agrees",
-        "occurrence_handle_refuses", "package_projection_issuer", "package_projection_requires_a_census_entry",
-        "hook_bindings_cannot_construct_source_occurrence", "schedule_scope_cannot",
-    ),
-    _CLOSURE_LIB + (
-        "r51_direct_read_mounts_reject_substituted_descriptors_and_model_evidence",
-        "composition_identities_project_claims_and_select_nominal_requirements_without_values",
-        "mounted_models_derive_distinct_declaration_nominal_and_field_identities",
-        "mounted_pure_members_compile_app_calls_types_outcomes_and_exact_routes",
-        "structural_products_match_independent_scde_and_body_vectors",
-        "field_defaults_match_independent_complete_record_sum_and_body_vectors", "model_defaults_complete_through",
-        "sealed_receipt_promotes_all_seven", "receipt_missing_extra_reordered_stale_wrong_and_partial_rows_refuse",
-        "descendant_cannot_construct_owner_issuer", "hook_bindings_child_cannot_construct_hook_binding_issuer",
-        "feed_requirements_bind_and_forward_exact_mounted_provider_descriptors",
-        "fixed_regex_check_bound_identity_rejects_donated_field_limits",
-    ),
-    ("test", "-p", "melody-score", "--doc", "--config", _TEST_STACK, "--no-fail-fast",
-     "--", "canonical::", "--test-threads=3"),
-)
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
 
 
 def required_cargo_checks(parent: str, spec_text: str) -> tuple[tuple[str, ...], ...]:
-    # The closure follow-up reuses the exact focused selections from the prior runs.
-    # Acceptance text can opt into the standard check; it never supplies executable arguments.
-    if parent == CLOSURE_PARENT:
-        return _CLOSURE_CHECKS
+    # Acceptance text can opt into the standard workspace check; it never supplies arbitrary executable arguments.
+    del parent
     return (WORKSPACE_CHECK,) if "cargo check --workspace --tests" in (spec_text or "") else ()
 
 
@@ -217,15 +180,20 @@ def ensure_required_cargo_checks(
     results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
     for step, args in enumerate(missing_cargo_checks(required, results), 1):
         command = shlex.join(("cargo", *args))
-        if config.cargo_runner is None:
-            raise ValueError(f"Configure cargo_runner with the production pc-cargo.sh path for {command}")
+        runner = config.cargo_runner
+        if runner is None:
+            fallback = checkout / "dev" / "scripts" / "cargo-offload.sh"
+            if fallback.is_file():
+                runner = fallback
+        if runner is None:
+            raise ValueError(f"Configure cargo_runner to execute {command}")
         config.ensure_current_source()
         logs.mkdir(parents=True, exist_ok=True)
         output = logs / f"step-{step}.log"
         try:
             with output.open("wb") as stream:
-                # pc-cargo.sh owns test execution limits and cleanup.
-                run = subprocess.run([str(config.cargo_runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
+                # Configured Cargo runner owns test execution limits and cleanup.
+                run = subprocess.run([str(runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
                                      stdout=stream, stderr=subprocess.STDOUT, check=False)
         except OSError as exc:
             raise ValueError(f"Cargo runner could not start {command}: {exc}; log: {output}") from exc

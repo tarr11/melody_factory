@@ -28,7 +28,7 @@ from .reviewer import (
 )
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
-    CLOSURE_PARENT, _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
+    _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
     missing_cargo_checks, required_cargo_checks,
 )
 from .state import FactoryStore, dispatch_lock
@@ -169,13 +169,6 @@ def _independent_reviewer_commands(store, config, gates):
     return {pool: cmd for pool, cmd in config.reviewer_commands.items() if pool not in excluded}
 
 
-def _fallback_reviewer_commands(store, config, gates):
-    if len(gates) <= 1:
-        return {}
-    excluded = _slice_excluded_pools(store, gates[-1])
-    return {pool: cmd for pool, cmd in config.reviewer_commands.items() if pool not in excluded}
-
-
 def _pool_has_quota(quotas, pool):
     snap = quotas.get(pool)
     if snap is None:
@@ -241,9 +234,6 @@ def validate_split_approval(store, config, spec, chain, review, *, required_chec
     if not isinstance(parts, list) or len(parts) != len(chunks):
         raise ValueError("Review requires an approval receipt for every patch part")
     independent = _independent_reviewer_commands(store, config, gates)
-    persisted_quotas = load_persisted_quotas(store)
-    if not independent or (persisted_quotas and not any(_pool_has_quota(persisted_quotas, p) for p in independent)):
-        independent = {**independent, **_fallback_reviewer_commands(store, config, gates)}
 
     def check_receipt(result, receipt, label):
         if not isinstance(result, dict) or result.get("receipt") != receipt:
@@ -330,11 +320,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
         else None
     )
     if selected is None:
-        fallback_cmds = _eligible_commands(_fallback_reviewer_commands(store, dispatcher.config, gates))
-        if fallback_cmds:
-            cfg = replace(dispatcher.config, reviewer_commands=fallback_cmds)
-            selected = select_cross_vendor_reviewer(cfg, None, router=dispatcher.router, quotas=quotas)
-    if selected is None:
         raise ValueError("No configured reviewer independent of the slice workers is available")
 
     git_common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
@@ -404,11 +389,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             _verify_checkout(base_checkout, base)
             _verify_checkout(checkout, head)
             part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
-            privacy_checks = (
-                "Check the named refs.rs compile-fail doctest results against the claimed skips. "
-                "Check separately for the OccurrenceDeclarationId sibling probe and rewrite privacy probes "
-                "in source, and identify any uncovered privacy boundary.\n"
-            ) if parent.item == CLOSURE_PARENT else ""
             result = ask("full-spec", (
                 "Verify every parent acceptance criterion and non-goal against the slices in combination "
                 "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "
@@ -419,7 +399,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
-                f"{privacy_checks}"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
             ), _full_spec_receipt(parts, cargo_results), full=True)
         for tree, revision in ((checkout, head), (base_checkout, base)):
@@ -447,13 +426,6 @@ def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result, ca
     detail = f"Sealed spec {parent.spec_sha256}\n{result['notes']}"
     if cargo_evidence:
         detail += f"\nSource-matched Cargo evidence: {cargo_evidence}"
-    if parent.item == CLOSURE_PARENT:
-        detail += (
-            "\nRoute uncovered privacy cases to one independently reviewed test-only slice. "
-            "Cover OccurrenceDeclarationId alongside ExportDeclarationId in canonical/refs.rs and add "
-            "privacy probes for any uncovered rewrite boundaries. Verify the intended privacy errors and "
-            "the existing authorized callers. The full parent spec still requires approval."
-        )
     with store.review_application():
         store.record_review(run_id=run_id, item=parent.item, stage=STAGE,
                             reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,

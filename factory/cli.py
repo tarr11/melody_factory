@@ -72,7 +72,6 @@ def build_parser() -> argparse.ArgumentParser:
     diag_p.add_argument("--item", required=True)
     diag_p.add_argument("--note", required=True)
 
-    sub.add_parser("recover-split-570", help="Record the five ordered slices approved in inbox event 570")
     split_p = sub.add_parser("complete-split", help="Close a split after independent verification of the full parent spec")
     split_p.add_argument("--item", required=True)
     split_p.add_argument(
@@ -312,12 +311,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"hold_landing={not args.release} for {args.item}")
             return 0
 
-        if args.command in {"recover-split-570", "complete-split"}:
+        if args.command == "complete-split":
             from .retrospective_split import complete_split
-            from .split_event_570 import recover_event_570
             with dispatch_lock(cfg.state_db_path, legacy_tick=True):
-                result = (recover_event_570(store) if args.command == "recover-split-570"
-                          else complete_split(store, cfg, args.item, json.loads(Path(args.review).read_text())))
+                result = complete_split(store, cfg, args.item, json.loads(Path(args.review).read_text()))
             print(json.dumps(result))
             return 0
 

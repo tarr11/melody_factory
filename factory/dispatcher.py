@@ -590,6 +590,12 @@ class Dispatcher:
         saturated = set(self._saturated_pools(self._active_pool_counts()))
         if extra_exclude_pools:
             saturated.update(extra_exclude_pools)
+        if row.pipeline_stage == "build":
+            reserved = self._reserved_split_reviewer_pools(item_id, quotas)
+            if reserved and self.router.has_available_arm(
+                row.task_class, quotas, exclude_pools=saturated | reserved
+            ):
+                saturated.update(reserved)
         avoid_arms: set[str] = set(extra_avoid_arm_keys or ())
         recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
         if recent_item_runs:
@@ -761,6 +767,82 @@ class Dispatcher:
             pid=pid,
             pgid=pgid,
         )
+
+    def _reserved_split_reviewer_pools(
+        self,
+        item_id: str,
+        quotas: dict[str, PoolQuotaSnapshot],
+    ) -> set[str]:
+        """Reserve an untouched healthy reviewer pool across all slices of a retrospective split."""
+        if not self.config.reviewer_commands:
+            return set()
+        from .retrospective_split import get_slice
+        from .reviewer import _vendor_family_pools
+
+        sl = get_slice(self.store, item_id)
+        if sl is None:
+            return set()
+        root_parent = str(sl["parent"])
+        seen_parents: set[str] = {root_parent}
+        while True:
+            up = get_slice(self.store, root_parent)
+            if up is None or str(up["parent"]) in seen_parents:
+                break
+            root_parent = str(up["parent"])
+            seen_parents.add(root_parent)
+
+        # Collect all slice descendants under root_parent
+        descendants: set[str] = set()
+        frontier = [root_parent]
+        while frontier:
+            cur = frontier.pop()
+            rows = self.store._conn.execute(
+                "SELECT item FROM retrospective_slices WHERE parent=?", (cur,)
+            ).fetchall()
+            for r in rows:
+                child = str(r["item"])
+                if child not in descendants:
+                    descendants.add(child)
+                    frontier.append(child)
+
+        used_families: set[str] = set()
+        for sibling in descendants:
+            for run in self.store._conn.execute(
+                "SELECT DISTINCT pool FROM runs WHERE item=? AND stage='build' "
+                "AND status IN ('succeeded', 'plumbing_ready', 'running')",
+                (sibling,),
+            ).fetchall():
+                pool = str(run["pool"] or "").strip()
+                if pool:
+                    used_families.update(_vendor_family_pools(pool))
+
+        def _healthy(pool_id: str) -> bool:
+            snap = quotas.get(pool_id)
+            if snap is None:
+                return True
+            if snap.exhausted:
+                return False
+            wrem = snap.weekly_remaining_pct
+            return wrem is None or wrem > snap.reserve_pct
+
+        untouched = [
+            p for p in sorted(self.config.reviewer_commands)
+            if _healthy(p) and not (_vendor_family_pools(p) & used_families)
+        ]
+        if not untouched:
+            return set()
+        # Reserve the single remaining untouched reviewer pool (or highest-headroom untouched reviewer
+        # when 2+ reviewer pools exist) so split completion review never loses strict cross-vendor independence.
+        if len(untouched) == 1:
+            return set(_vendor_family_pools(untouched[0]))
+        best = max(
+            untouched,
+            key=lambda p: (
+                float(quotas[p].weekly_remaining_pct) if p in quotas and quotas[p].weekly_remaining_pct is not None else 100.0,
+                float(quotas[p].remaining_pct) if p in quotas else 100.0,
+            ),
+        )
+        return set(_vendor_family_pools(best))
 
     def _dispatch_eligible_batch(
         self,

@@ -569,10 +569,10 @@ def run_duty_audit(
                 "SELECT status, commit_sha FROM self_repairs WHERE retro_id=? ORDER BY attempt ASC",
                 (bug_key,),
             ).fetchall()
-            already_landed = any(str(r["status"]) == "landed" for r in prior_rows)
+            already_handled = any(str(r["status"]) in {"landed", "staged"} for r in prior_rows)
             attempts_so_far = len(prior_rows)
-            if already_landed:
-                applied_note = f"[Factory Bug already self-repaired ({bug_key})] {decision.diagnosis}"
+            if already_handled:
+                applied_note = f"[Factory Bug already self-repaired or staged ({bug_key})] {decision.diagnosis}"
             elif attempts_so_far < MAX_SELF_REPAIR_ATTEMPTS:
                 retro_record = {
                     "retro_id": bug_key,
@@ -605,6 +605,16 @@ def run_duty_audit(
                                 "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? WHERE id=?",
                                 (f"duty_self_repair_landed:{r_sha or bug_key}", ts, event_id),
                             )
+                elif r_status == "staged":
+                    applied_note = f"[Factory Bug -> Self-Repair Staged {r_sha} for promotion] {decision.diagnosis}"
+                    store.add_inbox_event(
+                        category="needs_you",
+                        item="_fleet",
+                        summary=f"Duty Officer staged Factory self-repair ({r_sha}) for promotion: {decision.diagnosis[:110]}",
+                        detail=f"{detail_txt}\n\nSelf-repair staged (not auto-merged).\n{r_err}",
+                        push_notify=True,
+                        now=ts,
+                    )
                 else:
                     new_attempts = attempts_so_far + 1
                     if new_attempts >= MAX_SELF_REPAIR_ATTEMPTS or r_status == "escalated":

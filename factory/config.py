@@ -103,6 +103,7 @@ class FactoryConfig:
     piql: PiqlConfig | None = None
     cargo_log_archive_dir: Path | None = None
     cargo_runner: Path | None = None
+    self_repair_auto_merge: bool = False
     _source_path: Path | None = field(default=None, repr=False, compare=False)
     _source_sha256: str | None = field(default=None, repr=False, compare=False)
 
@@ -441,6 +442,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         cargo_offload_dir=resolve_optional_path("cargo_offload_dir"),
         cargo_log_archive_dir=resolve_optional_path("cargo_log_archive_dir"),
         cargo_runner=resolve_optional_path("cargo_runner"),
+        self_repair_auto_merge=bool(data.get("self_repair_auto_merge", False)),
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),
         deferred_check_cmd=tuple(raw_def_cmd),

@@ -190,6 +190,7 @@ def validate_retrospective_payload(
     raw_text: str,
     *,
     prior_same_pattern_count: int = 0,
+    allow_first_round_review_fix: bool = False,
 ) -> dict[str, Any]:
     """Parse and mechanically validate a Facilitator retrospective JSON response."""
     data = extract_json_obj(raw_text)
@@ -216,7 +217,7 @@ def validate_retrospective_payload(
     if disposition not in VALID_DISPOSITIONS:
         raise ValueError(f"Invalid disposition: {disposition!r}")
 
-    if prior_same_pattern_count >= 2 and disposition == "item_fix":
+    if prior_same_pattern_count >= 2 and disposition == "item_fix" and not allow_first_round_review_fix:
         raise ValueError(
             f"Recurrence ratchet: pattern_key {pattern_key!r} already occurred {prior_same_pattern_count} times; "
             "item_fix is disallowed — must escalate to split_item, factory_or_harness_fix, or spec_conflict"
@@ -439,6 +440,7 @@ def run_retrospective_for_run(
     invoke: Any = None,
     self_repair_fn: Any = None,
     enable_self_repair: bool = False,
+    max_split_depth: int = 1,
     now: float | None = None,
 ) -> dict[str, Any]:
     """Run the Facilitator on a failed run, record the retrospective, synthesize guidance, and apply disposition."""
@@ -520,6 +522,16 @@ def run_retrospective_for_run(
         "holds the rejected parent and its dependents for full-spec verification at the final landing. "
         "Use depends_on for additional prerequisites and preserve all existing holds.\n"
     )
+    from .retrospective_split import split_depth
+
+    current_split_depth = split_depth(store, item_id)
+    if current_split_depth >= max_split_depth:
+        prompt += (
+            f"\nNOTE: {item_id} is already at retrospective split depth {current_split_depth} "
+            f"(max automatic split depth is {max_split_depth}). Do NOT emit nested automatic split_slices. "
+            "If the reviewer identified concrete code/test defects, prefer disposition='item_fix' with a "
+            "bounded repair plan; otherwise leave split_slices empty so a reviewed flat plan can be created.\n"
+        )
     caller = invoke if invoke is not None else _default_invoke_facilitator
     raw_reply, fac_pool, fac_model = caller(config, store, prompt, run, quotas=quotas)
 
@@ -527,11 +539,21 @@ def run_retrospective_for_run(
     prelim = extract_json_obj(raw_reply)
     pkey = _normalize_pattern_key(prelim.get("pattern_key"))
     prior_same = store._conn.execute(
-        "SELECT retro_id FROM retrospectives WHERE pattern_key=? AND status='concluded' ORDER BY created_at DESC",
+        "SELECT retro_id, item FROM retrospectives WHERE pattern_key=? AND status='concluded' ORDER BY created_at DESC",
         (pkey,),
     ).fetchall()
     prior_same_ids = [str(r["retro_id"]) for r in prior_same]
-    parsed = validate_retrospective_payload(raw_reply, prior_same_pattern_count=len(prior_same_ids))
+    prior_same_for_item = sum(1 for r in prior_same if str(r["item"]) == item_id)
+    run_round = int(run.get("round_number") or 0)
+    failure_cls = str(run.get("failure_class") or "")
+    allow_first_round_review_fix = (
+        run_round <= 1 and failure_cls.startswith("review_reject:") and prior_same_for_item == 0
+    )
+    parsed = validate_retrospective_payload(
+        raw_reply,
+        prior_same_pattern_count=len(prior_same_ids),
+        allow_first_round_review_fix=allow_first_round_review_fix,
+    )
 
     retro_id = f"retro-{run_id}"
     with store._conn:
@@ -579,7 +601,7 @@ def run_retrospective_for_run(
         try:
             created = execute_split_item(
                 store, item_id, parsed["split_slices"], retro_id=retro_id, expected_parent=row,
-                rejected_head=run.get("head_sha"), require_scope=True,
+                rejected_head=run.get("head_sha"), require_scope=True, max_depth=max_split_depth,
             )
             rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()
             out = dict(rec)

@@ -20,13 +20,47 @@ from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split, landed_chain
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
-from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
 from factory.split_review import STAGE, _claim_path, _review, run_claimed_split_review, schedule_split_review
 from factory.split_review_cargo import WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks
 from factory.state import FactoryStore
 
 
-EVENT_588_PARENT = "debt-score-split-ir-stage-a-closure-S1-S2"
+PARENT = "compiler-layer-extraction"
+RETROSPECTIVE = "retro-fixture-parent"
+REJECTED_HEAD = "4328c84ca"
+EVENT_588_PARENT = "compiler-layer-extraction-s2"
+
+_FIXTURE_SLICES = (
+    ("Separate symbolic work from closure drivers", "Separate symbolic work from closure drivers",
+     "Move symbolic work behind an explicit interface.", "Existing entry points preserve behavior."),
+    ("Remove the remaining reverse dependencies", "Break reverse dependencies inside the facade",
+     "Pass required inputs explicitly across the boundary.", "No dependency cycle remains."),
+    ("Extract IR while preserving constructor authority", "Extract IR with constructor authority intact",
+     "Move IR definitions and authorized constructors together.", "Authorized construction succeeds and unauthorized fails."),
+    ("Extract Stage A", "Extract Stage A against the landed IR boundary",
+     "Move Stage A helpers behind an explicit interface.", "Stage A has no reverse dependency on closure."),
+    ("Extract closure", "Extract closure against landed Stage A and IR",
+     "Move closure drivers behind a closure interface.", "Complete pipeline passes established tests."),
+)
+
+
+def recover_event_570(store: FactoryStore) -> list[str]:
+    parent = store.get_item(PARENT)
+    if not parent:
+        raise ValueError(f"Parent {PARENT!r} is missing")
+    slices = []
+    for index, (title, outcome, sketch, acceptance) in enumerate(_FIXTURE_SLICES, 1):
+        item = f"{PARENT}-s{index}"
+        slices.append({
+            "item": item, "title": title, "task_class": "standard", "depends_on": [],
+            "spec_text": f"item: {item}\nallowed_languages: {', '.join(parent.allowed_languages)}\n"
+                         f"Outcome: {outcome}\nNon-goals: Preserve existing behavior.\n"
+                         f"Sketch: {sketch}\nAcceptance: {acceptance}\n",
+        })
+    return execute_split_item(
+        store, PARENT, slices, retro_id=RETROSPECTIVE, expected_parent=parent,
+        source_event=570, rejected_head=REJECTED_HEAD,
+    )
 
 
 class RetrospectiveSplitTests(unittest.TestCase):
@@ -148,7 +182,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertIn("25 or more files or 200,000 or more characters", prompt)
             return self.split_response([small, many_files, many_chars]), "codex", "terra"
 
-        result = run_retrospective_for_run(self.cfg, self.store, run, invoke=facilitate)
+        result = run_retrospective_for_run(self.cfg, self.store, run, invoke=facilitate, max_split_depth=2)
         self.assertEqual(result["created_slices"], ["small", "many-files", "many-chars"])
         events = self.store.list_inbox_events()
         warnings = {ev["item"]: ev for ev in events if ev["summary"].startswith("Large retrospective slice")}
@@ -173,6 +207,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         result = run_retrospective_for_run(
             self.cfg, self.store, run,
             invoke=lambda *_args, **_kwargs: (self.split_response([first, second]), "codex", "terra"),
+            max_split_depth=2,
         )
         self.assertNotIn("created_slices", result)
         self.assertIn("scope.callers", self.store.get_item(child).diagnosis_note)
@@ -714,3 +749,71 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     ensure_required_cargo_checks(cfg, self.repo, self.master, (WORKSPACE_CHECK,), logs)
                 self.assertEqual((logs / "step-1.log").read_text(), "runner-detail\n")
+
+    def test_auto_split_caps_at_depth_one_and_allows_first_round_review_fix(self):
+        child, *_ = recover_event_570(self.store)
+        run = self.rejected_run(child, self.master)
+        # Depth-1 child cannot auto-split further by default (max_split_depth=1).
+        slices = [self.proposed_slice("nested-a", 2, 5_000), self.proposed_slice("nested-b", 2, 5_000)]
+        res = run_retrospective_for_run(
+            self.cfg, self.store, run,
+            invoke=lambda *_a, **_kw: (self.split_response(slices), "codex", "terra"),
+        )
+        self.assertNotIn("created_slices", res)
+        self.assertIn("Automatic split depth limit (1)", self.store.get_item(child).diagnosis_note)
+        self.assertIsNone(get_split(self.store, child))
+
+        # First-round review_reject on another slice allows item_fix even with >=2 cross-item pattern matches.
+        sibling = recover_event_570(self.store)[1]
+        for idx in range(2):
+            with self.store._conn:
+                self.store._conn.execute(
+                    "INSERT INTO retrospectives(retro_id,run_id,item,round_number,failure_class,root_cause_class,"
+                    "pattern_key,timeline_json,local_rationality,whys_json,recurrence_count,prior_retro_ids_json,"
+                    "disposition,disposition_note,actions_json,synthesized_guidance_json,facilitator_pool,"
+                    "facilitator_model,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"prior-{idx}", f"pr-{idx}", f"other-{idx}", 1, "review_reject:bug", "item_code",
+                     "shared_key", '["t"]', "concrete local context", '["w1","w2","w3"]', idx, "[]",
+                     "item_fix", "Fix concrete defect", '[{"category":"mitigation","owner":"worker","description":"fix defect"}]',
+                     "[]", "codex", "astra", "concluded", 1.0 + idx),
+                )
+        self.store.record_run_start(
+            run_id="sib-r1", item=sibling, worktree_slug=sibling, round_number=1,
+            arm_key="standard:terra:high:codex", pid=124, pgid=124, base_sha=self.master,
+        )
+        self.dispatcher.complete_run("sib-r1", exit_code=1, head_sha=self.master, failure_signature="review_reject:bug")
+        sib_run = self.store.get_run("sib-r1")
+        fix_reply = json.dumps({
+            "timeline": ["First-round review caught a local bug."],
+            "local_rationality": "The worker missed a constructor privacy check in one module.",
+            "whys": ["W1", "W2", "W3"],
+            "root_cause_class": "item_code",
+            "pattern_key": "shared_key",
+            "disposition": "item_fix",
+            "disposition_note": "Apply the concrete review finding directly in round 2.",
+            "actions": [{"category": "mitigation", "owner": "worker", "description": "Tighten visibility in round 2."}],
+        })
+        sib_res = run_retrospective_for_run(
+            self.cfg, self.store, sib_run,
+            invoke=lambda *_a, **_kw: (fix_reply, "codex", "astra"),
+        )
+        self.assertEqual(sib_res["disposition"], "item_fix")
+
+    def test_split_slice_reserves_untouched_reviewer_pool(self):
+        cfg = replace(
+            self.cfg,
+            pools={"codex": PoolConfig("codex"), "agy": PoolConfig("agy")},
+            reviewer_commands={"codex": ("unused",), "agy": ("unused",)},
+            arms=(),
+        )
+        disp = Dispatcher(cfg, self.store)
+        children = recover_event_570(self.store)
+        first, second = children[0], children[1]
+        self.store.record_run_start(
+            run_id="r-first", item=first, worktree_slug=first, round_number=1,
+            arm_key="standard:sol:high:codex", pool="codex", pid=125, pgid=125, base_sha=self.master,
+        )
+        self.store.finish_run_record("r-first", status="succeeded", exit_code=0, head_sha=self.master)
+        reserved = disp._reserved_split_reviewer_pools(second, self.quotas)
+        self.assertIn("agy", reserved)
+        self.assertNotIn("codex", reserved)

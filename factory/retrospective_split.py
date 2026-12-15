@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS retrospective_slices (
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
 COMPLETION_REPAIR = "Repair required by split completion review at"
+MAX_AUTO_SPLIT_DEPTH = 1
 _DISPOSITION_ONLY = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
 
 
@@ -47,6 +48,21 @@ def get_slice(store: FactoryStore, item: str) -> sqlite3.Row | None:
     return store._conn.execute(
         "SELECT * FROM retrospective_slices WHERE item=?", (item,)
     ).fetchone()
+
+
+def split_depth(store: FactoryStore, item: str) -> int:
+    """Return nesting depth of `item` in `retrospective_slices` (0 = top-level item)."""
+    depth = 0
+    seen: set[str] = set()
+    cur = item
+    while cur and cur not in seen:
+        seen.add(cur)
+        row = get_slice(store, cur)
+        if row is None:
+            break
+        depth += 1
+        cur = str(row["parent"])
+    return depth
 
 
 def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
@@ -84,10 +100,16 @@ def execute_split_item(
     store: FactoryStore, parent_item_id: str, slices: list[dict[str, Any]], *, retro_id: str,
     expected_parent: WorkItemRow | None = None, source_event: int | None = None,
     rejected_head: str | None = None, require_scope: bool = False,
+    max_depth: int | None = None,
 ) -> list[str]:
     """Validate and install the entire split before exposing any child to dispatch."""
     if not 2 <= len(slices) <= 5:
         raise ValueError("A split requires 2–5 slices")
+    if max_depth is not None and split_depth(store, parent_item_id) >= max_depth:
+        raise ValueError(
+            f"Automatic split depth limit ({max_depth}) reached for {parent_item_id!r}; "
+            "use a direct repair or a reviewed flat plan against the original spec"
+        )
     ts = time.time()
     with store._conn:
         store._conn.execute("BEGIN IMMEDIATE")

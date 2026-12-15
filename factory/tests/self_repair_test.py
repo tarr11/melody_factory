@@ -110,6 +110,51 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIn("Fix helper.parse", seen_brief[0])
         self.assertNotIn("Hold queued retry in live SQLite DB", seen_brief[0])
 
+    def test_self_repair_stages_branch_without_merging_when_auto_merge_disabled(self):
+        self.store.upsert_item("item-stage", "Build feature", requires_spec=False)
+        base_head = subprocess.check_output(["git", "-C", str(self.fake_factory), "rev-parse", "HEAD"], text=True).strip()
+        retro_rec = {
+            "retro_id": "retro-staged-1",
+            "item": "item-stage",
+            "pattern_key": "staged_fix",
+            "disposition_note": "Strip whitespace in helper.parse and add a regression test.",
+            "whys_json": json.dumps(["Why 1", "Why 2", "Why 3"]),
+            "actions_json": json.dumps([
+                {"category": "prevention", "owner": "factory", "description": "Fix helper.parse"},
+            ]),
+        }
+
+        def fake_worker(cfg, store, wt, prompt_path, quotas=None):
+            (wt / "factory" / "helper.py").write_text("def parse(x):\n    return x.strip()\n")
+            (wt / "factory" / "tests" / "helper_test.py").write_text("from factory.helper import parse\nassert parse(' a ') == 'a'\n")
+            subprocess.run(["git", "-C", str(wt), "add", "."], check=True, capture_output=True)
+            subprocess.run(
+                ["git", "-C", str(wt), "-c", "user.name=Test", "-c", "user.email=t@example.com", "commit", "-m", "Staged fix"],
+                check=True,
+                capture_output=True,
+            )
+            return "codex", "astra"
+
+        result = sr.execute_factory_self_repair(
+            self.cfg,  # default self_repair_auto_merge=False
+            self.store,
+            retro_rec,
+            factory_repo=self.fake_factory,
+            worker_fn=fake_worker,
+            reviewer_fn=lambda *a, **kw: ("approve", "Clean fix", "claude", "opus"),
+            test_fn=lambda wt: (0, "OK"),
+        )
+        self.assertEqual(result["status"], "staged")
+        self.assertEqual(result["review_verdict"], "approve")
+        # Live master MUST NOT have advanced
+        now_head = subprocess.check_output(["git", "-C", str(self.fake_factory), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(now_head, base_head)
+        # Staged branch MUST exist and point to the reviewed commit
+        branch_sha = subprocess.check_output(
+            ["git", "-C", str(self.fake_factory), "rev-parse", "self-repair/retro-staged-1-a1"], text=True
+        ).strip()
+        self.assertEqual(branch_sha, result["commit_sha"])
+
     def test_autonomous_split_item_enqueues_slices_and_rejects_language_escalation(self):
         self.store.upsert_item("big-item", "Big multi-layer feature", requires_spec=True)
         parent_spec = validate_acceptance_spec(
