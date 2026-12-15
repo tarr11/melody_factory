@@ -125,6 +125,11 @@ def build_parser() -> argparse.ArgumentParser:
     review_p.add_argument("--claim-fd", type=int, required=True)
     review_p.add_argument("--claim", required=True)
 
+    split_review_p = sub.add_parser("review-split")
+    split_review_p.add_argument("--parent", required=True)
+    split_review_p.add_argument("--landed-sha", required=True)
+    split_review_p.add_argument("--claim-fd", type=int, required=True)
+
     land_p = sub.add_parser("land-batch", help="Run serial batch merge + push-gate under SQLite _batch_land lock")
     land_p.add_argument("--lock-run-id", default=None)
 
@@ -414,6 +419,9 @@ def main(argv: list[str] | None = None) -> int:
                     merge_and_gate_fn=build_real_merge_and_gate_fn(cfg, store)
                 )
                 if outcome.landed:
+                    from .split_review import schedule_split_review
+
+                    schedule_split_review(dispatcher, config_path=resolved_cfg_path)
                     try:
                         from .backup import run_backup_cycle
 
@@ -497,6 +505,12 @@ def main(argv: list[str] | None = None) -> int:
             from .worker import ReviewClaim, run_claimed_review
 
             run_claimed_review(dispatcher, ReviewClaim(**json.loads(args.claim)), args.claim_fd)
+            return 0
+
+        if args.command == "review-split":
+            from .split_review import run_claimed_split_review
+
+            run_claimed_split_review(dispatcher, args.parent, args.landed_sha, args.claim_fd)
             return 0
 
         if args.command == "share-piql":

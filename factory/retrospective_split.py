@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS retrospective_slices (
 """
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
+COMPLETION_REPAIR = "Repair required by split completion review at"
 _DISPOSITION_ONLY = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
 
 
@@ -203,8 +204,8 @@ def execute_split_item(
         scope_detail = "\n\nPlanned slice footprints:\n" + "\n".join(scope_notes) if scope_notes else ""
         store._add_inbox_event_tx(
             category="needs_you", item=parent_item_id, summary=COMPLETION_HOLD,
-            detail=f"Retrospective {retro_id}. After {ids[-1]} lands, independently review the entire sealed "
-                   f"parent spec ({parent.spec_sha256}) at that landing SHA and record it with complete-split."
+            detail=f"Retrospective {retro_id}. Factory will schedule independent review of the entire sealed "
+                   f"parent spec ({parent.spec_sha256}) after {ids[-1]} lands."
                    + scope_detail,
             push_notify=True, now=ts,
         )
@@ -274,6 +275,25 @@ def dispatch_base(store: FactoryStore, repo: Path, slice_pin: sqlite3.Row) -> st
     return landed if landed and _is_ancestor(repo, landed, master) else None
 
 
+def landed_chain(store: FactoryStore, repo: Path, parent_id: str) -> tuple[tuple[str, str], ...]:
+    pins = store._conn.execute(
+        "SELECT * FROM retrospective_slices WHERE parent=? ORDER BY position", (parent_id,),
+    ).fetchall()
+    chain = []
+    for pin in pins:
+        if not (sha := _landed_sha(store, pin)):
+            return ()
+        chain.append((pin["item"], sha))
+    if not chain:
+        return ()
+    shas = [sha for _, sha in chain]
+    master = _master(repo)
+    if (not master or not _is_ancestor(repo, shas[-1], master)
+            or any(a == b or not _is_ancestor(repo, a, b) for a, b in zip(shas, shas[1:]))):
+        return ()
+    return tuple(chain)
+
+
 def complete_split(
     store: FactoryStore, repo: Path, parent_id: str, review: dict[str, Any], *, now: float | None = None,
 ) -> str:
@@ -298,17 +318,10 @@ def complete_split(
                 or not parent.spec_text or not parent.spec_approved_by):
             raise ValueError("Parent hold or sealed spec changed")
         verify_untouched_spec(split["spec_sha"], parent.spec_text)
-        pins = store._conn.execute(
-            "SELECT * FROM retrospective_slices WHERE parent=? ORDER BY position", (parent_id,),
-        ).fetchall()
-        landings = [_landed_sha(store, pin) for pin in pins]
-        final = landings[-1] if landings else None
-        master = _master(repo)
-        if (not final or not master or final != review.get("landed_sha")
-                or not _is_ancestor(repo, final, master)
-                or any(not earlier or not later or earlier == later or not _is_ancestor(repo, earlier, later)
-                       for earlier, later in zip(landings, landings[1:]))):
+        chain = landed_chain(store, repo, parent_id)
+        if not chain or chain[-1][1] != review.get("landed_sha"):
             raise ValueError("Review must cover the final landed SHA of the complete slice chain")
+        final = chain[-1][1]
         store._conn.execute(
             "UPDATE retrospective_splits SET completion_review_json=? WHERE parent=?",
             (json.dumps(review, sort_keys=True), parent_id),
@@ -321,8 +334,8 @@ def complete_split(
         store._mark_plan_items_done_tx([parent_id], landed_sha=final, now=ts)
         store._conn.execute(
             "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
-            "WHERE item=? AND summary=? AND resolved=0",
-            (f"Verified at {final}", ts, parent_id, COMPLETION_HOLD),
+            "WHERE item=? AND summary IN (?,?) AND resolved=0",
+            (f"Verified at {final}", ts, parent_id, COMPLETION_HOLD, f"{COMPLETION_REPAIR} {final}"),
         )
         store._add_inbox_event_tx(
             category="audit", item=parent_id, summary=f"Reviewed split completion at {final}",

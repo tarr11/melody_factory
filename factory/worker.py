@@ -705,7 +705,12 @@ def _review_in_flight(run_dir: Path) -> bool:
 
 
 def _launch_review(config: FactoryConfig, claim: ReviewClaim, config_path: Path | None) -> bool:
-    path = claim.lock_path(config)
+    return launch_claimed_role(config, config_path, claim.lock_path(config),
+                               ["review-run", "--claim", json.dumps(asdict(claim))])
+
+
+def launch_claimed_role(config: FactoryConfig, config_path: Path | None, path: Path, args: list[str]) -> bool:
+    """Hand a nonblocking file claim to a detached Factory role."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as lock:
         try:
@@ -715,13 +720,13 @@ def _launch_review(config: FactoryConfig, claim: ReviewClaim, config_path: Path 
         cmd = [sys.executable, "-B", "-m", "factory.cli", "--state-db", str(config.state_db_path)]
         if config_path is not None:
             cmd.extend(["--config", str(config_path)])
-        cmd.extend(["review-run", "--claim-fd", str(lock.fileno()), "--claim", json.dumps(asdict(claim))])
+        cmd.extend([*args, "--claim-fd", str(lock.fileno())])
         env = dict(os.environ)
         package_root = str(Path(__file__).resolve().parents[1])
         pythonpath = env.get("PYTHONPATH")
         env["PYTHONPATH"] = os.pathsep.join((package_root, pythonpath)) if pythonpath else package_root
         # The child retains only the run claim. The tick's lock is closed across exec.
-        with (path.parent / "review-session.log").open("ab") as log:
+        with path.with_name(f"{path.stem}-session.log").open("ab") as log:
             subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                              env=env, start_new_session=True, pass_fds=(lock.fileno(),))
     return True

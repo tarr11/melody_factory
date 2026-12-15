@@ -1,4 +1,8 @@
+from contextlib import closing
+from dataclasses import replace
+import fcntl
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -14,6 +18,7 @@ from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_spl
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
+from factory.split_review import _claim_path, run_claimed_split_review, schedule_split_review
 from factory.state import FactoryStore
 
 
@@ -267,3 +272,148 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertEqual(result.verdict, "approve" if accept_part else "reject")
         self.assertTrue(calls)
         self.assertEqual(calls[-1].strip(), self.git("diff", "--no-renames", self.master, sha))
+
+    def landed_review_fixture(self):
+        self.cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        for item, status, hold in (
+            ("successor", "queued", False), ("stage-2", "paused_diagnosis", False),
+            ("postgres", "ready_to_land", True), ("throughput", "parked_for_doug", False),
+        ):
+            self.store.upsert_item(item, item, requires_spec=False, hold_landing=hold)
+            self.store.update_item_state(item, status=status)
+        self.store.set_item_edges("successor", depends_on=[PARENT])
+        holds = {item: self.store.get_item(item) for item in ("stage-2", "postgres", "throughput")}
+        with self.store._conn:
+            self.store._conn.execute(
+                """INSERT INTO inbox_events(id,category,item,summary,detail,created_at)
+                   VALUES(581,'audit',?,'Split fixture','Three slices',0)""", (PARENT,),
+            )
+        slices = [self.proposed_slice(f"slice-{i}", 17, 45_000) for i in range(3)]
+        children = execute_split_item(
+            self.store, PARENT, [{**spec, "task_class": "standard"} for spec in slices], retro_id="fixture",
+        )
+        base = self.master
+        for index, item in enumerate(children):
+            self.store.record_run_start(run_id=item, item=item, worktree_slug=item, round_number=1,
+                                        arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123)
+            for path in range(17):
+                (self.repo / f"slice-{index}-{path:02}.rs").write_text(
+                    f"// slice {index}, file {path}\n" + "// covered change\n" * 150
+                )
+            self.git("add", ".")
+            self.git("commit", "-m", item, "-m", f"Work-Item: {item}")
+            head = self.git("rev-parse", "HEAD")
+            self.store.finish_run_record(item, status="succeeded", exit_code=0, head_sha=head)
+            self.store.record_landing_receipt(candidate_sha=head, tree_sha=self.git("rev-parse", "HEAD^{tree}"),
+                                              base_sha=base, items=[item])
+            self.store.record_landing(candidate_sha=head, landed_sha=head, items=[item], gate_exit_code=0,
+                                      duration_sec=1)
+            self.git("update-ref", "refs/remotes/origin/master", head)
+            self.store.update_item_state(item, status="ready_to_land", head_sha=head)
+            with patch("factory.split_review.launch_claimed_role") as launch:
+                self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+                launch.assert_not_called()
+            if index < len(children) - 1:
+                self.store.update_item_state(item, status="landed", head_sha=head)
+            base = head
+        return holds, children[-1], head
+
+    def run_split_review(self, dispatcher, head, reviewer):
+        with _claim_path(dispatcher).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+            with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
+                run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
+
+    def test_final_landing_and_restart_schedule_a_single_full_review(self):
+        holds, last, head = self.landed_review_fixture()
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            result = self.dispatcher.tick(
+                quotas=self.quotas, merge_and_gate_fn=lambda rows: (0, head, [], 0, 0),
+            )
+            self.assertEqual(result.land_outcome.items, (last,))
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[-1], ["review-split", "--parent", PARENT, "--landed-sha", head])
+        later = self.commit("unrelated.rs", "// after the reviewed landing\n")
+        self.git("update-ref", "refs/remotes/origin/master", later)
+        expected = subprocess.check_output(
+            ["git", "-C", str(self.repo), "diff", "--binary", "--no-renames", self.master, head], text=True,
+        )
+        bodies = []
+
+        def reviewer(**kwargs):
+            self.assertEqual(set(kwargs["config"].reviewer_commands), {"agy"})
+            checkout = kwargs["worktree_path"]
+            self.assertEqual(subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip(),
+                             head)
+            self.assertFalse((checkout / "unrelated.rs").exists())
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn("Completion hold inbox event: 582", prompt)
+            self.assertIn(self.spec.raw_text, prompt)
+            self.assertIn("Complete changed paths (51)", prompt)
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            if kwargs["suffix"] == "_full-spec":
+                self.assertEqual("".join(bodies), expected)
+                self.assertGreaterEqual(len(bodies), 3)
+                self.assertIn("Verify every parent acceptance criterion", prompt)
+            else:
+                bodies.append(prompt.split("final full-spec decision.\n\n", 1)[1].rsplit(
+                    "\n\nReturn JSON with this schema: ", 1)[0])
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none",
+                "notes": "Traced every extraction and its call sites at the pinned landing.",
+            })
+
+        with closing(FactoryStore(self.cfg.state_db_path)) as reopened:
+            restarted = Dispatcher(self.cfg, reopened)
+            with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+                self.assertTrue(schedule_split_review(restarted, config_path=None))
+                launch.assert_called_once()
+            self.run_split_review(restarted, head, reviewer)
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["landed_sha"], head)
+        self.assertEqual(review["spec_sha256"], self.spec.spec_sha256)
+        self.assertEqual(review["completion_event_id"], 582)
+        self.assertEqual(len(review["parts"]), len(bodies))
+        self.assertEqual(self.eligible(), ["successor"])
+        self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+        self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+        self.assertTrue(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 582))
+
+    def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
+        holds, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        finding = "slice-2-00.rs::close still issues relation evidence from the draft. Move issuance to its owner."
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            final = kwargs["suffix"] == "_full-spec"
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "reject" if final else "approve", "rejection_reason": "bug",
+                "full_spec_verified": False, "notes": finding if final else "Reviewed all changes in this part.",
+            })
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        event = next(ev for ev in self.store.list_inbox_events() if ev["summary"].startswith("Repair required by"))
+        self.assertIn(finding, event["detail"])
+        self.store.resolve_inbox_event(event["id"], "Repair requested")
+        self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertNotIn("successor", self.eligible())
+        self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
+    def test_unbound_review_output_cannot_close_split_or_count_as_a_finding(self):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.run_split_review(self.dispatcher, head, lambda **_: (
+            "agy", "reviewer", "high", '{"verdict":"approve","notes":"Reviewed"}',
+        ))
+        self.assertFalse(self.store.list_reviews(item=PARENT))
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+        events = self.store.list_inbox_events()
+        self.assertTrue(any(ev["category"] == "factory_plumbing" and "Missing bound review" in ev["detail"]
+                            for ev in events))
