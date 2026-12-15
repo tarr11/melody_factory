@@ -1,4 +1,5 @@
 """Idle backlog must get recovery ownership or a current owner intervention."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ from factory.config import FactoryConfig
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit, should_run_duty_audit
 from factory.idle_health import reconcile, read, audit_due, AUDIT_DEADLINE_SEC, REPAIR_GRACE_SEC
+from factory.split_review import _claim_path
 from factory.state import FactoryStore,read_proc_start_ticks
 
 
@@ -96,6 +98,18 @@ class IdleHealthTests(unittest.TestCase):
         self.store.upsert_item('future','Deferred future project',requires_spec=False)
         self.store.update_item_state('future',status='parked')
         self.assertEqual(reconcile(self.store,now=200)['state'],'clear')
+
+    def test_split_review_only_counts_as_progress_while_claim_is_held(self):
+        self.store.update_item_state('task', status='paused_escalated')
+        reconcile(self.store, now=100)
+        claim = _claim_path(self.store)
+        with claim.open('a') as lock:
+            self.assertTrue(audit_due(self.store, now=160)[0])
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertFalse(audit_due(self.store, now=160)[0])
+            self.assertEqual(reconcile(self.store, now=160)['state'], 'clear')
+        self.assertEqual(reconcile(self.store, now=161)['state'], 'investigating')
+        self.assertTrue(audit_due(self.store, now=221)[0])
 
     def test_diagnosis_failure_routes_its_exact_cause(self):
         reconcile(self.store,now=100)

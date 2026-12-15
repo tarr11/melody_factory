@@ -131,6 +131,15 @@ def build_parser() -> argparse.ArgumentParser:
     split_review_p.add_argument("--landed-sha", required=True)
     split_review_p.add_argument("--claim-fd", type=int, required=True)
 
+    replay_split_p = sub.add_parser("replay-split-rejection", help="Record a saved independent split-review rejection")
+    replay_split_p.add_argument("--parent", required=True)
+    replay_split_p.add_argument("--landed-sha", required=True)
+    replay_split_p.add_argument(
+        "--responses", required=True,
+        help="JSON file with 'parts' (ordered list) and 'full_spec'. Each reply has "
+             "'reviewer' (pool:model:effort) and 'raw' (saved reviewer output).",
+    )
+
     land_p = sub.add_parser("land-batch", help="Run serial batch merge + push-gate under SQLite _batch_land lock")
     land_p.add_argument("--lock-run-id", default=None)
 
@@ -512,6 +521,13 @@ def main(argv: list[str] | None = None) -> int:
             from .split_review import run_claimed_split_review
 
             run_claimed_split_review(dispatcher, args.parent, args.landed_sha, args.claim_fd)
+            return 0
+
+        if args.command == "replay-split-rejection":
+            from .split_review import replay_split_rejection
+
+            replay_split_rejection(dispatcher, args.parent, args.landed_sha,
+                                   json.loads(Path(args.responses).read_text(encoding="utf-8")))
             return 0
 
         if args.command == "share-piql":

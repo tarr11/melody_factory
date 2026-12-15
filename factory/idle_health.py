@@ -42,6 +42,9 @@ def _snapshot(store, ts):
                    and r.status not in {'landed', 'cancelled', 'abandoned'}]
     if not unfinished or store.list_active_runs():
         return None
+    from .split_review import split_review_in_flight
+    if split_review_in_flight(store):
+        return None
     lock = store._conn.execute("SELECT * FROM worktree_locks WHERE worktree_slug='_batch_land'").fetchone()
     if (lock and lock['proc_start_ticks'] is not None
             and read_proc_start_ticks(lock['pid']) == lock['proc_start_ticks'] and not is_proc_zombie(lock['pid'])):

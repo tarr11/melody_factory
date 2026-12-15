@@ -20,7 +20,8 @@ from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_spl
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_event_570 import PARENT, REJECTED_HEAD, RETROSPECTIVE, recover_event_570
-from factory.split_review import _claim_path, _review, run_claimed_split_review, schedule_split_review
+from factory.split_review import STAGE, _claim_path, _review, run_claimed_split_review, schedule_split_review
+from factory.split_review_cargo import _capture_fingerprint
 from factory.state import FactoryStore
 
 
@@ -42,6 +43,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.cfg = FactoryConfig(
             repo_root=self.repo, worktrees_root=root / "worktrees", state_db_path=root / "state.db",
             score_gaps_dir=root / "gaps", runs_dir=root / "runs", fetch_origin_on_worktree_setup=False,
+            cargo_offload_dir=root / "cargo-offload",
         )
         self.store = FactoryStore(self.cfg.state_db_path)
         self.addCleanup(self.store.close)
@@ -404,7 +406,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             submit(legacy)
 
     def run_split_review(self, dispatcher, head, reviewer):
-        with _claim_path(dispatcher).open("a") as lock:
+        with _claim_path(dispatcher.store).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse(schedule_split_review(dispatcher, config_path=None))
             with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
@@ -412,6 +414,24 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
     def test_final_landing_and_restart_schedule_a_single_full_review(self):
         holds, last, head = self.landed_review_fixture()
+        fingerprint = _capture_fingerprint(self.repo)
+        args = ["test", "--locked", "-p", "compiler", "closure"]
+        for job, revision, capture, incomplete in (
+            ("matched", head, fingerprint, False),
+            ("stale", self.master, fingerprint, False),
+            ("dirty-capture", head, "0" * 64, False),
+            ("interrupted", head, fingerprint, True),
+        ):
+            path = self.cfg.cargo_offload_dir / "requests" / "caller" / job / "request.json"
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({
+                "phase": "terminal", "head": revision, "args": args, "result": 0, "fingerprint": capture,
+                "receipt": {
+                    "cleanup": "finished", "status_code": 0,
+                    "result": {"code": 0, "outcome": "completed", "incomplete": incomplete},
+                    "submission": {"head": revision, "args": args, "fingerprint": capture},
+                },
+            }))
         with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
             result = self.dispatcher.tick(
                 quotas=self.quotas, merge_and_gate_fn=lambda rows: (0, head, [], 0, 0),
@@ -441,6 +461,16 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertEqual("".join(bodies), expected)
                 self.assertGreaterEqual(len(bodies), 3)
                 self.assertIn("Verify every parent acceptance criterion", prompt)
+                base_checkout = checkout.parent / "base"
+                self.assertIn(str(base_checkout), prompt)
+                self.assertEqual((base_checkout / "compiler.rs").read_text(), "fn before() {}\n")
+                self.assertFalse((base_checkout / "slice-0-00.rs").exists())
+                self.assertIn(str(checkout.parent / "part-1.md"), prompt)
+                cargo = next(line for line in prompt.splitlines() if line.startswith("Completed Cargo runner results"))
+                self.assertEqual(json.loads(cargo.split(": ", 1)[1]), [
+                    {"job": "matched", "head": head, "args": args, "exit_code": 0,
+                     "source_fingerprint": fingerprint},
+                ])
             else:
                 bodies.append(prompt.split("final full-spec decision.\n\n", 1)[1].rsplit(
                     "\n\nReturn JSON with this schema: ", 1)[0])
@@ -464,6 +494,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
         self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
         self.assertTrue(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
+        warning, = [ev for ev in self.store.list_inbox_events() if ev["summary"].startswith("Large review diff")]
+        self.assertIn("51 files", warning["summary"])
+        self.assertIn(f"stage={STAGE}", warning["detail"])
+        self.assertIn("truncated=False", warning["detail"])
 
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
@@ -474,10 +508,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
             prompt = kwargs["prompt_path"].read_text()
             schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
             final = kwargs["suffix"] == "_full-spec"
-            return "agy", "reviewer", "high", json.dumps({
+            reply = json.dumps({
                 **schema, "verdict": "reject" if final else "approve", "rejection_reason": "bug",
                 "full_spec_verified": False, "notes": finding if final else "Reviewed all changes in this part.",
             })
+            return "agy", "reviewer", "high", f"```json\n{reply}\n```"
 
         self.run_split_review(self.dispatcher, head, reviewer)
         event = next(ev for ev in self.store.list_inbox_events() if ev["summary"].startswith("Repair required by"))
@@ -489,6 +524,66 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
+    def test_saved_fenced_rejection_replays_against_pins_and_resolves_parse_error(self):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        decision = self.review_decision(self.dispatcher)
+        spec = self.spec.spec_sha256
+        self.store.set_flag(f"{STAGE}:{PARENT}:{spec}:{head}", "9999999999")
+        parse_error = self.store.add_inbox_event(
+            category="factory_plumbing", item=PARENT, summary=f"Split completion review unavailable at {head}",
+            detail="Expecting value: line 1 column 1 (char 0)",
+        )
+        saved = self.repo.parent / "saved-replies.json"
+
+        def response(review):
+            return {"reviewer": review["reviewer"], "raw": f"```json\n{json.dumps(review)}\n```"}
+
+        def replay(final, *, landed_sha=head, parts=decision["parts"]):
+            saved.write_text(json.dumps({
+                "parts": [response(part) for part in parts], "full_spec": response(final),
+            }))
+            with (patch("factory.cli.load_config", return_value=self.cfg),
+                  patch("factory.split_review._invoke_one_cli_reviewer") as launch):
+                try:
+                    return main(["replay-split-rejection", "--parent", PARENT, "--landed-sha", landed_sha,
+                                 "--responses", str(saved)])
+                finally:
+                    launch.assert_not_called()
+
+        finding = "The Cargo closure check and comparison to the original validation code remain unverified."
+        rejected = {**decision, "verdict": "reject", "rejection_reason": "unverified_claim",
+                    "full_spec_verified": False, "notes": finding}
+        for final, revision, error in (
+            (rejected, self.master, "pinned landed SHA"),
+            ({**rejected, "receipt": "0" * 64}, head, "Missing bound review evidence"),
+            ({**rejected, "verdict": "unknown"}, head, "invalid reviewer verdict"),
+            ({**rejected, "reviewer": "codex:reviewer:high"}, head, "independent"),
+            ({**decision, "full_spec_verified": False}, head, "Incomplete verification"),
+            (decision, head, "requires a full-spec rejection"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                replay(final, landed_sha=revision)
+            self.assertEqual(self.store.list_reviews(item=PARENT), [])
+        first, *remaining = decision["parts"]
+        with self.assertRaisesRegex(ValueError, "Missing bound review evidence for full-spec"):
+            replay(rejected, parts=[{**first, "notes": "Different review notes."}, *remaining])
+
+        self.assertEqual(replay(rejected), 0)
+        review, = self.store.list_reviews(item=PARENT)
+        self.assertEqual((review["verdict"], review["rejection_reason"], review["notes"]),
+                         ("reject", "unverified_claim", finding))
+        self.assertEqual((review["spec_sha256"], review["review_base_sha"], review["review_head_sha"],
+                          review["diff_sha256"]), (spec, self.master, head, decision["diff_sha256"]))
+        events = self.store.list_inbox_events()
+        self.assertTrue(next(ev["resolved"] for ev in events if ev["id"] == parse_error))
+        self.assertEqual(sum(ev["summary"].startswith("Large review diff") for ev in events), 1)
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertNotIn("successor", self.eligible())
+        with self.assertRaisesRegex(ValueError, "pending split review"):
+            replay(rejected)
 
     def test_unbound_review_output_cannot_close_split_or_count_as_a_finding(self):
         _, last, head = self.landed_review_fixture()

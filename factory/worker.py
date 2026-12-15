@@ -698,15 +698,19 @@ def _spec_identity(row: WorkItemRow) -> str:
     return hashlib.sha256(json.dumps(sealed).encode()).hexdigest()
 
 
-def _review_in_flight(run_dir: Path) -> bool:
+def file_claim_held(path: Path) -> bool:
     try:
-        with (run_dir / "review.lock").open("rb") as lock:
+        with path.open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except FileNotFoundError:
         return False
     except BlockingIOError:
         return True
     return False
+
+
+def _review_in_flight(run_dir: Path) -> bool:
+    return file_claim_held(run_dir / "review.lock")
 
 
 def _launch_review(config: FactoryConfig, claim: ReviewClaim, config_path: Path | None) -> bool:

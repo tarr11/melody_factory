@@ -332,13 +332,21 @@ _FALLBACK_VERDICT_RE = re.compile(
     r'"notes"\s*:\s*"(?P<notes>[\s\S]*)"\s*\}\s*$',
     re.IGNORECASE,
 )
+_FENCED_REVIEW_JSON_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```")
 
 
-def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
-    """Extract and validate `(verdict, rejection_reason, notes)` from reviewer output."""
+def decode_reviewer_json(raw_output: str, *, strict: bool = False) -> dict[str, Any]:
+    """Read a reviewer object. Bound receipts require a complete JSON reply."""
     text = raw_output.strip()
+    if strict:
+        fence = _FENCED_REVIEW_JSON_RE.fullmatch(text)
+        obj = json.loads(fence.group(1) if fence else text)
+        if not isinstance(obj, dict):
+            raise ValueError("Reviewer reply must be a JSON object")
+        return obj
+
     candidates: list[str] = [text]
-    fenced = re.findall(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
+    fenced = _FENCED_REVIEW_JSON_RE.findall(text)
     candidates.extend(reversed(fenced))
     m = _JSON_OBJECT_RE.search(text)
     if m:
@@ -377,7 +385,15 @@ def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
 
     if parsed is None:
         raise ValueError(f"reviewer output did not contain valid verdict JSON: {text[:240]!r}")
+    return parsed
 
+
+def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
+    """Extract and validate `(verdict, rejection_reason, notes)` from reviewer output."""
+    return validate_reviewer_verdict(decode_reviewer_json(raw_output))
+
+
+def validate_reviewer_verdict(parsed: dict[str, Any]) -> tuple[str, str, str]:
     verdict = str(parsed.get("verdict", "")).strip().lower()
     reason = str(parsed.get("rejection_reason", "none")).strip().lower()
     notes = str(parsed.get("notes", "")).strip()
@@ -987,6 +1003,32 @@ def _review_parts(diff: str, limit: int) -> Iterator[tuple[int, str, str]]:
         start = end
 
 
+def warn_large_review_diff(
+    store: FactoryStore, item: str, run_id: str, stage: str, diff_sha256: str, *,
+    files: int, raw_chars: int, review_chars: int, cap: int, truncated: bool, now: float | None = None,
+) -> None:
+    if max(raw_chars, review_chars) < LARGE_REVIEW_FLAG_CHARS and files < LARGE_REVIEW_FLAG_FILES:
+        return
+    tag = f"large_diff:{item}:{diff_sha256[:12]}"
+    if any(tag in str(ev.get("detail") or "") for ev in store.list_inbox_events(unresolved_only=True)):
+        return
+    store.add_inbox_event(
+        category="factory_plumbing",
+        item=item,
+        summary=(
+            f"Large review diff ({files} files, {raw_chars:,} raw / {review_chars:,} review chars"
+            + (", TRUNCATED" if truncated else "")
+            + ") — risk of missed defects; consider splitting"
+        ),
+        detail=(
+            f"{tag} run={run_id} stage={stage} files={files} "
+            f"diff_chars={review_chars} raw_chars={raw_chars} cap={cap} truncated={truncated}"
+        ),
+        push_notify=False,
+        now=now,
+    )
+
+
 def _part_receipt_state(reply: str, receipt: str) -> str:
     """Classify an approving part reply's attestation.
 
@@ -1500,29 +1542,11 @@ def review_completed_run(
         if len(rename_compacted) > MAX_REVIEW_DIFF_CHARS
         else rename_compacted
     )
-    if max(len(unified_diff), len(review_diff)) >= LARGE_REVIEW_FLAG_CHARS or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES:
-        truncated = len(review_diff) > MAX_REVIEW_DIFF_CHARS
-        tag = f"large_diff:{item.item}:{diff_sha256[:12]}"
-        existing_ev = any(
-            tag in str(ev.get("detail") or "")
-            for ev in store.list_inbox_events(unresolved_only=True)
-        )
-        if not existing_ev:
-            store.add_inbox_event(
-                category="factory_plumbing",
-                item=item.item,
-                summary=(
-                    f"Large review diff ({len(changed_paths)} files, {len(unified_diff):,} raw / {len(review_diff):,} review chars"
-                    + (", TRUNCATED" if truncated else "")
-                    + ") — risk of missed defects; consider splitting"
-                ),
-                detail=(
-                    f"{tag} run={run_id} stage={review_stage} files={len(changed_paths)} "
-                    f"diff_chars={len(review_diff)} raw_chars={len(unified_diff)} cap={MAX_REVIEW_DIFF_CHARS} truncated={truncated}"
-                ),
-                push_notify=False,
-                now=now,
-            )
+    warn_large_review_diff(
+        store, item.item, run_id, review_stage, diff_sha256,
+        files=len(changed_paths), raw_chars=len(unified_diff), review_chars=len(review_diff),
+        cap=MAX_REVIEW_DIFF_CHARS, truncated=len(review_diff) > MAX_REVIEW_DIFF_CHARS, now=now,
+    )
     from .development_plans import review_context as development_review_context
     try:
         development_context = development_review_context(store, config, run_id)

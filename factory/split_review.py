@@ -21,12 +21,13 @@ from .retrospective_split import (
 )
 from .reviewer import (
     _SPOT_CHECK_RE, _invoke_one_cli_reviewer, _review_parts, _vendor_family_pools,
-    parse_reviewer_json, select_cross_vendor_reviewer,
+    decode_reviewer_json, select_cross_vendor_reviewer, validate_reviewer_verdict, warn_large_review_diff,
 )
 from .spec import verify_untouched_spec
-from .state import dispatch_lock
+from .split_review_cargo import matching_cargo_results
+from .state import FactoryStore, dispatch_lock
 from .usage import unwrap_cli_output_and_usage
-from .worker import launch_claimed_role
+from .worker import file_claim_held, launch_claimed_role
 
 if TYPE_CHECKING:
     from .dispatcher import Dispatcher
@@ -37,8 +38,12 @@ PART_LIMIT = 64_000
 _DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
 
 
-def _claim_path(dispatcher: Dispatcher) -> Path:
-    return dispatcher.store.db_path.with_name(dispatcher.store.db_path.name + ".split-review.lock")
+def _claim_path(store: FactoryStore) -> Path:
+    return store.db_path.with_name(store.db_path.name + ".split-review.lock")
+
+
+def split_review_in_flight(store: FactoryStore) -> bool:
+    return file_claim_held(_claim_path(store))
 
 
 def _review_enabled(dispatcher: Dispatcher) -> bool:
@@ -46,7 +51,7 @@ def _review_enabled(dispatcher: Dispatcher) -> bool:
             and not dispatcher.is_global_hold() and not dispatcher.is_sleep_active())
 
 
-def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None):
+def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None, replay: bool = False):
     if not _review_enabled(dispatcher):
         return
     store, repo = dispatcher.store, dispatcher.config.repo_root
@@ -74,7 +79,7 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         ).fetchone():
             continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
-        if now >= float(retry_at):
+        if replay or now >= float(retry_at):
             yield store.get_item(parent), chain
 
 
@@ -85,7 +90,7 @@ def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, n
         return False
     parent, chain = ready
     try:
-        return launch_claimed_role(dispatcher.config, config_path, _claim_path(dispatcher),
+        return launch_claimed_role(dispatcher.config, config_path, _claim_path(dispatcher.store),
                                    ["review-split", "--parent", parent.item, "--landed-sha", chain[-1][1]])
     except OSError as exc:
         print(f"warning: split review launch failed: {exc}", file=sys.stderr, flush=True)
@@ -148,6 +153,26 @@ def _full_spec_receipt(parts):
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
 
+def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
+    identity = reviewer.split(":", 2) if isinstance(reviewer, str) else []
+    if len(identity) != 3 or not all(field.strip() for field in identity):
+        raise ValueError(f"Missing reviewer identity for {label}")
+    pool, model, _ = identity
+    if pool not in config.reviewer_commands:
+        raise ValueError("Reviewer must be configured and independent of the slice workers")
+    raw, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
+    reply = decode_reviewer_json(raw, strict=True)
+    if (reply.get("receipt") != receipt
+            or not isinstance(reply.get("notes"), str) or not reply["notes"].strip()):
+        raise ValueError(f"Missing bound review evidence for {label}")
+    verdict, reason, notes = validate_reviewer_verdict(reply)
+    if verdict == "approve" and (_SPOT_CHECK_RE.search(notes)
+                                 or (full and reply.get("full_spec_verified") is not True)):
+        raise ValueError(f"Incomplete verification in {label}: {notes}")
+    return {"reviewer": reviewer, "verdict": verdict, "rejection_reason": reason,
+            "notes": notes, "receipt": receipt}
+
+
 def validate_split_approval(store, config, spec, chain, review):
     """Check an approval against the same patch and receipts used by the independent reviewer."""
     repo = config.repo_root
@@ -197,14 +222,31 @@ def _pinned_worktree(repo, path, head):
         _git(repo, "worktree", "remove", "--force", str(path))
 
 
-def _review(dispatcher, parent, chain, run_dir):
+def _review_inputs(dispatcher, parent, chain, run_id):
     store, repo = dispatcher.store, dispatcher.config.repo_root
     gates = list(_gate_ranges(store, repo, chain))
     base, head = gates[0]["base"], chain[-1][1]
     if not parent.spec_text:
         raise ValueError(f"Missing sealed acceptance spec for {parent.item}")
     verify_untouched_spec(parent.spec_sha256, parent.spec_text)
-    cfg = replace(dispatcher.config, reviewer_commands=_independent_reviewer_commands(store, dispatcher.config, gates))
+    commands = _independent_reviewer_commands(store, dispatcher.config, gates)
+    diff_sha, chunks = _patch_parts(repo, base, head)
+    paths = _git(repo, *_DIFF_ARGS, "--name-only", "-z", base, head, "--").split(b"\0")[:-1]
+    chars = sum(len(body) for _, _, body in chunks)
+    warn_large_review_diff(store, parent.item, run_id, STAGE, diff_sha, files=len(paths),
+                           raw_chars=chars, review_chars=chars, cap=PART_LIMIT, truncated=False)
+    return replace(dispatcher.config, reviewer_commands=commands), gates, diff_sha, chunks, paths
+
+
+def _verify_checkout(checkout, revision):
+    if _git(checkout, "rev-parse", "HEAD").decode().strip() != revision or _git(checkout, "status", "--porcelain"):
+        raise ValueError("Pinned checkout changed during split review")
+
+
+def _review(dispatcher, parent, chain, run_dir):
+    store, repo = dispatcher.store, dispatcher.config.repo_root
+    cfg, gates, diff_sha, chunks, paths = _review_inputs(dispatcher, parent, chain, run_dir.name)
+    base, head = gates[0]["base"], chain[-1][1]
     quotas = {pool: PoolQuotaSnapshot(**quota) for pool, quota in load_persisted_quotas(store).items()}
     if not quotas:
         quotas = collect_live_quotas(cfg)
@@ -212,15 +254,14 @@ def _review(dispatcher, parent, chain, run_dir):
     if selected is None:
         raise ValueError("No configured reviewer independent of the slice workers is available")
 
-    diff_sha, chunks = _patch_parts(repo, base, head)
-    paths = _git(repo, *_DIFF_ARGS, "--name-only", "-z", base, head, "--").split(b"\0")[:-1]
     git_common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     event = store._conn.execute(
         "SELECT id FROM inbox_events WHERE item=? AND summary=? AND resolved=0 ORDER BY id DESC LIMIT 1",
         (parent.item, COMPLETION_HOLD),
     ).fetchone()
     event_context = f"Completion hold inbox event: {event['id']}\n" if event else ""
-    with _pinned_worktree(repo, run_dir / "candidate", head) as checkout:
+    with (_pinned_worktree(repo, run_dir / "candidate", head) as checkout,
+          _pinned_worktree(repo, run_dir / "base", base) as base_checkout):
         context = (
             f"Independent retrospective split completion review of {parent.item}.\n"
             f"{event_context}"
@@ -252,19 +293,7 @@ def _review(dispatcher, parent, chain, run_dir):
                 run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
                 run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
             )
-            if pool not in cfg.reviewer_commands:
-                raise ValueError("Reviewer failover lost independence from the slice workers")
-            raw, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
-            reply = json.loads(raw)
-            if (not isinstance(reply, dict) or reply.get("receipt") != receipt
-                    or not isinstance(reply.get("notes"), str) or not reply["notes"].strip()):
-                raise ValueError(f"Missing bound review evidence for {label}")
-            verdict, reason, notes = parse_reviewer_json(raw)
-            if verdict == "approve" and (_SPOT_CHECK_RE.search(notes)
-                                         or (full and reply.get("full_spec_verified") is not True)):
-                raise ValueError(f"Incomplete verification in {label}: {notes}")
-            return {"reviewer": f"{pool}:{model}:{effort}", "verdict": verdict,
-                    "rejection_reason": reason, "notes": notes, "receipt": receipt}
+            return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label, full=full)
 
         parts = []
         for number, (offset, location, body) in enumerate(chunks, 1):
@@ -279,14 +308,25 @@ def _review(dispatcher, parent, chain, run_dir):
             if result["verdict"] == "reject":
                 break
         else:
+            _verify_checkout(base_checkout, base)
+            _verify_checkout(checkout, head)
+            offload_dir = cfg.cargo_offload_dir or Path.home() / ".cache" / "melody-cargo-offload"
+            cargo_results = matching_cargo_results(offload_dir, checkout, head)
+            part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
             result = ask("full-spec", (
                 "Verify every parent acceptance criterion and non-goal against the slices in combination "
                 "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "
                 "for each criterion. Approve only with explicit full-spec verification.\n"
+                f"Read-only checkout of the pre-split base {base}: {base_checkout}\n"
+                f"Read the complete base-to-landed comparison in these patch files: {json.dumps(part_paths)}\n"
+                "Compare prior implementations in the base checkout with their landed counterparts.\n"
+                f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
+                "Check the exact Cargo arguments and exit status against each outstanding check. "
+                "If the required result is missing, do not attest that the check ran.\n"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
             ), _full_spec_receipt(parts), full=True)
-        if _git(checkout, "rev-parse", "HEAD").decode().strip() != head or _git(checkout, "status", "--porcelain"):
-            raise ValueError("Pinned checkout changed during split review")
+        for tree, revision in ((checkout, head), (base_checkout, base)):
+            _verify_checkout(tree, revision)
 
     return {**result, "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
             "diff_sha256": diff_sha, "parts": parts, "gated_ranges": gates,
@@ -295,10 +335,70 @@ def _review(dispatcher, parent, chain, run_dir):
             "verification_evidence": result["notes"]}
 
 
+def _resolve_unavailable(store, parent_id, head):
+    with store._conn:
+        store._conn.execute(
+            "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
+            "WHERE item=? AND summary=? AND resolved=0",
+            ("Independent review decision recorded", time.time(), parent_id,
+             f"Split completion review unavailable at {head}"),
+        )
+
+
+def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result):
+    pool, model, effort = result["reviewer"].split(":", 2)
+    with store.review_application():
+        store.record_review(run_id=run_id, item=parent.item, stage=STAGE,
+                            reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
+                            spec_sha256=parent.spec_sha256, diff_sha256=diff_sha,
+                            review_base_sha=base, review_head_sha=head,
+                            verdict="reject", rejection_reason=result["rejection_reason"],
+                            notes=result["notes"], duration_sec=0, update_item_verdict=False)
+        store.add_inbox_event(category="needs_you", item=parent.item,
+                              summary=f"{COMPLETION_REPAIR} {head}",
+                              detail=f"Sealed spec {parent.spec_sha256}\n{result['notes']}", push_notify=True)
+        _resolve_unavailable(store, parent.item, head)
+
+
+def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
+    """Record saved independent replies after rebuilding their original receipt chain."""
+    store = dispatcher.store
+    with _claim_path(store).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with dispatch_lock(store.db_path, legacy_tick=True):
+            target = next(_pending(dispatcher, time.time(), parent_id=parent_id, replay=True), None)
+            if target is None or target[1][-1][1] != landed_sha:
+                raise ValueError("Replay requires a pending split review at the pinned landed SHA")
+            parent, chain = target
+            run_id = f"split-review-{parent.spec_sha256}-{landed_sha}"
+            cfg, gates, diff_sha, chunks, _ = _review_inputs(dispatcher, parent, chain, run_id)
+            saved_parts = responses.get("parts") if isinstance(responses, dict) else None
+            if not isinstance(saved_parts, list) or len(saved_parts) != len(chunks):
+                raise ValueError("Replay requires one saved reply for every patch part")
+
+            def replay_reply(saved, receipt, label, *, full=False):
+                if not isinstance(saved, dict) or not isinstance(saved.get("raw"), str):
+                    raise ValueError(f"Missing saved response for {label}")
+                return _bound_reply(cfg, saved.get("reviewer"), saved["raw"], receipt, label, full=full)
+
+            parts = []
+            for number, ((offset, _, body), saved) in enumerate(zip(chunks, saved_parts), 1):
+                receipt = _part_receipt(parent.spec_sha256, landed_sha, diff_sha, offset, body)
+                part = replay_reply(saved, receipt, f"patch part {number}")
+                if part["verdict"] != "approve":
+                    raise ValueError("Replay requires approval of every patch part")
+                parts.append({"offset": offset, **part})
+            result = replay_reply(responses.get("full_spec"), _full_spec_receipt(parts), "full-spec", full=True)
+            if result["verdict"] != "reject":
+                raise ValueError("Replay requires a full-spec rejection")
+            _record_rejection(store, parent, run_id, head=landed_sha, base=gates[0]["base"],
+                              diff_sha=diff_sha, result=result)
+
+
 def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha: str, claim_fd: int) -> None:
     store = dispatcher.store
     with os.fdopen(claim_fd, "a") as lock:
-        if not os.path.samestat(os.fstat(claim_fd), _claim_path(dispatcher).stat()):
+        if not os.path.samestat(os.fstat(claim_fd), _claim_path(store).stat()):
             raise ValueError("Split review claim descriptor does not match the state DB")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.set_inheritable(claim_fd, False)
@@ -322,24 +422,10 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
                     return
                 if decision["verdict"] == "approve":
                     complete_split(store, dispatcher.config, parent_id, decision)
+                    _resolve_unavailable(store, parent_id, head)
                 else:
-                    pool, model, effort = decision["reviewer"].split(":", 2)
-                    with store.review_application():
-                        store.record_review(run_id=run_dir.name, item=parent_id, stage=STAGE,
-                                            reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
-                                            spec_sha256=spec, diff_sha256=decision["diff_sha256"],
-                                            review_base_sha=decision["base_sha"], review_head_sha=head,
-                                            verdict="reject", rejection_reason=decision["rejection_reason"],
-                                            notes=decision["notes"], duration_sec=0, update_item_verdict=False)
-                        store.add_inbox_event(category="needs_you", item=parent_id,
-                                              summary=f"{COMPLETION_REPAIR} {head}",
-                                              detail=f"Sealed spec {spec}\n{decision['notes']}", push_notify=True)
-                with store._conn:
-                    store._conn.execute(
-                        "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
-                        "WHERE item=? AND summary=? AND resolved=0",
-                        ("Independent review decision recorded", time.time(), parent_id, unavailable),
-                    )
+                    _record_rejection(store, parent, run_dir.name, head=head, base=decision["base_sha"],
+                                      diff_sha=decision["diff_sha256"], result=decision)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             with dispatch_lock(store.db_path, legacy_tick=True):
                 with store.review_application():
