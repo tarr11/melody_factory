@@ -496,6 +496,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertIn("Completion hold inbox event: 588", prompt)
             self.assertIn(self.spec.raw_text, prompt)
             self.assertIn("Complete changed paths (51)", prompt)
+            self.assertIn("Completed Cargo runner results matching landed revision and source bytes:", prompt)
             schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
             if kwargs["suffix"] == "_full-spec":
                 self.assertEqual("".join(bodies), expected)
