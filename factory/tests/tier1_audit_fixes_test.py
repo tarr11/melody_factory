@@ -119,7 +119,7 @@ class Tier1AuditFixesTest(unittest.TestCase):
             "--- a/factory/split_review.py\n"
             "+++ b/factory/split_review.py\n"
             "@@ -1,1 +1,2 @@\n"
-            "+SPECIAL_ITEM = 'debt-score-split-ir-stage-a-closure'\n"
+            "+SPECIAL_ITEM = 'debt-demo-split-layer-a'\n"
         )
         err = check_self_repair_diff_safety(["factory/split_review.py", "factory/tests/x_test.py"], bad_diff)
         self.assertIsNotNone(err)

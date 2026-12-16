@@ -106,21 +106,23 @@ def reconcile_self_repair_recoveries(
         row = store.get_item(item)
         recovered = False
         if row is not None:
-            if row.status in {"running", "reviewing", "ready_to_land", "landed"}:
+            # Require genuine post-promotion work proof: either a new run started for `item`
+            # or one of its flat replacement patches after promotion, OR `item` landed.
+            if row.status == "landed":
                 recovered = True
-            elif row.status != str(rec["baseline_status"]):
+            elif store._conn.execute(
+                "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
+                (item, float(rec["created_at"])),
+            ).fetchone():
                 recovered = True
             else:
-                # Check if a flat replacement plan or a new child run started after promotion.
-                has_plan = store._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_plans'"
+                has_patches = store._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_patches'"
                 ).fetchone()
-                if has_plan and store._conn.execute(
-                    "SELECT 1 FROM flat_split_plans WHERE item=?", (item,)
-                ).fetchone():
-                    recovered = True
-                elif store._conn.execute(
-                    "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
+                if has_patches and store._conn.execute(
+                    """SELECT 1 FROM runs r
+                       JOIN flat_split_patches f ON f.item = r.item
+                       WHERE f.target = ? AND r.started_at > ? LIMIT 1""",
                     (item, float(rec["created_at"])),
                 ).fetchone():
                     recovered = True

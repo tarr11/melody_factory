@@ -201,21 +201,14 @@ def should_run_duty_audit(
         return (False, "no_active_work")
 
     # 2. Zero landings in the last 3 hours while work is active
-    # Count real product landings from `landings` (not cumulative review status flips on work_items).
-    has_landings_table = store._conn.execute("SELECT 1 FROM landings LIMIT 1").fetchone() is not None
-    if has_landings_table:
-        landed_recently = (
-            store._conn.execute(
-                "SELECT 1 FROM landings WHERE gate_exit_code = 0 AND landed_sha IS NOT NULL AND created_at > ? LIMIT 1",
-                (ts - STALL_LANDING_WINDOW_SEC,),
-            ).fetchone()
-            is not None
-        )
-    else:
-        landed_recently = any(
-            it.status == "landed" and (ts - float(it.updated_at or 0.0)) < STALL_LANDING_WINDOW_SEC
-            for it in items
-        )
+    # Always count real product landings from `landings` (never work_items.updated_at).
+    landed_recently = (
+        store._conn.execute(
+            "SELECT 1 FROM landings WHERE gate_exit_code = 0 AND landed_sha IS NOT NULL AND created_at > ? LIMIT 1",
+            (ts - STALL_LANDING_WINDOW_SEC,),
+        ).fetchone()
+        is not None
+    )
     if not landed_recently and since_last >= STALL_MIN_RECHECK_SEC:
         return (True, "zero_landings_in_3h")
 
@@ -521,11 +514,9 @@ def run_duty_audit(
         }
         store.set_flag("last_duty_audit_json", json.dumps(err_payload, sort_keys=True))
         store.set_flag("last_duty_audit_at", str(ts))
-        return err_payload
-
-    finally:
         if store.get_flag("duty_activity") == activity:
             store.set_flag("duty_activity", "")
+        return err_payload
 
     dur = max(0.1, time.time() - t0)
     applied_note = ""
@@ -802,4 +793,6 @@ def run_duty_audit(
     }
     store.set_flag("last_duty_audit_json", json.dumps(result_payload, sort_keys=True))
     store.set_flag("last_duty_audit_at", str(ts))
+    if store.get_flag("duty_activity") == activity:
+        store.set_flag("duty_activity", "")
     return result_payload

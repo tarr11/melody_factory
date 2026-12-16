@@ -139,7 +139,8 @@ def reconcile(store, *, now=None, diagnosis_available=True):
         if incident['state'] == 'awaiting_decision':
             incident.update(state='investigating',since=ts,summary='Factory is idle. Diagnosis is requested for the remaining blockers.')
         audit = json.loads(store.get_flag('last_duty_audit_json') or '{}')
-        duty_busy = bool((store.get_flag('duty_activity') or '').strip())
+        duty_started = float(store.get_flag('last_duty_audit_started_at') or 0)
+        duty_busy = bool((store.get_flag('duty_activity') or '').strip()) and (ts - duty_started) < 1020.0
         same_audit = (
             audit.get('at', 0) >= incident['since']
             and (

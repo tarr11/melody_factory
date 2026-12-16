@@ -16,7 +16,7 @@ from .reviewer import (
 from .retrospective_split import (
     COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, execute_split_item, get_split,
 )
-from .spec import verify_untouched_spec
+from .spec import validate_acceptance_spec, verify_untouched_spec
 from .split_review_cargo import WORKSPACE_CHECK, missing_test_cases, required_cargo_checks
 from .usage import unwrap_cli_output_and_usage
 
@@ -257,21 +257,33 @@ def list_revisions(store, item: str, event_id: int, review_id: int, ruling_id: i
     return [dict(r) for r in rows]
 
 
-def _classify_review(review: dict, expected_receipt: str) -> tuple[str, str]:
-    """Return (verdict_class, failure_type): 'approve' | 'reject' | 'malformed'."""
+def _normalize_review_notes(notes) -> str:
+    """Accept either non-empty string notes or structured list/dict findings (as returned by real reviewers)."""
+    if isinstance(notes, str):
+        return notes.strip()
+    if isinstance(notes, list) and notes:
+        parts = [json.dumps(x, sort_keys=True) if not isinstance(x, str) else x.strip() for x in notes]
+        return "\n".join(p for p in parts if p)
+    if isinstance(notes, dict) and notes:
+        return json.dumps(notes, sort_keys=True)
+    return ""
+
+
+def _classify_review(review: dict, expected_receipt: str) -> tuple[str, str, str]:
+    """Return (verdict_class, failure_type, normalized_notes): 'approve' | 'reject' | 'malformed'."""
     verdict = str(review.get("verdict") or "").strip().lower()
-    notes = review.get("notes")
-    has_notes = isinstance(notes, str) and bool(notes.strip())
+    norm_notes = _normalize_review_notes(review.get("notes"))
+    has_notes = bool(norm_notes)
     receipt_ok = review.get("receipt") == expected_receipt
     if verdict == "approve" and receipt_ok and has_notes:
-        return ("approve", "")
+        return ("approve", "", norm_notes)
     if verdict == "reject" and receipt_ok and has_notes:
-        return ("reject", "reviewer_rejected_plan")
+        return ("reject", "reviewer_rejected_plan", norm_notes)
     if not receipt_ok:
-        return ("malformed", "receipt_mismatch")
+        return ("malformed", "receipt_mismatch", norm_notes)
     if not has_notes:
-        return ("malformed", "empty_notes")
-    return ("malformed", f"invalid_verdict:{verdict or 'missing'}")
+        return ("malformed", "empty_notes", norm_notes)
+    return ("malformed", f"invalid_verdict:{verdict or 'missing'}", norm_notes)
 
 
 def _record_revision(
@@ -396,6 +408,11 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
                 try:
                     _plan_choices(patches, pins["finding_count"])
                     _focused_commands(tests)
+                    # Run installer's acceptance-spec validation BEFORE invoking review (prevents #794-style post-approval install failure).
+                    for patch in patches:
+                        spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
+                        if spec.item != patch["item"]:
+                            raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
                 except ValueError as val_exc:
                     bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
                     _record_revision(
@@ -409,6 +426,13 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
 
                 payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
                 receipt = digest(payload)
+                # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
+                _record_revision(
+                    store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
+                    revision=rev_num, plan_digest=receipt, payload=payload,
+                    review={"verdict": "pending_review", "notes": "", "reviewer": []},
+                    verdict="drafted", failure_type="pending_review", notes="",
+                )
                 review_label = "review" if attempt_idx == 0 else f"review_r{rev_num}"
                 review_prompt = (
                     "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
@@ -416,12 +440,12 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
                     "when required, then check every forbidden production import and caller has an assigned "
                     "patch, estimates are below both review thresholds, and focused tests cover the final audit. "
                     "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
-                    f"notes containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
+                    f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
                     f"{json.dumps(payload)}\n"
                 )
                 review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])
                 review["reviewer"] = list(reviewer)
-                v_class, fail_type = _classify_review(review, receipt)
+                v_class, fail_type, notes = _classify_review(review, receipt)
                 if v_class == "malformed":
                     # Retry malformed review once on the same payload before recording.
                     review, reviewer = ask(
@@ -430,14 +454,18 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
                         author_pool=drafter[0],
                     )
                     review["reviewer"] = list(reviewer)
-                    v_class, fail_type = _classify_review(review, receipt)
+                    v_class, fail_type, notes = _classify_review(review, receipt)
 
-                notes = str(review.get("notes") or "").strip()
-                _record_revision(
-                    store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                    revision=rev_num, plan_digest=receipt, payload=payload, review=review,
-                    verdict=v_class, failure_type=fail_type, notes=notes,
-                )
+                if notes and not isinstance(review.get("notes"), str):
+                    review["notes"] = notes
+                with store._conn:
+                    store._conn.execute(
+                        """UPDATE flat_split_revisions
+                           SET review_json=?, verdict=?, failure_type=?, notes=?
+                           WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND revision=?""",
+                        (json.dumps(review, sort_keys=True), v_class, fail_type, notes,
+                         item, event_id, review_id, ruling_id, rev_num),
+                    )
                 if v_class == "approve":
                     approved_payload = payload
                     approved_review = review
