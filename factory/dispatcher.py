@@ -1361,7 +1361,16 @@ class Dispatcher:
         schedule_split_review(self, config_path=config_path, now=now)
 
         from .self_repair import reconcile_self_repair_recoveries
-        reconcile_self_repair_recoveries(self.store, now=now)
+        for rec_out in reconcile_self_repair_recoveries(self.store, now=now):
+            if rec_out.get("status") == "recovery_failed":
+                self.store.add_inbox_event(
+                    category="factory_plumbing",
+                    item=str(rec_out.get("item") or "_fleet"),
+                    summary=f"Promoted self-repair did not recover {rec_out.get('item')} within timeout",
+                    detail=f"self_repair_recoveries #{rec_out.get('id')} timed out awaiting live work.",
+                    push_notify=False,
+                    now=now,
+                )
 
         from .idle_health import reconcile as reconcile_idle
         reconcile_idle(self.store, now=now, diagnosis_available=bool(config_path and self.config.reviewer_commands))

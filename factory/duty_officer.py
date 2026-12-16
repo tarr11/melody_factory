@@ -385,16 +385,18 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
         return False, "Deferred escalation: dispatcher tick is busy"
 
 
-def _duty_bug_key(diagnosis: str, fix_scope: str, *, item: str = "", trigger: str = "") -> str:
+def _duty_bug_key(diagnosis: str, fix_scope: str, *, item: str = "", trigger: str = "", item_round: int | None = None) -> str:
     """Stable deduplication key for a Duty Officer Factory bug report.
 
-    When tied to a concrete work item, key off (item, trigger_kind) rather than
-    free-form LLM prose so rewording the same diagnosis does not reset the attempt budget.
+    When tied to a concrete work item, key off (item, trigger_kind, round) rather than
+    free-form LLM prose so rewording the same diagnosis does not reset the attempt budget,
+    while a later round's distinct failure gets its own fresh budget.
     """
     clean_item = (item or "").strip()
     if clean_item and clean_item != "_fleet":
         trig_base = (trigger or "audit").split(":", 1)[0].strip().lower() or "audit"
-        raw = f"item:{clean_item}|trigger:{trig_base}"
+        rnd = f"|r{item_round}" if item_round is not None else ""
+        raw = f"item:{clean_item}|trigger:{trig_base}{rnd}"
     else:
         raw = " ".join((fix_scope or diagnosis).lower().split())[:240]
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
@@ -618,7 +620,14 @@ def run_duty_audit(
 
         # Autonomously attempt bounded Factory self-repair (up to MAX_SELF_REPAIR_ATTEMPTS)
         # when the bug is inside the Factory repo and an execution path is available.
-        bug_key = _duty_bug_key(decision.diagnosis, decision.fix_scope, item=decision.item, trigger=trigger_reason)
+        _target_for_key = store.get_item(decision.item) if decision.item and decision.item != "_fleet" else None
+        bug_key = _duty_bug_key(
+            decision.diagnosis,
+            decision.fix_scope,
+            item=decision.item,
+            trigger=trigger_reason,
+            item_round=_target_for_key.round_count if _target_for_key is not None else None,
+        )
         if external_host_bug:
             applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
         elif self_repair_fn is not None or (audit_fn is None and bool(cfg.reviewer_commands)):

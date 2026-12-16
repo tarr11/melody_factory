@@ -235,7 +235,8 @@ CREATE TABLE IF NOT EXISTS flat_split_revisions (
     verdict TEXT NOT NULL,
     failure_type TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
-    created_at REAL NOT NULL
+    created_at REAL NOT NULL,
+    UNIQUE(item, event_id, review_id, ruling_id, revision)
 );
 CREATE INDEX IF NOT EXISTS flat_split_revisions_key_idx
     ON flat_split_revisions(item, event_id, review_id, ruling_id, revision);
@@ -360,121 +361,138 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
     approved_patches = None
     last_error = "Independent approval must attest to the exact replacement plan"
 
-    with TemporaryDirectory(prefix="flat-plan-", dir=config.effective_runs_dir) as directory:
-        run_dir = Path(directory)
-        checkout_path = run_dir / ".claude" / "worktrees" / run_dir.name
-        with _pinned_worktree(repo, checkout_path, base) as checkout:
-            def ask(label, instructions, author_pool=None):
-                selected = select_cross_vendor_reviewer(
-                    config, author_pool, router=dispatcher.router, quotas=quotas, review_stage="diagnosis",
-                )
-                if not selected:
-                    raise ValueError(f"No available reviewer for flat replacement {label}")
-                prompt = run_dir / f"{label}.md"
-                prompt.write_text(source + instructions, encoding="utf-8")
-                pool, model, _, raw = _invoke_one_cli_reviewer(
-                    selected=selected, config=config, store=store, router=dispatcher.router, quotas=quotas,
-                    run_dir=run_dir, prompt_path=prompt, worktree_path=checkout,
-                    git_common=_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip(),
-                    run_id=run_dir.name, item_id=item, suffix=f"_{label}", require_success=True,
-                    worker_pool=author_pool,
-                )
-                _verify_checkout(checkout, base)
-                reply, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
-                return obj(reply), (pool, model)
+    # Resume an already-approved revision if a controller restart happened between review and install.
+    prior_all = list_revisions(store, item, event_id, review_id, ruling_id)
+    prior_approved = next((r for r in reversed(prior_all) if r["verdict"] == "approve"), None)
+    if prior_approved is not None:
+        cand_payload = json.loads(prior_approved["payload_json"])
+        cand_review = json.loads(prior_approved["review_json"])
+        if cand_payload.get("base") == base and cand_payload.get("pins") == pins:
+            approved_payload = cand_payload
+            approved_review = cand_review
+            approved_patches = cand_payload.get("patches")
 
-            attempts = max(1, int(max_revisions))
-            for attempt_idx in range(attempts):
-                prior_revs = list_revisions(store, item, event_id, review_id, ruling_id)
-                rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
-                feedback_block = _format_prior_revisions(prior_revs, guidance=guidance)
-                draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
-                draft, drafter = ask(draft_label, (
-                    feedback_block
-                    + "Return JSON with patches (2–5, ordered) and final_tests. Start with the prerequisite change "
-                    "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
-                    "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
-                    "forbidden production import and its callers in the same patch as any signature or field removal. "
-                    "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
-                    "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
-                    "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
-                    f"Every patch must be strictly below {LARGE_REVIEW_FLAG_FILES} files and {LARGE_REVIEW_FLAG_CHARS} "
-                    "raw diff characters. The specs must name the production import edges, callers and tests "
-                    "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
-                    "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
-                ))
-                patches = draft.get("patches")
-                tests = draft.get("final_tests")
-                try:
-                    _plan_choices(patches, pins["finding_count"])
-                    _focused_commands(tests)
-                    # Run installer's acceptance-spec validation BEFORE invoking review (prevents #794-style post-approval install failure).
-                    for patch in patches:
-                        spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
-                        if spec.item != patch["item"]:
-                            raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
-                except ValueError as val_exc:
-                    bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+    if approved_payload is None:
+        with TemporaryDirectory(prefix="flat-plan-", dir=config.effective_runs_dir) as directory:
+            run_dir = Path(directory)
+            checkout_path = run_dir / ".claude" / "worktrees" / run_dir.name
+            with _pinned_worktree(repo, checkout_path, base) as checkout:
+                def ask(label, instructions, author_pool=None):
+                    selected = select_cross_vendor_reviewer(
+                        config, author_pool, router=dispatcher.router, quotas=quotas, review_stage="diagnosis",
+                    )
+                    if not selected:
+                        raise ValueError(f"No available reviewer for flat replacement {label}")
+                    prompt = run_dir / f"{label}.md"
+                    prompt.write_text(source + instructions, encoding="utf-8")
+                    pool, model, _, raw = _invoke_one_cli_reviewer(
+                        selected=selected, config=config, store=store, router=dispatcher.router, quotas=quotas,
+                        run_dir=run_dir, prompt_path=prompt, worktree_path=checkout,
+                        git_common=_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip(),
+                        run_id=run_dir.name, item_id=item, suffix=f"_{label}", require_success=True,
+                        worker_pool=author_pool,
+                    )
+                    _verify_checkout(checkout, base)
+                    reply, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
+                    return obj(reply), (pool, model)
+
+                attempts = max(1, int(max_revisions))
+                for attempt_idx in range(attempts):
+                    prior_revs = list_revisions(store, item, event_id, review_id, ruling_id)
+                    rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
+                    feedback_block = _format_prior_revisions(prior_revs, guidance=guidance)
+                    draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
+                    draft, drafter = ask(draft_label, (
+                        feedback_block
+                        + "Return JSON with patches (2–5, ordered) and final_tests. Start with the prerequisite change "
+                        "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
+                        "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
+                        "forbidden production import and its callers in the same patch as any signature or field removal. "
+                        "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
+                        "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
+                        "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
+                        f"Every patch must be strictly below {LARGE_REVIEW_FLAG_FILES} files and {LARGE_REVIEW_FLAG_CHARS} "
+                        "raw diff characters. The specs must name the production import edges, callers and tests "
+                        "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
+                        "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
+                    ))
+                    patches = draft.get("patches")
+                    tests = draft.get("final_tests")
+                    try:
+                        _plan_choices(patches, pins["finding_count"])
+                        _focused_commands(tests)
+                        # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
+                        parent_langs = set(store.get_item(item).allowed_languages or ())
+                        for patch in patches:
+                            spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
+                            if spec.item != patch["item"]:
+                                raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
+                            if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
+                                raise ValueError(
+                                    f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}"
+                                )
+                    except ValueError as val_exc:
+                        bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+                        _record_revision(
+                            store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
+                            revision=rev_num, plan_digest=digest(bad_payload), payload=bad_payload,
+                            review={"verdict": "reject", "notes": str(val_exc), "reviewer": ["mechanical", "plan_validator"]},
+                            verdict="reject", failure_type="draft_validation_error", notes=str(val_exc),
+                        )
+                        last_error = f"Draft validation failed on revision #{rev_num}: {val_exc}"
+                        continue
+
+                    payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+                    receipt = digest(payload)
+                    # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
                     _record_revision(
                         store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                        revision=rev_num, plan_digest=digest(bad_payload), payload=bad_payload,
-                        review={"verdict": "reject", "notes": str(val_exc), "reviewer": ["mechanical", "plan_validator"]},
-                        verdict="reject", failure_type="draft_validation_error", notes=str(val_exc),
+                        revision=rev_num, plan_digest=receipt, payload=payload,
+                        review={"verdict": "pending_review", "notes": "", "reviewer": []},
+                        verdict="drafted", failure_type="pending_review", notes="",
                     )
-                    last_error = f"Draft validation failed on revision #{rev_num}: {val_exc}"
-                    continue
-
-                payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
-                receipt = digest(payload)
-                # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
-                _record_revision(
-                    store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                    revision=rev_num, plan_digest=receipt, payload=payload,
-                    review={"verdict": "pending_review", "notes": "", "reviewer": []},
-                    verdict="drafted", failure_type="pending_review", notes="",
-                )
-                review_label = "review" if attempt_idx == 0 else f"review_r{rev_num}"
-                review_prompt = (
-                    "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
-                    "Check the first patch can build on the assigned base and breaks the cycle with opaque IDs "
-                    "when required, then check every forbidden production import and caller has an assigned "
-                    "patch, estimates are below both review thresholds, and focused tests cover the final audit. "
-                    "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
-                    f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
-                    f"{json.dumps(payload)}\n"
-                )
-                review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])
-                review["reviewer"] = list(reviewer)
-                v_class, fail_type, notes = _classify_review(review, receipt)
-                if v_class == "malformed":
-                    # Retry malformed review once on the same payload before recording.
-                    review, reviewer = ask(
-                        f"{review_label}_retry",
-                        review_prompt + f"\nYour previous reply was malformed ({fail_type}). Return valid JSON with exact receipt {receipt}.\n",
-                        author_pool=drafter[0],
+                    review_label = "review" if attempt_idx == 0 else f"review_r{rev_num}"
+                    review_prompt = (
+                        "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
+                        "Check the first patch can build on the assigned base and breaks the cycle with opaque IDs "
+                        "when required, then check every forbidden production import and caller has an assigned "
+                        "patch, estimates are below both review thresholds, and focused tests cover the final audit. "
+                        "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
+                        f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
+                        f"{json.dumps(payload)}\n"
                     )
+                    review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])
                     review["reviewer"] = list(reviewer)
                     v_class, fail_type, notes = _classify_review(review, receipt)
+                    if v_class == "malformed":
+                        # Retry malformed review once on the same payload before recording.
+                        review, reviewer = ask(
+                            f"{review_label}_retry",
+                            review_prompt + f"\nYour previous reply was malformed ({fail_type}). Return valid JSON with exact receipt {receipt}.\n",
+                            author_pool=drafter[0],
+                        )
+                        review["reviewer"] = list(reviewer)
+                        v_class, fail_type, notes = _classify_review(review, receipt)
 
-                if notes and not isinstance(review.get("notes"), str):
-                    review["notes"] = notes
-                with store._conn:
-                    store._conn.execute(
-                        """UPDATE flat_split_revisions
-                           SET review_json=?, verdict=?, failure_type=?, notes=?
-                           WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND revision=?""",
-                        (json.dumps(review, sort_keys=True), v_class, fail_type, notes,
-                         item, event_id, review_id, ruling_id, rev_num),
-                    )
-                if v_class == "approve":
-                    approved_payload = payload
-                    approved_review = review
-                    approved_patches = patches
-                    break
-                if v_class == "reject":
-                    last_error = f"Flat replacement revision #{rev_num} rejected by {reviewer[0]}:{reviewer[1]}: {notes[:400]}"
-                else:
-                    last_error = f"Flat replacement revision #{rev_num} review malformed ({fail_type})"
+                    if notes and not isinstance(review.get("notes"), str):
+                        review["notes"] = notes
+                    with store._conn:
+                        store._conn.execute(
+                            """UPDATE flat_split_revisions
+                               SET review_json=?, verdict=?, failure_type=?, notes=?
+                               WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND revision=?""",
+                            (json.dumps(review, sort_keys=True), v_class, fail_type, notes,
+                             item, event_id, review_id, ruling_id, rev_num),
+                        )
+                    if v_class == "approve":
+                        approved_payload = payload
+                        approved_review = review
+                        approved_patches = patches
+                        break
+                    if v_class == "reject":
+                        last_error = f"Flat replacement revision #{rev_num} rejected by {reviewer[0]}:{reviewer[1]}: {notes[:400]}"
+                    else:
+                        last_error = f"Flat replacement revision #{rev_num} review malformed ({fail_type})"
 
     if approved_payload is None or approved_review is None or approved_patches is None:
         raise ValueError(last_error)
@@ -490,13 +508,24 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
             raise ValueError("Master no longer contains the reviewed replacement base")
         if _is_ancestor(repo, pins["rejected_head"], current_master):
             raise ValueError("The rejected candidate is now in master")
-        validate_install(store, payload, review)
-        # Protect the rejected object even if the old implementation branch is cleaned up.
-        head = pins["rejected_head"]
-        subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/factory/recovery/{head}", head],
-                       check=True, capture_output=True)
-        return execute_split_item(
-            store, item, install_slices(patches), retro_id=f"flat-plan-{event_id}", source_event=event_id,
-            rejected_head=head,
-            require_scope=True, _flat_receipt=(payload, review),
-        )
+        try:
+            validate_install(store, payload, review)
+            # Protect the rejected object even if the old implementation branch is cleaned up.
+            head = pins["rejected_head"]
+            subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/factory/recovery/{head}", head],
+                           check=True, capture_output=True)
+            return execute_split_item(
+                store, item, install_slices(patches), retro_id=f"flat-plan-{event_id}", source_event=event_id,
+                rejected_head=head,
+                require_scope=True, _flat_receipt=(payload, review),
+            )
+        except ValueError as install_exc:
+            # Record installer rejection so the next revision sees the exact install defect.
+            with store._conn:
+                store._conn.execute(
+                    """UPDATE flat_split_revisions
+                       SET verdict='reject', failure_type='install_error', notes=?
+                       WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND plan_digest=?""",
+                    (f"Install validation failed: {install_exc}", item, event_id, review_id, ruling_id, digest(payload)),
+                )
+            raise

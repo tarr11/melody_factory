@@ -106,26 +106,33 @@ def reconcile_self_repair_recoveries(
         row = store.get_item(item)
         recovered = False
         if row is not None:
-            # Require genuine post-promotion work proof: either a new run started for `item`
-            # or one of its flat replacement patches after promotion, OR `item` landed.
+            # Require genuine post-promotion work proof:
+            # - If a flat replacement owns `item`, require a post-promotion run on its first patch (position 0).
+            # - Otherwise require a post-promotion run on `item` itself, or `item` landed.
+            has_patches_tbl = store._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_patches'"
+            ).fetchone()
+            first_patch = None
+            if has_patches_tbl:
+                first_patch = store._conn.execute(
+                    """SELECT f.item FROM flat_split_patches f
+                       JOIN retrospective_slices s ON s.item = f.item
+                       WHERE f.target = ? ORDER BY s.position ASC LIMIT 1""",
+                    (item,),
+                ).fetchone()
             if row.status == "landed":
                 recovered = True
+            elif first_patch is not None:
+                if store._conn.execute(
+                    "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
+                    (str(first_patch["item"]), float(rec["created_at"])),
+                ).fetchone():
+                    recovered = True
             elif store._conn.execute(
                 "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
                 (item, float(rec["created_at"])),
             ).fetchone():
                 recovered = True
-            else:
-                has_patches = store._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_patches'"
-                ).fetchone()
-                if has_patches and store._conn.execute(
-                    """SELECT 1 FROM runs r
-                       JOIN flat_split_patches f ON f.item = r.item
-                       WHERE f.target = ? AND r.started_at > ? LIMIT 1""",
-                    (item, float(rec["created_at"])),
-                ).fetchone():
-                    recovered = True
         if recovered:
             with store._conn:
                 store._conn.execute(
