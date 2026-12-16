@@ -9,18 +9,20 @@ import re
 import shlex
 import stat
 import subprocess
+import time
 
 from .config import FactoryConfig
 
 
 WORKSPACE_CHECK = ("check", "--workspace", "--tests")
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
+_WORKSPACE_CHECK_RE = re.compile(r"\bcargo\s+check\s+(?:--workspace\s+--tests|--tests\s+--workspace)\b")
 
 
 def required_cargo_checks(parent: str, spec_text: str) -> tuple[tuple[str, ...], ...]:
     # Acceptance text can opt into the standard workspace check; it never supplies arbitrary executable arguments.
     del parent
-    return (WORKSPACE_CHECK,) if "cargo check --workspace --tests" in (spec_text or "") else ()
+    return (WORKSPACE_CHECK,) if _WORKSPACE_CHECK_RE.search(spec_text or "") else ()
 
 
 def cargo_offload_dir(config: FactoryConfig) -> Path:
@@ -190,20 +192,27 @@ def ensure_required_cargo_checks(
         config.ensure_current_source()
         logs.mkdir(parents=True, exist_ok=True)
         output = logs / f"step-{step}.log"
-        try:
-            with output.open("wb") as stream:
-                # Configured Cargo runner owns test execution limits and cleanup.
-                run = subprocess.run([str(runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
-                                     stdout=stream, stderr=subprocess.STDOUT, check=False)
-        except OSError as exc:
-            raise ValueError(f"Cargo runner could not start {command}: {exc}; log: {output}") from exc
+        for attempt in range(3):
+            try:
+                with output.open("wb") as stream:
+                    # Configured Cargo runner owns test execution limits and cleanup.
+                    run = subprocess.run([str(runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
+                                         stdout=stream, stderr=subprocess.STDOUT, check=False)
+            except OSError as exc:
+                raise ValueError(f"Cargo runner could not start {command}: {exc}; log: {output}") from exc
+            if run.returncode == 70 and attempt < 2:
+                time.sleep(10)
+                continue
+            break
         if run.returncode:
             raise ValueError(f"Cargo runner failed {command} (exit {run.returncode}); log: {output}")
         if _capture_fingerprint(checkout) != fingerprint:
             raise ValueError(f"Cargo runner changed the pinned source during {command}; log: {output}")
         refreshed = matching()
+        resolved_checkout = checkout.resolve()
         submitted = [receipt for path, receipt in refreshed.items() if path not in receipts
-                     and receipt.checkout == str(checkout.resolve()) and receipt.args == args and receipt.exit_code == 0]
+                     and receipt.checkout and Path(receipt.checkout).resolve() == resolved_checkout
+                     and receipt.args == args and receipt.exit_code == 0]
         if len(submitted) != 1:
             raise ValueError(f"Cargo runner did not produce a unique source-matched receipt for {command}; log: {output}")
         receipt = submitted[0]

@@ -653,6 +653,12 @@ class Dispatcher:
                 )
             )
             preserve_commits = next_round >= 2 or had_resumable_prior
+            if self.store.is_worktree_locked(
+                slug,
+                is_pgid_alive=self._is_pgid_alive,
+                read_proc_ticks=self._read_proc_ticks,
+            ):
+                raise RuntimeError(f"worktree {slug!r} is locked by an active session")
             prepare_git_worktree(
                 repo_root=self.config.repo_root,
                 worktree_path=worktree_path,
@@ -724,39 +730,48 @@ class Dispatcher:
                     pass
             raise RuntimeError(f"worktree {slug!r} is locked by an active session")
 
-        if wt_setup_span is not None:
-            self.store.record_phase_span(
+        try:
+            if wt_setup_span is not None:
+                self.store.record_phase_span(
+                    run_id=run_id,
+                    item=item_id,
+                    phase="worktree_setup",
+                    started_at=wt_setup_span[0],
+                    ended_at=wt_setup_span[1],
+                    detail=base_sha[:12],
+                )
+
+            if selected_hosts:
+                record_cargo_placement(log_path.parent, selected_hosts)
+            snap_q = quotas.get(routing.arm.pool)
+            self.store.record_run_start(
                 run_id=run_id,
                 item=item_id,
-                phase="worktree_setup",
-                started_at=wt_setup_span[0],
-                ended_at=wt_setup_span[1],
-                detail=base_sha[:12],
+                worktree_slug=slug,
+                round_number=next_round,
+                stage=row.pipeline_stage,
+                task_class=routing.arm.task_class,
+                routing_mode=routing.mode,
+                arm_key=routing.arm.arm_key,
+                pid=pid,
+                pgid=pgid,
+                proc_start_ticks=proc_start_ticks,
+                model=routing.arm.model,
+                effort=routing.arm.effort,
+                pool=routing.arm.pool,
+                base_sha=base_sha,
+                log_path=str(log_path),
+                quota_before_pct=snap_q.remaining_pct if snap_q is not None else None,
+                now=now,
             )
-
-        if selected_hosts:
-            record_cargo_placement(log_path.parent, selected_hosts)
-        snap_q = quotas.get(routing.arm.pool)
-        self.store.record_run_start(
-            run_id=run_id,
-            item=item_id,
-            worktree_slug=slug,
-            round_number=next_round,
-            stage=row.pipeline_stage,
-            task_class=routing.arm.task_class,
-            routing_mode=routing.mode,
-            arm_key=routing.arm.arm_key,
-            pid=pid,
-            pgid=pgid,
-            proc_start_ticks=proc_start_ticks,
-            model=routing.arm.model,
-            effort=routing.arm.effort,
-            pool=routing.arm.pool,
-            base_sha=base_sha,
-            log_path=str(log_path),
-            quota_before_pct=snap_q.remaining_pct if snap_q is not None else None,
-            now=now,
-        )
+        except Exception:
+            if pgid > 1 and pgid != os.getpgrp():
+                try:
+                    self._killpg(pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            self.store.release_worktree_lock(slug, run_id=run_id)
+            raise
         return DispatchedRun(
             run_id=run_id,
             item=item_id,

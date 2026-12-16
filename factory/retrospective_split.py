@@ -297,7 +297,17 @@ def dispatch_base(store: FactoryStore, repo: Path, slice_pin: sqlite3.Row) -> st
         (slice_pin["parent"], slice_pin["position"] - 1),
     ).fetchone()
     landed = _landed_sha(store, predecessor) if predecessor else None
-    return landed if landed and _is_ancestor(repo, landed, master) else None
+    if not (landed and _is_ancestor(repo, landed, master)):
+        return None
+    if landed != master:
+        had_conflict = store._conn.execute(
+            """SELECT 1 FROM landings AS l, json_each(l.items_json) AS i
+               WHERE l.gate_exit_code = 74 AND i.value = ? LIMIT 1""",
+            (slice_pin["item"],),
+        ).fetchone()
+        if had_conflict:
+            return master
+    return landed
 
 
 def landed_chain(store: FactoryStore, repo: Path, parent_id: str) -> tuple[tuple[str, str], ...]:

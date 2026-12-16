@@ -1233,7 +1233,10 @@ class FactoryStore:
             self._conn.execute(
                 """
                 UPDATE work_items
-                SET spec_approved_by = ?, spec_approved_at = ?, updated_at = ?
+                SET spec_approved_by = ?, spec_approved_at = ?,
+                    status = CASE WHEN status = 'paused_spec_feedback' THEN 'queued' ELSE status END,
+                    park_reason = CASE WHEN status = 'paused_spec_feedback' THEN NULL ELSE park_reason END,
+                    updated_at = ?
                 WHERE item = ?
                 """,
                 (spec.approved_by, ts, ts, item),
@@ -1428,6 +1431,8 @@ class FactoryStore:
                     cur_ticks = read_proc_ticks(int(existing["pid"]))
                     if cur_ticks != int(rec_ticks):
                         alive = False
+                if alive and read_proc_ticks is read_proc_start_ticks and is_proc_zombie(int(existing["pid"])):
+                    alive = False
                 if alive and is_pgid_alive is not None:
                     alive = bool(is_pgid_alive(int(existing["pgid"])))
                 if alive:
@@ -1465,6 +1470,8 @@ class FactoryStore:
                 cur_ticks = read_proc_ticks(int(existing["pid"]))
                 if cur_ticks != int(rec_ticks):
                     alive = False
+            if alive and read_proc_ticks is read_proc_start_ticks and is_proc_zombie(int(existing["pid"])):
+                alive = False
             if alive and is_pgid_alive is not None:
                 alive = bool(is_pgid_alive(int(existing["pgid"])))
             if alive:

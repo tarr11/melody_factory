@@ -152,7 +152,7 @@ def _slice_excluded_pools(store, gate):
     item = gate["item"]
     pools = {run["pool"] for run in store._conn.execute(
         """SELECT DISTINCT pool FROM runs
-           WHERE item=? AND stage='build' AND status IN ('succeeded','plumbing_ready')""", (item,),
+           WHERE item=? AND stage IN ('build','design') AND status IN ('succeeded','plumbing_ready')""", (item,),
     )}
     if not pools or None in pools or "" in pools:
         raise ValueError(f"Missing worker vendor evidence for landed slice {item}")
@@ -173,9 +173,13 @@ def _pool_has_quota(quotas, pool):
     snap = quotas.get(pool)
     if snap is None:
         return True
+    cancelling = bool(snap.get("cancelling", False) if isinstance(snap, dict) else getattr(snap, "cancelling", False))
+    if cancelling:
+        return False
     reserve = float(snap.get("reserve_pct", 0.0) if isinstance(snap, dict) else snap.reserve_pct)
     rem = float(snap.get("remaining_pct", 0.0) if isinstance(snap, dict) else snap.remaining_pct)
-    wrem = float(snap.get("weekly_remaining_pct", 0.0) if isinstance(snap, dict) else snap.weekly_remaining_pct)
+    raw_wrem = snap.get("weekly_remaining_pct") if isinstance(snap, dict) else snap.weekly_remaining_pct
+    wrem = float(raw_wrem) if raw_wrem is not None else 100.0
     return rem > reserve and wrem > reserve
 
 

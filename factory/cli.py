@@ -227,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             server.server_close()
         return 0
 
-    resolved_cfg_path = Path(args.config).resolve() if args.config else None
+    resolved_cfg_path = Path(args.config).resolve() if args.config else cfg._source_path
     if args.command == "daemon":
         ticks = 0
         while args.max_ticks <= 0 or ticks < args.max_ticks:
