@@ -9,14 +9,49 @@ import re
 import shlex
 import stat
 import subprocess
+import tempfile
 import time
 
 from .config import FactoryConfig
+from .hosts import offload_job_ssh
 
 
 WORKSPACE_CHECK = ("check", "--workspace", "--tests")
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
 _WORKSPACE_CHECK_RE = re.compile(r"\bcargo\s+check\s+(?:--workspace\s+--tests|--tests\s+--workspace)\b")
+
+# The installed runner derives evidence_path from its own cache, caller and job.
+# The submitting machine's receipt is evidence to match, not a path authority.
+_READ_RUNNER_LOG = """
+import json, os, shutil, stat, subprocess, sys
+from pathlib import Path
+
+runner, caller, job, head, fingerprint, args, log = sys.argv[1:]
+receipt = json.loads(subprocess.check_output([runner, "receipt", caller, job]))
+result = receipt.get("result", {})
+submission = receipt.get("submission", {})
+if (receipt.get("cleanup") != "finished" or receipt.get("source_binding_refused")
+        or type(receipt.get("status_code")) is not int or receipt["status_code"] != 0
+        or result.get("outcome") != "completed" or result.get("incomplete") is not False
+        or type(result.get("code")) is not int or result["code"] != 0
+        or submission.get("capture") != job or submission.get("head") != head
+        or submission.get("fingerprint") != fingerprint or submission.get("args") != json.loads(args)):
+    sys.exit(1)
+directory = Path(receipt["evidence_path"])
+path = directory / "evidence.log"
+if (not directory.is_absolute() or directory.parts[-3:] != ("jobs", caller, job)
+        or directory.resolve(strict=True) != directory
+        or receipt["evidence"]["log"] != str(path) or log != str(path)):
+    sys.exit(1)
+fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    with os.fdopen(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            sys.exit(1)
+        shutil.copyfileobj(stream, sys.stdout.buffer)
+finally:
+    os.close(fd)
+"""
 
 
 def required_cargo_checks(parent: str, spec_text: str) -> tuple[tuple[str, ...], ...]:
@@ -37,6 +72,10 @@ class CargoReceipt:
     fingerprint: str
     retained_at: float | None
     checkout: str | None
+    head: str
+    host: str | None
+    hosts_config: str | None
+    evidence_log: str | None
 
     @property
     def job(self) -> str:
@@ -93,6 +132,9 @@ def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str
             continue
         if not isinstance(request, dict) or request.get("phase") != "terminal":
             continue
+        job = path.parent.name
+        if request.get("job") != job:
+            continue
         req_head = request.get("head")
         if not isinstance(req_head, str) or not req_head or (exact_head and req_head != head):
             continue
@@ -108,7 +150,8 @@ def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str
         result, submission = receipt.get("result"), receipt.get("submission")
         if (not isinstance(result, dict) or result.get("outcome") != "completed"
                 or result.get("incomplete") is not False or type(result.get("code")) is not int or result["code"] != rc
-                or not isinstance(submission, dict) or submission.get("head") != req_head
+                or not isinstance(submission, dict) or submission.get("capture") != job
+                or submission.get("head") != req_head
                 or submission.get("args") != args):
             continue
         capture = request.get("fingerprint")
@@ -124,30 +167,70 @@ def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str
         if tree_cache[req_head] != head_tree:
             continue
         yield CargoReceipt(path, tuple(args), rc, capture,
-                           retained_at if type(retained_at) in (int, float) else None, request.get("repo"))
+                           retained_at if type(retained_at) in (int, float) else None, request.get("repo"),
+                           req_head, request.get("host"), request.get("hosts_config"),
+                           evidence.get("log") if isinstance(evidence, dict) else None)
 
 
-def _named_results(log: Path) -> list[dict]:
+def _parse_results(stream) -> list[dict]:
+    return [{"name": m[1], "status": m[2]} for line in stream
+            if (m := _TEST_RESULT.fullmatch(line.rstrip()))]
+
+
+def _named_results(root: Path, relative: Path) -> list[dict]:
     try:
-        with log.open(encoding="utf-8", errors="replace") as stream:
-            return [{"name": m[1], "status": m[2]} for line in stream
-                    if (m := _TEST_RESULT.fullmatch(line.rstrip()))]
-    except FileNotFoundError:
+        root = root.resolve()
+        log = root / relative
+        if log.resolve(strict=True) == log and log.is_file():
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                return _parse_results(stream)
+    except (OSError, RuntimeError):
+        pass
+    return []
+
+
+def _remote_names(offload_dir: Path, receipt: CargoReceipt) -> list[dict]:
+    if not all(isinstance(value, str) and value for value in
+               (receipt.host, receipt.hosts_config, receipt.evidence_log)):
         return []
+    caller = receipt.path.parent.parent.name
+    log = Path(receipt.evidence_log)
+    if (not re.fullmatch(r"cargo-offload-[a-z0-9-]+", caller)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,79}", receipt.job)
+            or not log.is_absolute() or ".." in log.parts
+            or log.parts[-4:] != ("jobs", caller, receipt.job, "evidence.log")):
+        return []
+    try:
+        ssh, runner = offload_job_ssh(offload_dir, receipt.hosts_config, receipt.host)
+        command = shlex.join(("python3", "-B", "-c", _READ_RUNNER_LOG, runner, caller, receipt.job,
+                              receipt.head, receipt.fingerprint, json.dumps(receipt.args), receipt.evidence_log))
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stream:
+            run = subprocess.run([*ssh, command], stdout=stream, stderr=subprocess.DEVNULL, timeout=30, check=False)
+            if run.returncode == 0:
+                stream.seek(0)
+                return _parse_results(stream)
+    except (OSError, ValueError, TypeError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+    return []
 
 
 def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path) -> dict:
     result = {"job": receipt.job, "head": head, "args": list(receipt.args),
               "exit_code": receipt.exit_code, "source_fingerprint": receipt.fingerprint}
-    if receipt.args[0] == "test":
+    if receipt.args[0] == "test" and receipt.exit_code == 0:
         relative = Path(receipt.path.parent.parent.name, receipt.job)
-        sources = [logs / f"{receipt.job}.log", cargo_offload_dir(config) / "jobs" / relative / "evidence.log"]
-        if config.cargo_log_archive_dir:
-            sources.append(config.cargo_log_archive_dir / relative / "evidence.log")
-        for source in sources:
-            if names := _named_results(source):
-                result["tests"] = names
-                break
+        names = _named_results(logs, Path(f"{receipt.job}.log"))
+        offload_dir = cargo_offload_dir(config)
+        if not names:
+            if receipt.host in (None, "codex", "local"):
+                relative /= "evidence.log"
+                names = _named_results(offload_dir / "jobs", relative)
+                if not names and config.cargo_log_archive_dir:
+                    names = _named_results(config.cargo_log_archive_dir, relative)
+            else:
+                names = _remote_names(offload_dir, receipt)
+        if names:
+            result["tests"] = names
     return result
 
 
@@ -197,6 +280,52 @@ def missing_test_cases(cases, results):
     return sorted(set(cases) - passed)
 
 
+def _test_target(args):
+    """Return the package and single harness explicitly selected by a prior command."""
+    cargo = args[:args.index("--")] if "--" in args else args
+    packages, targets = [], []
+    for index, arg in enumerate(cargo[1:], 1):
+        key, equal, value = arg.partition("=")
+        following = cargo[index + 1:index + 2]
+        if key in ("--workspace", "--all", "--exclude", "--all-targets", "--doc", "--tests", "--bins",
+                   "--examples", "--benches", "--manifest-path"):
+            return None
+        if key in ("-p", "--package", "--test", "--bin", "--example", "--bench"):
+            value = value if equal else next(iter(following), "")
+            if not re.fullmatch(r"[\w-]+", value):
+                return None
+            if key in ("-p", "--package"):
+                packages.append(value)
+            else:
+                targets.append((key, value))
+        elif key == "--lib":
+            targets.append((key,))
+    if len(packages) == len(targets) == 1:
+        return ("-p", packages[0], *targets[0])
+    return None
+
+
+def _named_checks(cases, results):
+    missing = missing_test_cases(cases, results)
+    if not missing:
+        return []
+    targets = {}
+    for result in results:
+        passed = set(cases) - set(missing_test_cases(cases, [result]))
+        if passed and (target := _test_target(result["args"])):
+            targets.setdefault(target, set()).update(case.rpartition("::")[0] for case in passed)
+    batches = {}
+    for case in missing:
+        owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules]
+        if not owners and len(targets) == 1:
+            owners = list(targets)
+        if len(owners) != 1:
+            raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts")
+        batches.setdefault(owners[0], []).append(case)
+    return [("test", *target, "--no-fail-fast", "--", "--exact", *names)
+            for target, names in sorted(batches.items())]
+
+
 def ensure_required_cargo_checks(
     config: FactoryConfig,
     checkout: Path,
@@ -216,8 +345,10 @@ def ensure_required_cargo_checks(
     receipts = matching()
     results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
     checks = missing_cargo_checks(required, results)
-    checks.extend(("test", case, "--no-fail-fast", "--", "--exact") for case in missing_test_cases(cases, results))
-    for step, args in enumerate(checks, 1):
+    checks.extend(_named_checks(cases, results))
+    last_step = max((int(path.stem[5:]) for path in logs.glob("step-*.log")
+                     if re.fullmatch(r"step-[0-9]+", path.stem)), default=0)
+    for step, args in enumerate(checks, last_step + 1):
         command = shlex.join(("cargo", *args))
         runner = config.cargo_runner
         if runner is None:

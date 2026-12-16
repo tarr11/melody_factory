@@ -272,7 +272,7 @@ def _evidence_receipt(spec, head, review_id, cases, results):
     return hashlib.sha256(json.dumps([spec, head, review_id, cases, results], sort_keys=True).encode()).hexdigest()
 
 
-def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
+def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_files=None):
     identity = reviewer.split(":", 2) if isinstance(reviewer, str) else []
     if len(identity) != 3 or not all(field.strip() for field in identity):
         raise ValueError(f"Missing reviewer identity for {label}")
@@ -289,6 +289,10 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
                                  or (full and reply.get("full_spec_verified") is not True)):
         raise ValueError(f"Incomplete verification in {label}: {notes}")
     extra = {}
+    if verdict == "approve" and reviewed_files is not None:
+        if reply.get("reviewed_files") != reviewed_files:
+            raise ValueError(f"Missing explicit file coverage for {label}")
+        extra["reviewed_files"] = reviewed_files
     if verdict == "reject":
         findings = reply.get("findings")
         if not isinstance(findings, list) or not findings:
@@ -367,6 +371,11 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         raise ValueError("Outstanding repair requires independent classification")
     evidence = review.get("evidence_review")
     if cases:
+        if not already_recorded:
+            part_files = review["part_files"]
+            if (any(part.get("reviewed_files") != files for part, files in zip(parts, part_files))
+                    or review.get("reviewed_files") != list(dict.fromkeys(path for files in part_files for path in files))):
+                raise ValueError("Execution review requires explicit coverage of every changed file")
         fingerprints = {r["source_fingerprint"] for r in cargo_results}
         if missing_test_cases(cases, cargo_results) or fingerprints != {_landed_fingerprint(repo, head)}:
             raise ValueError("Missing named test evidence for the rejected head")
@@ -491,10 +500,14 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             f"\nUntouched parent acceptance spec:\n{parent.spec_text}\n"
         )
 
-        def ask(label, prompt, receipt, *, full=False):
+        def ask(label, prompt, receipt, *, full=False, reviewed_files=None):
             path = run_dir / f"{label}.md"
             schema = {"verdict": "approve or reject", "rejection_reason": "none or bug",
                       "notes": "concrete code and test evidence or actionable findings", "receipt": receipt}
+            if reviewed_files is not None:
+                schema["reviewed_files"] = reviewed_files
+                prompt = ("For approval, return reviewed_files in the listed order after inspecting every file "
+                          "in this review. Cite what you verified in each file.\n" + prompt)
             if full:
                 schema["full_spec_verified"] = True
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
@@ -505,7 +518,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
                 run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
             )
-            return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label, full=full)
+            return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label,
+                                full=full, reviewed_files=reviewed_files)
 
         if classifying:
             receipt = hashlib.sha256(json.dumps([prior["id"], parent.spec_sha256, head, base, diff_sha,
@@ -548,7 +562,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 "Inspect every change, including deletions. Attest only after reviewing the entire part. "
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
-            ), receipt)
+            ), receipt, reviewed_files=part_files[number - 1] if cases else None)
             parts.append({"offset": offset, **result})
         rejected = [part for part in parts if part["verdict"] == "reject"]
         if rejected:
@@ -569,7 +583,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-            ), _full_spec_receipt(parts, cargo_results, evidence), full=True)
+            ), _full_spec_receipt(parts, cargo_results, evidence), full=True,
+               reviewed_files=paths if cases else None)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 

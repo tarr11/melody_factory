@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -450,18 +451,20 @@ class RetrospectiveSplitTests(unittest.TestCase):
             with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
                 run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
 
-    def cargo_receipt(self, job, head, fingerprint, args, *, checkout=None, incomplete=False, exit_code=0):
-        path = self.cfg.cargo_offload_dir / "requests" / "caller" / job / "request.json"
+    def cargo_receipt(self, job, head, fingerprint, args, *, checkout=None, incomplete=False, exit_code=0,
+                      caller="caller"):
+        path = self.cfg.cargo_offload_dir / "requests" / caller / job / "request.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
-            "phase": "terminal", "head": head, "args": list(args), "result": exit_code,
+            "phase": "terminal", "job": job, "head": head, "args": list(args), "result": exit_code,
             "fingerprint": fingerprint, "repo": str(checkout) if checkout is not None else None,
             "receipt": {
                 "cleanup": "finished", "status_code": exit_code, "evidence": {"retained_at": time.time()},
                 "result": {"code": exit_code, "outcome": "completed", "incomplete": incomplete},
-                "submission": {"head": head, "args": list(args), "fingerprint": fingerprint},
+                "submission": {"capture": job, "head": head, "args": list(args), "fingerprint": fingerprint},
             },
         }))
+        return path
 
     def test_final_landing_and_restart_schedule_a_single_full_review(self):
         holds, last, head = self.landed_review_fixture()
@@ -712,7 +715,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         fingerprint = _capture_fingerprint(self.repo)
 
         def receipt(job, revision, case):
-            self.cargo_receipt(job, revision, fingerprint, ["test", "closure"])
+            self.cargo_receipt(job, revision, fingerprint, ["test", "-p", "compiler", "--lib", "closure"])
             log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
             log.parent.mkdir(parents=True)
             log.write_text(f"test closure::{case} ... ok\n")
@@ -726,7 +729,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.reject_for_execution(head)
             self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
         self.run_split_review(self.dispatcher, head, lambda **kw: self.fail("Incomplete receipts reached review"))
-        self.assertTrue(any("cargo test closure::refuse --no-fail-fast -- --exact" in e["detail"]
+        self.assertTrue(any("cargo test -p compiler --lib --no-fail-fast -- --exact closure::refuse" in e["detail"]
                             for e in self.store.list_inbox_events()))
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
         self.assertNotIn("successor", self.eligible())
@@ -758,9 +761,25 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 **schema, "verdict": "approve", "rejection_reason": "none", "notes": "Verified both closure cases.",
             })
 
+        def omit_file(**kwargs):
+            pool, model, effort, raw = approve(**kwargs)
+            reply = json.loads(raw)
+            if "reviewed_files" in reply:
+                reply["reviewed_files"].pop()
+            return pool, model, effort, json.dumps(reply)
+
+        self.run_split_review(self.dispatcher, head, omit_file)
+        self.assertEqual(stages, ["_execution-evidence", "_part-1"])
+        self.assertNotIn("successor", self.eligible())
+        self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+        stages.clear()
         self.run_split_review(self.dispatcher, head, approve)
         parts = ["_part-1", "_part-2"] if legacy else ["_part-1"]
         self.assertEqual(stages, ["_execution-evidence", *parts, "_full-spec"])
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(len(review["reviewed_files"]), 28 if legacy else 3)
+        self.assertEqual(set(review["reviewed_files"]),
+                         {name for part in review["parts"] for name in part["reviewed_files"]})
         self.assertIn("successor", self.eligible())
         self.assertEqual(self.store.get_item(PARENT).head_sha, head)
         if legacy:
@@ -1082,6 +1101,88 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(results[-1]["tests"], [{"name": case, "status": "ok"}])
             self.assertEqual(collect(), results)
             self.assertEqual(commands, [args, args])
+
+    def test_local_receipt_reuses_remote_runner_evidence_and_batches_missing_names(self):
+        root = self.repo.parent
+        runner = root / "cargo-client"
+        log_dir = root / "retry-logs"
+        log_dir.mkdir()
+        (log_dir / "step-51.log").write_text("unfinished attempt\n")
+        (log_dir / "resume.log").write_text("test module::resume ... ok\n")
+        config = replace(self.cfg, cargo_runner=runner)
+        caller = "cargo-offload-test-caller"
+        fingerprint = _capture_fingerprint(self.repo)
+        args = ["test", "-p", "compiler", "--lib"]
+        self.cargo_receipt("resume", self.master, fingerprint,
+                           ["test", "module::resume", "--", "--exact"])
+
+        installed = root / "installed-runner"
+        installed.write_text('#!/bin/sh\n[ "$1" = receipt ] || exit 1\n'
+                             f'exec cat {shlex.quote(str(root))}/"$2-$3.json"\n')
+        installed.chmod(0o700)
+        hosts = config.cargo_offload_dir / "hosts-selected.json"
+        hosts.write_text(json.dumps({
+            "selected": {"address": "runner@example.invalid", "port": 2234, "host_key_alias": "verified-runner",
+                         "known_hosts": str(root / "host-keys"), "runner": str(installed)},
+            "other": {"address": "other@example.invalid", "runner": str(installed)},
+        }))
+
+        for job in ("prior", "outside-root", "wrong-args", "symlink", "wrong-id"):
+            request = self.cargo_receipt(job, self.master, fingerprint, args, caller=caller)
+            directory = root / "remote cache" / "jobs" / caller / job
+            log = directory / "evidence.log"
+            directory.mkdir(parents=True)
+            content = "test module::one ... ok\n" if job == "prior" else "test module::two ... ok\n"
+            if job == "symlink":
+                log.symlink_to(log_dir / "resume.log")
+            else:
+                log.write_text(content)
+            data = json.loads(request.read_text())
+            data.update(host="selected", hosts_config=str(hosts))
+            data["receipt"]["evidence"]["log"] = str(log)
+            if job == "outside-root":
+                wrong_log = root / "unrelated cache" / "jobs" / caller / job / "evidence.log"
+                wrong_log.parent.mkdir(parents=True)
+                wrong_log.write_text(content)
+                data["receipt"]["evidence"]["log"] = str(wrong_log)
+            if job == "wrong-id":
+                data["job"] = "other"
+            request.write_text(json.dumps(data))
+            remote = data["receipt"]
+            remote["evidence_path"] = str(directory)
+            remote["evidence"]["log"] = str(log)
+            if job == "wrong-args":
+                remote["submission"]["args"] = ["test", "something_else"]
+            (root / f"{caller}-{job}.json").write_text(json.dumps(remote))
+
+        cases = ["module::one", "module::two", "module::three", "module::resume"]
+        run = subprocess.run
+        calls = []
+
+        def simulate(argv, **kwargs):
+            if argv[0] == "ssh":
+                self.assertEqual(argv[:-1], [
+                    "ssh", "-n", "-p", "2234", "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
+                    "-o", "HostKeyAlias=verified-runner", "-o", f"UserKnownHostsFile={root / 'host-keys'}",
+                    "-o", "StrictHostKeyChecking=yes", "--", "runner@example.invalid",
+                ])
+                return run(shlex.split(argv[-1]), **kwargs)
+            if argv[0] == str(runner):
+                calls.append(argv[1:])
+                self.cargo_receipt("rest", self.master, fingerprint, argv[1:], checkout=self.repo)
+                kwargs["stdout"].write(b"test module::two ... ok\ntest module::three ... ok\n")
+                return subprocess.CompletedProcess(argv, 0)
+            return run(argv, **kwargs)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=simulate):
+            first = ensure_required_cargo_checks(config, self.repo, self.master, (), log_dir, cases=cases)
+            second = ensure_required_cargo_checks(config, self.repo, self.master, (), log_dir, cases=cases)
+        self.assertEqual(first, second)
+        self.assertEqual(calls, [["test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact",
+                                 "module::three", "module::two"]])
+        self.assertEqual([result["job"] for result in first if result.get("tests")], ["prior", "rest", "resume"])
+        self.assertEqual((log_dir / "step-51.log").read_text(), "unfinished attempt\n")
+        self.assertEqual((log_dir / "resume.log").read_text(), "test module::resume ... ok\n")
 
     def test_cargo_failure_and_exit_zero_without_receipt_block_review(self):
         root = self.repo.parent

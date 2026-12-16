@@ -36,6 +36,49 @@ class BuildHostSpec:
     config_sources: tuple[str, ...] = ()
 
 
+def _offload_ssh_settings(name, record):
+    address = str(record.get("address") or f"{getpass.getuser()}@127.0.0.1")
+    port = int(record.get("port") or 22022)
+    raw_alias = str(record.get("host_key_alias") or "").strip()
+    raw_known_hosts = str(record.get("known_hosts") or "").strip()
+    ssh_dir = Path.home() / ".ssh"
+    alias = raw_alias or name
+    known_hosts = Path(raw_known_hosts).expanduser() if raw_known_hosts else ssh_dir / "known_hosts"
+    if not (raw_alias and raw_known_hosts):
+        for default_alias, path in (
+            (f"melody-{name}", ssh_dir / f"known_hosts_melody_{name}"),
+            (name, ssh_dir / f"known_hosts_{name}"),
+        ):
+            if path.is_file():
+                alias = raw_alias or default_alias
+                known_hosts = known_hosts if raw_known_hosts else path
+                break
+    return address, port, alias, str(known_hosts)
+
+
+def offload_job_ssh(offload_root: Path, hosts_config: str, name: str) -> tuple[list[str], str]:
+    """Get the configured SSH route and installed runner for this exact job host."""
+    path = Path(hosts_config)
+    if (not path.is_absolute() or path.resolve().parent != offload_root.resolve()
+            or path.is_symlink() or not path.name.startswith("hosts") or path.suffix != ".json"):
+        raise ValueError("Unconfigured Cargo hosts file")
+    records = json.loads(path.read_text(encoding="utf-8"))
+    record = records.get(name) if isinstance(records, dict) else None
+    runner = record.get("runner") if isinstance(record, dict) else None
+    if not isinstance(runner, str) or not Path(runner).is_absolute():
+        raise ValueError("Cargo host has no configured installed runner")
+    address, port, alias, known_hosts = _offload_ssh_settings(name, record)
+    return _ssh_command(address, port, alias, known_hosts), runner
+
+
+def _ssh_command(address, port, alias, known_hosts):
+    return [
+        "ssh", "-n", "-p", str(port), "-o", "BatchMode=yes", "-o", "ConnectTimeout=2",
+        "-o", f"HostKeyAlias={alias}", "-o", f"UserKnownHostsFile={known_hosts}",
+        "-o", "StrictHostKeyChecking=yes", "--", address,
+    ]
+
+
 _REMOTE_PROBE_PY = (
     "import os,shutil,socket,time;"
     "s1=open('/proc/stat').readline().split()[1:];"
@@ -100,30 +143,10 @@ def discover_build_hosts(
             continue
         if not isinstance(raw, dict):
             continue
-        ssh_dir = Path.home() / ".ssh"
         for entry_name, rec in raw.items():
             if not isinstance(rec, dict) or entry_name == "codex":
                 continue
-            addr = str(rec.get("address") or f"{getpass.getuser()}@127.0.0.1")
-            port = int(rec.get("port") or 22022)
-            raw_alias = str(rec.get("host_key_alias") or "").strip()
-            raw_kh = str(rec.get("known_hosts") or "").strip()
-            if raw_alias and raw_kh:
-                alias = raw_alias
-                kh = str(Path(raw_kh).expanduser())
-            else:
-                alias = raw_alias or entry_name
-                kh = str((Path(raw_kh) if raw_kh else (ssh_dir / "known_hosts")).expanduser())
-                for cand_alias, cand_kh in (
-                    (f"melody-{entry_name}", ssh_dir / f"known_hosts_melody_{entry_name}"),
-                    (entry_name, ssh_dir / f"known_hosts_{entry_name}"),
-                ):
-                    if cand_kh.is_file():
-                        if not raw_alias:
-                            alias = cand_alias
-                        if not raw_kh:
-                            kh = str(cand_kh)
-                        break
+            addr, port, alias, kh = _offload_ssh_settings(entry_name, rec)
             disk_root = str(rec.get("root") or "/")
             key = (addr, port, alias)
             slot = seen_ssh.get(key)
@@ -221,24 +244,8 @@ def probe_single_host(spec: BuildHostSpec, *, now: float | None = None) -> dict[
             disk_free_bytes=du.free,
         )
 
-    cmd = [
-        "ssh",
-        "-n",
-        "-p",
-        str(spec.ssh_port),
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=2",
-        "-o",
-        f"HostKeyAlias={spec.host_key_alias}",
-        "-o",
-        f"UserKnownHostsFile={spec.known_hosts}",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        spec.ssh_address,
-        f"python3 -c {json.dumps(_REMOTE_PROBE_PY)}",
-    ]
+    cmd = _ssh_command(spec.ssh_address, spec.ssh_port, spec.host_key_alias, spec.known_hosts)
+    cmd.append(f"python3 -c {json.dumps(_REMOTE_PROBE_PY)}")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3.5, check=False)
         if proc.returncode == 0 and proc.stdout.strip():
