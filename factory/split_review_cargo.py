@@ -1,5 +1,6 @@
 """Cargo offload evidence for a clean, pinned split-review checkout."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 import json
@@ -310,15 +311,23 @@ def _named_checks(cases, results):
     if not missing:
         return []
     targets = {}
+    legacy_filter = False
     for result in results:
         passed = set(cases) - set(missing_test_cases(cases, [result]))
         if passed and (target := _test_target(result["args"])):
             targets.setdefault(target, set()).update(case.rpartition("::")[0] for case in passed)
+        elif any(_matches_cargo_args(result["args"], ("test", case, "--no-fail-fast", "--", "--exact"))
+                 for case in passed):
+            legacy_filter = True
     batches = {}
     for case in missing:
         owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules]
-        if not owners and len(targets) == 1:
-            owners = list(targets)
+        if not owners:
+            if legacy_filter:
+                # Reuse the old job's default target selection with one exact-name batch.
+                owners = [()]
+            elif len(targets) == 1:
+                owners = list(targets)
         if len(owners) != 1:
             raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts")
         batches.setdefault(owners[0], []).append(case)
@@ -332,7 +341,7 @@ def ensure_required_cargo_checks(
     head: str,
     required: tuple[tuple[str, ...], ...],
     logs: Path,
-    *, cases=(),
+    *, cases=(), before_submit: Callable[[], None] | None = None,
 ) -> list[dict]:
     """Collect source-bound results and run missing checks through the configured wrapper."""
     offload_dir = cargo_offload_dir(config)
@@ -357,10 +366,12 @@ def ensure_required_cargo_checks(
                 runner = fallback
         if runner is None:
             raise ValueError(f"Configure cargo_runner to execute {command}")
-        config.ensure_current_source()
         logs.mkdir(parents=True, exist_ok=True)
         output = logs / f"step-{step}.log"
         for attempt in range(3):
+            if before_submit is not None:
+                before_submit()
+            config.ensure_current_source()
             try:
                 with output.open("wb") as stream:
                     # Configured Cargo runner owns test execution limits and cleanup.

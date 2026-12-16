@@ -128,6 +128,7 @@ def build_parser() -> argparse.ArgumentParser:
     split_review_p = sub.add_parser("review-split")
     split_review_p.add_argument("--parent", required=True)
     split_review_p.add_argument("--landed-sha", required=True)
+    split_review_p.add_argument("--factory-revision")
     split_review_p.add_argument("--claim-fd", type=int, required=True)
 
     replay_split_p = sub.add_parser("replay-split-rejection", help="Record a saved independent split-review rejection")
@@ -525,7 +526,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "review-split":
             from .split_review import run_claimed_split_review
 
-            run_claimed_split_review(dispatcher, args.parent, args.landed_sha, args.claim_fd)
+            run_claimed_split_review(dispatcher, args.parent, args.landed_sha, args.claim_fd,
+                                     factory_revision=args.factory_revision)
             return 0
 
         if args.command == "replay-split-rejection":

@@ -43,6 +43,15 @@ STAGE = "split_completion_review"
 RETRY_DELAY_SEC = 300
 PART_LIMIT = 64_000
 _DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
+_FACTORY_ROOT = Path(__file__).resolve().parents[1]
+
+
+class FactoryRevisionChanged(RuntimeError):
+    """The claimed review must yield to the promoted Factory checkout."""
+
+
+def _factory_revision() -> str:
+    return _git(_FACTORY_ROOT, "rev-parse", "--verify", "HEAD").decode().strip()
 
 
 def _claim_path(store: FactoryStore) -> Path:
@@ -165,7 +174,8 @@ def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, n
             return False
         parent, chain, _ = ready
         return launch_claimed_role(dispatcher.config, config_path, _claim_path(dispatcher.store),
-                                   ["review-split", "--parent", parent.item, "--landed-sha", chain[-1][1]])
+                                   ["review-split", "--parent", parent.item, "--landed-sha", chain[-1][1],
+                                    "--factory-revision", _factory_revision()])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"warning: split review launch failed: {exc}", file=sys.stderr, flush=True)
         return False
@@ -420,7 +430,7 @@ def _verify_checkout(checkout, revision):
         raise ValueError("Pinned checkout changed during split review")
 
 
-def _review(dispatcher, parent, chain, run_dir, *, prior=None):
+def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_factory=None):
     store, repo = dispatcher.store, dispatcher.config.repo_root
     cfg, gates, diff_sha, chunks, part_files = _review_inputs(dispatcher, parent, chain, run_dir.name)
     base, head = gates[0]["base"], chain[-1][1]
@@ -477,6 +487,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             raise ValueError("Persisted rejection does not match the sealed parent comparison")
         cargo_results = [] if classifying else ensure_required_cargo_checks(
             cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
+            before_submit=ensure_current_factory,
         )
         _verify_checkout(checkout, head)
         (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
@@ -513,6 +524,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
             path.write_text(context + prompt + f"\nReturn JSON with this schema: {json.dumps(schema)}\n",
                             encoding="utf-8")
+            if ensure_current_factory is not None:
+                ensure_current_factory()
             pool, model, effort, raw = _invoke_one_cli_reviewer(
                 selected=selected, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
                 run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
@@ -547,9 +560,12 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             evidence = ask("execution-evidence", f"Verify each finding against the pinned receipts: {findings}",
                            receipt)
             if evidence["verdict"] != "approve":
-                with store._conn:
-                    store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
-                                        (receipt, prior["id"], json.dumps(evidence)))
+                with dispatch_lock(store.db_path, legacy_tick=True):
+                    if ensure_current_factory is not None:
+                        ensure_current_factory()
+                    with store._conn:
+                        store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
+                                            (receipt, prior["id"], json.dumps(evidence)))
                 raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
             _verify_checkout(checkout, head)
             context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
@@ -679,14 +695,29 @@ def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
                               diff_sha=diff_sha, result=result)
 
 
-def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha: str, claim_fd: int) -> None:
+def run_claimed_split_review(
+    dispatcher: Dispatcher, parent_id: str, landed_sha: str, claim_fd: int, *, factory_revision: str | None = None,
+) -> None:
     store = dispatcher.store
     with os.fdopen(claim_fd, "a") as lock:
         if not os.path.samestat(os.fstat(claim_fd), _claim_path(store).stat()):
             raise ValueError("Split review claim descriptor does not match the state DB")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.set_inheritable(claim_fd, False)
+        if factory_revision is None:
+            factory_revision = _factory_revision()
+
+        def ensure_current_factory():
+            current = _factory_revision()
+            if current != factory_revision:
+                raise FactoryRevisionChanged(f"Factory revision changed from {factory_revision} to {current}")
+
         with dispatch_lock(store.db_path, legacy_tick=True):
+            try:
+                ensure_current_factory()
+            except FactoryRevisionChanged as exc:
+                print(f"Yielding split review {parent_id} at {landed_sha}: {exc}", file=sys.stderr, flush=True)
+                return
             target = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
         if target is None:
             return
@@ -699,12 +730,14 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
         unavailable = f"Split completion review unavailable at {head}"
         try:
             run_dir.mkdir(parents=True, exist_ok=True)
-            decision = _review(dispatcher, parent, chain, run_dir, prior=prior)
+            decision = _review(dispatcher, parent, chain, run_dir, prior=prior,
+                               ensure_current_factory=ensure_current_factory)
 
             with dispatch_lock(store.db_path, legacy_tick=True):
                 current = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
                 if current != target:
                     return
+                ensure_current_factory()
                 if classification := decision.get("classification"):
                     with store.review_application():
                         diverted = _diverted_repair(store, parent_id)
@@ -729,6 +762,9 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
                                       head=head, base=decision["base_sha"],
                                       diff_sha=decision["diff_sha256"], result=decision,
                                       cargo_evidence=run_dir / "cargo-evidence.json")
+        except FactoryRevisionChanged as exc:
+            # Keep the pending split and its receipts available to the next detached claim.
+            print(f"Yielding split review {parent_id} at {head}: {exc}", file=sys.stderr, flush=True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             with dispatch_lock(store.db_path, legacy_tick=True):
                 with store.review_application():
