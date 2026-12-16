@@ -22,13 +22,17 @@ from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
-from factory.flat_split import _pins, _plan_choices, list_revisions, route
+from factory.flat_split import (
+    _diagnosis_key, _pins, _plan_choices, _record_revision, _redraft_key, duty_route_context,
+    list_revisions, route, validate_install,
+)
 from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
 )
 from factory.reviewer import review_completed_run
+from factory.reviewed_handoffs import digest
 from factory.spec import validate_acceptance_spec
 from factory.split_review import (
     STAGE, _claim_path, _factory_revision, _review, run_claimed_split_review, schedule_split_review,
@@ -372,6 +376,205 @@ class RetrospectiveSplitTests(unittest.TestCase):
         for predecessor, successor in zip(children[1:], successors):
             self.assertIn(predecessor, self.store.get_item(successor).depends_on)
 
+    def flat_redraft_replay(self):
+        """Reconstruct the reported pins and omissions in the temporary store and repo."""
+        children, base, _, event, review, ruling = self.prepare_flat_replacement()
+        s2 = children[1]
+        key = s2, 679, 743, 261
+        seams = ("opaque-ids", "workflow-secrets", "search", "template-construction", "migration", "visibility")
+        callers = ("workflow/secret_binding.rs", "search/query_adapter.rs", "templates/build_template.rs",
+                   "migration/register.rs", "visibility/expand.rs")
+        search_test = {"package": "compiler", "harness": "search", "name": "resolves_visible_fields"}
+        original_test = {"package": "compiler", "harness": "lib", "name": "refs::resolve"}
+        with self.store._conn:
+            self.store._conn.execute("UPDATE inbox_events SET id=679 WHERE id=?", (event,))
+            self.store._conn.execute("UPDATE reviews SET id=743 WHERE id=?", (review,))
+            self.store._conn.execute("UPDATE chair_rulings SET id=261, upheld_json=? WHERE id=?",
+                                     (json.dumps([{"finding": f"Repair the {seam} dependency"} for seam in seams]), ruling))
+        pins = _pins(self.store, *key)
+        patches = []
+        for i, seam in enumerate(seams):
+            part = self.proposed_slice(seam, 24, 199_999)
+            part["findings"] = [i + 1]
+            # 144 assignments over 115 distinct paths, as reported for revision 18.
+            start = 0 if i == 0 else 19 * i - 9
+            part["scope"].update(changed_paths=[f"affected_{n}.rs" for n in range(start, start + 23)] + [f"{seam}.rs"],
+                                 owners=[f"{seam}.rs::build"], callers=[f"{seam}.rs::register"])
+            patches.append(part)
+        payload = dict(pins=pins, base=base, patches=patches, final_tests=[original_test], author=["codex", "sol"])
+        for revision, notes in ((16, "Preserve the existing exact refs test."),
+                                (17, "Keep constructors with their signature changes."),
+                                (18, "Assign " + ", ".join(callers) + " and the exact search test.")):
+            prior = payload if revision == 18 else dict(payload, author=["codex", f"obsolete-payload-{revision}"])
+            _record_revision(self.store, item=s2, event_id=679, review_id=743, ruling_id=261, revision=revision,
+                             plan_digest=digest(prior), payload=prior, review={"verdict": "reject", "notes": notes},
+                             verdict="reject", failure_type="reviewer_rejected_plan", notes=notes)
+        return children, key, payload, callers, search_test
+
+    def test_diagnosed_redraft_replays_s2_after_owner_exit_and_draft_timeout(self):
+        children, key, prior, callers, search_test = self.flat_redraft_replay()
+        guidance = "Assign each missing caller with its interface change and run the exact search test."
+        decision = dict(action="route_flat_replacement", item=key[0], event_id=679, review_id=743, ruling_id=261,
+                        fix_scope=guidance)
+        source_digest = digest(prior)
+
+        def start_draft_then_exit():
+            with closing(FactoryStore(self.cfg.state_db_path)) as store:
+                def exit_in_drafter(**_kwargs):
+                    os._exit(42)
+
+                with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=exit_in_drafter):
+                    run_duty_audit(Dispatcher(self.cfg, store), quotas=self.quotas, force=True,
+                                   audit_fn=lambda *_: json.dumps(decision), now=1000)
+
+        owner = multiprocessing.get_context("fork").Process(target=start_draft_then_exit)
+        owner.start()
+        try:
+            owner.join(timeout=10)
+            self.assertEqual(owner.exitcode, 42)
+        finally:
+            if owner.is_alive():
+                owner.kill()
+                owner.join(timeout=10)
+        self.assertEqual(self.store.get_flag(_diagnosis_key(key)), "18")
+        saved = json.loads(self.store.get_flag(_redraft_key(key)))
+        self.assertEqual((saved["pins"], saved["base"], saved["source_revision"], saved["source_digest"],
+                          saved["guidance"], saved["launches"]), (prior["pins"], prior["base"], 18, source_digest, guidance, 1))
+        self.assertEqual(list_revisions(self.store, *key)[-1]["revision"], 18)
+        self.assertEqual(self.eligible(), [])
+
+        def no_audit(*_):
+            self.fail("Recovery should use the saved diagnosis")
+
+        def check_prompt(kwargs):
+            self.assertEqual(kwargs["suffix"], "_draft")
+            prompt = kwargs["prompt_path"].read_text()
+            for evidence in (guidance, source_digest, "Preserve the existing exact refs test", *callers,
+                             "144 path assignments, 115 distinct paths, 29 repeat assignments"):
+                self.assertIn(evidence, prompt)
+            self.assertEqual(prompt.count('"author":'), 1)
+            self.assertNotIn("obsolete-payload", prompt)
+            pinned = subprocess.check_output(["git", "-C", str(kwargs["worktree_path"]), "rev-parse", "HEAD"], text=True)
+            self.assertEqual(pinned.strip(), prior["base"])
+
+        def timeout(**kwargs):
+            check_prompt(kwargs)
+            raise subprocess.TimeoutExpired("fixture-drafter", 900)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=timeout):
+            deferred = run_duty_audit(self.dispatcher, quotas=self.quotas, audit_fn=no_audit, now=2100)
+        self.assertEqual(deferred["action"], "flat_replacement_deferred")
+        self.assertIn("draft #19 timed out after 900s", deferred["applied_note"])
+        context, _ = duty_route_context(self.store, self.repo)
+        self.assertIn("Rejected since diagnosis: {}", context)
+        self.assertIn("Draft timeouts in this diagnosis: 1", context)
+        self.assertEqual(list_revisions(self.store, *key)[-1]["revision"], 18)
+        self.assertEqual(self.eligible(), [])
+
+        later = self.commit("unrelated.rs", "fn unrelated() {}\n")
+        self.git("update-ref", "refs/remotes/origin/master", later)
+        updates = json.loads(json.dumps(prior["patches"][1:]))
+        for part, caller in zip(updates, callers):
+            part["scope"]["changed_paths"].append(caller)
+            part["scope"]["callers"].append(caller)
+            part["scope"]["split_recommendation"] = "Keep the interface and its callers in one buildable checkpoint."
+            part["spec_text"] += f"\nUpdate {caller} in the same checkpoint as its changed interface."
+        search = updates[1]
+        search["scope"]["changed_paths"].extend(["tests/search.rs", "tests/search/visibility.rs"])
+        search["scope"]["tests"].append("tests/search/visibility.rs::resolves_visible_fields")
+        search["scope"]["split_recommendation"] = "Move search, its adapter and its integration tests together."
+        tests = [*prior["final_tests"], search_test]
+        expected = dict(prior, patches=[prior["patches"][0], *updates], final_tests=tests, author=["codex", "fixture"])
+
+        def finish(**kwargs):
+            pool = kwargs["selected"][0]
+            if kwargs["suffix"] == "_draft":
+                check_prompt(kwargs)
+                reply = dict(source_digest=source_digest, patch_updates=updates, final_tests=tests)
+            else:
+                prompt = kwargs["prompt_path"].read_text()
+                assembled = json.loads(prompt.splitlines()[-1])
+                self.assertEqual(assembled, dict(expected, author=[kwargs["worker_pool"], "fixture"]))
+                self.assertNotEqual(pool, kwargs["worker_pool"])
+                self.assertIn("Advisory for search", prompt)
+                self.assertIn("Preserve the existing exact refs test", prompt)
+                receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
+                self.assertEqual(receipt, digest(assembled))
+                self.assertEqual(self.eligible(), [])
+                self.assertEqual(list_revisions(self.store, *key)[-1]["verdict"], "drafted")
+                reply = dict(verdict="approve", receipt=receipt, notes="Verified callers and tests at each checkpoint.")
+                with self.assertRaisesRegex(ValueError, "exact replacement plan"):
+                    validate_install(self.store, assembled, dict(reply, receipt=source_digest))
+            return pool, "fixture", "high", json.dumps(reply)
+
+        retry_at = json.loads(self.store.get_flag(_redraft_key(key)))["retry_at"]
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=retry_at - 1),
+                            (True, FLAT_REPLACEMENT_RECOVERY))
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=finish):
+            result = run_duty_audit(self.dispatcher, quotas=self.quotas, audit_fn=no_audit, now=retry_at)
+        self.assertEqual(result["action"], "route_flat_replacement", result["applied_note"])
+        items = [part["item"] for part in expected["patches"]]
+        self.assertEqual(self.eligible(), items[:1])
+        self.assertEqual(list_revisions(self.store, *key)[-1]["verdict"], "approve")
+
+        head = later
+        for index, item in enumerate(items):
+            run = self.dispatcher.dispatch_one(item, base_sha=head if index else prior["base"], quotas=self.quotas,
+                                               launcher=lambda *_: (4300, 4300))
+            next_head = self.commit(f"checkpoint_{index}.rs", f"fn checkpoint_{index}() {{}}\n")
+            self.store.finish_run_record(run.run_id, status="succeeded", exit_code=0, head_sha=next_head)
+            self.land(item, head, next_head)
+            head = next_head
+            self.assertEqual(self.eligible(), items[index + 1:index + 2])
+        self.assertEqual(self.store.get_item(key[0]).park_reason, COMPLETION_HOLD)
+        for successor in children[2:]:
+            self.assertEqual(self.store.get_item(successor).status, "queued")
+        fingerprint = _capture_fingerprint(self.repo)
+
+        def cargo(_config, _checkout, candidate, required, _logs, **_kwargs):
+            self.assertEqual(candidate, head)
+            self.assertEqual(required[-1], ("test", "-p", "compiler", "--test", "search", "--no-fail-fast",
+                                            "--", "--exact", search_test["name"]))
+            return [dict(job=f"job-{i}", args=list(args), head=head, exit_code=0, source_fingerprint=fingerprint,
+                         tests=[dict(name=args[-1], status="ok")] if i else []) for i, args in enumerate(required)]
+
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=cargo):
+            approved = self.review_decision(self.dispatcher, key[0])
+        with self.assertRaisesRegex(ValueError, "focused|Cargo"):
+            complete_split(self.store, self.cfg, key[0], dict(approved, cargo_results=approved["cargo_results"][:-1]))
+        self.assertEqual(self.eligible(), [])
+        self.assertEqual(complete_split(self.store, self.cfg, key[0], approved), head)
+        self.assertEqual(self.eligible(), [children[2]])
+
+    def test_diagnosed_redraft_timeout_budget_survives_route_restarts(self):
+        _, key, _, _, _ = self.flat_redraft_replay()
+        # The old controller could persist the watermark and lose the attempt entirely.
+        self.store.set_flag(_diagnosis_key(key), "18")
+        with self.assertRaisesRegex(ValueError, "Duty guidance required to resume the legacy diagnosis"):
+            route(self.dispatcher, *key, quotas=self.quotas)
+
+        def diagnose(_, prompt):
+            self.assertIn("Rejected since diagnosis: {}", prompt)
+            self.assertIn("search/query_adapter.rs", prompt)
+            return json.dumps(dict(action="route_flat_replacement", item=key[0], event_id=679, review_id=743,
+                                   ruling_id=261, fix_scope="Fix missing callers"))
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=subprocess.TimeoutExpired("drafter", 900)) as drafter:
+            result = run_duty_audit(self.dispatcher, quotas=self.quotas, force=True, audit_fn=diagnose)
+            self.assertIn("draft #19 timed out", result["applied_note"])
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "draft #19 timed out"):
+                    route(self.dispatcher, *key, quotas=self.quotas)
+            with self.assertRaisesRegex(ValueError, "exhausted 3 draft launches"):
+                route(self.dispatcher, *key, quotas=self.quotas, guidance="Fix missing callers", diagnosed_revision=18)
+        self.assertEqual(drafter.call_count, 3)
+        saved = json.loads(self.store.get_flag(_redraft_key(key)))
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=saved["retry_at"]),
+                            (True, FLAT_REPLACEMENT_RECOVERY))
+        self.assertEqual([(rev["revision"], rev["failure_type"]) for rev in list_revisions(self.store, *key)],
+                         [(i, "reviewer_rejected_plan") for i in (16, 17, 18)])
+        self.assertEqual(self.eligible(), [])
+
     def test_seven_checkpoint_install(self):
         self.check_flat_install(7)
 
@@ -403,8 +606,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
             if kwargs["suffix"].startswith("_draft"):
                 drafts.append(prompt)
                 self.assertIn("footprint: 1 distinct paths", prompt)
-                self.assertIn("at least 2, ordered", prompt)
                 count = len(drafts)
+                self.assertIn("at least 2, ordered" if count <= 3 else "JSON targeted edits", prompt)
                 scope = patches[0]["scope"]
                 scope.update(changed_paths=[p for p in sources if count > 3 or p not in ("constructor.rs", "registration.rs")],
                              owners=["owner.rs::build"], tests=["check.rs::check must run and pass"],
@@ -412,6 +615,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 scope["callers"] = [p for p in scope["changed_paths"] if p != "owner.rs"]
                 reply = {"patches": (patches[:1] if count == 1 else patches[:5] if count <= 3 else patches),
                          "final_tests": [{"package": "sample", "harness": "lib", "name": "check"}]}
+                if count > 3:
+                    reply = dict(source_digest=re.search(r"with source_digest ([a-f0-9]{64})", prompt)[1],
+                                 patch_updates=[patches[0], *patches[5:]], patch_order=[p["item"] for p in patches])
             else:
                 if interrupt_review:
                     raise RuntimeError("simulated reviewer outage")
@@ -447,6 +653,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             # Model a pre-ratchet database with three rejections and an outstanding exact draft.
             with self.store._conn:
                 self.store._conn.execute("DELETE FROM factory_flags WHERE key LIKE 'flat_split_diagnosis:%'")
+                self.store._conn.execute("DELETE FROM factory_flags WHERE key LIKE 'flat_split_redraft:%'")
             interrupt_review = False
             with patch("factory.flat_split.execute_split_item", side_effect=RuntimeError("simulated restart")):
                 with self.assertRaisesRegex(RuntimeError, "simulated restart"):

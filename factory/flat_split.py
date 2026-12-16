@@ -385,6 +385,69 @@ def _diagnosis_key(key):
     return "flat_split_diagnosis:" + json.dumps(key)
 
 
+_REDRAFT_PREFIX = "flat_split_redraft:"
+_REDRAFT_LAUNCH_LIMIT = 3
+_REDRAFT_RETRY_DELAY = 60
+
+
+def _redraft_key(key):
+    return _REDRAFT_PREFIX + json.dumps(key)
+
+
+def _redraft_feedback(revisions):
+    # Keep older defects visible even when a later reviewer only calls out new ones.
+    notes = {rev["notes"]: rev["revision"] for rev in revisions if rev["verdict"] == "reject" and rev["notes"]}
+    return "\n".join(f"Revision {revision}: {note}" for note, revision in notes.items())
+
+
+def _redraft_source(revisions, pins):
+    for rev in reversed(revisions):
+        if rev["verdict"] not in {"reject", "malformed", "drafted"} or rev["failure_type"] == "draft_validation_error":
+            continue
+        plan = json.loads(rev["payload_json"])
+        if plan.get("pins") == pins and digest(plan) == rev["plan_digest"]:
+            return rev
+    return None
+
+
+def _assemble_redraft(prior, reply, source_digest):
+    updates = reply.get("patch_updates")
+    if reply.get("source_digest") != source_digest or not isinstance(updates, list):
+        raise ValueError("Targeted edits must echo the saved source_digest and provide patch_updates")
+    patches = {patch["item"]: patch for patch in prior["patches"]}
+    updated = set()
+    for patch in updates:
+        item = patch.get("item") if isinstance(patch, dict) else None
+        if not isinstance(item, str) or not item.strip() or item in updated:
+            raise ValueError("Patch updates need distinct item identities")
+        updated.add(item)
+        patches[item] = patch
+    order = reply.get("patch_order", [patch["item"] for patch in prior["patches"]])
+    if (not isinstance(order, list) or any(not isinstance(item, str) or item not in patches for item in order)
+            or len(order) != len(set(order)) or not updated.issubset(order)):
+        raise ValueError("patch_order must list distinct known items and include every patch update")
+    return [patches[item] for item in order], reply.get("final_tests", prior["final_tests"])
+
+
+def _save_redraft(store, key, pins, base, revision, revisions, previous, diagnosis, guidance):
+    source = _redraft_source(revisions, pins)
+    saved_guidance = previous["guidance"] if previous else ""
+    if diagnosis is not None and guidance.strip() != saved_guidance:
+        saved_guidance = "\n".join(filter(None, (saved_guidance, guidance.strip())))
+    redraft = dict(pins=pins, base=base, revision=revision, guidance=saved_guidance,
+                   source_revision=source["revision"] if source else None,
+                   source_digest=source["plan_digest"] if source else None,
+                   feedback=_redraft_feedback(revisions), launches=0, retry_at=0,
+                   timeouts=previous["timeouts"] if previous and diagnosis is None else 0,
+                   status="Awaiting draft")
+    # Commit the resumption state with the watermark that makes the prior rejections non-blocking.
+    with store.review_application():
+        store.set_flag(_redraft_key(key), json.dumps(redraft))
+        if diagnosis is not None:
+            store.set_flag(_diagnosis_key(key), str(diagnosis))
+    return redraft
+
+
 def _failures(revisions, watermark):
     return Counter(r["failure_type"] for r in revisions if r["verdict"] == "reject" and r["revision"] > watermark)
 
@@ -417,6 +480,7 @@ def duty_route_context(store, repo):
             continue
         revisions = _read_revisions(store, *key) if has_revisions else []
         watermark = int(store.get_flag(_diagnosis_key(key), "0"))
+        redraft = json.loads(store.get_flag(_redraft_key(key), "null"))
         rejected = [r for r in revisions if r["verdict"] == "reject" and r["revision"] > watermark]
         blocks.extend([f"Flat replacement {key}: {_footprint(repo, pins)}",
                        f"Rejected since diagnosis: {dict(_failures(revisions, watermark))}"])
@@ -426,6 +490,21 @@ def duty_route_context(store, repo):
             reviewed[key] = rejected[-1]["revision"]
         else:
             blocks.append(_occupancy(revisions[-1]) if revisions else "No prior patch assignments.")
+            # A conversion from the legacy watermark can have no saved guidance.
+            if not redraft and revisions and revisions[-1]["verdict"] == "reject":
+                reviewed[key] = revisions[-1]["revision"]
+                blocks.append(_redraft_feedback(revisions))
+        if redraft:
+            saved_revision = next((rev for rev in revisions if rev["revision"] == redraft["revision"]), None)
+            status = redraft["status"]
+            if saved_revision:
+                status = f"Persisted plan verdict: {saved_revision['verdict']}"
+            elif redraft["launches"] >= _REDRAFT_LAUNCH_LIMIT:
+                status += ". Draft launch budget exhausted."
+            blocks.append(f"Saved redraft #{redraft['revision']} from revision {redraft['source_revision']}: "
+                          f"{redraft['launches']}/{_REDRAFT_LAUNCH_LIMIT} draft launches, "
+                          f"Draft timeouts in this diagnosis: {redraft['timeouts']}. "
+                          f"{status}\nDuty Officer guidance: {redraft['guidance']}")
     if blocks:
         blocks.append("After three rejections, diagnose the breakdown, capacity and findings. Supply concrete "
                       "revised guidance in fix_scope to route again, or flag_factory_bug.")
@@ -451,22 +530,44 @@ def route_in_flight(store):
     return any(_live_claim(json.loads(row["value"])) for row in _route_claims(store))
 
 
-def abandoned_route(store):
+def abandoned_route(store, *, now=None):
+    """Find a dead owner's route or a saved redraft whose retry is due."""
     for row in _route_claims(store):
         owner = json.loads(row["value"])
         if not _live_claim(owner):
-            return json.loads(row["key"].removeprefix(_CLAIM_PREFIX)), owner["guidance"]
+            return json.loads(row["key"].removeprefix(_CLAIM_PREFIX)), owner["guidance"], owner.get("diagnosed_revision")
+    ts = time.time() if now is None else now
+    for row in store._conn.execute(
+        "SELECT key, value FROM factory_flags WHERE key GLOB ? ORDER BY updated_at, key",
+        (_REDRAFT_PREFIX + "*",),
+    ):
+        redraft = json.loads(row["value"])
+        retry_at = redraft["retry_at"]
+        if retry_at is None or retry_at > ts or redraft["launches"] >= _REDRAFT_LAUNCH_LIMIT:
+            continue
+        key = json.loads(row["key"].removeprefix(_REDRAFT_PREFIX))
+        saved = store._conn.execute(
+            """SELECT 1 FROM flat_split_revisions WHERE item=? AND event_id=? AND review_id=? AND ruling_id=?
+               AND revision>=?""", (*key, redraft["revision"]),
+        ).fetchone()
+        if saved or store._conn.execute("SELECT 1 FROM flat_split_plans WHERE item=?", (key[0],)).fetchone():
+            continue
+        try:
+            if _pins(store, *key) == redraft["pins"]:
+                return key, redraft["guidance"], None
+        except ValueError:
+            continue
     return None
 
 
 @contextmanager
-def _claim_route(store, item, event_id, review_id, ruling_id, guidance):
+def _claim_route(store, item, event_id, review_id, ruling_id, guidance, diagnosed_revision):
     key = _CLAIM_PREFIX + json.dumps([item, event_id, review_id, ruling_id], separators=(",", ":"))
     pid = os.getpid()
     ticks = read_proc_start_ticks(pid)
     if ticks is None:
         raise RuntimeError("Cannot identify the flat replacement route owner")
-    owner = json.dumps({"pid": pid, "ticks": ticks, "guidance": guidance})
+    owner = json.dumps({"pid": pid, "ticks": ticks, "guidance": guidance, "diagnosed_revision": diagnosed_revision})
 
     with store._conn:
         store._conn.execute("BEGIN IMMEDIATE")
@@ -493,15 +594,14 @@ def _claim_route(store, item, event_id, review_id, ruling_id, guidance):
 
 def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guidance: str = "", max_revisions: int = 3, diagnosed_revision=None):
     """Claim the pinned route through drafting, independent review and installation."""
-    with _claim_route(dispatcher.store, item, event_id, review_id, ruling_id, guidance) as renew:
-        if diagnosed_revision is not None and guidance.strip():
-            key = _diagnosis_key((item, event_id, review_id, ruling_id))
-            dispatcher.store.set_flag(key, str(max(int(dispatcher.store.get_flag(key, "0")), diagnosed_revision)))
+    with _claim_route(dispatcher.store, item, event_id, review_id, ruling_id, guidance, diagnosed_revision) as renew:
         return _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew,
-                              quotas=quotas, guidance=guidance, max_revisions=max_revisions)
+                              quotas=quotas, guidance=guidance, max_revisions=max_revisions,
+                              diagnosed_revision=diagnosed_revision)
 
 
-def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, quotas, guidance, max_revisions):
+def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, quotas, guidance, max_revisions,
+                   diagnosed_revision):
     from .split_review import _git, _pinned_worktree, _verify_checkout
 
     store, config = dispatcher.store, dispatcher.config
@@ -515,11 +615,29 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
 
     pins = _pins(store, item, event_id, review_id, ruling_id)
     repo = config.repo_root
-    base = _master(repo)
-    if not base or not _is_ancestor(repo, pins["rejected_base"], pins["rejected_head"]):
-        raise ValueError("Flat replacement requires master and the rejected candidate's Git range")
-    if _is_ancestor(repo, pins["rejected_head"], base):
-        raise ValueError("The rejected candidate is already in master")
+    master = _master(repo)
+    key = (item, event_id, review_id, ruling_id)
+    state_key = _redraft_key(key)
+    redraft = json.loads(store.get_flag(state_key, "null"))
+    prior_all = _read_revisions(store, *key)
+    watermark = int(store.get_flag(_diagnosis_key(key), "0"))
+    latest_rejection = next((rev["revision"] for rev in reversed(prior_all) if rev["verdict"] == "reject"), None)
+    new_diagnosis = (bool(guidance.strip()) and diagnosed_revision is not None
+                     and diagnosed_revision == latest_rejection
+                     and (diagnosed_revision > watermark or (not redraft and diagnosed_revision == watermark)))
+    base = redraft["base"] if redraft and not new_diagnosis else master
+    error = ""
+    if not master or not _is_ancestor(repo, pins["rejected_base"], pins["rejected_head"]):
+        error = "Flat replacement requires master and the rejected candidate's Git range"
+    elif _is_ancestor(repo, pins["rejected_head"], master):
+        error = "The rejected candidate is already in master"
+    elif redraft and not new_diagnosis and (redraft["pins"] != pins or not _is_ancestor(repo, base, master)):
+        error = "Saved redraft evidence or base changed"
+    if error:
+        if redraft:
+            redraft.update(status=error, retry_at=None)
+            store.set_flag(state_key, json.dumps(redraft))
+        raise ValueError(error)
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", ruling_id)
     event = _row(store, "SELECT detail FROM inbox_events WHERE id=?", event_id)
     source = (
@@ -537,7 +655,6 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
     last_error = "Independent approval must attest to the exact replacement plan"
 
     # Resume an already-approved revision if a controller restart happened between review and install.
-    prior_all = list_revisions(store, item, event_id, review_id, ruling_id)
     prior_approved = next((r for r in reversed(prior_all) if r["verdict"] == "approve"), None)
     if prior_approved is not None:
         cand_payload = json.loads(prior_approved["payload_json"])
@@ -549,7 +666,6 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
 
     if approved_payload is None:
         footprint = _footprint(repo, pins)
-        watermark = int(store.get_flag(_diagnosis_key((item, event_id, review_id, ruling_id)), "0"))
         with TemporaryDirectory(prefix="flat-plan-", dir=config.effective_runs_dir) as directory:
             run_dir = Path(directory)
             checkout_path = run_dir / ".claude" / "worktrees" / run_dir.name
@@ -576,7 +692,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
 
                 attempts = max(1, int(max_revisions))
                 for attempt_idx in range(attempts):
-                    prior_revs = list_revisions(store, item, event_id, review_id, ruling_id)
+                    prior_revs = _read_revisions(store, *key)
                     latest = prior_revs[-1] if prior_revs else None
                     pending = json.loads(latest["payload_json"]) if latest and latest["verdict"] == "drafted" else None
                     if (pending and pending["pins"] == pins and pending["base"] == base
@@ -590,16 +706,50 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         warnings = _plan_choices(patches, pins["finding_count"])
                     else:
                         failures = _failures(prior_revs, watermark)
-                        if sum(failures.values()) >= 3:
+                        if not new_diagnosis and sum(failures.values()) >= 3:
                             raise ValueError(f"Duty diagnosis required before drafting: {dict(failures)}")
-                        rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
-                        feedback_block = _format_prior_revisions(
-                            [rev for rev in prior_revs if rev["verdict"] != "drafted"], guidance=guidance,
-                        )
+                        if watermark and not redraft and not new_diagnosis:
+                            raise ValueError("Duty guidance required to resume the legacy diagnosis")
+                        rev_num = latest["revision"] + 1 if latest else 1
+                        prior_plan = None
+                        if new_diagnosis or redraft:
+                            if new_diagnosis or redraft["revision"] != rev_num:
+                                redraft = _save_redraft(store, key, pins, base, rev_num, prior_revs, redraft,
+                                                       diagnosed_revision if new_diagnosis else None, guidance)
+                                if new_diagnosis:
+                                    watermark = diagnosed_revision
+                                new_diagnosis = False
+                            if redraft["launches"] >= _REDRAFT_LAUNCH_LIMIT:
+                                raise ValueError(f"Saved redraft #{rev_num} exhausted {_REDRAFT_LAUNCH_LIMIT} draft launches")
+                            feedback_block = (f"Duty Officer guidance (latest direction last):\n{redraft['guidance']}\n"
+                                              f"Carry forward all unresolved findings, including earlier findings:\n"
+                                              f"{redraft['feedback']}\n")
+                            if redraft["source_revision"] is not None:
+                                seed = next((rev for rev in prior_revs if rev["revision"] == redraft["source_revision"]), None)
+                                prior_plan = json.loads(seed["payload_json"]) if seed else None
+                                if (not prior_plan or seed["plan_digest"] != redraft["source_digest"]
+                                        or digest(prior_plan) != redraft["source_digest"] or prior_plan["pins"] != pins):
+                                    redraft.update(status="Saved redraft source changed", retry_at=None)
+                                    store.set_flag(state_key, json.dumps(redraft))
+                                    raise ValueError(redraft["status"])
+                                feedback_block += (f"Latest persisted plan, revision #{seed['revision']} "
+                                                   f"with source_digest {redraft['source_digest']}:\n{seed['payload_json']}\n")
+                        else:
+                            feedback_block = _format_prior_revisions(
+                                [rev for rev in prior_revs if rev["verdict"] != "drafted"], guidance=guidance,
+                            )
                         draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
-                        draft, drafter = ask(draft_label, (
+                        output_format = (
+                            "Return JSON targeted edits with source_digest (echo exactly) and patch_updates (complete "
+                            "objects for changed or new patches only). Omitted patches are retained verbatim. To add, "
+                            "remove or reorder checkpoints, supply patch_order with every retained and new item in order. "
+                            "Supply final_tests only when changing the complete final test list. "
+                            if prior_plan else
+                            f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. "
+                        )
+                        draft_prompt = (
                             footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
-                            + f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. Start with the prerequisite change "
+                            + output_format + "Start with the prerequisite change "
                             "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
                             "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
                             "forbidden production import and its callers in the same patch as any signature or field removal. "
@@ -615,10 +765,30 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             "belong together. These inclusive thresholds are advisory. The specs must name the production import edges, callers and tests "
                             "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
                             "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
-                        ))
-                        patches = draft.get("patches")
-                        tests = draft.get("final_tests")
+                        )
+                        if redraft:
+                            # Reserve a launch before calling out so a killed controller also consumes the budget.
+                            redraft.update(launches=redraft["launches"] + 1, status="Draft launch started",
+                                           retry_at=time.time() + _REDRAFT_RETRY_DELAY)
+                            store.set_flag(state_key, json.dumps(redraft))
                         try:
+                            draft, drafter = ask(draft_label, draft_prompt)
+                        except subprocess.TimeoutExpired as exc:
+                            if redraft:
+                                redraft.update(timeouts=redraft["timeouts"] + 1, status=f"Draft timed out after {exc.timeout}s",
+                                               retry_at=time.time() + _REDRAFT_RETRY_DELAY)
+                                store.set_flag(state_key, json.dumps(redraft))
+                            raise RuntimeError(f"Flat replacement draft #{rev_num} timed out after {exc.timeout}s") from exc
+                        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                            if redraft:
+                                redraft.update(status=f"Draft attempt failed ({type(exc).__name__})",
+                                               retry_at=time.time() + _REDRAFT_RETRY_DELAY)
+                                store.set_flag(state_key, json.dumps(redraft))
+                            raise
+                        patches, tests = draft.get("patches"), draft.get("final_tests")
+                        try:
+                            if prior_plan:
+                                patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
                             warnings = _plan_choices(patches, pins["finding_count"])
                             _focused_commands(tests)
                             # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
@@ -662,6 +832,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         f"{LARGE_REVIEW_FLAG_FILES} paths or {LARGE_REVIEW_FLAG_CHARS:,} raw characters trigger advisory split rationale review. "
                         "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
                         f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
+                        + (f"Duty guidance:\n{redraft['guidance']}\nVerify outstanding findings against the assembled plan:\n"
+                           f"{redraft['feedback']}\n" if redraft and redraft["revision"] == rev_num else "")
                         + "\n".join(warnings) + f"\n{json.dumps(payload)}\n"
                     )
                     review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])

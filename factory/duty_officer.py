@@ -145,7 +145,7 @@ def should_run_duty_audit(
         except ValueError:
             pass
 
-    if abandoned_route(store):
+    if abandoned_route(store, now=ts):
         return (True, FLAT_REPLACEMENT_RECOVERY)
 
     last_raw = store.get_flag("last_duty_audit_at")
@@ -464,7 +464,7 @@ def run_duty_audit(
 
     recovery = None
     if trigger_reason == FLAT_REPLACEMENT_RECOVERY:
-        recovery = abandoned_route(store)
+        recovery = abandoned_route(store, now=ts)
         if recovery is None:
             return None
 
@@ -487,10 +487,11 @@ def run_duty_audit(
     store.set_flag("duty_activity", activity)
     try:
         if recovery is not None:
-            (item, event_id, review_id, ruling_id), guidance = recovery
+            (item, event_id, review_id, ruling_id), guidance, diagnosed_revision = recovery
+            reviewed_revisions[(item, event_id, review_id, ruling_id)] = diagnosed_revision
             decision = DutyDecision(
                 action="route_flat_replacement",
-                diagnosis=f"Resuming flat replacement for {item} after the previous owner exited.",
+                diagnosis=f"Resuming the saved flat replacement route for {item}.",
                 evidence=f"Inbox #{event_id}, review #{review_id}, Chair ruling #{ruling_id}",
                 fix_scope=guidance,
                 item=item,
