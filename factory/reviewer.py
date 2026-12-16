@@ -1468,6 +1468,9 @@ def review_completed_run(
 
     ext_quality_script = worktree_path / "dev" / "scripts" / "check-extended-quality.py"
     if review_stage == "diff_review" and ext_quality_script.is_file():
+        from .worker import landing_capacity_blocked
+        if landing_capacity_blocked(config, store):
+            raise RuntimeError("Checkout filesystem is below the 50 GiB floor before extended quality check")
         t_eq0 = time.time()
         try:
             eq_proc = subprocess.run(

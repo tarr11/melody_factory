@@ -140,14 +140,35 @@ def reconcile(store, *, now=None, diagnosis_available=True):
             incident.update(state='investigating',since=ts,summary='Factory is idle. Diagnosis is requested for the remaining blockers.')
         audit = json.loads(store.get_flag('last_duty_audit_json') or '{}')
         duty_started = float(store.get_flag('last_duty_audit_started_at') or 0)
-        duty_busy = bool((store.get_flag('duty_activity') or '').strip()) and (ts - duty_started) < 1020.0
+        duty_act_raw = (store.get_flag('duty_activity') or '').strip()
+        duty_busy = False
+        if duty_act_raw and (ts - duty_started) < 1020.0:
+            try:
+                act_obj = json.loads(duty_act_raw)
+            except ValueError:
+                act_obj = None
+            if isinstance(act_obj, dict) and act_obj.get('pid'):
+                from .state import is_proc_zombie, read_proc_start_ticks
+                d_pid = int(act_obj['pid'])
+                d_ticks = act_obj.get('proc_start_ticks')
+                cur_ticks = read_proc_start_ticks(d_pid)
+                duty_busy = (
+                    cur_ticks is not None
+                    and (d_ticks is None or cur_ticks == int(d_ticks))
+                    and not is_proc_zombie(d_pid)
+                )
+            else:
+                duty_busy = True
         from .duty_officer import FLAT_REPLACEMENT_RECOVERY
         from .flat_split import route_in_flight
         same_audit = (
             audit.get('at', 0) >= incident['since']
             and (
                 audit.get('trigger') == 'idle:' + key
-                or str(audit.get('trigger') or '').startswith(('zero_landings_in_3h', 'paused_items_without_progress'))
+                or (
+                    str(audit.get('trigger') or '').startswith(('zero_landings_in_3h', 'paused_items_without_progress'))
+                    and audit.get('item') in roots
+                )
                 or (audit.get('trigger') == FLAT_REPLACEMENT_RECOVERY and audit.get('item') in roots)
             )
         )

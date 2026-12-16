@@ -248,6 +248,19 @@ CREATE INDEX IF NOT EXISTS flat_split_revisions_key_idx
 
 def ensure_revisions_table(store) -> None:
     store._conn.executescript(REVISIONS_SCHEMA)
+    # Migrate legacy tables that lacked UNIQUE by deduplicating (keeping newest id) and adding a unique index.
+    with store._conn:
+        store._conn.execute(
+            """DELETE FROM flat_split_revisions
+               WHERE id NOT IN (
+                   SELECT MAX(id) FROM flat_split_revisions
+                   GROUP BY item, event_id, review_id, ruling_id, revision
+               )"""
+        )
+        store._conn.execute(
+            """CREATE UNIQUE INDEX IF NOT EXISTS flat_split_revisions_uniq_idx
+               ON flat_split_revisions(item, event_id, review_id, ruling_id, revision)"""
+        )
 
 
 def list_revisions(store, item: str, event_id: int, review_id: int, ruling_id: int) -> list[dict]:
@@ -561,9 +574,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         store._conn.execute(
                             """UPDATE flat_split_revisions
                                SET review_json=?, verdict=?, failure_type=?, notes=?
-                               WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND revision=?""",
+                               WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? AND revision=? AND plan_digest=?""",
                             (json.dumps(review, sort_keys=True), v_class, fail_type, notes,
-                             item, event_id, review_id, ruling_id, rev_num),
+                             item, event_id, review_id, ruling_id, rev_num, receipt),
                         )
                     if v_class == "approve":
                         approved_payload = payload

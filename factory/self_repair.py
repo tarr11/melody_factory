@@ -119,6 +119,10 @@ def reconcile_self_repair_recoveries(
         req_flat = bool(rec["requires_flat_patches"])
         exp_base = str(rec["expected_base_sha"] or "")
         if row is not None:
+            if not req_flat and str(rec["baseline_status"]) == "paused_diagnosis":
+                from .retrospective_split import get_slice
+                if get_slice(store, item) is not None:
+                    req_flat = True
             has_patches_tbl = store._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_patches'"
             ).fetchone()
@@ -140,15 +144,12 @@ def reconcile_self_repair_recoveries(
             if row.status == "landed":
                 recovered = True
             elif req_flat or first_patch is not None:
-                # For flat-replacement recoveries, require a post-promotion P1 run at the reviewed base.
-                if first_patch is not None:
-                    q = "SELECT 1 FROM runs WHERE item=? AND started_at > ?"
-                    params: list[Any] = [str(first_patch["item"]), float(rec["created_at"])]
-                    if plan_base:
-                        q += " AND base_sha=?"
-                        params.append(plan_base)
-                    q += " LIMIT 1"
-                    if store._conn.execute(q, params).fetchone():
+                # For flat-replacement recoveries, require a post-promotion P1 run at the exact reviewed base.
+                if first_patch is not None and plan_base:
+                    if store._conn.execute(
+                        "SELECT 1 FROM runs WHERE item=? AND base_sha=? AND started_at > ? LIMIT 1",
+                        (str(first_patch["item"]), plan_base, float(rec["created_at"])),
+                    ).fetchone():
                         recovered = True
             elif store._conn.execute(
                 "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
