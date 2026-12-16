@@ -1047,6 +1047,42 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(results, ensure_required_cargo_checks(config, self.repo, self.master, required, logs))
             self.assertEqual(commands, list(required))
 
+    def test_stack_config_receipt_matches_only_the_requested_filter(self):
+        case = ("canonical::accepted_context::source_closure::hook_bindings::tests::"
+                "hook_bindings_cannot_construct_source_occurrence_issuer")
+        args = ("test", case, "--no-fail-fast", "--", "--exact")
+        recorded = ["test", "--config", 'env.RUST_MIN_STACK.value="16777216"', *args[1:]]
+        runner = self.repo.parent / "pc-cargo.sh"
+        config = replace(self.cfg, cargo_runner=runner)
+        logs = self.repo.parent / "logs"
+        fingerprint = _capture_fingerprint(self.repo)
+        run = subprocess.run
+        commands = []
+        submitted = recorded.copy()
+        submitted[3] = "another_filter"
+
+        def simulate(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            commands.append(tuple(argv[1:]))
+            self.cargo_receipt(f"job-{len(commands)}", self.master, fingerprint, submitted, checkout=self.repo)
+            kwargs["stdout"].write(f"test {case} ... ok\n".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        def collect():
+            return ensure_required_cargo_checks(config, self.repo, self.master, (args,), logs)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=simulate):
+            with self.assertRaisesRegex(ValueError, "unique source-matched receipt"):
+                collect()
+            logs.joinpath("job-1.log").write_text(f"test {case} ... ok\n")
+            submitted = recorded
+            results = collect()
+            self.assertEqual(results[-1]["args"], recorded)
+            self.assertEqual(results[-1]["tests"], [{"name": case, "status": "ok"}])
+            self.assertEqual(collect(), results)
+            self.assertEqual(commands, [args, args])
+
     def test_cargo_failure_and_exit_zero_without_receipt_block_review(self):
         root = self.repo.parent
         runner = root / "pc-cargo.sh"

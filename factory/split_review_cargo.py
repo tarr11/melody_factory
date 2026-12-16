@@ -151,9 +151,32 @@ def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path)
     return result
 
 
+def _matches_cargo_args(recorded, requested: tuple[str, ...]) -> bool:
+    if not isinstance(recorded, (list, tuple)):
+        return False
+    actual = tuple(recorded)
+    if actual == requested:
+        return True
+    # pc-cargo.sh inserts this pair immediately after the debug test subcommand.
+    if requested[:1] != ("test",) or actual != (
+        "test", "--config", 'env.RUST_MIN_STACK.value="16777216"', *requested[1:]
+    ):
+        return False
+    for index, arg in enumerate(requested[1:], 1):
+        if arg == "--":
+            break
+        if arg == "--release" or "RUST_MIN_STACK" in arg:
+            return False
+        if arg == "--profile" and requested[index + 1:index + 2] not in (("dev",), ("test",)):
+            return False
+        if arg.startswith("--profile=") and arg not in ("--profile=dev", "--profile=test"):
+            return False
+    return True
+
+
 def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[dict]) -> list[tuple[str, ...]]:
     return [args for args in required if not any(
-        isinstance(result, dict) and result.get("args") == list(args) and type(result.get("exit_code")) is int
+        isinstance(result, dict) and _matches_cargo_args(result.get("args"), args) and type(result.get("exit_code")) is int
         and result["exit_code"] == 0 and (
             args[0] != "test" or (isinstance(result.get("tests"), list) and any(
                 isinstance(test, dict) and test.get("status") == "ok" and isinstance(test.get("name"), str)
@@ -226,7 +249,7 @@ def ensure_required_cargo_checks(
         resolved_checkout = checkout.resolve()
         submitted = [receipt for path, receipt in refreshed.items() if path not in receipts
                      and receipt.checkout and Path(receipt.checkout).resolve() == resolved_checkout
-                     and receipt.args == args and receipt.exit_code == 0]
+                     and _matches_cargo_args(receipt.args, args) and receipt.exit_code == 0]
         if len(submitted) != 1:
             raise ValueError(f"Cargo runner did not produce a unique source-matched receipt for {command}; log: {output}")
         receipt = submitted[0]
