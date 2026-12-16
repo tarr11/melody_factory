@@ -132,6 +132,10 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         ).fetchall()
         cases = evidence_cases(store, reviews[0]["id"]) if reviews else ()
         diverted = _diverted_repair(store, parent)
+        if diverted and store._conn.execute(
+            "SELECT 1 FROM runs WHERE item=? AND status='running'", (diverted["item"],),
+        ).fetchone():
+            continue
         if diverted and (not reviews or reviews[0]["id"] != diverted["review_id"]
                          or reviews[0]["verdict"] != "reject"):
             continue
@@ -235,6 +239,24 @@ def _patch_parts(repo, base, head):
     return hashlib.sha256(patch).hexdigest(), list(_review_parts(diff, PART_LIMIT))
 
 
+def _part_files(repo, base, head, chunks):
+    paths = _git(repo, *_DIFF_ARGS, "--name-only", "-z", base, head, "--").split(b"\0")[:-1]
+    patch = "".join(body for _, _, body in chunks)
+    starts = [header.start() for header in re.finditer(r"^diff --git ", patch, re.MULTILINE)]
+    if len(starts) != len(paths) or starts[:1] != [0]:
+        raise ValueError("Cannot map every changed path to the combined patch")
+    files = [[] for _ in chunks]
+    part = 0
+    for path, start, end in zip(paths, starts, starts[1:] + [len(patch)]):
+        while part + 1 < len(chunks) and chunks[part + 1][0] <= start:
+            part += 1
+        index = part
+        while index < len(chunks) and chunks[index][0] < end:
+            files[index].append(os.fsdecode(path))
+            index += 1
+    return files
+
+
 def _part_receipt(spec, head, diff_sha, offset, body):
     return hashlib.sha256(f"{spec}:{head}:{diff_sha}:{offset}:{body}".encode()).hexdigest()
 
@@ -290,7 +312,7 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
             "notes": notes, "receipt": receipt}
 
 
-def validate_split_approval(store, config, parent, spec, chain, review, *, required_checks=()):
+def validate_split_approval(store, config, parent, spec, chain, review, *, required_checks=(), already_recorded=False):
     """Check an approval against the same patch and receipts used by the independent reviewer."""
     repo = config.repo_root
     gates = list(_gate_ranges(store, repo, chain))
@@ -322,6 +344,8 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         check_receipt(part, _part_receipt(spec, head, diff_sha, offset, body), label)
         if type(part.get("offset")) is not int or part["offset"] != offset:
             raise ValueError(f"Incorrect offset for {label}")
+    if (not already_recorded or "part_files" in review) and review.get("part_files") != _part_files(repo, base, head, chunks):
+        raise ValueError("Review requires changed file coverage for every patch part")
     cargo_results = review.get("cargo_results", [])
     if not isinstance(cargo_results, list) or any(
         not isinstance(result, dict) or result.get("head") != head
@@ -375,11 +399,11 @@ def _review_inputs(dispatcher, parent, chain, run_id):
         raise ValueError(f"Missing sealed acceptance spec for {parent.item}")
     verify_untouched_spec(parent.spec_sha256, parent.spec_text)
     diff_sha, chunks = _patch_parts(repo, base, head)
-    paths = _git(repo, *_DIFF_ARGS, "--name-only", "-z", base, head, "--").split(b"\0")[:-1]
+    part_files = _part_files(repo, base, head, chunks)
     chars = sum(len(body) for _, _, body in chunks)
-    warn_large_review_diff(store, parent.item, run_id, STAGE, diff_sha, files=len(paths),
+    warn_large_review_diff(store, parent.item, run_id, STAGE, diff_sha, files=len({path for files in part_files for path in files}),
                            raw_chars=chars, review_chars=chars, cap=PART_LIMIT, truncated=False)
-    return dispatcher.config, gates, diff_sha, chunks, paths
+    return dispatcher.config, gates, diff_sha, chunks, part_files
 
 
 def _verify_checkout(checkout, revision):
@@ -389,8 +413,9 @@ def _verify_checkout(checkout, revision):
 
 def _review(dispatcher, parent, chain, run_dir, *, prior=None):
     store, repo = dispatcher.store, dispatcher.config.repo_root
-    cfg, gates, diff_sha, chunks, paths = _review_inputs(dispatcher, parent, chain, run_dir.name)
+    cfg, gates, diff_sha, chunks, part_files = _review_inputs(dispatcher, parent, chain, run_dir.name)
     base, head = gates[0]["base"], chain[-1][1]
+    paths = list(dict.fromkeys(path for files in part_files for path in files))
     quotas = {pool: PoolQuotaSnapshot(**quota) for pool, quota in load_persisted_quotas(store).items()}
     if not quotas:
         quotas = collect_live_quotas(cfg)
@@ -454,7 +479,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             f"Ordered slices and landing SHAs: {json.dumps(chain)}\n"
             f"Gated ranges and batch membership: {json.dumps(gates)}\n"
             f"Complete changed paths ({len(paths)}): "
-            f"{json.dumps([path.decode('utf-8', errors='backslashreplace') for path in paths])}\n"
+            f"{json.dumps(paths)}\n"
             f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
             "Use only the pinned revisions. Trace the slices together, distinguishing unrelated commits "
             "from slice work via the gated ranges and Work-Item commit trailers. Preserve all non-goals "
@@ -519,6 +544,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             receipt = _part_receipt(parent.spec_sha256, head, diff_sha, offset, body)
             result = ask(f"part-{number}", (
                 f"Raw patch part {number}/{len(chunks)}, offset {offset}. Preceding file and hunk: {location}\n"
+                f"Files covered by this part: {json.dumps(part_files[number - 1])}\n"
                 "Inspect every change, including deletions. Attest only after reviewing the entire part. "
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
@@ -538,6 +564,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 "for each criterion. Approve only with explicit full-spec verification.\n"
                 f"Read-only checkout of the pre-split base {base}: {base_checkout}\n"
                 f"Read the complete base-to-landed comparison in these patch files: {json.dumps(part_paths)}\n"
+                f"Files covered by each patch part, in order: {json.dumps(part_files)}\n"
                 "Compare prior implementations in the base checkout with their landed counterparts.\n"
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
@@ -547,7 +574,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             _verify_checkout(tree, revision)
 
     return {**result, **({"evidence_review": evidence} if evidence else {}), "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
-            "diff_sha256": diff_sha, "parts": parts, "gated_ranges": gates, "cargo_results": cargo_results,
+            "diff_sha256": diff_sha, "parts": parts, "part_files": part_files, "gated_ranges": gates, "cargo_results": cargo_results,
             "completion_event_id": event["id"] if event else None,
             "full_spec_verified": result["verdict"] == "approve",
             "verification_evidence": result["notes"]}

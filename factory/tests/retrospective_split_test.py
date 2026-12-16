@@ -412,6 +412,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             ({**decision, "base_sha": head}, "gated base"),
             ({**decision, "diff_sha256": "0" * 64}, "diff SHA-256"),
             ({**decision, "parts": parts[:-1]}, "every patch part"),
+            ({**decision, "part_files": [[] for _ in parts]}, "changed file coverage"),
             ({**decision, "parts": list(reversed(parts))}, "patch part 1"),
             ({**decision, "parts": [{**parts[0], "verdict": "reject"}, *parts[1:]]}, "approval evidence"),
             ({**decision, "parts": [{**parts[0], "reviewer": "unknown:reviewer:high"}, *parts[1:]]}, "configured"),
@@ -628,8 +629,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
               patch("factory.self_repair.execute_factory_self_repair", return_value={"status": "landed"}),
               patch.object(self.dispatcher, "dispatch_one") as rust):
             self.assertIn(item, self.eligible())
-            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
-            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
+            with self.assertRaises(SystemExit) as stopped:
+                self.dispatcher._dispatch_eligible_batch(**batch)
+            self.assertEqual(stopped.exception.code, 0)
             rust.assert_not_called()
         recurrence, = self.store._conn.execute("SELECT recurrence_count FROM retrospectives WHERE run_id='round-2'")
         self.assertEqual(recurrence[0], 1)
@@ -650,18 +652,25 @@ class RetrospectiveSplitTests(unittest.TestCase):
             return "agy", "reviewer", "high", json.dumps({
                 **schema, "verdict": "reject", "rejection_reason": "bug", "notes": notes, "findings": findings,
             })
-        if mixed:
-            # Replay the older handler's committed self-repair and queued work item after restart.
-            with self.store._conn:
-                self.store._conn.execute("DELETE FROM split_repair_diversions WHERE item=?", (item,))
-                self.store._conn.execute(
-                    "INSERT INTO self_repairs(repair_id,retro_id,item,attempt,status,created_at) "
-                    "VALUES ('landed','retro-round-2',?,1,'landed',0)", (item,))
-                self.store.update_item_state(item, status="queued")
-            self.dispatcher = Dispatcher(self.cfg, self.store)
-            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
-            self.assertNotIn(item, self.eligible())
-        else:
+        # Reconstruct both legacy states: queued, or claimed before the old tick exited.
+        with self.store._conn:
+            self.store._conn.execute("DELETE FROM split_repair_diversions WHERE item=?", (item,))
+            self.store._conn.execute(
+                "INSERT INTO self_repairs(repair_id,retro_id,item,attempt,status,created_at) "
+                "VALUES ('landed','retro-round-2',?,1,'landed',0)", (item,))
+            self.store.update_item_state(item, status="queued")
+        if not mixed:
+            self.store.record_run_start(run_id="round-3", item=item, worktree_slug=item, round_number=3,
+                arm_key="standard:terra:high:codex", pid=123, pgid=123, base_sha=head)
+            self.store.update_item_state(item, status="running")
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
+        self.assertNotIn(item, self.eligible())
+        if not mixed:
+            from factory.worker import poll_and_advance_runs
+            with patch("factory.worker._is_run_still_alive", return_value=False):
+                poll_and_advance_runs(self.dispatcher, now=time.time())
+            self.assertEqual(self.store.get_run("round-3")["status"], "stopped")
             def ambiguous(**kwargs):
                 pool, model, effort, raw = classify(**kwargs)
                 reply = json.loads(raw)
@@ -677,6 +686,20 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.run_split_review(self.dispatcher, head, classify)
         self.assertEqual(self.store._conn.execute("SELECT count(*) FROM split_completion_repairs").fetchone()[0], 1)
 
+    def test_tick_exits_before_worker_claim_after_factory_promotion(self):
+        self.dispatcher = Dispatcher(replace(self.cfg, reviewer_commands={"agy": "review"}), self.store)
+        self.store.update_item_state(PARENT, status="queued")
+        promoted = {"disposition": "factory_or_harness_fix", "self_repair": {"status": "landed"}}
+        with (patch.object(self.dispatcher, "select_dispatchable_items", return_value=[self.store.get_item(PARENT)]),
+              patch("factory.retrospective.needs_retrospective", return_value={"run_id": "failed"}),
+              patch("factory.retrospective.run_retrospective_for_run", return_value=promoted) as promote,
+              patch.object(self.dispatcher, "dispatch_one") as launch,
+              self.assertRaises(SystemExit) as stopped):
+            self.dispatcher.tick(base_sha=self.master, quotas=self.quotas, host_overloaded=False)
+        self.assertEqual(stopped.exception.code, 0)
+        promote.assert_called_once()
+        launch.assert_not_called()
+
     def test_legacy_execution_repair_resumes_at_independent_review(self):
         self.check_execution_receipts(legacy=True)
 
@@ -684,7 +707,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.check_execution_receipts(legacy=False)
 
     def check_execution_receipts(self, *, legacy):
-        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10) if legacy else (1, 1, 1))
         self.store.update_item_state(last, status="landed", head_sha=head)
         fingerprint = _capture_fingerprint(self.repo)
 
@@ -736,7 +759,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
             })
 
         self.run_split_review(self.dispatcher, head, approve)
-        self.assertEqual(stages, ["_execution-evidence", "_part-1", "_full-spec"])
+        parts = ["_part-1", "_part-2"] if legacy else ["_part-1"]
+        self.assertEqual(stages, ["_execution-evidence", *parts, "_full-spec"])
         self.assertIn("successor", self.eligible())
         self.assertEqual(self.store.get_item(PARENT).head_sha, head)
         if legacy:
@@ -887,6 +911,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
             body, raw_schema = prompt.rsplit("\n\nReturn JSON with this schema: ", 1)
             schema = json.loads(raw_schema)
             if kwargs["suffix"] == "_full-spec":
+                coverage = json.loads(re.search(r"Files covered by each patch part, in order: (.*)", prompt)[1])
+                expected_files = self.git("diff", "--name-only", self.master, head).splitlines()
+                self.assertEqual(sorted({path for files in coverage for path in files}), sorted(expected_files))
+                self.assertEqual(len(coverage), len(bodies))
                 self.assertEqual(len(bodies), 2)
                 self.assertEqual("".join(bodies).rstrip(), expected)
                 self.assertIn('"name": "canonical::refs (line 8) - compile fail", "status": "ok"', prompt)

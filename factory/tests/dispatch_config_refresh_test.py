@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from factory.cli import main
 from factory.config import load_config, StaleConfigurationError
-from factory.dispatcher import Dispatcher, TickSummary
+from factory.dispatcher import Dispatcher, FactoryRepairPromoted, TickSummary
 from factory.state import FactoryStore
 
 
@@ -89,3 +89,18 @@ class DispatchConfigRefreshTests(unittest.TestCase):
                 self.assertEqual([c.resolve_cli_model("astra") for c in configs],
                                  ["window-model", "normal-model"])
                 self.assertEqual([c.state_db_path for c in configs], [override, override])
+
+    def test_daemon_restarts_interpreter_after_promotion_with_remaining_ticks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options = ["--config", str(self.write_config(root)), "--state-db", str(root / "override.db")]
+            with (patch("factory.cli.Dispatcher.tick", side_effect=FactoryRepairPromoted(0)) as tick,
+                  patch("factory.cli.time.sleep"), patch("factory.cli.os.execv", side_effect=SystemExit) as restart,
+                  self.assertRaises(SystemExit)):
+                main([*options, "daemon", "--max-ticks", "3"])
+            tick.assert_called_once()
+            command = restart.call_args.args[1]
+            self.assertEqual(command[1:3], ["-m", "factory.cli"])
+            from factory.cli import build_parser
+            args = build_parser().parse_args(command[3:])
+            self.assertEqual((args.command, args.max_ticks, args.state_db), ("daemon", 2, options[-1]))

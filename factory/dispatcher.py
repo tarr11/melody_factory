@@ -40,7 +40,7 @@ from .metrics import (
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .quota import collect_live_quotas
-from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_queued_repairs, slice_scope_context
+from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, slice_scope_context
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
@@ -123,6 +123,10 @@ class TickSummary:
     dispatched: tuple[str, ...]
     active_runs: int
     steward_actions: tuple[dict[str, Any], ...] = ()
+
+
+class FactoryRepairPromoted(SystemExit):
+    """The dispatcher must resume in a new interpreter."""
 
 
 class Dispatcher:
@@ -509,7 +513,7 @@ class Dispatcher:
         self.config.ensure_current_source()
         if self.is_global_hold():
             raise RuntimeError("dispatcher is under global hold")
-        reconcile_queued_repairs(self.store, now, item=item_id)
+        reconcile_persisted_repairs(self.store, now, item=item_id)
         row = self.store.get_item(item_id)
         if row is None:
             raise KeyError(f"unknown item {item_id!r}")
@@ -872,7 +876,7 @@ class Dispatcher:
         cached_default_base: list[str],
         now: float | None,
     ) -> list[str]:
-        reconcile_queued_repairs(self.store, now)
+        reconcile_persisted_repairs(self.store, now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -917,10 +921,19 @@ class Dispatcher:
                             detail=str(exc),
                             push_notify=False,
                         )
+                        # Promotion is committed before the retrospective writes its final disposition.
+                        if self.store._conn.execute(
+                            "SELECT 1 FROM self_repairs s JOIN retrospectives r USING(retro_id) "
+                            "WHERE r.run_id=? AND s.status='landed'", (pending_retro_run["run_id"],),
+                        ).fetchone():
+                            raise FactoryRepairPromoted(0) from exc
                         continue
-                    self_repaired = (retro.get("self_repair") or {}).get("status") == "landed"
+                    if (retro.get("self_repair") or {}).get("status") == "landed":
+                        # The one-shot tick must exit with its pre-promotion modules,
+                        # before any later batch, serial racer, or review can launch.
+                        raise FactoryRepairPromoted(0)
                     updated_row = self.store.get_item(row.item)
-                    if ((retro.get("disposition") != "item_fix" and not self_repaired)
+                    if (retro.get("disposition") != "item_fix"
                             or updated_row is None or updated_row.status != "queued"):
                         if updated_row is not None:
                             all_by_id[row.item] = updated_row

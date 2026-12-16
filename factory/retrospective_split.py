@@ -137,17 +137,17 @@ def reconcile_repair_tx(store, item, *, now):
     return True
 
 
-def reconcile_queued_repairs(store, now, *, item=None):
-    # An older dispatcher may have committed the landed self-repair and requeued its slice.
+def reconcile_persisted_repairs(store, now, *, item=None):
+    # An older tick may have requeued its slice and already claimed the next round.
     rows = store._conn.execute(
         """SELECT p.item FROM current_split_repairs p JOIN work_items w ON w.item=p.item
-           WHERE w.status='queued' AND (? IS NULL OR p.item=?) AND EXISTS
+           WHERE w.status IN ('queued','running','reviewing') AND (? IS NULL OR p.item=?) AND EXISTS
            (SELECT 1 FROM self_repairs sr WHERE sr.item=p.item AND sr.status='landed')""", (item, item),
     ).fetchall()
     if rows:
         with store.review_application():
             for row in rows:
-                if store.get_item(row["item"]).status == "queued":
+                if store.get_item(row["item"]).status in {"queued", "running", "reviewing"}:
                     reconcile_repair_tx(store, row["item"], now=now)
 
 
@@ -551,7 +551,8 @@ def complete_split(
             raise ValueError("Review must cover the final landed SHA of the complete slice chain")
         final = chain[-1][1]
         required = required_cargo_checks(parent_id, parent.spec_text) if not completed else ()
-        validate_split_approval(store, config, parent_id, split["spec_sha"], chain, review, required_checks=required)
+        validate_split_approval(store, config, parent_id, split["spec_sha"], chain, review, required_checks=required,
+                                already_recorded=bool(completed))
         if completed:
             return final
         store._conn.execute(

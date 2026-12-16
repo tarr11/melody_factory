@@ -642,7 +642,9 @@ def _retire_superseded_review(store: FactoryStore, run: dict[str, Any], *, now: 
     current = store.get_run(str(run["run_id"]))
     if current is None or current["status"] != "running":
         return "stopped"
-    if not current.get("head_sha"):
+    if not current.get("head_sha") and not store._conn.execute(
+        "SELECT 1 FROM split_repair_diversions WHERE item=?", (current["item"],),
+    ).fetchone():
         return None
     row = store.get_item(str(run["item"]))
     if (row is not None and row.status in {"running", "reviewing"}

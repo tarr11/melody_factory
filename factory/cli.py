@@ -12,7 +12,7 @@ import sys
 import time
 
 from .config import load_config
-from .dispatcher import Dispatcher, _default_is_pgid_alive
+from .dispatcher import Dispatcher, FactoryRepairPromoted, _default_is_pgid_alive
 from .quota import collect_live_quotas
 from .spec import validate_acceptance_spec
 from .state import FactoryStore, dispatch_lock, read_proc_start_ticks
@@ -235,18 +235,26 @@ def main(argv: list[str] | None = None) -> int:
                 cfg = load_config(args.config)
                 if args.state_db:
                     cfg = replace(cfg, state_db_path=Path(args.state_db).resolve())
+            restart = False
             store = FactoryStore(cfg.state_db_path)
             try:
                 disp = Dispatcher(cfg, store)
                 with dispatch_lock(cfg.state_db_path):
                     summary = disp.tick(async_land=True, background_reviews=True, config_path=resolved_cfg_path)
                 print(json.dumps(asdict(summary), sort_keys=True), flush=True)
+            except FactoryRepairPromoted:
+                restart = True
             finally:
                 store.close()
             ticks += 1
             if args.max_ticks > 0 and ticks >= args.max_ticks:
                 break
             time.sleep(max(1.0, args.interval_sec))
+            if restart:
+                command = [sys.executable, "-m", "factory.cli", *(sys.argv[1:] if argv is None else argv)]
+                if args.max_ticks > 0:
+                    command.extend(["--max-ticks", str(args.max_ticks - ticks)])
+                os.execv(sys.executable, command)
         return 0
 
     store = FactoryStore(cfg.state_db_path)
