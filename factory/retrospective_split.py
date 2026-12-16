@@ -37,6 +37,15 @@ CREATE TABLE IF NOT EXISTS retrospective_slices (
     depends_on_json TEXT NOT NULL,
     UNIQUE(parent, position)
 );
+CREATE TABLE IF NOT EXISTS split_evidence_rejections (
+    receipt TEXT PRIMARY KEY,
+    review_id INTEGER NOT NULL REFERENCES reviews(id),
+    decision_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS split_review_findings (
+    review_id INTEGER PRIMARY KEY REFERENCES reviews(id),
+    findings_json TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS split_completion_repairs (
     parent TEXT NOT NULL REFERENCES retrospective_splits(parent),
     spec_sha TEXT NOT NULL,
@@ -81,6 +90,16 @@ def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
     ).fetchone()
 
 
+def evidence_cases(store, review_id):
+    row = store._conn.execute(
+        "SELECT findings_json FROM split_review_findings WHERE review_id=?", (review_id,),
+    ).fetchone()
+    findings = json.loads(row[0]) if row else []
+    if not findings or any(f["requires"] != "execution_evidence" for f in findings):
+        return ()
+    return tuple(sorted({case for finding in findings for case in finding["cases"]}))
+
+
 def queue_completion_repair_tx(store, repo, review, event_id, *, now):
     """Append one auto-approved bounded repair to the current, fully landed slice chain."""
     identity = (review["item"], review["spec_sha256"], review["review_head_sha"])
@@ -102,6 +121,9 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
     chain = landed_chain(store, repo, parent_id)
     if not chain or chain[-1][1] != head:
         return None
+
+    if evidence_cases(store, review["id"]):
+        return head
 
     suffix = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
     item = f"{parent_id}-repair-{suffix}"
@@ -149,8 +171,9 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
 
 def repair_findings_context(store, item):
     repair = store._conn.execute(
-        """SELECT p.event_id, r.id, r.review_head_sha, r.review_base_sha, r.notes
-           FROM split_completion_repairs p JOIN reviews r ON r.id=p.review_id WHERE p.item=?""",
+        """SELECT p.event_id, r.id, r.review_head_sha, r.review_base_sha, r.notes, f.findings_json
+           FROM split_completion_repairs p JOIN reviews r ON r.id=p.review_id
+           LEFT JOIN split_review_findings f ON f.review_id=r.id WHERE p.item=?""",
         (item,),
     ).fetchone()
     if not repair:
@@ -159,7 +182,7 @@ def repair_findings_context(store, item):
         f"\nSplit completion rejection in review #{repair['id']} (inbox #{repair['event_id']}) "
         f"at {repair['review_head_sha']}, against pre-split base {repair['review_base_sha']}.\n"
         "Verify these findings against the pinned source and the sealed parent spec.\n"
-        f"--- BEGIN REVIEW FINDINGS ---\n{repair['notes']}\n--- END REVIEW FINDINGS ---\n"
+        f"--- BEGIN REVIEW FINDINGS ---\n{repair['notes']}\n{repair['findings_json'] or ''}\n--- END REVIEW FINDINGS ---\n"
     )
 
 
@@ -476,7 +499,7 @@ def complete_split(
             raise ValueError("Review must cover the final landed SHA of the complete slice chain")
         final = chain[-1][1]
         required = required_cargo_checks(parent_id, parent.spec_text) if not completed else ()
-        validate_split_approval(store, config, split["spec_sha"], chain, review, required_checks=required)
+        validate_split_approval(store, config, parent_id, split["spec_sha"], chain, review, required_checks=required)
         if completed:
             return final
         store._conn.execute(

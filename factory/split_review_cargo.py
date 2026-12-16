@@ -80,7 +80,7 @@ def _capture_fingerprint(root: Path) -> str:
 
 
 def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str | None = None,
-                   after: float | None = None):
+                   after: float | None = None, exact_head: bool = False):
     """Yield completed runner receipts for the requested Git tree."""
     head_tree = _commit_tree(repo, head)
     if head_tree is None:
@@ -94,7 +94,7 @@ def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str
         if not isinstance(request, dict) or request.get("phase") != "terminal":
             continue
         req_head = request.get("head")
-        if not isinstance(req_head, str) or not req_head:
+        if not isinstance(req_head, str) or not req_head or (exact_head and req_head != head):
             continue
         args, rc = request.get("args"), request.get("result")
         if (not isinstance(args, list) or not args or not all(isinstance(arg, str) for arg in args)
@@ -164,23 +164,37 @@ def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[di
     )]
 
 
+def missing_test_cases(cases, results):
+    passed = {test["name"] for result in results
+              if type(result.get("exit_code")) is int and result["exit_code"] == 0
+              and isinstance(result.get("args"), list) and result["args"][:1] == ["test"]
+              and isinstance(result.get("tests"), list)
+              for test in result["tests"] if isinstance(test, dict)
+              and isinstance(test.get("name"), str) and test.get("status") == "ok"}
+    return sorted(set(cases) - passed)
+
+
 def ensure_required_cargo_checks(
     config: FactoryConfig,
     checkout: Path,
     head: str,
     required: tuple[tuple[str, ...], ...],
     logs: Path,
+    *, cases=(),
 ) -> list[dict]:
     """Collect source-bound results and run missing checks through the configured wrapper."""
     offload_dir = cargo_offload_dir(config)
     fingerprint = _capture_fingerprint(checkout)
 
     def matching():
-        return {receipt.path: receipt for receipt in cargo_receipts(offload_dir, checkout, head, fingerprint=fingerprint)}
+        return {receipt.path: receipt for receipt in cargo_receipts(offload_dir, checkout, head, fingerprint=fingerprint,
+                                                                  exact_head=bool(cases))}
 
     receipts = matching()
     results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
-    for step, args in enumerate(missing_cargo_checks(required, results), 1):
+    checks = missing_cargo_checks(required, results)
+    checks.extend(("test", case, "--", "--exact") for case in missing_test_cases(cases, results))
+    for step, args in enumerate(checks, 1):
         command = shlex.join(("cargo", *args))
         runner = config.cargo_runner
         if runner is None:
@@ -222,4 +236,6 @@ def ensure_required_cargo_checks(
             raise ValueError(f"Cargo runner produced no named passing tests for {command}; log: {bound_log}")
         results.append(evidence)
         receipts = refreshed
+    if missing := missing_test_cases(cases, results):
+        raise ValueError(f"Missing named passing tests: {missing}")
     return sorted(results, key=lambda result: result["job"])

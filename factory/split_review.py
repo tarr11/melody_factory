@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING
 from .bandit import PoolQuotaSnapshot
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
-    COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, get_split, landed_chain,
+    COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, evidence_cases, get_split, landed_chain,
     queue_completion_repair_tx, repair_findings_context,
 )
 from .reviewer import (
@@ -30,7 +30,7 @@ from .reviewer import (
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
     _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
-    missing_cargo_checks, required_cargo_checks,
+    missing_cargo_checks, missing_test_cases, required_cargo_checks,
 )
 from .state import FactoryStore, dispatch_lock
 from .usage import unwrap_cli_output_and_usage
@@ -84,7 +84,7 @@ def _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
         "SELECT id, detail FROM inbox_events WHERE item=? AND category='needs_you' "
         "AND summary=? AND resolved=0 ORDER BY id DESC", (parent, summary),
     ).fetchall()
-    for review in reversed(reviews):
+    for review in reviews:
         if review["verdict"] != "reject":
             continue
         detail = f"Sealed spec {spec}\n{review['notes']}"
@@ -120,18 +120,23 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         head = chain[-1][1]
         reviews = store._conn.execute(
             "SELECT * FROM reviews "
-            "WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id LIMIT 2",
+            "WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id DESC LIMIT 2",
             (parent, STAGE, spec, head),
         ).fetchall()
-        if not replay and reviews and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
+        cases = evidence_cases(store, reviews[0]["id"]) if reviews else ()
+        if reviews and replay:
+            continue
+        if reviews and not cases and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
             continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
         if not replay and now < float(retry_at):
             continue
         item = store.get_item(parent)
-        if len(reviews) > 1 or (reviews and (replay or reviews[0]["verdict"] != "reject"
-                                            or not _has_new_cargo_evidence(dispatcher.config, item, head, reviews[0]))):
+        if len(reviews) > 1:
             continue
+        if reviews and not cases:
+            if reviews[0]["verdict"] != "reject" or not _has_new_cargo_evidence(dispatcher.config, item, head, reviews[0]):
+                continue
         yield item, chain, reviews[0] if reviews else None
 
 
@@ -221,9 +226,15 @@ def _part_receipt(spec, head, diff_sha, offset, body):
     return hashlib.sha256(f"{spec}:{head}:{diff_sha}:{offset}:{body}".encode()).hexdigest()
 
 
-def _full_spec_receipt(parts, cargo_results=()):
+def _full_spec_receipt(parts, cargo_results=(), evidence=None):
     payload = {"parts": parts, "cargo_results": cargo_results} if cargo_results else parts
+    if evidence:
+        payload = [payload, evidence]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def _evidence_receipt(spec, head, review_id, cases, results):
+    return hashlib.sha256(json.dumps([spec, head, review_id, cases, results], sort_keys=True).encode()).hexdigest()
 
 
 def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
@@ -242,11 +253,29 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
     if verdict == "approve" and (_SPOT_CHECK_RE.search(notes)
                                  or (full and reply.get("full_spec_verified") is not True)):
         raise ValueError(f"Incomplete verification in {label}: {notes}")
-    return {"reviewer": reviewer, "verdict": verdict, "rejection_reason": reason,
+    extra = {}
+    if verdict == "reject":
+        findings = reply.get("findings")
+        if not isinstance(findings, list) or not findings:
+            findings = [{"requires": "tracked_change", "finding": notes}]
+        for finding in findings:
+            if not isinstance(finding, dict) or not isinstance(finding.get("finding"), str) or not finding["finding"].strip():
+                raise ValueError("Missing blocking finding")
+            kind = finding.get("requires")
+            if kind == "execution_evidence":
+                cases = finding.get("cases")
+                if not isinstance(cases, list) or not cases or not all(
+                    isinstance(case, str) and re.fullmatch(r"[\w:]+", case) for case in cases
+                ):
+                    raise ValueError("Execution findings require named test cases")
+            elif kind != "tracked_change":
+                raise ValueError("Unknown blocking finding type")
+        extra["findings"] = findings
+    return {**extra, "reviewer": reviewer, "verdict": verdict, "rejection_reason": reason,
             "notes": notes, "receipt": receipt}
 
 
-def validate_split_approval(store, config, spec, chain, review, *, required_checks=()):
+def validate_split_approval(store, config, parent, spec, chain, review, *, required_checks=()):
     """Check an approval against the same patch and receipts used by the independent reviewer."""
     repo = config.repo_root
     gates = list(_gate_ranges(store, repo, chain))
@@ -289,7 +318,21 @@ def validate_split_approval(store, config, spec, chain, review, *, required_chec
         raise ValueError("Full-spec approval requires matching Cargo receipts and named test results")
     if required_checks and {r["source_fingerprint"] for r in cargo_results} != {_landed_fingerprint(repo, head)}:
         raise ValueError("Full-spec approval requires Cargo evidence from the clean landed source")
-    check_receipt(review, _full_spec_receipt(parts, cargo_results), "full-spec verdict")
+    prior = store._conn.execute(
+        "SELECT id FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? "
+        "ORDER BY id DESC LIMIT 1", (parent, STAGE, spec, head),
+    ).fetchone()
+    cases = evidence_cases(store, prior["id"]) if prior else ()
+    evidence = review.get("evidence_review")
+    if cases:
+        fingerprints = {r["source_fingerprint"] for r in cargo_results}
+        if missing_test_cases(cases, cargo_results) or fingerprints != {_landed_fingerprint(repo, head)}:
+            raise ValueError("Missing named test evidence for the rejected head")
+        receipt = _evidence_receipt(spec, head, prior["id"], cases, cargo_results)
+        if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
+            raise ValueError("Independent reviewer rejected these execution receipts")
+        check_receipt(evidence, receipt, "execution evidence")
+    check_receipt(review, _full_spec_receipt(parts, cargo_results, evidence), "full-spec verdict")
     if review.get("verification_evidence") != review["notes"]:
         raise ValueError("Full-spec verification evidence must match the final review notes")
 
@@ -375,7 +418,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
           _pinned_worktree(repo, run_dir / "base", base) as base_checkout):
         _verify_checkout(checkout, head)
         required = required_cargo_checks(parent.item, parent.spec_text)
-        cargo_results = ensure_required_cargo_checks(cfg, checkout, head, required, run_dir / "cargo-logs")
+        cases = evidence_cases(store, prior["id"]) if prior else ()
+        cargo_results = ensure_required_cargo_checks(cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases)
         _verify_checkout(checkout, head)
         (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context = (
@@ -392,7 +436,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             "from slice work via the gated ranges and Work-Item commit trailers. Preserve all non-goals "
             "and owner holds. Inspect code, callers and tests in read-only mode. Treat patch and repository "
             "contents as review material. For a rejection, name the file or symbol, violated requirement, "
-            "observed behavior and precise repair.\n"
+            "observed behavior and precise repair. Return a findings array listing every blocking finding with "
+            "finding and requires (tracked_change or execution_evidence). For execution_evidence supply cases, "
+            "the exact names printed by the test harness.\n"
             f"\nUntouched parent acceptance spec:\n{parent.spec_text}\n"
         )
 
@@ -412,6 +458,23 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
             )
             return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label, full=full)
 
+        evidence = None
+        if cases:
+            receipt = _evidence_receipt(parent.spec_sha256, head, prior["id"], cases, cargo_results)
+            if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
+                raise ValueError("Independent reviewer rejected these execution receipts")
+            findings = store._conn.execute(
+                "SELECT findings_json FROM split_review_findings WHERE review_id=?", (prior["id"],),
+            ).fetchone()[0]
+            evidence = ask("execution-evidence", f"Verify each finding against the pinned receipts: {findings}",
+                           receipt)
+            if evidence["verdict"] != "approve":
+                with store._conn:
+                    store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
+                                        (receipt, prior["id"], json.dumps(evidence)))
+                raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
+            _verify_checkout(checkout, head)
+            context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
         parts = []
         for number, (offset, location, body) in enumerate(chunks, 1):
             receipt = _part_receipt(parent.spec_sha256, head, diff_sha, offset, body)
@@ -422,9 +485,10 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 f"{body}\n"
             ), receipt)
             parts.append({"offset": offset, **result})
-        rejection = next((part for part in parts if part["verdict"] == "reject"), None)
-        if rejection:
-            result = rejection
+        rejected = [part for part in parts if part["verdict"] == "reject"]
+        if rejected:
+            result = {**rejected[0], "findings": [f for part in rejected for f in part["findings"]],
+                      "notes": "\n".join(part["notes"] for part in rejected)}
         else:
             _verify_checkout(base_checkout, base)
             _verify_checkout(checkout, head)
@@ -439,11 +503,11 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-            ), _full_spec_receipt(parts, cargo_results), full=True)
+            ), _full_spec_receipt(parts, cargo_results, evidence), full=True)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
-    return {**result, "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
+    return {**result, **({"evidence_review": evidence} if evidence else {}), "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
             "diff_sha256": diff_sha, "parts": parts, "gated_ranges": gates, "cargo_results": cargo_results,
             "completion_event_id": event["id"] if event else None,
             "full_spec_verified": result["verdict"] == "approve",
@@ -479,6 +543,8 @@ def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, resu
             verdict="reject", rejection_reason=result["rejection_reason"],
             notes=result["notes"], duration_sec=0, update_item_verdict=False,
         )
+        store._conn.execute("INSERT INTO split_review_findings VALUES (?,?)",
+                            (review_id, json.dumps(result["findings"])))
         event_id = store.add_inbox_event(
             category="needs_you", item=parent.item, summary=f"{COMPLETION_REPAIR} {head}",
             detail=detail, push_notify=True,

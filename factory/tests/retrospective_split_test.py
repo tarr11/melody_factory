@@ -575,6 +575,89 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertNotIn("successor", self.eligible())
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
 
+    def reject_for_execution(self, head, *, mixed=False):
+        findings = [{"requires": "execution_evidence", "finding": "Verify both closure cases",
+                     "cases": ["closure::accept", "closure::refuse"]}]
+        if mixed:
+            findings.append({"requires": "tracked_change", "finding": "Repair the owner check"})
+
+        def reviewer(**kwargs):
+            schema = json.loads(kwargs["prompt_path"].read_text().rsplit("Return JSON with this schema: ", 1)[1])
+            reject = kwargs["suffix"] == "_full-spec"
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "reject" if reject else "approve",
+                "rejection_reason": "bug" if reject else "none", "findings": findings,
+                "notes": "Verify the closure findings." if reject else "Verified patch.",
+            })
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+
+    def test_execution_only_receipts_precede_full_parent_review_at_rejected_sha(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        fingerprint = _capture_fingerprint(self.repo)
+
+        def receipt(job, revision, case):
+            self.cargo_receipt(job, revision, fingerprint, ["test", "closure"])
+            log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(f"test closure::{case} ... ok\n")
+
+        receipt("accepted", head, "accept")
+        self.git("commit", "--allow-empty", "-m", "Same tree, other revision")
+        receipt("other", self.git("rev-parse", "HEAD"), "refuse")
+        self.reject_for_execution(head)
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.run_split_review(self.dispatcher, head, lambda **kw: self.fail("Incomplete receipts reached review"))
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+        self.assertNotIn("successor", self.eligible())
+        self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+        receipt("refused", head, "refuse")
+        def reject_evidence(**kwargs):
+            self.assertEqual(kwargs["suffix"], "_execution-evidence")
+            schema = json.loads(kwargs["prompt_path"].read_text().rsplit("Return JSON with this schema: ", 1)[1])
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "reject", "rejection_reason": "bug", "notes": "Insufficient case coverage.",
+            })
+
+        self.run_split_review(self.dispatcher, head, reject_evidence)
+        self.assertNotIn("successor", self.eligible())
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+        self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+        self.run_split_review(self.dispatcher, head, lambda **kw: self.fail("Rejected receipts were resubmitted"))
+        self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+        receipt("rerun", head, "refuse")
+        stages = []
+
+        def approve(**kwargs):
+            stages.append(kwargs["suffix"])
+            self.assertNotIn("successor", self.eligible())
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn(head, prompt)
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none", "notes": "Verified both closure cases.",
+            })
+
+        self.run_split_review(self.dispatcher, head, approve)
+        self.assertEqual(stages, ["_execution-evidence", "_part-1", "_full-spec"])
+        self.assertIn("successor", self.eligible())
+        self.assertEqual(self.store.get_item(PARENT).head_sha, head)
+
+    def test_mixed_completion_findings_require_nonempty_repair_diff(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.reject_for_execution(head, mixed=True)
+        repair, = self.store._conn.execute("SELECT item FROM split_completion_repairs")
+        child = self.store.get_item(repair["item"])
+        self.store.record_run_start(run_id=child.item, item=child.item, worktree_slug=child.item, round_number=1,
+                                    arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123)
+        outcome = review_completed_run(config=self.cfg, store=self.store, item=child, run_id=child.item,
+                                       worktree_path=self.repo, base_sha=head, head_sha=head, worker_pool="codex")
+        self.assertEqual(outcome.verdict, "reject")
+        self.assertEqual(self.store.list_reviews(item=child.item)[0]["reviewer_model"], "sealed-diff-gate")
+        self.assertNotIn("successor", self.eligible())
+
     def test_legacy_split_rejection_routes_once_and_requires_review_at_repaired_head(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
         self.store.update_item_state(last, status="landed", head_sha=head)
