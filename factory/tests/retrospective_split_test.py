@@ -21,8 +21,11 @@ from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
+from factory.flat_split import _pins
 from factory.retrospective import execute_split_item, run_retrospective_for_run
-from factory.retrospective_split import COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain
+from factory.retrospective_split import (
+    COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
+)
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_review import (
@@ -224,6 +227,209 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(self.store.get_item("mapped"))
         self.assertIsNone(self.store.get_item("unmapped"))
         self.assertEqual(self.eligible(), [])
+
+    def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
+        self.cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        first, blocked, successor, *_ = recover_event_570(self.store)
+
+        def land(item, prior, head):
+            self.store.record_landing_receipt(candidate_sha=head, tree_sha=self.git("rev-parse", f"{head}^{{tree}}"),
+                                              base_sha=prior, items=[item])
+            self.store.record_landing(candidate_sha=head, landed_sha=head, items=[item], gate_exit_code=0,
+                                      duration_sec=1)
+            self.store.update_item_state(item, status="landed", head_sha=head)
+            self.git("update-ref", "refs/remotes/origin/master", head)
+
+        base = self.commit("symbolic.rs", "fn extract_symbolic() {}\n")
+        land(first, self.master, base)
+        rejected = self.commit("compiler.rs", "use closure::refresh;\n")
+        self.git("checkout", "--detach", base)
+        old_seal = self.store.get_item(blocked).spec_sha256
+        self.store.record_run_start(
+            run_id="rejected", item=blocked, worktree_slug=blocked, round_number=3,
+            arm_key="standard:terra:high:codex", pid=123, pgid=123, base_sha=base,
+        )
+        self.store.record_review_handoff(
+            "rejected", head_sha=rejected, quota_delta_pct=0, input_tokens=0, cached_tokens=0,
+            cache_write_tokens=0, output_tokens=0, est_cost_usd=0,
+        )
+        self.store.finish_run_record("rejected", status="failed", exit_code=1, failure_class="review_reject:bug")
+        self.store.update_item_state(blocked, status="paused_diagnosis", round_count=3)
+        review_id = self.store.record_review(
+            run_id="rejected", item=blocked, reviewer_pool="agy", reviewer_model="astra",
+            spec_sha256=old_seal, diff_sha256="d" * 64, verdict="reject", rejection_reason="bug",
+            notes="Production imports point into closure.", duration_sec=1, review_base_sha=base,
+            review_head_sha=rejected,
+        )
+        ruling_id = self.store.record_chair_ruling(
+            run_id="rejected", item=blocked, stage="diff_review", spec_sha256=old_seal,
+            chair_pool="codex", chair_model="sol", final_verdict="reject", rejection_reason="bug",
+            upheld=[{"finding": "Separate opaque IDs from refs and package identity."},
+                    {"finding": "Remove closure imports in compiler.rs and its callers."}],
+            out_of_bounds=[], escalate_question=None, escalate_recommendation=None,
+            chair_summary="Both findings upheld.", duration_sec=1,
+        )
+        event_id = self.store.add_inbox_event(
+            category="factory_plumbing", item="_fleet", summary="Flat replacement required",
+            detail=f"Replace {blocked} with independently reviewed patches, opaque IDs first.",
+        )
+        self.store.record_run_start(
+            run_id="later-failure", item=blocked, worktree_slug=blocked, round_number=4,
+            arm_key="standard:terra:high:codex", pid=124, pgid=124, base_sha=base,
+        )
+        self.store.finish_run_record("later-failure", status="failed", exit_code=1, head_sha=base)
+        self.store.update_item_state(blocked, status="paused_diagnosis")
+        self.assertEqual(self.store.list_runs(item=blocked, limit=1)[0]["run_id"], "later-failure")
+        self.assertIsNone(self.store.get_item(blocked).head_sha)
+        self.assertEqual(_pins(self.store, blocked, event_id, review_id, ruling_id)["rejected_head"], rejected)
+        for sql, args in (
+            ("UPDATE reviews SET run_id=? WHERE id=?", ("missing-run", review_id)),
+            ("UPDATE reviews SET review_base_sha=? WHERE id=?", (self.master, review_id)),
+            ("UPDATE reviews SET review_head_sha=? WHERE id=?", (base, review_id)),
+            ("UPDATE reviews SET spec_sha256=? WHERE id=?", ("e" * 64, review_id)),
+            ("UPDATE runs SET item=? WHERE run_id=?", (first, "rejected")),
+            ("UPDATE runs SET base_sha=? WHERE run_id=?", (self.master, "rejected")),
+            ("UPDATE runs SET head_sha=? WHERE run_id=?", (base, "rejected")),
+            ("UPDATE runs SET status=? WHERE run_id=?", ("succeeded", "rejected")),
+            ("UPDATE work_items SET head_sha=? WHERE item=?", (base, blocked)),
+        ):
+            with self.subTest(evidence=sql):
+                self.store._conn.execute("SAVEPOINT mismatched_evidence")
+                try:
+                    self.store._conn.execute(sql, args)
+                    with self.assertRaisesRegex(ValueError, "must match the paused slice"):
+                        _pins(self.store, blocked, event_id, review_id, ruling_id)
+                finally:
+                    self.store._conn.execute("ROLLBACK TO mismatched_evidence")
+                    self.store._conn.execute("RELEASE mismatched_evidence")
+        self.assertEqual(self.eligible(), [])
+        first_patch = self.proposed_slice("opaque-ids", 24, 199_999)
+        second_patch = self.proposed_slice("remove-imports", 24, 199_999)
+        first_patch["findings"], second_patch["findings"] = [1], [2]
+        draft = {"patches": [first_patch, second_patch],
+                 "final_tests": [{"package": "compiler", "harness": "lib", "name": "refs::resolve"}]}
+        decision = {"action": "route_flat_replacement", "item": blocked, "event_id": event_id,
+                    "review_id": review_id, "ruling_id": ruling_id}
+        receipt_override = None
+        scopes = []
+        pools = []
+
+        def invoke(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn("/.claude/worktrees/", kwargs["worktree_path"].as_posix())
+            self.assertIn(old_seal, prompt)
+            self.assertIn(rejected, prompt)
+            self.assertIn("opaque IDs first", prompt)
+            pool = kwargs["selected"][0]
+            pools.append(pool)
+            if kwargs["suffix"] == "_draft":
+                reply = draft
+            else:
+                self.assertIn("Independently verify", prompt)
+                receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
+                reply = {"verdict": "approve", "notes": "Traced both imports and the callers to buildable patches.",
+                         "receipt": receipt_override or receipt}
+                scopes.append(prompt)
+            return pool, "planner", "high", json.dumps(reply)
+
+        def audit():
+            with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+                return run_duty_audit(self.dispatcher, quotas=self.quotas, force=True,
+                                      audit_fn=lambda *_: json.dumps(decision))
+
+        scope = second_patch["scope"]
+        paths = scope["changed_paths"][:]
+        for changed, chars in (([*paths, "extra.rs"], 199_999), (paths, 200_000)):
+            with self.subTest(file_count=len(changed), chars=chars):
+                scope.update(changed_paths=changed, estimated_diff_chars=chars,
+                             split_recommendation="Land callers with their owner.")
+                self.assertEqual(audit()["action"], "flat_replacement_deferred")
+                self.assertEqual(self.eligible(), [])
+        scope.update(changed_paths=paths, estimated_diff_chars=199_999)
+        receipt_override = "stale"
+        self.assertEqual(audit()["action"], "flat_replacement_deferred")
+        self.assertEqual(self.eligible(), [])
+        self.store.resolve_inbox_event(event_id, "duty_self_repair_landed:factory-commit")
+        receipt_override = None
+        self.assertEqual(audit()["action"], "route_flat_replacement")
+        self.assertEqual(pools[-2:], ["codex", "agy"] if pools[-2] == "codex" else ["agy", "codex"])
+        self.assertIn("Remove closure imports", scopes[-1])
+        self.assertEqual(self.git("rev-parse", f"refs/factory/recovery/{rejected}"), rejected)
+        self.assertEqual(get_split(self.store, blocked)["rejected_head"], rejected)
+        self.assertEqual(get_split(self.store, PARENT)["retro_id"], RETROSPECTIVE)
+        self.assertEqual(self.store.get_item(PARENT).spec_sha256, self.spec.spec_sha256)
+        self.assertEqual(self.store.get_item(blocked).spec_sha256, old_seal)
+        self.assertEqual(split_depth(self.store, "opaque-ids"), 1)
+        self.assertEqual(split_depth(self.store, "remove-imports"), 1)
+        self.assertEqual(self.eligible(), ["opaque-ids"])
+        calls = len(pools)
+        self.assertEqual(audit()["action"], "route_flat_replacement")
+        self.assertEqual(len(pools), calls)
+
+        newer = self.commit("unrelated.rs", "fn unrelated() {}\n")
+        self.git("update-ref", "refs/remotes/origin/master", newer)
+        run = self.dispatcher.dispatch_one("opaque-ids", base_sha=base, quotas=self.quotas,
+                                           launcher=lambda *_: (4100, 4100))
+        self.assertEqual(self.store.get_run(run.run_id)["base_sha"], base)
+        self.git("checkout", "--detach", base)
+        over = self.commit("compiler.rs", "fn oversized() {}\n" + " // large\n" * 23_000)
+        size_rejection = review_completed_run(
+            config=self.cfg, store=self.store, item=self.store.get_item("opaque-ids"),
+            run_id=run.run_id, worktree_path=self.repo, base_sha=base, head_sha=over, worker_pool="codex",
+            reviewer_fn=lambda *_: self.fail("Oversized patch reached cold review"),
+        )
+        self.assertEqual(size_rejection.reviewer_model, "flat-replacement-size-gate")
+        self.git("checkout", "--detach", newer)
+        opaque = self.commit("ids.rs", "pub struct PackageId(u32);\n")
+        self.store.finish_run_record(run.run_id, status="succeeded", exit_code=0, head_sha=opaque)
+        self.store.update_item_state("opaque-ids", status="ready_to_land", head_sha=opaque)
+        self.assertEqual(self.eligible(), [])
+        land("opaque-ids", newer, opaque)
+        self.assertEqual(self.eligible(), ["remove-imports"])
+        second = self.dispatcher.dispatch_one("remove-imports", base_sha=opaque, quotas=self.quotas,
+                                              launcher=lambda *_: (4200, 4200))
+        final = self.commit("compiler.rs", "use ids::PackageId;\n")
+        self.store.finish_run_record(second.run_id, status="succeeded", exit_code=0, head_sha=final)
+        land("remove-imports", opaque, final)
+        self.assertEqual(self.eligible(), [])
+        self.assertEqual(landed_chain(self.store, self.repo, blocked),
+                         (("opaque-ids", opaque), ("remove-imports", final)))
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertTrue(schedule_split_review(self.dispatcher, config_path=None))
+            self.assertIn(blocked, launch.call_args.args[-1])
+
+        fingerprint = _capture_fingerprint(self.repo)
+        test = ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact", "refs::resolve")
+
+        def cargo(_config, _checkout, head, required, _logs, **_kwargs):
+            self.assertEqual(head, final)
+            self.assertEqual(required, (WORKSPACE_CHECK, test))
+            return [
+                {"job": "workspace", "args": list(WORKSPACE_CHECK), "head": final, "exit_code": 0,
+                 "source_fingerprint": fingerprint},
+                {"job": "focused", "args": list(test), "head": final, "exit_code": 0,
+                 "source_fingerprint": fingerprint, "tests": [{"name": "refs::resolve", "status": "ok"}]},
+            ]
+
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=cargo):
+            approved = self.review_decision(self.dispatcher, blocked)
+        for invalid, error in (
+            ({**approved, "production_import_audit": ""}, "production import audit"),
+            ({**approved, "cargo_results": approved["cargo_results"][:1]}, "matching Cargo receipts"),
+            ({**approved, "cargo_results": approved["cargo_results"][1:]}, "matching Cargo receipts"),
+        ):
+            with self.assertRaisesRegex(ValueError, error):
+                complete_split(self.store, self.cfg, blocked, invalid)
+            self.assertEqual(self.eligible(), [])
+        self.store.set_flag("master_deferred_failed", "1")
+        with self.assertRaisesRegex(ValueError, "green deferred checks"):
+            complete_split(self.store, self.cfg, blocked, approved)
+        self.assertEqual(self.eligible(), [])
+        self.store.set_flag("master_deferred_failed", "0")
+        self.assertEqual(complete_split(self.store, self.cfg, blocked, approved), final)
+        self.assertEqual(self.eligible(), [successor])
+        self.assertEqual(recover_event_570(self.store)[1], blocked)
 
     def test_event_570_dispatches_only_from_landed_bases_and_closes_only_after_review(self):
         self.cfg = replace(self.cfg, pools={"codex": PoolConfig("codex")}, arms=())

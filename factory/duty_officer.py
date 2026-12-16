@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import time
 from typing import Any, Callable
 
@@ -37,6 +38,7 @@ VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
         "enqueue_master_fix",
         "pause_and_flag_item",
         "retry_gap_recovery",
+        "route_flat_replacement",
         "flag_factory_bug",
         "escalate_to_doug",
     }
@@ -57,6 +59,7 @@ class DutyDecision:
     fix_scope: str = ""
     item: str = ""
     gap_id: int | None = None
+    flat_replacement: tuple[int, int, int] | None = None
     title: str = ""
     task_class: str = "single_module_rust"
     spec_text: str = ""
@@ -214,6 +217,15 @@ def should_run_duty_audit(
 
 def build_duty_prompt(config: FactoryConfig, *, trigger_reason: str) -> str:
     template = PROMPT_PATH.read_text(encoding="utf-8")
+    template += (
+        "\nFor an inbox decision that calls for a flat replacement of a paused split slice, "
+        "use action=route_flat_replacement with item, event_id, review_id and ruling_id. "
+        "Use the decision event, the slice's current rejected candidate review, and the matching Chair "
+        "ruling with upheld findings. Factory drafts and independently reviews the flat plan before "
+        "queuing patches at the same split depth. Include inbox decisions resolved by "
+        "duty_self_repair_landed when the code repair landed but the replacement still has no plan. "
+        "Keep the existing pause if those pins are unavailable.\n"
+    )
     deferred = str(config.deferred_failed_file) if config.deferred_failed_file else "(none)"
     return (
         template.replace("{{state_db_path}}", str(config.state_db_path))
@@ -276,6 +288,12 @@ def parse_duty_json(
         raise ValueError("enqueue_master_fix requires 'item' and 'spec_text'")
     if action == "escalate_to_doug" and not q_doug:
         q_doug = diagnosis or "Factory Duty Officer escalation"
+    flat_replacement = None
+    if action == "route_flat_replacement":
+        event_id, review_id, ruling_id = (parsed.get(key) for key in ("event_id", "review_id", "ruling_id"))
+        if not item or any(type(value) is not int or value <= 0 for value in (event_id, review_id, ruling_id)):
+            raise ValueError("route_flat_replacement requires item and positive event_id, review_id and ruling_id")
+        flat_replacement = (event_id, review_id, ruling_id)
 
     return DutyDecision(
         action=action,
@@ -284,6 +302,7 @@ def parse_duty_json(
         fix_scope=fix_scope,
         item=item,
         gap_id=gap_id,
+        flat_replacement=flat_replacement,
         title=title,
         task_class=task_class,
         spec_text=spec_text,
@@ -518,6 +537,16 @@ def run_duty_audit(
                 applied_note = f"Enqueued Tier-1 repair {decision.item}"
         else:
             applied_note = f"Repair item {decision.item} already exists (status={existing.status})"
+
+    elif decision.action == "route_flat_replacement":
+        from .flat_split import route
+
+        try:
+            patches = route(dispatcher, decision.item, *decision.flat_replacement, quotas=quotas)
+            applied_note = f"Reviewed flat replacement queued: {', '.join(patches)}"
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            applied_action = "flat_replacement_deferred"
+            applied_note = f"Flat replacement for {decision.item} deferred: {exc}"
 
     elif decision.action == "pause_and_flag_item":
         paused, applied_note = _pause_audited_item(dispatcher, decision, items_before, runs_before, now=now)

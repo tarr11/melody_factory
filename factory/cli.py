@@ -79,6 +79,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Independent parent review JSON with the sealed spec, gated base and head, combined diff hash, "
              "every patch-part receipt, and a bound full-spec approval",
     )
+    flat_p = sub.add_parser("route-flat-replacement", help="Draft, review and queue a flat replacement for a paused slice")
+    flat_p.add_argument("--item", required=True)
+    flat_p.add_argument("--event-id", required=True, type=int)
+    flat_p.add_argument("--review-id", required=True, type=int)
+    flat_p.add_argument("--ruling-id", required=True, type=int)
 
     edge_p = sub.add_parser("set-edges", help="Set depends_on and/or atomic_group DAG edges on a work item")
     edge_p.add_argument("--item", required=True)
@@ -337,6 +342,13 @@ def main(argv: list[str] | None = None) -> int:
             with dispatch_lock(cfg.state_db_path, legacy_tick=True):
                 result = complete_split(store, cfg, args.item, json.loads(Path(args.review).read_text()))
             print(json.dumps(result))
+            return 0
+
+        if args.command == "route-flat-replacement":
+            from .flat_split import route
+            patches = route(dispatcher, args.item, args.event_id, args.review_id, args.ruling_id,
+                            quotas=collect_live_quotas(cfg))
+            print(json.dumps(patches))
             return 0
 
         if args.command == "approve-diagnosis":

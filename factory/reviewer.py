@@ -1583,6 +1583,23 @@ def review_completed_run(
         files=len(changed_paths), raw_chars=len(unified_diff), review_chars=len(review_diff),
         cap=MAX_REVIEW_DIFF_CHARS, truncated=len(review_diff) > MAX_REVIEW_DIFF_CHARS, now=now,
     )
+    if (max(len(unified_diff), len(review_diff)) >= LARGE_REVIEW_FLAG_CHARS
+            or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES) and store._conn.execute(
+        "SELECT 1 FROM flat_split_patches WHERE item=?", (item.item,),
+    ).fetchone():
+        notes = (f"Reviewed replacement patch exceeds the review footprint limit "
+                 f"({len(changed_paths)} files, {len(unified_diff):,} raw / {len(review_diff):,} review characters).")
+        finish_review(
+            run_id=run_id, item=item.item, stage=review_stage, reviewer_pool="mechanical",
+            reviewer_model="flat-replacement-size-gate", spec_sha256=spec_sha, diff_sha256=diff_sha256,
+            review_base_sha=base_sha, review_head_sha=head_sha, verdict="reject",
+            rejection_reason="unverified_claim", notes=notes, duration_sec=0, now=now,
+        )
+        return ReviewOutcome(
+            verdict="reject", rejection_reason="unverified_claim", notes=notes, reviewer_pool="mechanical",
+            reviewer_model="flat-replacement-size-gate", diff_sha256=diff_sha256,
+            changed_paths=changed_paths, duration_sec=0,
+        )
     from .development_plans import review_context as development_review_context
     try:
         development_context = development_review_context(store, config, run_id)

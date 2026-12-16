@@ -18,6 +18,7 @@ import time
 from typing import TYPE_CHECKING
 
 from .bandit import PoolQuotaSnapshot
+from .flat_split import completion_context, completion_requirements, missing_focused_tests, seals_current
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, evidence_cases, get_split, landed_chain,
@@ -30,7 +31,7 @@ from .reviewer import (
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
     _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
-    missing_cargo_checks, missing_test_cases, required_cargo_checks,
+    missing_cargo_checks, missing_test_cases,
 )
 from .split_review_handoff import (
     STAGE, ReviewTarget, claim_path as _claim_path, drain_in_progress, drain_legacy_cargo, find_holder,
@@ -74,8 +75,8 @@ def _landed_fingerprint(repo: Path, head: str) -> str:
             return _capture_fingerprint(checkout)
 
 
-def _has_new_cargo_evidence(config, parent, head, rejection):
-    required = required_cargo_checks(parent.item, parent.spec_text)
+def _has_new_cargo_evidence(store, config, parent, head, rejection):
+    required = completion_requirements(store, parent)
     candidates = [receipt for receipt in cargo_receipts(
         cargo_offload_dir(config), config.repo_root, head, after=rejection["created_at"],
     ) if receipt.exit_code == 0 and (not required or receipt.args in required)]
@@ -121,7 +122,7 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
              AND p.hold_landing=0 AND p.spec_sha256=s.spec_sha AND p.spec_approved_by <> ''
              AND (? IS NULL OR s.parent=?)
              AND NOT EXISTS (
-                 SELECT 1 FROM active_retrospective_slices c JOIN work_items w ON w.item=c.item
+                 SELECT 1 FROM split_completion_slices c JOIN work_items w ON w.item=c.item
                  WHERE c.parent=s.parent AND (w.status<>'landed' OR w.spec_sha256 IS NOT c.spec_sha)
              )
            ORDER BY s.rowid""",
@@ -129,6 +130,8 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
     ).fetchall()
     for row in rows:
         parent, spec = row["parent"], row["spec_sha"]
+        if not seals_current(store, parent):
+            continue
         chain = landed_chain(store, repo, parent)
         if not chain:
             continue
@@ -160,7 +163,9 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         ).fetchone()):
             continue
         if not diverted and reviews and not cases:
-            if reviews[0]["verdict"] != "reject" or not _has_new_cargo_evidence(dispatcher.config, item, head, reviews[0]):
+            if reviews[0]["verdict"] != "reject" or not _has_new_cargo_evidence(
+                store, dispatcher.config, item, head, reviews[0],
+            ):
                 continue
         yield item, chain, reviews[0] if reviews else None
 
@@ -323,10 +328,12 @@ def _part_receipt(spec, head, diff_sha, offset, body):
     return hashlib.sha256(f"{spec}:{head}:{diff_sha}:{offset}:{body}".encode()).hexdigest()
 
 
-def _full_spec_receipt(parts, cargo_results=(), evidence=None):
+def _full_spec_receipt(parts, cargo_results=(), evidence=None, flat_context=""):
     payload = {"parts": parts, "cargo_results": cargo_results} if cargo_results else parts
     if evidence:
         payload = [payload, evidence]
+    if flat_context:
+        payload = [payload, flat_context]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -334,7 +341,7 @@ def _evidence_receipt(spec, head, review_id, cases, results):
     return hashlib.sha256(json.dumps([spec, head, review_id, cases, results], sort_keys=True).encode()).hexdigest()
 
 
-def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_files=None):
+def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_files=None, audit=False):
     identity = reviewer.split(":", 2) if isinstance(reviewer, str) else []
     if len(identity) != 3 or not all(field.strip() for field in identity):
         raise ValueError(f"Missing reviewer identity for {label}")
@@ -351,6 +358,11 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_
                                  or (full and reply.get("full_spec_verified") is not True)):
         raise ValueError(f"Incomplete verification in {label}: {notes}")
     extra = {}
+    if audit and verdict == "approve":
+        evidence = reply.get("production_import_audit")
+        if not isinstance(evidence, str) or not evidence.strip() or _SPOT_CHECK_RE.search(evidence):
+            raise ValueError("Full-spec approval requires concrete production import audit evidence")
+        extra["production_import_audit"] = evidence
     if verdict == "approve" and reviewed_files is not None:
         if reply.get("reviewed_files") != reviewed_files:
             raise ValueError(f"Missing explicit file coverage for {label}")
@@ -432,12 +444,13 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
     if diverted and (not cases or prior["id"] != diverted["review_id"]):
         raise ValueError("Outstanding repair requires independent classification")
     evidence = review.get("evidence_review")
+    flat_context = completion_context(store, parent)
+    if (cases or flat_context) and not already_recorded:
+        part_files = review["part_files"]
+        if (any(part.get("reviewed_files") != files for part, files in zip(parts, part_files))
+                or review.get("reviewed_files") != list(dict.fromkeys(path for files in part_files for path in files))):
+            raise ValueError("Completion review requires explicit coverage of every changed file")
     if cases:
-        if not already_recorded:
-            part_files = review["part_files"]
-            if (any(part.get("reviewed_files") != files for part, files in zip(parts, part_files))
-                    or review.get("reviewed_files") != list(dict.fromkeys(path for files in part_files for path in files))):
-                raise ValueError("Execution review requires explicit coverage of every changed file")
         fingerprints = {r["source_fingerprint"] for r in cargo_results}
         if missing_test_cases(cases, cargo_results) or fingerprints != {_landed_fingerprint(repo, head)}:
             raise ValueError("Missing named test evidence for the rejected head")
@@ -445,7 +458,13 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
             raise ValueError("Independent reviewer rejected these execution receipts")
         check_receipt(evidence, receipt, "execution evidence")
-    check_receipt(review, _full_spec_receipt(parts, cargo_results, evidence), "full-spec verdict")
+    if flat_context:
+        audit = review.get("production_import_audit")
+        if not isinstance(audit, str) or not audit.strip() or _SPOT_CHECK_RE.search(audit):
+            raise ValueError("Full-spec approval requires concrete production import audit evidence")
+        if missing_focused_tests(store, parent, cargo_results):
+            raise ValueError("Full-spec approval requires each focused test to pass in its pinned harness")
+    check_receipt(review, _full_spec_receipt(parts, cargo_results, evidence, flat_context), "full-spec verdict")
     if review.get("verification_evidence") != review["notes"]:
         raise ValueError("Full-spec verification evidence must match the final review notes")
 
@@ -526,12 +545,13 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
     prior_context = (f"Prior rejected review #{prior['id']} (historical finding): {prior['notes']}\n"
                      "Verify the finding directly against current evidence and the pinned source.\n") if prior else ""
     prior_context += repair_findings_context(store, chain[-1][0])
+    flat_context = completion_context(store, parent.item)
     # The production runner admits linked worktrees under .claude/worktrees.
     candidate = run_dir / ".claude" / "worktrees" / run_dir.name
     with (_pinned_worktree(repo, candidate, head) as checkout,
           _pinned_worktree(repo, run_dir / "base", base) as base_checkout):
         _verify_checkout(checkout, head)
-        required = required_cargo_checks(parent.item, parent.spec_text)
+        required = completion_requirements(store, parent)
         cases = evidence_cases(store, prior["id"]) if prior else ()
         diverted = _diverted_repair(store, parent.item)
         classifying = diverted and not cases
@@ -541,11 +561,13 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
             cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
             before_submit=ensure_current_factory,
         )
+        if missing := missing_focused_tests(store, parent.item, cargo_results):
+            raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
         _verify_checkout(checkout, head)
         (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context = (
             f"Independent retrospective split completion review of {parent.item}.\n"
-            f"{event_context}{prior_context}"
+            f"{event_context}{prior_context}{flat_context}"
             f"Sealed spec SHA-256: {parent.spec_sha256}\nReview base: {base}\nLanded SHA: {head}\n"
             f"Combined patch SHA-256: {diff_sha}\nRead-only checkout of landed SHA: {checkout}\n"
             f"Ordered slices and landing SHAs: {json.dumps(chain)}\n"
@@ -574,6 +596,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
             if full:
                 schema["full_spec_verified"] = True
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
+                if flat_context:
+                    schema["production_import_audit"] = "concrete production paths, checks performed, and results"
             path.write_text(context + prompt + f"\nReturn JSON with this schema: {json.dumps(schema)}\n",
                             encoding="utf-8")
             if ensure_current_factory is not None:
@@ -584,7 +608,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
             )
             return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label,
-                                full=full, reviewed_files=reviewed_files)
+                                full=full, reviewed_files=reviewed_files, audit=full and bool(flat_context))
 
         if classifying:
             receipt = hashlib.sha256(json.dumps([prior["id"], parent.spec_sha256, head, base, diff_sha,
@@ -630,7 +654,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 "Inspect every change, including deletions. Attest only after reviewing the entire part. "
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
-            ), receipt, reviewed_files=part_files[number - 1] if cases else None)
+            ), receipt, reviewed_files=part_files[number - 1] if cases or flat_context else None)
             parts.append({"offset": offset, **result})
         rejected = [part for part in parts if part["verdict"] == "reject"]
         if rejected:
@@ -651,8 +675,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 "Check the exact Cargo arguments and exit status against each outstanding check. "
                 "If the required result is missing, do not attest that the check ran.\n"
                 f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-            ), _full_spec_receipt(parts, cargo_results, evidence), full=True,
-               reviewed_files=paths if cases else None)
+            ), _full_spec_receipt(parts, cargo_results, evidence, flat_context), full=True,
+               reviewed_files=paths if cases or flat_context else None)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
