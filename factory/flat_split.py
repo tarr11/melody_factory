@@ -1,6 +1,8 @@
 """Reviewed replacement plans for a paused slice at the existing split depth."""
 
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -18,6 +20,7 @@ from .retrospective_split import (
 )
 from .spec import validate_acceptance_spec, verify_untouched_spec
 from .split_review_cargo import WORKSPACE_CHECK, missing_test_cases, required_cargo_checks
+from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks
 from .usage import unwrap_cli_output_and_usage
 
 
@@ -324,10 +327,74 @@ def _format_prior_revisions(revisions: list[dict], guidance: str = "") -> str:
     return "\n".join(blocks)
 
 
+_CLAIM_PREFIX = "flat_replacement_claim:"
+
+
+def _live_claim(owner):
+    pid, ticks = owner["pid"], owner["ticks"]
+    return read_proc_start_ticks(pid) == ticks and not is_proc_zombie(pid)
+
+
+def _route_claims(store):
+    return store._conn.execute(
+        "SELECT key, value FROM factory_flags WHERE key GLOB ? ORDER BY updated_at, key",
+        (_CLAIM_PREFIX + "*",),
+    )
+
+
+def route_in_flight(store):
+    return any(_live_claim(json.loads(row["value"])) for row in _route_claims(store))
+
+
+def abandoned_route(store):
+    for row in _route_claims(store):
+        owner = json.loads(row["value"])
+        if not _live_claim(owner):
+            return json.loads(row["key"].removeprefix(_CLAIM_PREFIX)), owner["guidance"]
+    return None
+
+
+@contextmanager
+def _claim_route(store, item, event_id, review_id, ruling_id, guidance):
+    key = _CLAIM_PREFIX + json.dumps([item, event_id, review_id, ruling_id], separators=(",", ":"))
+    pid = os.getpid()
+    ticks = read_proc_start_ticks(pid)
+    if ticks is None:
+        raise RuntimeError("Cannot identify the flat replacement route owner")
+    owner = json.dumps({"pid": pid, "ticks": ticks, "guidance": guidance})
+
+    with store._conn:
+        store._conn.execute("BEGIN IMMEDIATE")
+        existing = store.get_flag(key)
+        if existing and _live_claim(json.loads(existing)):
+            raise RuntimeError(f"Flat replacement for {item} is already in progress")
+        store.set_flag(key, owner)
+
+    def renew():
+        # Process identity keeps the claim live throughout a blocking reviewer call.
+        with store._conn:
+            updated = store._conn.execute(
+                "UPDATE factory_flags SET updated_at=? WHERE key=? AND value=?", (time.time(), key, owner),
+            )
+            if updated.rowcount != 1:
+                raise RuntimeError(f"Flat replacement claim for {item} was lost")
+
+    try:
+        yield renew
+    finally:
+        with store._conn:
+            store._conn.execute("DELETE FROM factory_flags WHERE key=? AND value=?", (key, owner))
+
+
 def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guidance: str = "", max_revisions: int = 3):
-    """Draft and cold-review a plan with durable revision feedback, then atomically queue its buildable patches."""
+    """Claim the pinned route through drafting, independent review and installation."""
+    with _claim_route(dispatcher.store, item, event_id, review_id, ruling_id, guidance) as renew:
+        return _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew,
+                              quotas=quotas, guidance=guidance, max_revisions=max_revisions)
+
+
+def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, quotas, guidance, max_revisions):
     from .split_review import _git, _pinned_worktree, _verify_checkout
-    from .state import dispatch_lock
 
     store, config = dispatcher.store, dispatcher.config
     ensure_revisions_table(store)
@@ -378,6 +445,7 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
             checkout_path = run_dir / ".claude" / "worktrees" / run_dir.name
             with _pinned_worktree(repo, checkout_path, base) as checkout:
                 def ask(label, instructions, author_pool=None):
+                    renew()
                     selected = select_cross_vendor_reviewer(
                         config, author_pool, router=dispatcher.router, quotas=quotas, review_stage="diagnosis",
                     )
@@ -399,58 +467,71 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
                 attempts = max(1, int(max_revisions))
                 for attempt_idx in range(attempts):
                     prior_revs = list_revisions(store, item, event_id, review_id, ruling_id)
-                    rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
-                    feedback_block = _format_prior_revisions(prior_revs, guidance=guidance)
-                    draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
-                    draft, drafter = ask(draft_label, (
-                        feedback_block
-                        + "Return JSON with patches (2–5, ordered) and final_tests. Start with the prerequisite change "
-                        "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
-                        "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
-                        "forbidden production import and its callers in the same patch as any signature or field removal. "
-                        "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
-                        "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
-                        "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
-                        f"Every patch must be strictly below {LARGE_REVIEW_FLAG_FILES} files and {LARGE_REVIEW_FLAG_CHARS} "
-                        "raw diff characters. The specs must name the production import edges, callers and tests "
-                        "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
-                        "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
-                    ))
-                    patches = draft.get("patches")
-                    tests = draft.get("final_tests")
-                    try:
-                        _plan_choices(patches, pins["finding_count"])
-                        _focused_commands(tests)
-                        # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
-                        parent_langs = set(store.get_item(item).allowed_languages or ())
-                        for patch in patches:
-                            spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
-                            if spec.item != patch["item"]:
-                                raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
-                            if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
-                                raise ValueError(
-                                    f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}"
-                                )
-                    except ValueError as val_exc:
-                        bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+                    latest = prior_revs[-1] if prior_revs else None
+                    pending = json.loads(latest["payload_json"]) if latest and latest["verdict"] == "drafted" else None
+                    if (pending and pending["pins"] == pins and pending["base"] == base
+                            and digest(pending) == latest["plan_digest"]):
+                        # The exact persisted draft still needs independent review.
+                        rev_num = latest["revision"]
+                        payload = pending
+                        receipt = latest["plan_digest"]
+                        patches = payload["patches"]
+                        drafter = payload["author"]
+                    else:
+                        rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
+                        feedback_block = _format_prior_revisions(
+                            [rev for rev in prior_revs if rev["verdict"] != "drafted"], guidance=guidance,
+                        )
+                        draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
+                        draft, drafter = ask(draft_label, (
+                            feedback_block
+                            + "Return JSON with patches (2–5, ordered) and final_tests. Start with the prerequisite change "
+                            "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
+                            "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
+                            "forbidden production import and its callers in the same patch as any signature or field removal. "
+                            "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
+                            "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
+                            "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
+                            f"Every patch must be strictly below {LARGE_REVIEW_FLAG_FILES} files and {LARGE_REVIEW_FLAG_CHARS} "
+                            "raw diff characters. The specs must name the production import edges, callers and tests "
+                            "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
+                            "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
+                        ))
+                        patches = draft.get("patches")
+                        tests = draft.get("final_tests")
+                        try:
+                            _plan_choices(patches, pins["finding_count"])
+                            _focused_commands(tests)
+                            # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
+                            parent_langs = set(store.get_item(item).allowed_languages or ())
+                            for patch in patches:
+                                spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
+                                if spec.item != patch["item"]:
+                                    raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
+                                if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
+                                    raise ValueError(
+                                        f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}"
+                                    )
+                        except ValueError as val_exc:
+                            bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+                            _record_revision(
+                                store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
+                                revision=rev_num, plan_digest=digest(bad_payload), payload=bad_payload,
+                                review={"verdict": "reject", "notes": str(val_exc), "reviewer": ["mechanical", "plan_validator"]},
+                                verdict="reject", failure_type="draft_validation_error", notes=str(val_exc),
+                            )
+                            last_error = f"Draft validation failed on revision #{rev_num}: {val_exc}"
+                            continue
+
+                        payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
+                        receipt = digest(payload)
+                        # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
                         _record_revision(
                             store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                            revision=rev_num, plan_digest=digest(bad_payload), payload=bad_payload,
-                            review={"verdict": "reject", "notes": str(val_exc), "reviewer": ["mechanical", "plan_validator"]},
-                            verdict="reject", failure_type="draft_validation_error", notes=str(val_exc),
+                            revision=rev_num, plan_digest=receipt, payload=payload,
+                            review={"verdict": "pending_review", "notes": "", "reviewer": []},
+                            verdict="drafted", failure_type="pending_review", notes="",
                         )
-                        last_error = f"Draft validation failed on revision #{rev_num}: {val_exc}"
-                        continue
-
-                    payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
-                    receipt = digest(payload)
-                    # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
-                    _record_revision(
-                        store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                        revision=rev_num, plan_digest=receipt, payload=payload,
-                        review={"verdict": "pending_review", "notes": "", "reviewer": []},
-                        verdict="drafted", failure_type="pending_review", notes="",
-                    )
                     review_label = "review" if attempt_idx == 0 else f"review_r{rev_num}"
                     review_prompt = (
                         "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
@@ -501,6 +582,7 @@ def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guid
     review = approved_review
     patches = approved_patches
 
+    renew()
     with dispatch_lock(store.db_path, legacy_tick=True):
         config.ensure_current_source()
         current_master = _master(repo)

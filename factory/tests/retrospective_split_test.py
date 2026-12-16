@@ -3,6 +3,7 @@ from dataclasses import replace
 import fcntl
 import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import re
@@ -20,8 +21,9 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
-from factory.duty_officer import run_duty_audit
-from factory.flat_split import _pins
+from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
+from factory.flat_split import _pins, list_revisions, route
+from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
@@ -228,21 +230,22 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(self.store.get_item("unmapped"))
         self.assertEqual(self.eligible(), [])
 
-    def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
+    def land(self, item, prior, head):
+        self.store.record_landing_receipt(candidate_sha=head, tree_sha=self.git("rev-parse", f"{head}^{{tree}}"),
+                                          base_sha=prior, items=[item])
+        self.store.record_landing(candidate_sha=head, landed_sha=head, items=[item], gate_exit_code=0,
+                                  duration_sec=1)
+        self.store.update_item_state(item, status="landed", head_sha=head)
+        self.git("update-ref", "refs/remotes/origin/master", head)
+
+    def prepare_flat_replacement(self):
         self.cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
         self.dispatcher = Dispatcher(self.cfg, self.store)
-        first, blocked, successor, *_ = recover_event_570(self.store)
-
-        def land(item, prior, head):
-            self.store.record_landing_receipt(candidate_sha=head, tree_sha=self.git("rev-parse", f"{head}^{{tree}}"),
-                                              base_sha=prior, items=[item])
-            self.store.record_landing(candidate_sha=head, landed_sha=head, items=[item], gate_exit_code=0,
-                                      duration_sec=1)
-            self.store.update_item_state(item, status="landed", head_sha=head)
-            self.git("update-ref", "refs/remotes/origin/master", head)
+        children = recover_event_570(self.store)
+        first, blocked, *_ = children
 
         base = self.commit("symbolic.rs", "fn extract_symbolic() {}\n")
-        land(first, self.master, base)
+        self.land(first, self.master, base)
         rejected = self.commit("compiler.rs", "use closure::refresh;\n")
         self.git("checkout", "--detach", base)
         old_seal = self.store.get_item(blocked).spec_sha256
@@ -274,6 +277,105 @@ class RetrospectiveSplitTests(unittest.TestCase):
             category="factory_plumbing", item="_fleet", summary="Flat replacement required",
             detail=f"Replace {blocked} with independently reviewed patches, opaque IDs first.",
         )
+        return children, base, rejected, event_id, review_id, ruling_id
+
+    def test_flat_replacement_claim_outlives_audit_guard_and_recovers_saved_draft(self):
+        children, _, _, event_id, review_id, ruling_id = self.prepare_flat_replacement()
+        _, blocked, *successors = children
+        key = blocked, event_id, review_id, ruling_id
+        decision = {"action": "route_flat_replacement", "item": blocked, "event_id": event_id,
+                    "review_id": review_id, "ruling_id": ruling_id}
+        patches = [self.proposed_slice("opaque-ids", 2, 10_000), self.proposed_slice("remove-imports", 2, 10_000)]
+        for index, patch_spec in enumerate(patches, 1):
+            patch_spec["findings"] = [index]
+        draft = {"patches": patches, "final_tests": [{"package": "compiler", "harness": "lib", "name": "refs::resolve"}]}
+        ctx = multiprocessing.get_context("fork")
+        parent, child = ctx.Pipe()
+        self.addCleanup(parent.close)
+        self.addCleanup(child.close)
+
+        def run_owner():
+            def invoke(**kwargs):
+                label = kwargs["suffix"]
+                pool = kwargs["selected"][0]
+                prompt = kwargs["prompt_path"].read_text()
+                if label == "_draft_r3":
+                    child.send(label)
+                    child.recv()
+                if label.startswith("_draft"):
+                    return pool, "planner", "high", json.dumps(draft)
+                if label == "_review_r3":
+                    child.send(label)
+                    child.recv()
+                receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
+                return pool, "reviewer", "high", json.dumps({
+                    "verdict": "reject", "receipt": receipt, "notes": "Trace missing importer."})
+
+            with closing(FactoryStore(self.cfg.state_db_path)) as store:
+                with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+                    run_duty_audit(Dispatcher(self.cfg, store), quotas=self.quotas, force=True,
+                                   audit_fn=lambda *_: json.dumps(decision), now=1000)
+
+        def no_audit(*_):
+            self.fail("The existing route already has an audit decision")
+
+        owner = ctx.Process(target=run_owner)
+        owner.start()
+        child.close()
+        try:
+            for now, label in ((1800, "_draft_r3"), (2821, "_review_r3")):
+                self.assertTrue(parent.poll(10), f"Owner did not reach {label}")
+                self.assertEqual(parent.recv(), label)
+                self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=now),
+                                 (False, "flat_replacement_in_progress"))
+                self.assertIsNone(run_duty_audit(self.dispatcher, audit_fn=no_audit, now=now))
+                with self.assertRaisesRegex(RuntimeError, "already in progress"):
+                    route(self.dispatcher, *key, quotas=self.quotas)
+                self.assertEqual(self.eligible(), [])
+                self.assertEqual(reconcile_idle(self.store, now=now)["state"], "investigating")
+                if label == "_draft_r3":
+                    parent.send("continue")
+            revisions = list_revisions(self.store, *key)
+            self.assertEqual([(row["revision"], row["verdict"]) for row in revisions],
+                             [(1, "reject"), (2, "reject"), (3, "drafted")])
+        finally:
+            owner.kill()
+            owner.join(timeout=10)
+        self.assertEqual(owner.exitcode, -signal.SIGKILL)
+        self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=2822), (True, FLAT_REPLACEMENT_RECOVERY))
+
+        saved = revisions[-1]
+        payload = json.loads(saved["payload_json"])
+        receipt = saved["plan_digest"]
+
+        def approve(**kwargs):
+            self.assertEqual(kwargs["suffix"], "_review")
+            self.assertEqual(kwargs["worker_pool"], payload["author"][0])
+            pool = kwargs["selected"][0]
+            self.assertNotEqual(pool, payload["author"][0])
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn(json.dumps(payload), prompt)
+            self.assertIn(f"exact receipt {receipt}", prompt)
+            return pool, "reviewer", "high", json.dumps({
+                "verdict": "approve", "receipt": receipt, "notes": "Both findings have buildable patches."})
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=approve) as review:
+            recovered = run_duty_audit(self.dispatcher, quotas=self.quotas, audit_fn=no_audit, now=2822,
+                                       force=True, trigger_reason_override=FLAT_REPLACEMENT_RECOVERY)
+        self.assertEqual(recovered["action"], "route_flat_replacement")
+        review.assert_called_once()
+        revisions = list_revisions(self.store, *key)
+        self.assertEqual([(row["revision"], row["verdict"]) for row in revisions],
+                         [(1, "reject"), (2, "reject"), (3, "approve")])
+        self.assertEqual(revisions[-1]["plan_digest"], receipt)
+        self.assertEqual(self.eligible(), ["opaque-ids"])
+        for predecessor, successor in zip(children[1:], successors):
+            self.assertIn(predecessor, self.store.get_item(successor).depends_on)
+
+    def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
+        children, base, rejected, event_id, review_id, ruling_id = self.prepare_flat_replacement()
+        first, blocked, successor, *_ = children
+        old_seal = self.store.get_item(blocked).spec_sha256
         self.store.record_run_start(
             run_id="later-failure", item=blocked, worktree_slug=blocked, round_number=4,
             arm_key="standard:terra:high:codex", pid=124, pgid=124, base_sha=base,
@@ -385,13 +487,13 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.store.finish_run_record(run.run_id, status="succeeded", exit_code=0, head_sha=opaque)
         self.store.update_item_state("opaque-ids", status="ready_to_land", head_sha=opaque)
         self.assertEqual(self.eligible(), [])
-        land("opaque-ids", newer, opaque)
+        self.land("opaque-ids", newer, opaque)
         self.assertEqual(self.eligible(), ["remove-imports"])
         second = self.dispatcher.dispatch_one("remove-imports", base_sha=opaque, quotas=self.quotas,
                                               launcher=lambda *_: (4200, 4200))
         final = self.commit("compiler.rs", "use ids::PackageId;\n")
         self.store.finish_run_record(second.run_id, status="succeeded", exit_code=0, head_sha=final)
-        land("remove-imports", opaque, final)
+        self.land("remove-imports", opaque, final)
         self.assertEqual(self.eligible(), [])
         self.assertEqual(landed_chain(self.store, self.repo, blocked),
                          (("opaque-ids", opaque), ("remove-imports", final)))

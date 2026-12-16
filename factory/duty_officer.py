@@ -20,6 +20,7 @@ from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from .flat_split import abandoned_route, route_in_flight
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
 from .state import FactoryStore, dispatch_lock
@@ -49,6 +50,7 @@ STALL_LANDING_WINDOW_SEC: float = 10800.0    # 3 hours with 0 landings
 STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
 IN_FLIGHT_GUARD_SEC: float = 1020.0          # 17 minutes overlap guard (> 900s CLI timeout)
+FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,9 @@ def should_run_duty_audit(
     if (store.get_flag("sleep_mode") or "").strip().lower() in {"draining", "sleeping"}:
         return (False, "sleep_mode")
 
+    if route_in_flight(store):
+        return (False, "flat_replacement_in_progress")
+
     started_raw = store.get_flag("last_duty_audit_started_at")
     if started_raw:
         try:
@@ -139,6 +144,9 @@ def should_run_duty_audit(
                 return (False, "in_flight_guard")
         except ValueError:
             pass
+
+    if abandoned_route(store):
+        return (True, FLAT_REPLACEMENT_RECOVERY)
 
     last_raw = store.get_flag("last_duty_audit_at")
     since_last = float("inf")
@@ -436,6 +444,8 @@ def run_duty_audit(
         return None
 
     if force:
+        if route_in_flight(store):
+            return None
         due = True
         trigger_reason = (trigger_reason_override or "").strip() or "manual_force"
     else:
@@ -443,13 +453,20 @@ def run_duty_audit(
     if not due:
         return None
 
+    recovery = None
+    if trigger_reason == FLAT_REPLACEMENT_RECOVERY:
+        recovery = abandoned_route(store)
+        if recovery is None:
+            return None
+
     store.set_flag("last_duty_audit_started_at", str(ts))
     capacity_incident = store.open_landing_capacity_incident()
     items_before = {item.item: item for item in store.list_items()}
     runs_before: dict[str, set[str]] = {}
     for run in store.list_active_runs():
         runs_before.setdefault(run["item"], set()).add(run["run_id"])
-    prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason)
+    if recovery is None:
+        prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason)
     t0 = time.time()
     usage = UsageMetrics()
 
@@ -458,7 +475,19 @@ def run_duty_audit(
         "started_at": t0, "pid": os.getpid(), "proc_start_ticks": read_proc_start_ticks(os.getpid())})
     store.set_flag("duty_activity", activity)
     try:
-        if audit_fn is not None:
+        if recovery is not None:
+            (item, event_id, review_id, ruling_id), guidance = recovery
+            decision = DutyDecision(
+                action="route_flat_replacement",
+                diagnosis=f"Resuming flat replacement for {item} after the previous owner exited.",
+                evidence=f"Inbox #{event_id}, review #{review_id}, Chair ruling #{ruling_id}",
+                fix_scope=guidance,
+                item=item,
+                flat_replacement=(event_id, review_id, ruling_id),
+                duty_pool="factory",
+                duty_model="route-recovery",
+            )
+        elif audit_fn is not None:
             raw_out = audit_fn(trigger_reason, prompt)
             unwrapped, usage = unwrap_cli_output_and_usage(
                 raw_out,
@@ -560,7 +589,7 @@ def run_duty_audit(
                 decision.item,
                 *decision.flat_replacement,
                 quotas=quotas,
-                guidance=(decision.fix_scope or decision.diagnosis or "").strip(),
+                guidance=(decision.fix_scope if recovery is not None else decision.fix_scope or decision.diagnosis).strip(),
             )
             applied_note = f"Reviewed flat replacement queued: {', '.join(patches)}"
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

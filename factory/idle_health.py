@@ -141,15 +141,21 @@ def reconcile(store, *, now=None, diagnosis_available=True):
         audit = json.loads(store.get_flag('last_duty_audit_json') or '{}')
         duty_started = float(store.get_flag('last_duty_audit_started_at') or 0)
         duty_busy = bool((store.get_flag('duty_activity') or '').strip()) and (ts - duty_started) < 1020.0
+        from .duty_officer import FLAT_REPLACEMENT_RECOVERY
+        from .flat_split import route_in_flight
         same_audit = (
             audit.get('at', 0) >= incident['since']
             and (
                 audit.get('trigger') == 'idle:' + key
                 or str(audit.get('trigger') or '').startswith(('zero_landings_in_3h', 'paused_items_without_progress'))
+                or (audit.get('trigger') == FLAT_REPLACEMENT_RECOVERY and audit.get('item') in roots)
             )
         )
         reason = None
-        if same_audit:
+        if route_in_flight(store):
+            if incident['state'] != 'needs_owner':
+                incident.update(state='investigating', summary='Factory is idle. A flat replacement plan is in progress.')
+        elif same_audit:
             action = audit.get('action')
             if action in {'enqueue_master_fix', 'retry_gap_recovery', 'pause_and_flag_item', 'route_flat_replacement'}:
                 if ts - audit['at'] < REPAIR_GRACE_SEC:
