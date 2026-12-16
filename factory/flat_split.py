@@ -1,5 +1,6 @@
 """Reviewed replacement plans for a paused slice at the existing split depth."""
 
+from collections import Counter
 from contextlib import contextmanager
 import json
 import os
@@ -16,6 +17,7 @@ from .reviewer import (
     select_cross_vendor_reviewer,
 )
 from .retrospective_split import (
+    MIN_FLAT_REPLACEMENT_PATCHES, MAX_FLAT_REPLACEMENT_PATCHES,
     COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, execute_split_item, get_split,
 )
 from .spec import validate_acceptance_spec, verify_untouched_spec
@@ -82,8 +84,8 @@ def _pins(store, item, event_id, review_id, ruling_id):
 
 
 def _plan_choices(patches, finding_count):
-    if not isinstance(patches, list) or not 2 <= len(patches) <= 5:
-        raise ValueError("A flat replacement requires 2–5 ordered patches")
+    if not isinstance(patches, list) or not MIN_FLAT_REPLACEMENT_PATCHES <= len(patches) <= MAX_FLAT_REPLACEMENT_PATCHES:
+        raise ValueError(f"A flat replacement requires {MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES} ordered patches")
     assigned = set()
     for patch in patches:
         if (not isinstance(patch, dict)
@@ -265,6 +267,10 @@ def ensure_revisions_table(store) -> None:
 
 def list_revisions(store, item: str, event_id: int, review_id: int, ruling_id: int) -> list[dict]:
     ensure_revisions_table(store)
+    return _read_revisions(store, item, event_id, review_id, ruling_id)
+
+
+def _read_revisions(store, item, event_id, review_id, ruling_id):
     rows = store._conn.execute(
         """SELECT * FROM flat_split_revisions
            WHERE item=? AND event_id=? AND review_id=? AND ruling_id=?
@@ -340,6 +346,91 @@ def _format_prior_revisions(revisions: list[dict], guidance: str = "") -> str:
     return "\n".join(blocks)
 
 
+def _footprint(repo, pins):
+    from .split_review import _git
+
+    args = ("diff", "--no-renames", "--no-ext-diff", "--no-textconv")
+    span = (pins["rejected_base"], pins["rejected_head"], "--")
+    try:
+        names = _git(repo, *args, "--name-only", "-z", *span)
+        diff = _git(repo, *args, *span)
+    except subprocess.CalledProcessError:
+        return "Advisory rejected-range footprint unavailable."
+    paths = set(names.rstrip(b"\0").split(b"\0")) if names else set()
+    return (f"Advisory rejected-range footprint: {len(paths)} distinct paths, "
+            f"{len(diff.decode('utf-8', 'replace'))} raw diff chars.")
+
+
+def _occupancy(rev):
+    patches = json.loads(rev["payload_json"]).get("patches")
+    paths = []
+    spare = []
+    if not isinstance(patches, list):
+        return f"Revision {rev['revision']} occupancy unavailable."
+    for patch in patches:
+        scope = patch.get("scope") if isinstance(patch, dict) else None
+        if not isinstance(scope, dict) or not isinstance(scope.get("changed_paths"), list):
+            return f"Revision {rev['revision']} occupancy unavailable (invalid scope)."
+        assigned = {p.strip() for p in scope["changed_paths"] if isinstance(p, str)}
+        paths.extend(assigned)
+        chars = scope.get("estimated_diff_chars")
+        spare.append(dict(item=patch.get("item"), spare_files=LARGE_REVIEW_FLAG_FILES - 1 - len(assigned),
+                          spare_chars=LARGE_REVIEW_FLAG_CHARS - 1 - chars if type(chars) is int else None))
+    return (f"Revision {rev['revision']} occupancy: {len(paths)} path assignments, {len(set(paths))} distinct paths, "
+            f"{len(paths) - len(set(paths))} repeat assignments. Per-patch spare capacity: {json.dumps(spare)}")
+
+
+def _diagnosis_key(key):
+    return "flat_split_diagnosis:" + json.dumps(key)
+
+
+def _failures(revisions, watermark):
+    return Counter(r["failure_type"] for r in revisions if r["verdict"] == "reject" and r["revision"] > watermark)
+
+
+def duty_route_context(store, repo):
+    """Capture the rejection watermarks and evidence presented to this audit."""
+    has_revisions = store._conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_revisions'"
+    ).fetchone()
+    candidates = store._conn.execute(
+        """SELECT s.item, e.id FROM retrospective_slices s JOIN work_items w ON w.item=s.item
+           JOIN inbox_events e ON e.item=s.item OR (e.item='_fleet' AND instr(e.detail, s.item)>0)
+           WHERE w.status IN ('paused_diagnosis', 'paused_escalated', 'parked')
+             AND (e.resolved=0 OR e.resolution LIKE 'duty_self_repair_landed:%')
+             AND s.item NOT IN (SELECT item FROM flat_split_plans)
+           ORDER BY e.id, s.item"""
+    ).fetchall()
+    blocks, reviewed = [], {}
+    for item, event in candidates:
+        review = store.latest_review_for_item(item)
+        if not review or review["verdict"] != "reject":
+            continue
+        rulings = store.list_chair_rulings(run_id=review["run_id"], limit=1)
+        if not rulings:
+            continue
+        key = (item, event, review["id"], rulings[0]["id"])
+        try:
+            pins = _pins(store, *key)
+        except ValueError:
+            continue
+        revisions = _read_revisions(store, *key) if has_revisions else []
+        watermark = int(store.get_flag(_diagnosis_key(key), "0"))
+        rejected = [r for r in revisions if r["verdict"] == "reject" and r["revision"] > watermark]
+        blocks.extend([f"Flat replacement {key}: {_footprint(repo, pins)}",
+                       f"Rejected since diagnosis: {dict(_failures(revisions, watermark))}"])
+        for rev in rejected:
+            blocks.extend([_occupancy(rev), f"Revision {rev['revision']} findings: {rev['notes']}"])
+        if rejected:
+            reviewed[key] = rejected[-1]["revision"]
+        else:
+            blocks.append(_occupancy(revisions[-1]) if revisions else "No prior patch assignments.")
+    if blocks:
+        blocks.append("After three rejections, diagnose the breakdown, capacity and findings. Supply concrete "
+                      "revised guidance in fix_scope to route again, or flag_factory_bug.")
+    return "\n".join(blocks), reviewed
+
+
 _CLAIM_PREFIX = "flat_replacement_claim:"
 
 
@@ -399,9 +490,12 @@ def _claim_route(store, item, event_id, review_id, ruling_id, guidance):
             store._conn.execute("DELETE FROM factory_flags WHERE key=? AND value=?", (key, owner))
 
 
-def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guidance: str = "", max_revisions: int = 3):
+def route(dispatcher, item, event_id, review_id, ruling_id, *, quotas=None, guidance: str = "", max_revisions: int = 3, diagnosed_revision=None):
     """Claim the pinned route through drafting, independent review and installation."""
     with _claim_route(dispatcher.store, item, event_id, review_id, ruling_id, guidance) as renew:
+        if diagnosed_revision is not None and guidance.strip():
+            key = _diagnosis_key((item, event_id, review_id, ruling_id))
+            dispatcher.store.set_flag(key, str(max(int(dispatcher.store.get_flag(key, "0")), diagnosed_revision)))
         return _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew,
                               quotas=quotas, guidance=guidance, max_revisions=max_revisions)
 
@@ -453,6 +547,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
             approved_patches = cand_payload.get("patches")
 
     if approved_payload is None:
+        footprint = _footprint(repo, pins)
+        watermark = int(store.get_flag(_diagnosis_key((item, event_id, review_id, ruling_id)), "0"))
         with TemporaryDirectory(prefix="flat-plan-", dir=config.effective_runs_dir) as directory:
             run_dir = Path(directory)
             checkout_path = run_dir / ".claude" / "worktrees" / run_dir.name
@@ -491,14 +587,17 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         patches = payload["patches"]
                         drafter = payload["author"]
                     else:
+                        failures = _failures(prior_revs, watermark)
+                        if sum(failures.values()) >= 3:
+                            raise ValueError(f"Duty diagnosis required before drafting: {dict(failures)}")
                         rev_num = (prior_revs[-1]["revision"] + 1) if prior_revs else 1
                         feedback_block = _format_prior_revisions(
                             [rev for rev in prior_revs if rev["verdict"] != "drafted"], guidance=guidance,
                         )
                         draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
                         draft, drafter = ask(draft_label, (
-                            feedback_block
-                            + "Return JSON with patches (2–5, ordered) and final_tests. Start with the prerequisite change "
+                            footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
+                            + f"Return JSON with patches ({MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. Start with the prerequisite change "
                             "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
                             "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
                             "forbidden production import and its callers in the same patch as any signature or field removal. "
@@ -589,6 +688,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         last_error = f"Flat replacement revision #{rev_num} review malformed ({fail_type})"
 
     if approved_payload is None or approved_review is None or approved_patches is None:
+        failures = _failures(list_revisions(store, item, event_id, review_id, ruling_id), watermark)
+        if sum(failures.values()) >= 3:
+            last_error += f". Duty diagnosis required before drafting: {dict(failures)}"
         raise ValueError(last_error)
 
     payload = approved_payload

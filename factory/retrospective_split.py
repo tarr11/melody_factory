@@ -311,6 +311,10 @@ def _next_slice_position(store, parent):
     ).fetchone()[0]
 
 
+MIN_FLAT_REPLACEMENT_PATCHES = 2
+MAX_FLAT_REPLACEMENT_PATCHES = 6
+
+
 def execute_split_item(
     store: FactoryStore, parent_item_id: str, slices: list[dict[str, Any]], *, retro_id: str,
     expected_parent: WorkItemRow | None = None, source_event: int | None = None,
@@ -319,7 +323,10 @@ def execute_split_item(
     _flat_receipt: tuple[dict, dict] | None = None,
 ) -> list[str]:
     """Validate and install the entire split before exposing any child to dispatch."""
-    if not 2 <= len(slices) <= 5:
+    if _flat_receipt is not None:
+        if not MIN_FLAT_REPLACEMENT_PATCHES <= len(slices) <= MAX_FLAT_REPLACEMENT_PATCHES:
+            raise ValueError(f"A flat replacement requires {MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES} slices")
+    elif not 2 <= len(slices) <= 5:
         raise ValueError("A split requires 2–5 slices")
     if max_depth is not None and split_depth(store, parent_item_id) >= max_depth:
         raise ValueError(
@@ -330,7 +337,7 @@ def execute_split_item(
     with store.review_application():
         parent = store.get_item(parent_item_id)
         flat_pins = None
-        if _flat_receipt:
+        if _flat_receipt is not None:
             from .flat_split import install_slices, validate_install
             flat_pins, existing = validate_install(store, *_flat_receipt)
             if (flat_pins["item"], flat_pins["event"], flat_pins["rejected_head"]) != (

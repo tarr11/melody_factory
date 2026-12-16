@@ -22,7 +22,7 @@ from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
-from factory.flat_split import _pins, list_revisions, route
+from factory.flat_split import _pins, _plan_choices, list_revisions, route
 from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import (
@@ -372,6 +372,71 @@ class RetrospectiveSplitTests(unittest.TestCase):
         for predecessor, successor in zip(children[1:], successors):
             self.assertIn(predecessor, self.store.get_item(successor).depends_on)
 
+    def test_flat_route_capacity_ratchet_and_six_patch_install(self):
+        children, _, _, event, review, ruling = self.prepare_flat_replacement()
+        key = children[1], event, review, ruling
+        patches = [self.proposed_slice(f"sample-{i}", 24, 199_995) for i in range(6)]
+        for part in patches:
+            part["findings"] = [1, 2]
+        with self.assertRaisesRegex(ValueError, "2–5"):
+            execute_split_item(self.store, key[0], patches, retro_id="sample")
+        with self.assertRaisesRegex(ValueError, "2–6"):
+            _plan_choices(patches + patches[:1], 2)
+        with self.assertRaisesRegex(ValueError, "2–6"):
+            execute_split_item(self.store, key[0], patches + patches[:1], retro_id="sample", _flat_receipt=({}, {}))
+
+        drafts = []
+        approve = False
+        interrupt_review = False
+
+        def invoke(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["suffix"].startswith("_draft"):
+                drafts.append(prompt)
+                self.assertIn("footprint: 1 distinct paths", prompt)
+                self.assertIn("2–6, ordered", prompt)
+                count = len(drafts)
+                reply = {"patches": (patches * 2 if count == 1 else patches[:5] if count <= 3 else patches),
+                         "final_tests": [{"package": "sample", "harness": "lib", "name": "check"}]}
+            else:
+                if interrupt_review:
+                    raise RuntimeError("simulated reviewer outage")
+                receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
+                reply = dict(verdict="approve" if approve else "reject", receipt=receipt, notes="Assign missing caller")
+            return kwargs["selected"][0], "sample", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+            for attempts in (6, 1):
+                with self.assertRaisesRegex(ValueError, "Duty diagnosis required.*draft_validation_error.*reviewer_rejected_plan"):
+                    route(self.dispatcher, *key, quotas=self.quotas, max_revisions=attempts)
+            self.assertEqual(len(drafts), 3)
+            occupancy = "120 path assignments, 24 distinct paths, 96 repeat assignments"
+            self.assertIn(occupancy, drafts[-1])
+
+            def audit(_, prompt):
+                for evidence in (occupancy, '"spare_files": 0', '"spare_chars": 4', "Assign missing caller",
+                                 "footprint: 1 distinct paths", "'reviewer_rejected_plan': 2"):
+                    self.assertIn(evidence, prompt)
+                return json.dumps(dict(action="route_flat_replacement", item=key[0], event_id=event,
+                                       review_id=review, ruling_id=ruling, fix_scope="Assign callers to the sixth patch."))
+
+            interrupt_review = True
+            result = run_duty_audit(self.dispatcher, quotas=self.quotas, force=True, audit_fn=audit)
+            self.assertEqual(result["action"], "flat_replacement_deferred")
+            self.assertEqual(list_revisions(self.store, *key)[-1]["verdict"], "drafted")
+            # Model a pre-ratchet database with three rejections and an outstanding exact draft.
+            with self.store._conn:
+                self.store._conn.execute("DELETE FROM factory_flags WHERE key LIKE 'flat_split_diagnosis:%'")
+            interrupt_review = False
+            approve = True
+            with patch("factory.flat_split.execute_split_item", side_effect=RuntimeError("simulated restart")):
+                with self.assertRaisesRegex(RuntimeError, "simulated restart"):
+                    route(self.dispatcher, *key, quotas=self.quotas)
+            self.assertEqual(list_revisions(self.store, *key)[-1]["verdict"], "approve")
+            self.assertIn("Assign callers to the sixth patch.", drafts[-1])
+            self.assertEqual(route(self.dispatcher, *key), [p["item"] for p in patches])
+            self.assertEqual(len(drafts), 4)
+
     def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
         children, base, rejected, event_id, review_id, ruling_id = self.prepare_flat_replacement()
         first, blocked, successor, *_ = children
@@ -412,7 +477,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         draft = {"patches": [first_patch, second_patch],
                  "final_tests": [{"package": "compiler", "harness": "lib", "name": "refs::resolve"}]}
         decision = {"action": "route_flat_replacement", "item": blocked, "event_id": event_id,
-                    "review_id": review_id, "ruling_id": ruling_id}
+                    "review_id": review_id, "ruling_id": ruling_id,
+                    "fix_scope": "Repartition the oversized scope and verify the exact receipt."}
         receipt_override = None
         scopes = []
         pools = []

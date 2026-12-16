@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
-from .flat_split import abandoned_route, route_in_flight
+from .flat_split import abandoned_route, duty_route_context, route_in_flight
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
 from .state import FactoryStore, dispatch_lock
@@ -474,8 +474,10 @@ def run_duty_audit(
     runs_before: dict[str, set[str]] = {}
     for run in store.list_active_runs():
         runs_before.setdefault(run["item"], set()).add(run["run_id"])
+    reviewed_revisions = {}
     if recovery is None:
-        prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason)
+        context, reviewed_revisions = duty_route_context(store, cfg.repo_root)
+        prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason) + "\n" + context
     t0 = time.time()
     usage = UsageMetrics()
 
@@ -598,6 +600,8 @@ def run_duty_audit(
                 decision.item,
                 *decision.flat_replacement,
                 quotas=quotas,
+                diagnosed_revision=(reviewed_revisions.get((decision.item, *decision.flat_replacement))
+                                   if decision.fix_scope.strip() else None),
                 guidance=(decision.fix_scope if recovery is not None else decision.fix_scope or decision.diagnosis).strip(),
             )
             applied_note = f"Reviewed flat replacement queued: {', '.join(patches)}"
