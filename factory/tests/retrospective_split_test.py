@@ -567,7 +567,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual((repair["review_id"], repair["event_id"], repair["rejected_head"]),
                          (review["id"], event["id"], head))
         self.assertIn(repair["item"], event["resolution"])
-        self.assertIsNone(self.store.get_item(repair["item"]).spec_approved_by)
+        self.assertTrue(str(self.store.get_item(repair["item"]).spec_approved_by or "").startswith("split-repair:"))
         self.assertFalse(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
         self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
@@ -608,15 +608,13 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(events[source]["resolved"])
         self.assertFalse(events[stale]["resolved"])
         child = self.store.get_item(repair["item"])
-        self.assertNotIn(child.item, self.eligible())
+        self.assertIn(child.item, self.eligible())
         self.assertNotIn("successor", self.eligible())
-        self.assertIn(child.item, {event["item"] for event in self.store.list_open_needs_you()})
         with self.assertRaisesRegex(ValueError, "final landed SHA"):
             complete_split(self.store, self.cfg, PARENT, old_decision)
 
         with self.assertRaisesRegex(ValueError, "exact pinned split repair spec"):
             self.store.attach_spec(validate_acceptance_spec(child.spec_text + "Allow unrelated edits.\n", approved_by="Doug"))
-        self.store.approve_spec(child.item, "Doug")
         child = self.store.get_item(child.item)
         self.assertIn(child.item, self.eligible())
         self.assertEqual(self.dispatcher.resolve_item_base_sha(child, {}, "wrong-base"), head)

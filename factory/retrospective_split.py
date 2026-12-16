@@ -82,7 +82,7 @@ def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
 
 
 def queue_completion_repair_tx(store, repo, review, event_id, *, now):
-    """Append one unapproved repair to the current, fully landed slice chain."""
+    """Append one auto-approved bounded repair to the current, fully landed slice chain."""
     identity = (review["item"], review["spec_sha256"], review["review_head_sha"])
     prior = store._conn.execute(
         "SELECT item FROM split_completion_repairs WHERE parent=? AND spec_sha=? AND rejected_head=?",
@@ -118,7 +118,8 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
         "restore only the changes identified as scope violations to their pre-split state.\n"
         "Acceptance: Cite evidence for each finding and applicable parent criterion. "
         "Verify named tests actually ran and compare affected dependencies with the pre-split base.\n"
-        "Independent review of the repair and its evidence precedes the full parent review.\n"
+        "Independent review of the repair and its evidence precedes the full parent review.\n",
+        approved_by=f"split-repair:{split['retro_id']}",
     )
     store.upsert_item(item, title, tier=parent.tier, on_milestone=parent.on_milestone,
                       max_rounds=parent.max_rounds, group_id=parent.group_id, group_title=parent.group_title,
