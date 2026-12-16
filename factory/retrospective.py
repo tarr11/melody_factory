@@ -632,19 +632,24 @@ def run_retrospective_for_run(
         retro_row = dict(store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone())
         sr = sr_caller(config, store, retro_row, quotas=quotas, now=ts)
         if sr.get("status") == "landed":
-            store.update_item_state(
-                item_id,
-                status="queued",
-                consecutive_failures=0,
-                diagnosis_note=f"[Self-repaired Factory {str(sr.get('commit_sha') or '')[:10]} via {retro_id}] {parsed['disposition_note']}"[:4000],
-            )
-            store.add_inbox_event(
-                category="audit",
-                item=item_id,
-                summary=f"Factory self-repaired ({str(sr.get('commit_sha') or '')[:10]}) for {parsed['pattern_key']}; resumed {item_id}",
-                detail=f"Reviewed by {sr.get('reviewer_pool')}:{sr.get('reviewer_model')}; test.py passed.",
-                push_notify=False,
-            )
+            from .retrospective_split import reconcile_repair_tx
+
+            with store.review_application():
+                diverted = reconcile_repair_tx(store, item_id, now=ts)
+                if not diverted:
+                    store.update_item_state(
+                        item_id,
+                        status="queued",
+                        consecutive_failures=0,
+                        diagnosis_note=f"[Self-repaired Factory {str(sr.get('commit_sha') or '')[:10]} via {retro_id}] {parsed['disposition_note']}"[:4000],
+                    )
+                store.add_inbox_event(
+                    category="audit",
+                    item=item_id,
+                    summary=f"Factory self-repaired ({str(sr.get('commit_sha') or '')[:10]}) for {parsed['pattern_key']}; {'held for split review' if diverted else 'resumed'} {item_id}",
+                    detail=f"Reviewed by {sr.get('reviewer_pool')}:{sr.get('reviewer_model')}; test.py passed.",
+                    push_notify=False,
+                )
             out = dict(retro_row)
             out["self_repair"] = sr
             return out

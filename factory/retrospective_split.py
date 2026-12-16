@@ -55,6 +55,23 @@ CREATE TABLE IF NOT EXISTS split_completion_repairs (
     event_id INTEGER NOT NULL REFERENCES inbox_events(id),
     PRIMARY KEY(parent, spec_sha, rejected_head)
 );
+CREATE TABLE IF NOT EXISTS split_repair_followups (
+    item TEXT NOT NULL REFERENCES split_completion_repairs(item),
+    review_id INTEGER PRIMARY KEY REFERENCES reviews(id),
+    event_id INTEGER NOT NULL REFERENCES inbox_events(id)
+);
+CREATE VIEW IF NOT EXISTS current_split_repairs AS
+SELECT p.parent, p.spec_sha, p.rejected_head, p.item,
+       coalesce(f.review_id, p.review_id) AS review_id,
+       coalesce(f.event_id, p.event_id) AS event_id
+FROM split_completion_repairs p LEFT JOIN split_repair_followups f
+ON f.review_id=(SELECT max(review_id) FROM split_repair_followups WHERE item=p.item);
+CREATE TABLE IF NOT EXISTS split_repair_diversions (
+    item TEXT PRIMARY KEY REFERENCES split_completion_repairs(item)
+);
+CREATE VIEW IF NOT EXISTS active_retrospective_slices AS
+SELECT s.* FROM retrospective_slices s
+WHERE NOT EXISTS (SELECT 1 FROM split_repair_diversions d WHERE d.item=s.item);
 """
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
@@ -98,6 +115,40 @@ def evidence_cases(store, review_id):
     if not findings or any(f["requires"] != "execution_evidence" for f in findings):
         return ()
     return tuple(sorted({case for finding in findings for case in finding["cases"]}))
+
+
+def reconcile_repair_tx(store, item, *, now):
+    """Hold a persisted unlanded repair for classification or evidence collection."""
+    repair = store._conn.execute(
+        "SELECT * FROM current_split_repairs WHERE item=?", (item,),
+    ).fetchone()
+    if not repair:
+        return False
+    classified = store._conn.execute(
+        "SELECT 1 FROM split_review_findings WHERE review_id=?", (repair["review_id"],),
+    ).fetchone()
+    if classified and not evidence_cases(store, repair["review_id"]):
+        return False
+    store._conn.execute("INSERT OR IGNORE INTO split_repair_diversions VALUES (?)", (item,))
+    reason = f"Independent disposition of review #{repair['review_id']}"
+    row = store.get_item(item)
+    if row.status != "paused_escalated" or row.park_reason != reason:
+        store.update_item_state(item, status="paused_escalated", park_reason=reason, now=now)
+    return True
+
+
+def reconcile_queued_repairs(store, now, *, item=None):
+    # An older dispatcher may have committed the landed self-repair and requeued its slice.
+    rows = store._conn.execute(
+        """SELECT p.item FROM current_split_repairs p JOIN work_items w ON w.item=p.item
+           WHERE w.status='queued' AND (? IS NULL OR p.item=?) AND EXISTS
+           (SELECT 1 FROM self_repairs sr WHERE sr.item=p.item AND sr.status='landed')""", (item, item),
+    ).fetchall()
+    if rows:
+        with store.review_application():
+            for row in rows:
+                if store.get_item(row["item"]).status == "queued":
+                    reconcile_repair_tx(store, row["item"], now=now)
 
 
 def queue_completion_repair_tx(store, repo, review, event_id, *, now):
@@ -172,7 +223,7 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
 def repair_findings_context(store, item):
     repair = store._conn.execute(
         """SELECT p.event_id, r.id, r.review_head_sha, r.review_base_sha, r.notes, f.findings_json
-           FROM split_completion_repairs p JOIN reviews r ON r.id=p.review_id
+           FROM current_split_repairs p JOIN reviews r ON r.id=p.review_id
            LEFT JOIN split_review_findings f ON f.review_id=r.id WHERE p.item=?""",
         (item,),
     ).fetchone()
@@ -383,6 +434,8 @@ def admission_allowed(store: FactoryStore, item: str) -> bool:
     if not row or not parent or not split:
         return False
     repair = store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE item=?", (item,)).fetchone()
+    if repair and store._conn.execute("SELECT 1 FROM split_repair_diversions WHERE item=?", (item,)).fetchone():
+        return False
     approved = (row.requires_spec and row.spec_approved_by if repair
                 else row.spec_approved_by == f"retro-split:{split['retro_id']}")
     return bool(
@@ -450,7 +503,7 @@ def dispatch_base(store: FactoryStore, repo: Path, slice_pin: sqlite3.Row) -> st
 
 def landed_chain(store: FactoryStore, repo: Path, parent_id: str) -> tuple[tuple[str, str], ...]:
     pins = store._conn.execute(
-        "SELECT * FROM retrospective_slices WHERE parent=? ORDER BY position", (parent_id,),
+        "SELECT * FROM active_retrospective_slices WHERE parent=? ORDER BY position", (parent_id,),
     ).fetchall()
     chain = []
     for pin in pins:
@@ -480,8 +533,7 @@ def complete_split(
                    for key in ("reviewer", "verification_evidence"))):
         raise ValueError("An independent approval with full-spec verification evidence is required")
     ts = time.time() if now is None else now
-    with store._conn:
-        store._conn.execute("BEGIN IMMEDIATE")
+    with store.review_application():
         split = get_split(store, parent_id)
         parent = store.get_item(parent_id)
         if not split or not parent or split["spec_sha"] != review.get("spec_sha256"):
@@ -506,6 +558,16 @@ def complete_split(
             "UPDATE retrospective_splits SET completion_review_json=? WHERE parent=?",
             (json.dumps(review, sort_keys=True), parent_id),
         )
+        diversion = store._conn.execute(
+            "SELECT p.item FROM split_completion_repairs p JOIN split_repair_diversions d ON d.item=p.item "
+            "WHERE p.parent=? AND p.spec_sha=? AND p.rejected_head=?", (parent_id, split["spec_sha"], final),
+        ).fetchone()
+        if diversion:
+            item = diversion["item"]
+            store.update_item_state(item, status="cancelled", park_reason=None,
+                                    diagnosis_note=f"Execution evidence accepted in full parent review at {final}", now=ts)
+            store._conn.execute("UPDATE work_items SET depends_on_json=? WHERE item=?",
+                                (json.dumps([dep for dep in parent.depends_on if dep != item]), parent_id))
         store._conn.execute(
             """UPDATE work_items SET status='landed', head_sha=?, park_reason=NULL,
                diagnosis_note=?, updated_at=? WHERE item=?""",

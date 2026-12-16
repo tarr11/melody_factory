@@ -40,7 +40,7 @@ from .metrics import (
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .quota import collect_live_quotas
-from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, slice_scope_context
+from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_queued_repairs, slice_scope_context
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
@@ -509,6 +509,7 @@ class Dispatcher:
         self.config.ensure_current_source()
         if self.is_global_hold():
             raise RuntimeError("dispatcher is under global hold")
+        reconcile_queued_repairs(self.store, now, item=item_id)
         row = self.store.get_item(item_id)
         if row is None:
             raise KeyError(f"unknown item {item_id!r}")
@@ -871,6 +872,7 @@ class Dispatcher:
         cached_default_base: list[str],
         now: float | None,
     ) -> list[str]:
+        reconcile_queued_repairs(self.store, now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -917,8 +919,9 @@ class Dispatcher:
                         )
                         continue
                     self_repaired = (retro.get("self_repair") or {}).get("status") == "landed"
-                    if retro.get("disposition") != "item_fix" and not self_repaired:
-                        updated_row = self.store.get_item(row.item)
+                    updated_row = self.store.get_item(row.item)
+                    if ((retro.get("disposition") != "item_fix" and not self_repaired)
+                            or updated_row is None or updated_row.status != "queued"):
                         if updated_row is not None:
                             all_by_id[row.item] = updated_row
                         continue

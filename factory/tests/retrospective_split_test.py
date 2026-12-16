@@ -592,7 +592,98 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
         self.run_split_review(self.dispatcher, head, reviewer)
 
+    def resume_legacy_repair(self, head, *, mixed=False):
+        decision = self.review_decision(self.dispatcher)
+        notes = "Run closure::accept and closure::refuse and provide their passing results."
+        if mixed:
+            notes += " Also fix the owner check."
+        rid = self.store.record_review(
+            run_id="legacy", item=PARENT, stage=STAGE, reviewer_pool="agy", reviewer_model="reviewer",
+            spec_sha256=self.spec.spec_sha256, diff_sha256=decision["diff_sha256"],
+            review_base_sha=self.master, review_head_sha=head, verdict="reject", rejection_reason="bug",
+            duration_sec=0, notes=notes, update_item_verdict=False,
+        )
+        event = self.store.add_inbox_event(category="needs_you", item=PARENT,
+            summary=f"{COMPLETION_REPAIR} {head}", detail=f"Sealed spec {self.spec.spec_sha256}\n{notes}",
+            push_notify=True)
+        self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+        repair, = self.store._conn.execute("SELECT * FROM split_completion_repairs")
+        item = repair["item"]
+        self.cfg = replace(self.cfg, diagnosis_pause_failures=3)
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        first = self.rejected_run(item, head)
+        payload = json.loads(self.split_response([]))
+        payload.update(disposition="factory_or_harness_fix", pattern_key="evidence_only_repair_routed_to_diff_gate")
+        first_payload = {**payload, "disposition": "item_fix"}
+        run_retrospective_for_run(self.cfg, self.store, first,
+            invoke=lambda *args, **kwargs: (json.dumps(first_payload), "codex", "reviewer"))
+        self.store.record_run_start(run_id="round-2", item=item, worktree_slug=item, round_number=2,
+                                    arm_key="standard:terra:high:codex", pid=123, pgid=123, base_sha=head)
+        self.dispatcher.complete_run("round-2", exit_code=1, head_sha=head,
+                                     failure_signature="review_reject:empty_patch")
+        batch = dict(quotas=self.quotas, host_overloaded=False, explicit_base_sha=head,
+                     cached_default_base=[], now=None)
+        with (patch("factory.retrospective._default_invoke_facilitator",
+                    return_value=(json.dumps(payload), "codex", "reviewer")),
+              patch("factory.self_repair.execute_factory_self_repair", return_value={"status": "landed"}),
+              patch.object(self.dispatcher, "dispatch_one") as rust):
+            self.assertIn(item, self.eligible())
+            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
+            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
+            rust.assert_not_called()
+        recurrence, = self.store._conn.execute("SELECT recurrence_count FROM retrospectives WHERE run_id='round-2'")
+        self.assertEqual(recurrence[0], 1)
+        self.assertEqual(self.store.get_item(item).status, "paused_escalated")
+        self.assertNotIn("successor", self.eligible())
+        self.assertEqual((repair["review_id"], repair["event_id"]), (rid, event))
+        self.assertTrue(next(e["resolved"] for e in self.store.list_inbox_events() if e["id"] == event))
+
+        def classify(**kwargs):
+            self.assertEqual(kwargs["suffix"], "_classify-findings")
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn(notes, prompt)
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            findings = [{"requires": "execution_evidence", "finding": "Verify both named results",
+                         "cases": ["closure::accept", "closure::refuse"]}]
+            if mixed:
+                findings.append({"requires": "tracked_change", "finding": "Fix the owner check"})
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "reject", "rejection_reason": "bug", "notes": notes, "findings": findings,
+            })
+        if mixed:
+            # Replay the older handler's committed self-repair and queued work item after restart.
+            with self.store._conn:
+                self.store._conn.execute("DELETE FROM split_repair_diversions WHERE item=?", (item,))
+                self.store._conn.execute(
+                    "INSERT INTO self_repairs(repair_id,retro_id,item,attempt,status,created_at) "
+                    "VALUES ('landed','retro-round-2',?,1,'landed',0)", (item,))
+                self.store.update_item_state(item, status="queued")
+            self.dispatcher = Dispatcher(self.cfg, self.store)
+            self.assertEqual(self.dispatcher._dispatch_eligible_batch(**batch), [])
+            self.assertNotIn(item, self.eligible())
+        else:
+            def ambiguous(**kwargs):
+                pool, model, effort, raw = classify(**kwargs)
+                reply = json.loads(raw)
+                del reply["findings"]
+                return pool, model, effort, json.dumps(reply)
+            self.run_split_review(self.dispatcher, head, ambiguous)
+            self.assertNotIn(item, self.eligible())
+            self.assertNotIn("successor", self.eligible())
+            self.assertIsNone(self.store._conn.execute(
+                "SELECT 1 FROM split_review_findings WHERE review_id=?", (rid,),
+            ).fetchone())
+            self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+        self.run_split_review(self.dispatcher, head, classify)
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM split_completion_repairs").fetchone()[0], 1)
+
+    def test_legacy_execution_repair_resumes_at_independent_review(self):
+        self.check_execution_receipts(legacy=True)
+
     def test_execution_only_receipts_precede_full_parent_review_at_rejected_sha(self):
+        self.check_execution_receipts(legacy=False)
+
+    def check_execution_receipts(self, *, legacy):
         _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
         self.store.update_item_state(last, status="landed", head_sha=head)
         fingerprint = _capture_fingerprint(self.repo)
@@ -606,9 +697,14 @@ class RetrospectiveSplitTests(unittest.TestCase):
         receipt("accepted", head, "accept")
         self.git("commit", "--allow-empty", "-m", "Same tree, other revision")
         receipt("other", self.git("rev-parse", "HEAD"), "refuse")
-        self.reject_for_execution(head)
-        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        if legacy:
+            self.resume_legacy_repair(head)
+        else:
+            self.reject_for_execution(head)
+            self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
         self.run_split_review(self.dispatcher, head, lambda **kw: self.fail("Incomplete receipts reached review"))
+        self.assertTrue(any("cargo test closure::refuse --no-fail-fast -- --exact" in e["detail"]
+                            for e in self.store.list_inbox_events()))
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
         self.assertNotIn("successor", self.eligible())
         self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
@@ -643,11 +739,26 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(stages, ["_execution-evidence", "_part-1", "_full-spec"])
         self.assertIn("successor", self.eligible())
         self.assertEqual(self.store.get_item(PARENT).head_sha, head)
+        if legacy:
+            repair, = self.store._conn.execute("SELECT item FROM split_completion_repairs")
+            self.assertEqual(self.store.get_item(repair["item"]).status, "cancelled")
+            self.assertNotIn(repair["item"], self.store.get_item(PARENT).depends_on)
 
     def test_mixed_completion_findings_require_nonempty_repair_diff(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
         self.store.update_item_state(last, status="landed", head_sha=head)
-        self.reject_for_execution(head, mixed=True)
+        self.check_mixed_patch(head, legacy=False)
+
+    def test_mixed_legacy_repair_requires_nonempty_diff_after_classification(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.check_mixed_patch(head, legacy=True)
+
+    def check_mixed_patch(self, head, *, legacy):
+        if legacy:
+            self.resume_legacy_repair(head, mixed=True)
+        else:
+            self.reject_for_execution(head, mixed=True)
         repair, = self.store._conn.execute("SELECT item FROM split_completion_repairs")
         child = self.store.get_item(repair["item"])
         self.store.record_run_start(run_id=child.item, item=child.item, worktree_slug=child.item, round_number=1,

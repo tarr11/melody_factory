@@ -96,6 +96,13 @@ def _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
     return None
 
 
+def _diverted_repair(store, parent):
+    return store._conn.execute(
+        "SELECT p.* FROM current_split_repairs p JOIN split_repair_diversions d ON d.item=p.item "
+        "WHERE p.parent=?", (parent,),
+    ).fetchone()
+
+
 def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None, replay: bool = False):
     if not _review_enabled(dispatcher):
         return
@@ -106,7 +113,7 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
              AND p.hold_landing=0 AND p.spec_sha256=s.spec_sha AND p.spec_approved_by <> ''
              AND (? IS NULL OR s.parent=?)
              AND NOT EXISTS (
-                 SELECT 1 FROM retrospective_slices c JOIN work_items w ON w.item=c.item
+                 SELECT 1 FROM active_retrospective_slices c JOIN work_items w ON w.item=c.item
                  WHERE c.parent=s.parent AND (w.status<>'landed' OR w.spec_sha256 IS NOT c.spec_sha)
              )
            ORDER BY s.rowid""",
@@ -124,17 +131,23 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
             (parent, STAGE, spec, head),
         ).fetchall()
         cases = evidence_cases(store, reviews[0]["id"]) if reviews else ()
+        diverted = _diverted_repair(store, parent)
+        if diverted and (not reviews or reviews[0]["id"] != diverted["review_id"]
+                         or reviews[0]["verdict"] != "reject"):
+            continue
         if reviews and replay:
             continue
-        if reviews and not cases and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
+        if not diverted and reviews and not cases and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
             continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
         if not replay and now < float(retry_at):
             continue
         item = store.get_item(parent)
-        if len(reviews) > 1:
+        if len(reviews) > 1 and (not diverted or store._conn.execute(
+            "SELECT 1 FROM split_repair_followups WHERE review_id=?", (diverted["review_id"],),
+        ).fetchone()):
             continue
-        if reviews and not cases:
+        if not diverted and reviews and not cases:
             if reviews[0]["verdict"] != "reject" or not _has_new_cargo_evidence(dispatcher.config, item, head, reviews[0]):
                 continue
         yield item, chain, reviews[0] if reviews else None
@@ -257,6 +270,8 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False):
     if verdict == "reject":
         findings = reply.get("findings")
         if not isinstance(findings, list) or not findings:
+            if label == "classify-findings":
+                raise ValueError("Legacy rejection needs explicit findings")
             findings = [{"requires": "tracked_change", "finding": notes}]
         for finding in findings:
             if not isinstance(finding, dict) or not isinstance(finding.get("finding"), str) or not finding["finding"].strip():
@@ -323,6 +338,9 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         "ORDER BY id DESC LIMIT 1", (parent, STAGE, spec, head),
     ).fetchone()
     cases = evidence_cases(store, prior["id"]) if prior else ()
+    diverted = _diverted_repair(store, parent)
+    if diverted and (not cases or prior["id"] != diverted["review_id"]):
+        raise ValueError("Outstanding repair requires independent classification")
     evidence = review.get("evidence_review")
     if cases:
         fingerprints = {r["source_fingerprint"] for r in cargo_results}
@@ -419,7 +437,13 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
         _verify_checkout(checkout, head)
         required = required_cargo_checks(parent.item, parent.spec_text)
         cases = evidence_cases(store, prior["id"]) if prior else ()
-        cargo_results = ensure_required_cargo_checks(cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases)
+        diverted = _diverted_repair(store, parent.item)
+        classifying = diverted and not cases
+        if diverted and (prior["review_base_sha"] != base or prior["diff_sha256"] != diff_sha):
+            raise ValueError("Persisted rejection does not match the sealed parent comparison")
+        cargo_results = [] if classifying else ensure_required_cargo_checks(
+            cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
+        )
         _verify_checkout(checkout, head)
         (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context = (
@@ -457,6 +481,21 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
                 run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
             )
             return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label, full=full)
+
+        if classifying:
+            receipt = hashlib.sha256(json.dumps([prior["id"], parent.spec_sha256, head, base, diff_sha,
+                                                  prior["notes"]]).encode()).hexdigest()
+            classification = ask(
+                "classify-findings",
+                "Classify every blocking finding in the historical rejection. Return reject and an explicit "
+                "findings array. Use execution_evidence only for verified execution-only requests with exact "
+                "test names. If any requirement is unclear, omit findings and explain the ambiguity in notes.",
+                receipt,
+            )
+            if classification["verdict"] != "reject":
+                raise ValueError("Legacy findings await classification")
+            _verify_checkout(checkout, head)
+            return {"classification": classification}
 
         evidence = None
         if cases:
@@ -530,7 +569,8 @@ def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, resu
     if cargo_evidence:
         detail += f"\nSource-matched Cargo evidence: {cargo_evidence}"
     with store.review_application():
-        if store._conn.execute(
+        diverted = _diverted_repair(store, parent.item)
+        if not diverted and store._conn.execute(
             "SELECT 1 FROM split_completion_repairs WHERE parent=? AND spec_sha=? AND rejected_head=?",
             (parent.item, parent.spec_sha256, head),
         ).fetchone():
@@ -550,7 +590,14 @@ def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, resu
             detail=detail, push_notify=True,
         )
         review = store._conn.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
-        if not queue_completion_repair_tx(store, repo, review, event_id, now=time.time()):
+        if diverted:
+            store._conn.execute("INSERT INTO split_repair_followups VALUES (?,?,?)",
+                                (diverted["item"], review_id, event_id))
+            if not evidence_cases(store, review_id):
+                store._conn.execute("DELETE FROM split_repair_diversions WHERE item=?", (diverted["item"],))
+                store.update_item_state(diverted["item"], status="queued", consecutive_failures=0, park_reason=None)
+                store.resolve_inbox_event(event_id, f"Tracked by repair proposal {diverted['item']}")
+        elif not queue_completion_repair_tx(store, repo, review, event_id, now=time.time()):
             raise ValueError("The split's sealed spec or landed head changed before repair")
         _resolve_unavailable(store, parent.item, head)
 
@@ -615,6 +662,22 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
             with dispatch_lock(store.db_path, legacy_tick=True):
                 current = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
                 if current != target:
+                    return
+                if classification := decision.get("classification"):
+                    with store.review_application():
+                        diverted = _diverted_repair(store, parent_id)
+                        if not diverted or diverted["review_id"] != prior["id"]:
+                            return
+                        store._conn.execute("INSERT INTO split_review_findings VALUES (?,?)",
+                                            (prior["id"], json.dumps(classification["findings"])))
+                        store.add_inbox_event(category="audit", item=parent.item,
+                                              summary=f"Classified split review #{prior['id']}",
+                                              detail=json.dumps(classification), push_notify=False)
+                        if not evidence_cases(store, prior["id"]):
+                            store._conn.execute("DELETE FROM split_repair_diversions WHERE item=?", (diverted["item"],))
+                            store.update_item_state(diverted["item"], status="queued", consecutive_failures=0,
+                                                    park_reason=None)
+                        _resolve_unavailable(store, parent.item, head)
                     return
                 if decision["verdict"] == "approve":
                     complete_split(store, dispatcher.config, parent_id, decision)

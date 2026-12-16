@@ -193,7 +193,7 @@ def ensure_required_cargo_checks(
     receipts = matching()
     results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
     checks = missing_cargo_checks(required, results)
-    checks.extend(("test", case, "--", "--exact") for case in missing_test_cases(cases, results))
+    checks.extend(("test", case, "--no-fail-fast", "--", "--exact") for case in missing_test_cases(cases, results))
     for step, args in enumerate(checks, 1):
         command = shlex.join(("cargo", *args))
         runner = config.cargo_runner
