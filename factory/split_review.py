@@ -21,6 +21,7 @@ from .bandit import PoolQuotaSnapshot
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, get_split, landed_chain,
+    queue_completion_repair_tx, repair_findings_context,
 )
 from .reviewer import (
     _SPOT_CHECK_RE, _invoke_one_cli_reviewer, _review_parts, _vendor_family_pools,
@@ -76,6 +77,25 @@ def _has_new_cargo_evidence(config, parent, head, rejection):
     return any(receipt.fingerprint == fingerprint for receipt in candidates)
 
 
+def _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
+    # Older versions recorded the rejection and an inbox event without a repair item.
+    summary = f"{COMPLETION_REPAIR} {head}"
+    events = store._conn.execute(
+        "SELECT id, detail FROM inbox_events WHERE item=? AND category='needs_you' "
+        "AND summary=? AND resolved=0 ORDER BY id DESC", (parent, summary),
+    ).fetchall()
+    for review in reversed(reviews):
+        if review["verdict"] != "reject":
+            continue
+        detail = f"Sealed spec {spec}\n{review['notes']}"
+        for event in events:
+            if event["detail"] != detail and not event["detail"].startswith(detail + "\nSource-matched Cargo evidence: "):
+                continue
+            with store.review_application():
+                return queue_completion_repair_tx(store, repo, review, event["id"], now=now)
+    return None
+
+
 def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None, replay: bool = False):
     if not _review_enabled(dispatcher):
         return
@@ -99,10 +119,12 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
             continue
         head = chain[-1][1]
         reviews = store._conn.execute(
-            "SELECT id, verdict, notes, created_at FROM reviews "
+            "SELECT * FROM reviews "
             "WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id LIMIT 2",
             (parent, STAGE, spec, head),
         ).fetchall()
+        if not replay and reviews and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
+            continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
         if not replay and now < float(retry_at):
             continue
@@ -346,6 +368,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None):
     event_context = f"Completion hold inbox event: {event['id']}\n" if event else ""
     prior_context = (f"Prior rejected review #{prior['id']} (historical finding): {prior['notes']}\n"
                      "Verify the finding directly against current evidence and the pinned source.\n") if prior else ""
+    prior_context += repair_findings_context(store, chain[-1][0])
     # The production runner admits linked worktrees under .claude/worktrees.
     candidate = run_dir / ".claude" / "worktrees" / run_dir.name
     with (_pinned_worktree(repo, candidate, head) as checkout,
@@ -437,21 +460,32 @@ def _resolve_unavailable(store, parent_id, head):
         )
 
 
-def _record_rejection(store, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
+def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
     pool, model, effort = result["reviewer"].split(":", 2)
     detail = f"Sealed spec {parent.spec_sha256}\n{result['notes']}"
     if cargo_evidence:
         detail += f"\nSource-matched Cargo evidence: {cargo_evidence}"
     with store.review_application():
-        store.record_review(run_id=run_id, item=parent.item, stage=STAGE,
-                            reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
-                            spec_sha256=parent.spec_sha256, diff_sha256=diff_sha,
-                            review_base_sha=base, review_head_sha=head,
-                            verdict="reject", rejection_reason=result["rejection_reason"],
-                            notes=result["notes"], duration_sec=0, update_item_verdict=False)
-        store.add_inbox_event(category="needs_you", item=parent.item,
-                              summary=f"{COMPLETION_REPAIR} {head}",
-                              detail=detail, push_notify=True)
+        if store._conn.execute(
+            "SELECT 1 FROM split_completion_repairs WHERE parent=? AND spec_sha=? AND rejected_head=?",
+            (parent.item, parent.spec_sha256, head),
+        ).fetchone():
+            return
+        review_id = store.record_review(
+            run_id=run_id, item=parent.item, stage=STAGE,
+            reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
+            spec_sha256=parent.spec_sha256, diff_sha256=diff_sha,
+            review_base_sha=base, review_head_sha=head,
+            verdict="reject", rejection_reason=result["rejection_reason"],
+            notes=result["notes"], duration_sec=0, update_item_verdict=False,
+        )
+        event_id = store.add_inbox_event(
+            category="needs_you", item=parent.item, summary=f"{COMPLETION_REPAIR} {head}",
+            detail=detail, push_notify=True,
+        )
+        review = store._conn.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+        if not queue_completion_repair_tx(store, repo, review, event_id, now=time.time()):
+            raise ValueError("The split's sealed spec or landed head changed before repair")
         _resolve_unavailable(store, parent.item, head)
 
 
@@ -486,7 +520,7 @@ def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
             result = replay_reply(responses.get("full_spec"), _full_spec_receipt(parts), "full-spec", full=True)
             if result["verdict"] != "reject":
                 raise ValueError("Replay requires a full-spec rejection")
-            _record_rejection(store, parent, run_id, head=landed_sha, base=gates[0]["base"],
+            _record_rejection(store, cfg.repo_root, parent, run_id, head=landed_sha, base=gates[0]["base"],
                               diff_sha=diff_sha, result=result)
 
 
@@ -520,7 +554,8 @@ def run_claimed_split_review(dispatcher: Dispatcher, parent_id: str, landed_sha:
                     complete_split(store, dispatcher.config, parent_id, decision)
                     _resolve_unavailable(store, parent_id, head)
                 else:
-                    _record_rejection(store, parent, run_dir.name, head=head, base=decision["base_sha"],
+                    _record_rejection(store, dispatcher.config.repo_root, parent, run_dir.name,
+                                      head=head, base=decision["base_sha"],
                                       diff_sha=decision["diff_sha256"], result=decision,
                                       cargo_evidence=run_dir / "cargo-evidence.json")
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

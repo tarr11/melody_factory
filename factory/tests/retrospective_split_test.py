@@ -17,7 +17,7 @@ from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.retrospective import execute_split_item, run_retrospective_for_run
-from factory.retrospective_split import COMPLETION_HOLD, complete_split, get_split, landed_chain
+from factory.retrospective_split import COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain
 from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.split_review import STAGE, _claim_path, _review, run_claimed_split_review, schedule_split_review
@@ -379,10 +379,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 "notes": "Verified the extraction, reverse dependencies and failure owners at the pinned SHA.",
             })
 
-        run_dir = dispatcher.config.effective_runs_dir / "manual-review-fixture"
+        chain = landed_chain(self.store, self.repo, parent)
+        run_dir = dispatcher.config.effective_runs_dir / f"manual-review-{chain[-1][1]}"
         run_dir.mkdir(parents=True)
         with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
-            return _review(dispatcher, self.store.get_item(parent), landed_chain(self.store, self.repo, parent), run_dir)
+            return _review(dispatcher, self.store.get_item(parent), chain, run_dir)
 
     def test_event_588_manual_completion_requires_bound_full_parent_review(self):
         item = EVENT_588_PARENT
@@ -549,23 +550,111 @@ class RetrospectiveSplitTests(unittest.TestCase):
         def reviewer(**kwargs):
             prompt = kwargs["prompt_path"].read_text()
             schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
-            final = kwargs["suffix"] == "_full-spec"
+            self.assertNotEqual(kwargs["suffix"], "_full-spec")
+            rejected = kwargs["suffix"] == "_part-2"
             reply = json.dumps({
-                **schema, "verdict": "reject" if final else "approve", "rejection_reason": "bug",
-                "full_spec_verified": False, "notes": finding if final else "Reviewed all changes in this part.",
+                **schema, "verdict": "reject" if rejected else "approve",
+                "rejection_reason": "bug" if rejected else "none",
+                "notes": finding if rejected else "Reviewed all changes in this part.",
             })
             return "agy", "reviewer", "high", f"```json\n{reply}\n```"
 
         self.run_split_review(self.dispatcher, head, reviewer)
         event = next(ev for ev in self.store.list_inbox_events() if ev["summary"].startswith("Repair required by"))
         self.assertIn(finding, event["detail"])
+        repair, = self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall()
+        review, = self.store.list_reviews(item=PARENT)
+        self.assertEqual((repair["review_id"], repair["event_id"], repair["rejected_head"]),
+                         (review["id"], event["id"], head))
+        self.assertIn(repair["item"], event["resolution"])
+        self.assertIsNone(self.store.get_item(repair["item"]).spec_approved_by)
         self.assertFalse(next(ev["resolved"] for ev in self.store.list_inbox_events() if ev["id"] == 588))
-        self.store.resolve_inbox_event(event["id"], "Repair requested")
         self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
+    def test_legacy_split_rejection_routes_once_and_requires_review_at_repaired_head(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        old_decision = self.review_decision(self.dispatcher)
+        finding = "Move the downstream refusal probes to a public item in canonical/ and verify their names ran."
+        review_id = self.store.record_review(
+            run_id="original", item=PARENT, stage=STAGE, reviewer_pool="agy", reviewer_model="reviewer",
+            spec_sha256=self.spec.spec_sha256, diff_sha256=old_decision["diff_sha256"],
+            review_base_sha=self.master, review_head_sha=head, verdict="reject", rejection_reason="bug",
+            duration_sec=0, notes=finding, update_item_verdict=False,
+        )
+        summary = f"{COMPLETION_REPAIR} {head}"
+        stale = self.store.add_inbox_event(category="needs_you", item=PARENT, summary=summary,
+                                           detail=f"Sealed spec stale\n{finding}", push_notify=True)
+        self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM split_completion_repairs").fetchone()[0], 0)
+        source = self.store.add_inbox_event(category="needs_you", item=PARENT, summary=summary,
+                                            detail=f"Sealed spec {self.spec.spec_sha256}\n{finding}"
+                                                   "\nSource-matched Cargo evidence: cargo-evidence.json",
+                                            push_notify=True)
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("new-docs", head, fingerprint, ["test", "-p", "compiler", "--doc"])
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            for _ in range(2):
+                self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+            launch.assert_not_called()
+        repair, = self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall()
+        self.assertEqual((repair["parent"], repair["spec_sha"], repair["rejected_head"], repair["review_id"],
+                          repair["event_id"]), (PARENT, self.spec.spec_sha256, head, review_id, source))
+        events = {event["id"]: event for event in self.store.list_inbox_events()}
+        self.assertTrue(events[source]["resolved"])
+        self.assertFalse(events[stale]["resolved"])
+        child = self.store.get_item(repair["item"])
+        self.assertNotIn(child.item, self.eligible())
+        self.assertNotIn("successor", self.eligible())
+        self.assertIn(child.item, {event["item"] for event in self.store.list_open_needs_you()})
+        with self.assertRaisesRegex(ValueError, "final landed SHA"):
+            complete_split(self.store, self.cfg, PARENT, old_decision)
+
+        with self.assertRaisesRegex(ValueError, "exact pinned split repair spec"):
+            self.store.attach_spec(validate_acceptance_spec(child.spec_text + "Allow unrelated edits.\n", approved_by="Doug"))
+        self.store.approve_spec(child.item, "Doug")
+        child = self.store.get_item(child.item)
+        self.assertIn(child.item, self.eligible())
+        self.assertEqual(self.dispatcher.resolve_item_base_sha(child, {}, "wrong-base"), head)
+        repaired_head = self.commit("slice-2-00.rs", "// refusal checks restored\n")
+        checked = []
+
+        def reviewer(prompt, _item, _diff):
+            self.assertIn(self.spec.raw_text, prompt)
+            self.assertIn(finding, prompt)
+            self.assertIn(f"review #{review_id} (inbox #{source}) at {head}", prompt)
+            self.assertIn(self.master, prompt)
+            receipt = re.search(r'"reviewed_part"\s*:\s*"([a-f0-9]{64})"', prompt)
+            checked.append(bool(receipt))
+            return json.dumps({"verdict": "approve", "rejection_reason": "none", "notes": "Verified scope and tests.",
+                               "reviewed_part": receipt.group(1) if receipt else ""})
+
+        self.store.record_run_start(run_id=child.item, item=child.item, worktree_slug=child.item, round_number=1,
+                                    arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123)
+        outcome = review_completed_run(config=self.cfg, store=self.store, item=child, run_id=child.item,
+                                       worktree_path=self.repo, base_sha=head, head_sha=repaired_head,
+                                       worker_pool="codex", reviewer_fn=reviewer)
+        self.assertEqual(outcome.verdict, "approve")
+        self.assertEqual(checked, [False, True])
+        self.store.finish_run_record(child.item, status="succeeded", exit_code=0, head_sha=repaired_head)
+        self.store.record_landing_receipt(candidate_sha=repaired_head, tree_sha=self.git("rev-parse", "HEAD^{tree}"),
+                                          base_sha=head, items=[child.item])
+        self.store.record_landing(candidate_sha=repaired_head, landed_sha=repaired_head, items=[child.item],
+                                  gate_exit_code=0, duration_sec=1)
+        self.store.update_item_state(child.item, status="landed", head_sha=repaired_head)
+        self.git("update-ref", "refs/remotes/origin/master", repaired_head)
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertTrue(schedule_split_review(self.dispatcher, config_path=None))
+            self.assertEqual(launch.call_args.args[-1][-1], repaired_head)
+        decision = self.review_decision(self.dispatcher)
+        self.assertEqual(decision["landed_sha"], repaired_head)
+        self.assertEqual(decision["gated_ranges"][-1]["item"], child.item)
+        self.assertEqual(complete_split(self.store, self.cfg, PARENT, decision), repaired_head)
+        self.assertIn("successor", self.eligible())
 
     def test_new_source_matched_evidence_permits_one_fresh_review_of_all_28_files(self):
         holds, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))

@@ -1048,6 +1048,12 @@ class FactoryStore:
                 title=existing.title,
             )
         with self._conn:
+            repair = self._conn.execute(
+                """SELECT s.spec_sha FROM split_completion_repairs r
+                   JOIN retrospective_slices s ON s.item=r.item WHERE r.item=?""", (spec.item,),
+            ).fetchone()
+            if repair and spec.spec_sha256 != repair["spec_sha"]:
+                raise ValueError(f"Approve the exact pinned split repair spec for {spec.item!r}")
             self._conn.execute(
                 """
                 UPDATE work_items

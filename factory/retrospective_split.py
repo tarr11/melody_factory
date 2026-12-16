@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -36,6 +37,15 @@ CREATE TABLE IF NOT EXISTS retrospective_slices (
     depends_on_json TEXT NOT NULL,
     UNIQUE(parent, position)
 );
+CREATE TABLE IF NOT EXISTS split_completion_repairs (
+    parent TEXT NOT NULL REFERENCES retrospective_splits(parent),
+    spec_sha TEXT NOT NULL,
+    rejected_head TEXT NOT NULL,
+    item TEXT NOT NULL UNIQUE REFERENCES retrospective_slices(item),
+    review_id INTEGER NOT NULL REFERENCES reviews(id),
+    event_id INTEGER NOT NULL REFERENCES inbox_events(id),
+    PRIMARY KEY(parent, spec_sha, rejected_head)
+);
 """
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
@@ -69,6 +79,105 @@ def get_split(store: FactoryStore, parent: str) -> sqlite3.Row | None:
     return store._conn.execute(
         "SELECT * FROM retrospective_splits WHERE parent=?", (parent,)
     ).fetchone()
+
+
+def queue_completion_repair_tx(store, repo, review, event_id, *, now):
+    """Append one unapproved repair to the current, fully landed slice chain."""
+    identity = (review["item"], review["spec_sha256"], review["review_head_sha"])
+    prior = store._conn.execute(
+        "SELECT item FROM split_completion_repairs WHERE parent=? AND spec_sha=? AND rejected_head=?",
+        identity,
+    ).fetchone()
+    if prior:
+        return prior["item"]
+    parent_id, spec_sha, head = identity
+    parent = store.get_item(parent_id)
+    split = get_split(store, parent_id)
+    if (not split or split["completion_review_json"] or split["spec_sha"] != spec_sha
+            or not parent or parent.status != "paused_escalated" or parent.park_reason != COMPLETION_HOLD
+            or parent.spec_sha256 != spec_sha or not parent.spec_approved_by or not parent.spec_text
+            or review["verdict"] != "reject"):
+        return None
+    verify_untouched_spec(spec_sha, parent.spec_text)
+    chain = landed_chain(store, repo, parent_id)
+    if not chain or chain[-1][1] != head:
+        return None
+
+    suffix = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
+    item = f"{parent_id}-repair-{suffix}"
+    if any(row.item.lower().replace(".", "-") == item.lower().replace(".", "-")
+           for row in store.list_items()):
+        raise ValueError(f"Repair item {item!r} reuses an existing item or worktree slug")
+    title = f"Repair split completion findings for {parent_id}"
+    spec = validate_acceptance_spec(
+        f"item: {item}\nallowed_languages: {', '.join(parent.allowed_languages)}\n"
+        f"Outcome: Resolve the split completion rejection in review #{review['id']} at {head}.\n"
+        f"Source: Inbox #{event_id}, parent {parent_id}, sealed spec {spec_sha}.\n"
+        "Non-goals: Preserve the sealed parent scope and all unaffected behavior.\n"
+        "Sketch: Fix only the cited findings in a single buildable patch. Outside parent scope, "
+        "restore only the changes identified as scope violations to their pre-split state.\n"
+        "Acceptance: Cite evidence for each finding and applicable parent criterion. "
+        "Verify named tests actually ran and compare affected dependencies with the pre-split base.\n"
+        "Independent review of the repair and its evidence precedes the full parent review.\n"
+    )
+    store.upsert_item(item, title, tier=parent.tier, on_milestone=parent.on_milestone,
+                      max_rounds=parent.max_rounds, group_id=parent.group_id, group_title=parent.group_title,
+                      hold_landing=parent.hold_landing, now=now)
+    store.attach_spec(spec, now=now)
+    deps = list(dict.fromkeys([*parent.depends_on, chain[-1][0]]))
+    deps_json = json.dumps(deps)
+    store._conn.execute(
+        "UPDATE work_items SET requires_landed_dependencies=1, depends_on_json=? WHERE item=?",
+        (deps_json, item),
+    )
+    store._conn.execute(
+        "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
+        (item, parent_id, len(chain), spec.spec_sha256, deps_json),
+    )
+    store._conn.execute(
+        "INSERT INTO split_completion_repairs(parent,spec_sha,rejected_head,item,review_id,event_id) VALUES (?,?,?,?,?,?)",
+        (*identity, item, review["id"], event_id),
+    )
+    store._conn.execute(
+        "UPDATE work_items SET depends_on_json=?, updated_at=? WHERE item=?",
+        (json.dumps([*deps, item]), now, parent_id),
+    )
+    store.resolve_inbox_event(event_id, f"Tracked by repair proposal {item}", now=now)
+    return item
+
+
+def repair_findings_context(store, item):
+    repair = store._conn.execute(
+        """SELECT p.event_id, r.id, r.review_head_sha, r.review_base_sha, r.notes
+           FROM split_completion_repairs p JOIN reviews r ON r.id=p.review_id WHERE p.item=?""",
+        (item,),
+    ).fetchone()
+    if not repair:
+        return ""
+    return (
+        f"\nSplit completion rejection in review #{repair['id']} (inbox #{repair['event_id']}) "
+        f"at {repair['review_head_sha']}, against pre-split base {repair['review_base_sha']}.\n"
+        "Verify these findings against the pinned source and the sealed parent spec.\n"
+        f"--- BEGIN REVIEW FINDINGS ---\n{repair['notes']}\n--- END REVIEW FINDINGS ---\n"
+    )
+
+
+def slice_scope_context(store, item):
+    pin = get_slice(store, item)
+    if not pin:
+        return ""
+    parent = store.get_item(pin["parent"])
+    split = get_split(store, pin["parent"])
+    if not parent or not split or not parent.spec_text or parent.spec_sha256 != split["spec_sha"]:
+        raise ValueError(f"Missing current sealed parent spec for split slice {item}")
+    verify_untouched_spec(split["spec_sha"], parent.spec_text)
+    return (
+        f"\nThe sealed parent spec for {parent.item} ({split['spec_sha']}) governs this slice. "
+        "Apply its scope, non-goals and relevant acceptance criteria to the slice's changes. "
+        "A repair may restore a cited out-of-scope path to its pre-split state.\n"
+        f"--- BEGIN SEALED PARENT SPEC ---\n{parent.spec_text}--- END SEALED PARENT SPEC ---\n"
+        + repair_findings_context(store, item)
+    )
 
 
 def _assess_slice_scope(item: str, scope: Any) -> tuple[str, str | None, str]:
@@ -247,11 +356,16 @@ def admission_allowed(store: FactoryStore, item: str) -> bool:
     row = store.get_item(item)
     parent = store.get_item(slice_pin["parent"])
     split = get_split(store, slice_pin["parent"])
+    if not row or not parent or not split:
+        return False
+    repair = store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE item=?", (item,)).fetchone()
+    approved = (row.requires_spec and row.spec_approved_by if repair
+                else row.spec_approved_by == f"retro-split:{split['retro_id']}")
     return bool(
-        row and row.spec_approved_by == f"retro-split:{split['retro_id']}"
+        approved
         and row.spec_sha256 == slice_pin["spec_sha"] and row.requires_landed_dependencies
         and list(row.depends_on) == json.loads(slice_pin["depends_on_json"])
-        and parent and parent.status == "paused_escalated" and parent.park_reason == COMPLETION_HOLD
+        and parent.status == "paused_escalated" and parent.park_reason == COMPLETION_HOLD
         and parent.spec_sha256 == split["spec_sha"] and parent.spec_approved_by
     )
 

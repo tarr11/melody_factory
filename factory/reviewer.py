@@ -1612,7 +1612,9 @@ def review_completed_run(
         proxy_decisions=proxy_decs,
     )
 
-    prompt = build_cold_review_prompt(unified_diff=review_diff, **prompt_args) + development_context
+    from .retrospective_split import get_slice, slice_scope_context
+    slice_context = slice_scope_context(store, item.item)
+    prompt = build_cold_review_prompt(unified_diff=review_diff, **prompt_args) + development_context + slice_context
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
 
@@ -1924,7 +1926,7 @@ def review_completed_run(
             atomic_siblings=atomic_sibs,
             downstream_slices=downstream_slices,
             proxy_decisions=proxy_decs,
-        )
+        ) + slice_context
         chair_decision: ChairDecision | None = None
         chair_usage = UsageMetrics()
         if chair_fn is not None:
@@ -2077,7 +2079,6 @@ def review_completed_run(
     # A compacted overview (including a Chair ruling) cannot attest to omitted bodies.
     # Git-SHA-verified byte-identical moves/copies (`rename_compacted`) omit zero changed lines,
     # so only require chunked part review when substantive hunks were omitted, truncated, or spot-checked.
-    from .retrospective_split import get_slice
     split_slice = get_slice(store, item.item) is not None
     needs_part_review = (
         split_slice
@@ -2120,7 +2121,7 @@ def review_completed_run(
             receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
             part_prompt = build_cold_review_prompt(
                 unified_diff=body, receipt=receipt, **prompt_args
-            ) + development_context + (
+            ) + development_context + slice_context + (
                 f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
                 "Review every change in this part, including deleted lines. `reviewed_part` is a required key "
                 "of the verdict JSON schema above: copy its value only after inspecting the entire part. "

@@ -40,7 +40,7 @@ from .metrics import (
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .quota import collect_live_quotas
-from .retrospective_split import dispatch_base as split_dispatch_base, get_slice
+from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, slice_scope_context
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
@@ -572,6 +572,9 @@ class Dispatcher:
                     f"{row.design_text.strip()}\n"
                     "--- END APPROVED DESIGN ---\n"
                 )
+
+        if slice_pin:
+            worker_packet += slice_scope_context(self.store, item_id)
 
         # Dependency designs are context, never approval of this item's spec.
         for dependency in row.depends_on:
