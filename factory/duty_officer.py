@@ -393,18 +393,27 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
         return False, "Deferred escalation: dispatcher tick is busy"
 
 
-def _duty_bug_key(diagnosis: str, fix_scope: str, *, item: str = "", trigger: str = "", item_round: int | None = None) -> str:
+def _duty_bug_key(
+    diagnosis: str,
+    fix_scope: str,
+    *,
+    item: str = "",
+    trigger: str = "",
+    item_round: int | None = None,
+    evidence_id: int | None = None,
+) -> str:
     """Stable deduplication key for a Duty Officer Factory bug report.
 
-    When tied to a concrete work item, key off (item, trigger_kind, round) rather than
-    free-form LLM prose so rewording the same diagnosis does not reset the attempt budget,
-    while a later round's distinct failure gets its own fresh budget.
+    When tied to a concrete work item, key off (item, trigger_kind, round, evidence_id)
+    rather than free-form LLM prose so rewording the same diagnosis does not reset the
+    attempt budget, while a distinct review/round gets its own fresh budget.
     """
     clean_item = (item or "").strip()
     if clean_item and clean_item != "_fleet":
         trig_base = (trigger or "audit").split(":", 1)[0].strip().lower() or "audit"
         rnd = f"|r{item_round}" if item_round is not None else ""
-        raw = f"item:{clean_item}|trigger:{trig_base}{rnd}"
+        ev = f"|ev{evidence_id}" if evidence_id is not None else ""
+        raw = f"item:{clean_item}|trigger:{trig_base}{rnd}{ev}"
     else:
         raw = " ".join((fix_scope or diagnosis).lower().split())[:240]
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
@@ -650,12 +659,14 @@ def run_duty_audit(
         # Autonomously attempt bounded Factory self-repair (up to MAX_SELF_REPAIR_ATTEMPTS)
         # when the bug is inside the Factory repo and an execution path is available.
         _target_for_key = store.get_item(decision.item) if decision.item and decision.item != "_fleet" else None
+        _latest_rev = store.latest_review_for_item(decision.item) if _target_for_key is not None else None
         bug_key = _duty_bug_key(
             decision.diagnosis,
             decision.fix_scope,
             item=decision.item,
             trigger=trigger_reason,
             item_round=_target_for_key.round_count if _target_for_key is not None else None,
+            evidence_id=int(_latest_rev["id"]) if _latest_rev is not None else None,
         )
         if external_host_bug:
             applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
@@ -705,8 +716,13 @@ def run_duty_audit(
                         if event_id is not None:
                             track_incident(store, review_target, event_id=event_id)
                     elif target_row is not None and target_row.status not in {"landed", "running", "reviewing"}:
+                        from .retrospective_split import get_slice
                         from .self_repair import record_pending_recovery
 
+                        needs_flat = bool(
+                            get_slice(store, target_row.item) is not None
+                            and target_row.status == "paused_diagnosis"
+                        )
                         applied_note = f"[Factory Bug -> Self-Repair Promoted {r_sha}, awaiting live recovery of {target_row.item}] {decision.diagnosis}"
                         record_pending_recovery(
                             store,
@@ -715,6 +731,7 @@ def run_duty_audit(
                             item=target_row.item,
                             baseline_status=target_row.status,
                             commit_sha=r_sha or bug_key,
+                            requires_flat_patches=needs_flat,
                             now=time.time(),
                         )
                     else:

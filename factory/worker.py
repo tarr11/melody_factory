@@ -1468,13 +1468,14 @@ class LandingDiskRefusal(Exception):
 
 def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool:
     incident = store.open_landing_capacity_incident()
-    if incident is None:
-        return False
-    refusal = LANDING_DISK_GUARD.match(incident["detail"])
-    if refusal is None:
-        return True
-
     checkout = config.worktrees_root / LANDING_WORKTREE
+    floor_gib = 50
+    if incident is not None:
+        refusal = LANDING_DISK_GUARD.match(incident["detail"])
+        if refusal is None:
+            return True
+        floor_gib = int(refusal[1])
+
     # If the disposable checkout was reclaimed, probe where it will be recreated.
     for path in (checkout, *checkout.parents):
         try:
@@ -1483,9 +1484,11 @@ def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool
             continue
         except OSError:
             return True
-        floor = int(refusal[1]) * 1024**3
+        floor = floor_gib * 1024**3
+        if free_bytes >= floor:
+            return False
         root = config.cargo_offload_dir or Path.home() / ".cache/melody-cargo-offload"
-        if free_bytes < floor and config.cargo_log_archive_dir is not None:
+        if config.cargo_log_archive_dir is not None:
             try:
                 recover_space(root / "local-host/cache/jobs", path, config.cargo_log_archive_dir, floor)
                 free_bytes = shutil.disk_usage(path).free

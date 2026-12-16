@@ -52,6 +52,8 @@ CREATE TABLE IF NOT EXISTS self_repair_recoveries (
     baseline_status TEXT NOT NULL,
     commit_sha TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'awaiting_recovery',
+    requires_flat_patches INTEGER NOT NULL DEFAULT 0,
+    expected_base_sha TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     resolved_at REAL
 );
@@ -63,6 +65,11 @@ RECOVERY_TIMEOUT_SEC = 1800.0
 
 def ensure_recovery_table(store: FactoryStore) -> None:
     store._conn.executescript(SELF_REPAIR_SCHEMA)
+    cols = {r[1] for r in store._conn.execute("PRAGMA table_info(self_repair_recoveries)").fetchall()}
+    if "requires_flat_patches" not in cols:
+        store._conn.execute("ALTER TABLE self_repair_recoveries ADD COLUMN requires_flat_patches INTEGER NOT NULL DEFAULT 0")
+    if "expected_base_sha" not in cols:
+        store._conn.execute("ALTER TABLE self_repair_recoveries ADD COLUMN expected_base_sha TEXT NOT NULL DEFAULT ''")
 
 
 def record_pending_recovery(
@@ -73,6 +80,8 @@ def record_pending_recovery(
     item: str,
     baseline_status: str,
     commit_sha: str,
+    requires_flat_patches: bool = False,
+    expected_base_sha: str = "",
     now: float | None = None,
 ) -> int:
     """Record a promoted self-repair that still needs live-tick recovery proof before closing its incident."""
@@ -81,9 +90,11 @@ def record_pending_recovery(
     with store._conn:
         cur = store._conn.execute(
             """INSERT INTO self_repair_recoveries(
-                   repair_id, event_id, item, baseline_status, commit_sha, status, created_at
-               ) VALUES (?,?,?,?,?,'awaiting_recovery',?)""",
-            (repair_id, event_id, item, baseline_status, commit_sha, ts),
+                   repair_id, event_id, item, baseline_status, commit_sha, status,
+                   requires_flat_patches, expected_base_sha, created_at
+               ) VALUES (?,?,?,?,?,'awaiting_recovery',?,?,?)""",
+            (repair_id, event_id, item, baseline_status, commit_sha,
+             1 if requires_flat_patches else 0, expected_base_sha or "", ts),
         )
     return int(cur.lastrowid or 0)
 
@@ -105,29 +116,40 @@ def reconcile_self_repair_recoveries(
         item = str(rec["item"])
         row = store.get_item(item)
         recovered = False
+        req_flat = bool(rec["requires_flat_patches"])
+        exp_base = str(rec["expected_base_sha"] or "")
         if row is not None:
-            # Require genuine post-promotion work proof:
-            # - If a flat replacement owns `item`, require a post-promotion run on its first patch (position 0).
-            # - Otherwise require a post-promotion run on `item` itself, or `item` landed.
             has_patches_tbl = store._conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_patches'"
             ).fetchone()
             first_patch = None
+            plan_base = exp_base
             if has_patches_tbl:
                 first_patch = store._conn.execute(
-                    """SELECT f.item FROM flat_split_patches f
+                    """SELECT f.item, p.payload_json FROM flat_split_patches f
                        JOIN retrospective_slices s ON s.item = f.item
+                       LEFT JOIN flat_split_plans p ON p.item = f.target
                        WHERE f.target = ? ORDER BY s.position ASC LIMIT 1""",
                     (item,),
                 ).fetchone()
+                if first_patch is not None and not plan_base and first_patch["payload_json"]:
+                    try:
+                        plan_base = str(json.loads(first_patch["payload_json"]).get("base") or "")
+                    except ValueError:
+                        plan_base = ""
             if row.status == "landed":
                 recovered = True
-            elif first_patch is not None:
-                if store._conn.execute(
-                    "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
-                    (str(first_patch["item"]), float(rec["created_at"])),
-                ).fetchone():
-                    recovered = True
+            elif req_flat or first_patch is not None:
+                # For flat-replacement recoveries, require a post-promotion P1 run at the reviewed base.
+                if first_patch is not None:
+                    q = "SELECT 1 FROM runs WHERE item=? AND started_at > ?"
+                    params: list[Any] = [str(first_patch["item"]), float(rec["created_at"])]
+                    if plan_base:
+                        q += " AND base_sha=?"
+                        params.append(plan_base)
+                    q += " LIMIT 1"
+                    if store._conn.execute(q, params).fetchone():
+                        recovered = True
             elif store._conn.execute(
                 "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
                 (item, float(rec["created_at"])),
