@@ -927,6 +927,18 @@ def run_steward_sweep(
                     detail=f"steward_error:{type(exc).__name__}",
                     now=now,
                 )
+            store.record_steward_action(
+                item=row.item,
+                run_id=inc.run_id,
+                incident_kind=inc.kind,
+                action="steward_error",
+                diagnosis=f"Steward failed ({type(exc).__name__}): {exc}",
+                steward_pool=sel[0] if (steward_fn is None and "sel" in locals() and sel is not None) else "steward",
+                steward_model=sel[1] if (steward_fn is None and "sel" in locals() and sel is not None) else "steward",
+                steward_effort=sel[3] if (steward_fn is None and "sel" in locals() and sel is not None) else "medium",
+                duration_sec=dur_err,
+                now=now,
+            )
             continue
 
         finally:

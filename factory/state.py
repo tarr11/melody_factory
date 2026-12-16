@@ -2435,6 +2435,10 @@ class FactoryStore:
         completion_current = completion_decision_is_current(self, event["id"])
         if completion_current is not None:
             return completion_current
+        if event.get("category") == "budget_trip" and str(event.get("item")) == "master":
+            return self.get_flag("master_deferred_failed") == "1"
+        if str(event.get("item")) == "_fleet" and str(event.get("summary") or "").startswith("Duty Officer "):
+            return True
         row = self.get_item(str(event["item"]))
         if row is None or row.status in {"landed", "cancelled", "abandoned", "running", "reviewing"}:
             return False
@@ -2475,7 +2479,15 @@ class FactoryStore:
             return (row.status == "parked_for_doug" and row.park_reason == decision["decision_made"]
                     and latest is not None and latest["id"] == decision_id)
         if row.status in {"parked_for_doug", "paused_escalated"}:
-            return bool(row.park_reason and row.park_reason == event["summary"])
+            if row.park_reason and row.park_reason == event["summary"]:
+                return True
+            if row.status == "paused_escalated":
+                from .retrospective_split import COMPLETION_HOLD, COMPLETION_REPAIR
+                if row.park_reason == COMPLETION_HOLD and str(event.get("summary") or "").startswith(COMPLETION_REPAIR):
+                    return True
+            return False
+        if row.status == "paused_diagnosis":
+            return bool(row.park_reason and event.get("push_notify"))
         if row.status != "queued":
             return False
         # Request spec approval only when it is the outstanding dispatch prerequisite.
@@ -2515,7 +2527,9 @@ class FactoryStore:
             """SELECT e.*, COALESCE(d.failures,0) AS delivery_failures FROM inbox_events e
                JOIN push_subscriptions s ON s.endpoint=?
                LEFT JOIN push_decision_deliveries d ON d.endpoint=s.endpoint AND d.event_id=e.id
-               WHERE e.id>s.needs_you_start_id AND e.category='needs_you' AND e.resolved=0
+               WHERE e.id>s.needs_you_start_id
+                 AND (e.category='needs_you' OR (e.category='budget_trip' AND e.item='master'))
+                 AND e.resolved=0
                  AND e.push_notify=1 AND COALESCE(d.completed,0)=0 ORDER BY e.id""", (endpoint,)).fetchall()
         result = []
         for row in rows:

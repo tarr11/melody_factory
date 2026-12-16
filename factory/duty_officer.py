@@ -27,8 +27,9 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
 FACTORY_REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Frontier reasoning models only — never route whole-factory audits to weak/mid-tier models.
+# Frontier reasoning models first; strong fallback models (opus/neon) used only when no frontier arm is available.
 FRONTIER_DUTY_MODELS: frozenset[str] = frozenset({"fable", "astra", "carbon"})
+FALLBACK_DUTY_MODELS: frozenset[str] = frozenset({"opus", "neon"})
 
 VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
     {
@@ -78,13 +79,17 @@ def select_frontier_duty_arm(
     ts = time.time() if now is None else now
     excluded = exclude_pools or set()
     cooldowns = store.active_model_cooldowns(now=ts)
-    candidates: list[tuple[float, int, str, str, str]] = []
+    candidates: list[tuple[int, float, int, str, str, str]] = []
 
     seen: set[tuple[str, str]] = set()
     for arm in config.arms:
         if arm.pool in excluded or arm.pool not in config.reviewer_commands:
             continue
-        if arm.model not in FRONTIER_DUTY_MODELS:
+        if arm.model in FRONTIER_DUTY_MODELS:
+            model_tier = 2
+        elif arm.model in FALLBACK_DUTY_MODELS:
+            model_tier = 1
+        else:
             continue
         if (arm.pool, arm.model) in seen:
             continue
@@ -101,12 +106,12 @@ def select_frontier_duty_arm(
         # Prefer pools whose read-only sandbox allows full shell/sqlite inspection (codex, agy, pi, then claude).
         shell_pref = 2 if arm.pool in {"codex", "agy", "pi"} else 1
         effort = "high"
-        candidates.append((headroom, shell_pref, arm.pool, arm.model, effort))
+        candidates.append((model_tier, headroom, shell_pref, arm.pool, arm.model, effort))
 
     if not candidates:
         return None
-    candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
-    _, _, pool, model, effort = candidates[0]
+    candidates.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+    _, _, _, pool, model, effort = candidates[0]
     cli_model = config.resolve_cli_model(model, effort, pool=pool)
     return (pool, model, cli_model, effort, config.reviewer_commands[pool])
 
@@ -119,6 +124,9 @@ def should_run_duty_audit(
 ) -> tuple[bool, str]:
     """Decide whether a whole-factory Duty Officer audit should run on this tick."""
     ts = time.time() if now is None else now
+
+    if (store.get_flag("sleep_mode") or "").strip().lower() in {"draining", "sleeping"}:
+        return (False, "sleep_mode")
 
     started_raw = store.get_flag("last_duty_audit_started_at")
     if started_raw:
@@ -489,20 +497,25 @@ def run_duty_audit(
     if decision.action == "enqueue_master_fix":
         existing = store.get_item(decision.item)
         if existing is None:
-            spec = validate_acceptance_spec(decision.spec_text, approved_by="duty-officer")
-            store.upsert_item(
-                decision.item,
-                decision.title or f"Master repair: {decision.item}",
-                tier=1,
-                task_class=decision.task_class,
-                pipeline_stage="build",
-                requires_spec=True,
-                on_milestone=False,
-                max_rounds=cfg.max_rounds_off_milestone,
-                now=ts,
-            )
-            store.attach_spec(spec, now=ts)
-            applied_note = f"Enqueued Tier-1 repair {decision.item}"
+            try:
+                spec = validate_acceptance_spec(decision.spec_text, approved_by="duty-officer")
+            except Exception as spec_exc:
+                applied_action = "audit_error"
+                applied_note = f"Invalid enqueue_master_fix spec for {decision.item}: {spec_exc}"
+            else:
+                store.upsert_item(
+                    decision.item,
+                    decision.title or f"Master repair: {decision.item}",
+                    tier=1,
+                    task_class=decision.task_class,
+                    pipeline_stage="build",
+                    requires_spec=True,
+                    on_milestone=False,
+                    max_rounds=cfg.max_rounds_off_milestone,
+                    now=ts,
+                )
+                store.attach_spec(spec, now=ts)
+                applied_note = f"Enqueued Tier-1 repair {decision.item}"
         else:
             applied_note = f"Repair item {decision.item} already exists (status={existing.status})"
 

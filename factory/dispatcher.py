@@ -1337,6 +1337,9 @@ class Dispatcher:
         except Exception as push_exc:
             print(f"warning: push launch failed: {type(push_exc).__name__}: {push_exc}", file=sys.stderr, flush=True)
 
+        tick_ts = time.time() if now is None else now
+        self.store.set_flag("last_tick_at", str(tick_ts), now=tick_ts)
+
         return TickSummary(
             reaped=tuple(reaped),
             land_outcome=land_outcome,

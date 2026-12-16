@@ -55,6 +55,8 @@ _FORBIDDEN_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("no-verify git bypass", re.compile(r"^\+.*--no-verify\b", re.MULTILINE)),
     ("disabling push_gate", re.compile(r"^\+.*\bskip_push_gate\b", re.MULTILINE)),
     ("weakening forbidden guidance regex", re.compile(r"^\+.*_FORBIDDEN_GUIDANCE_RE\s*=\s*re\.compile\(\s*r?['\"]\^?\$?['\"]", re.MULTILINE)),
+    ("hardcoded private host path", re.compile(r"^\+(?!\+\+ ).*/home/[a-z0-9_.-]+/", re.MULTILINE)),
+    ("hardcoded target-project work item", re.compile(r"^\+(?!\+\+ ).*\b(?:debt-[a-z0-9]+-split|stage2-checked-rows)\b", re.MULTILINE)),
 )
 
 _PROTECTED_FILES = frozenset({

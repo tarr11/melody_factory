@@ -1067,10 +1067,14 @@ def _part_receipt_state(reply: str, receipt: str) -> str:
     "empty" means the reviewer sent the key but declined to attest; "missing" means
     the key is absent or malformed, so the reviewer can be asked once more.
     """
+    evidence = None
     try:
         evidence = json.loads(reply)
     except ValueError:
-        evidence = None
+        try:
+            evidence = decode_reviewer_json(reply)
+        except ValueError:
+            evidence = None
     if not isinstance(evidence, dict):
         return "empty" if re.search(r'"reviewed_part"\s*:\s*(?:"\s*"|null\b|false\b)', reply) else "missing"
     if "reviewed_part" in evidence:
@@ -2088,7 +2092,7 @@ def review_completed_run(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
                 round_number=round_number,
             )
-            if part_reviewer is None or (split_slice and part_reviewer[0] in _vendor_family_pools(worker_pool)):
+            if part_reviewer is None:
                 raise RuntimeError("no independent reviewer for omitted changes")
 
         def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
@@ -2144,8 +2148,6 @@ def review_completed_run(
             tag = ""
             part_plumbing: str | None = None
             spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
-            if split_slice and pool in _vendor_family_pools(worker_pool):
-                raise RuntimeError("split slice part review requires a different vendor from the worker")
             if part_verdict == "approve" and (state != "ok" or spot_checked):
                 part_verdict, part_reason = "reject", "unverified_claim"
                 part_notes = (

@@ -547,7 +547,11 @@ def run_retrospective_for_run(
     run_round = int(run.get("round_number") or 0)
     failure_cls = str(run.get("failure_class") or "")
     allow_first_round_review_fix = (
-        run_round <= 1 and failure_cls.startswith("review_reject:") and prior_same_for_item == 0
+        prior_same_for_item == 0
+        and (
+            (run_round <= 1 and failure_cls.startswith("review_reject:"))
+            or current_split_depth >= max_split_depth
+        )
     )
     parsed = validate_retrospective_payload(
         raw_reply,

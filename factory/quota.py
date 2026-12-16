@@ -10,7 +10,9 @@ Reads local host quota telemetry without hardcoding private paths in-tree:
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+import heapq
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -37,6 +39,80 @@ def _window_used_and_hours(
     return (float(win["used_percent"]), default_hours)
 
 
+def _iter_codex_jsonl_candidates(sessions_root: Path, *, limit: int = 25) -> list[Path]:
+    """Return up to `limit` newest *.jsonl paths using os.scandir without sorting the full tree."""
+    newest: list[tuple[float, str]] = []
+    stack = [str(sessions_root)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+                            mtime = entry.stat(follow_symlinks=False).st_mtime
+                            if len(newest) < limit:
+                                heapq.heappush(newest, (mtime, entry.path))
+                            elif mtime > newest[0][0]:
+                                heapq.heapreplace(newest, (mtime, entry.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    newest.sort(key=lambda pair: pair[0], reverse=True)
+    return [Path(p) for _, p in newest]
+
+
+def _scan_codex_rate_limits_file(path: Path, *, tail_bytes: int = 262_144) -> tuple[str, dict[str, Any], dict[str, Any] | None] | None:
+    """Find the newest `rate_limits` record in a Codex JSONL file without loading huge files into RAM."""
+    best_ts = ""
+    best_primary: dict[str, Any] | None = None
+    best_secondary: dict[str, Any] | None = None
+
+    def _consume_line(line: str) -> None:
+        nonlocal best_ts, best_primary, best_secondary
+        if '"used_percent"' not in line:
+            return
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            return
+        rl = (obj.get("payload") or {}).get("rate_limits") or {}
+        primary = rl.get("primary")
+        if isinstance(primary, dict) and primary.get("used_percent") is not None:
+            stamp = str(obj.get("timestamp") or "")
+            if stamp >= best_ts:
+                best_ts = stamp
+                best_primary = primary
+                sec = rl.get("secondary")
+                best_secondary = sec if isinstance(sec, dict) else None
+
+    try:
+        size = path.stat().st_size
+        if size > tail_bytes:
+            with path.open("rb") as fh:
+                fh.seek(size - tail_bytes)
+                chunk = fh.read(tail_bytes).decode("utf-8", errors="replace")
+            # Drop the potentially partial first line after seeking mid-file.
+            nl = chunk.find("\n")
+            if nl != -1:
+                for line in chunk[nl + 1 :].splitlines():
+                    _consume_line(line)
+            if best_primary is not None:
+                return (best_ts, best_primary, best_secondary)
+        # Small file or no rate_limits in tail: stream line-by-line (O(1) RAM).
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                _consume_line(line)
+    except OSError:
+        return None
+    if best_primary is None:
+        return None
+    return (best_ts, best_primary, best_secondary)
+
+
 def read_codex_session_quota(
     pool: PoolConfig,
     *,
@@ -49,38 +125,26 @@ def read_codex_session_quota(
     if not sessions_root.is_dir():
         return None
     ts_now = time.time() if now is None else now
-    try:
-        candidates = sorted(
-            sessions_root.rglob("*.jsonl"),
-            key=lambda p: p.stat().st_mtime,
-        )[-25:]
-    except OSError:
-        return None
+    candidates = _iter_codex_jsonl_candidates(sessions_root, limit=25)
 
     best_ts = ""
     best_primary: dict[str, Any] | None = None
     best_secondary: dict[str, Any] | None = None
+    matched_files = 0
     for path in candidates:
-        try:
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        found = _scan_codex_rate_limits_file(path)
+        if found is None:
             continue
-        for line in text.splitlines():
-            if '"used_percent"' not in line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            rl = (obj.get("payload") or {}).get("rate_limits") or {}
-            primary = rl.get("primary")
-            if isinstance(primary, dict) and primary.get("used_percent") is not None:
-                stamp = str(obj.get("timestamp") or "")
-                if stamp >= best_ts:
-                    best_ts = stamp
-                    best_primary = primary
-                    sec = rl.get("secondary")
-                    best_secondary = sec if isinstance(sec, dict) else None
+        matched_files += 1
+        stamp, primary, secondary = found
+        if stamp >= best_ts:
+            best_ts = stamp
+            best_primary = primary
+            best_secondary = secondary
+        # Candidates are ordered newest-mtime first; after inspecting 5 matching files,
+        # older transcripts cannot contain a newer live rate-limit snapshot.
+        if matched_files >= 5:
+            break
 
     if best_primary is None:
         return None
