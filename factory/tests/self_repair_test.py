@@ -221,13 +221,60 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIsNotNone(res)
         self.assertEqual(len(calls), 1)
         self.assertIn("Self-Repair Landed abc123456789", res["applied_note"])
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "0")
         # The factory_plumbing inbox event should be auto-resolved
         self.assertEqual(self.store.list_inbox_events(unresolved_only=True), [])
 
         # Re-running the same bug flag does NOT re-invoke self-repair
-        res2 = run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=fake_repair, now=2000.0)
+        res2 = run_duty_audit(disp, audit_fn=fake_audit, self_repair_fn=fake_repair, now=1001.0)
         self.assertEqual(len(calls), 1)
         self.assertIn("already self-repaired", res2["applied_note"])
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "1001.0")
+
+    def test_duty_officer_promotion_wakes_once_and_preserves_pending_recovery(self):
+        from factory.dispatcher import Dispatcher
+        from factory.duty_officer import run_duty_audit, should_run_duty_audit
+
+        disp = Dispatcher(self.cfg, self.store)
+        now = 100_000.0
+        trigger = "paused_items_without_progress"
+        self.store.upsert_item("sample-item", "Sample item", requires_spec=False)
+        self.store.update_item_state("sample-item", status="paused_diagnosis")
+        self.store.set_flag("last_duty_audit_at", str(now - 10))
+        self.assertFalse(should_run_duty_audit(self.cfg, self.store, now=now)[0])
+
+        def audit(reason, _prompt):
+            self.assertEqual(reason, trigger)
+            return json.dumps(dict(action="flag_factory_bug", item="sample-item", diagnosis="Parser stalls",
+                                   fix_scope="Repair factory/helper.py", evidence="Recorded parser failure"))
+
+        def promote(_cfg, store, record):
+            self.assertEqual(should_run_duty_audit(self.cfg, store, now=now + 1), (False, "in_flight_guard"))
+            self.assertTrue(store.get_flag("duty_activity"))
+            with store._conn:
+                store._conn.execute(
+                    "INSERT INTO self_repairs(repair_id, retro_id, item, attempt, status, commit_sha, created_at) "
+                    "VALUES('sample-repair', ?, ?, 1, 'landed', ?, ?)",
+                    (record["retro_id"], record["item"], "a" * 40, now),
+                )
+            return dict(status="landed", repair_id="sample-repair", commit_sha="a" * 40)
+
+        run_duty_audit(disp, force=True, trigger_reason_override=trigger, audit_fn=audit, self_repair_fn=promote, now=now)
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "0")
+        self.assertEqual(self.store.get_flag("duty_activity"), "")
+        self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=now + 1), (True, trigger))
+        pending, = self.store._conn.execute("SELECT * FROM self_repair_recoveries").fetchall()
+        self.assertEqual(pending["repair_id"], "sample-repair")
+        self.assertEqual(pending["status"], "awaiting_recovery")
+        self.assertEqual(self.store.list_inbox_events(unresolved_only=True)[0]["id"], pending["event_id"])
+
+        result = run_duty_audit(disp, audit_fn=audit, self_repair_fn=promote, now=now + 1)
+        self.assertIn("already self-repaired", result["applied_note"])
+        self.assertEqual(self.store._conn.execute("SELECT status FROM self_repair_recoveries").fetchone()[0],
+                         "awaiting_recovery")
+        failed, = sr.reconcile_self_repair_recoveries(self.store, now=pending["created_at"] + 1, timeout_sec=1)
+        self.assertEqual(failed["status"], "recovery_failed")
+        self.assertFalse(should_run_duty_audit(self.cfg, self.store, now=now + 2)[0])
 
     def test_duty_officer_self_repair_escalates_after_two_failures_and_skips_external(self) -> None:
         from factory.dispatcher import Dispatcher
@@ -257,6 +304,7 @@ class SelfRepairAndSplitTests(unittest.TestCase):
 
         run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=1000.0)
         self.assertEqual(calls, 1)
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "1000.0")
         needs_you = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
         self.assertEqual(len(needs_you), 0)
 

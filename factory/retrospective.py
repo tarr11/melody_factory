@@ -646,6 +646,7 @@ def run_retrospective_for_run(
         retro_row = dict(store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone())
         sr = sr_caller(config, store, retro_row, quotas=quotas, now=ts)
         if sr.get("status") == "landed":
+            store.set_flag("last_duty_audit_at", "0")
             from .retrospective_split import reconcile_repair_tx
 
             with store.review_application():

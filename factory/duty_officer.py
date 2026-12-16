@@ -51,6 +51,7 @@ STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
 IN_FLIGHT_GUARD_SEC: float = 1020.0          # 17 minutes overlap guard (> 900s CLI timeout)
 FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
+SELF_REPAIR_WAKEUP = "factory_self_repair_promoted"
 
 
 @dataclass(frozen=True)
@@ -136,10 +137,14 @@ def should_run_duty_audit(
     if route_in_flight(store):
         return (False, "flat_replacement_in_progress")
 
+    last_raw = store.get_flag("last_duty_audit_at")
+    wakeup = last_raw == "0"
+    last_audit = json.loads(store.get_flag("last_duty_audit_json") or "{}") if wakeup else {}
     started_raw = store.get_flag("last_duty_audit_started_at")
     if started_raw:
         try:
-            completed = float(store.get_flag("last_duty_audit_at") or 0)
+            # A promotion resets the cooldown, but a later audit reservation still owns the slot.
+            completed = float(last_audit.get("at", 0) if wakeup else last_raw or 0)
             if float(started_raw) > completed and (ts - float(started_raw)) < IN_FLIGHT_GUARD_SEC:
                 return (False, "in_flight_guard")
         except ValueError:
@@ -148,7 +153,12 @@ def should_run_duty_audit(
     if abandoned_route(store, now=ts):
         return (True, FLAT_REPLACEMENT_RECOVERY)
 
-    last_raw = store.get_flag("last_duty_audit_at")
+    if wakeup:
+        # Keep the original trigger identity for the Duty repair's item-scoped attempt budget.
+        if (last_audit.get("self_repair") or {}).get("status") == "landed":
+            return True, last_audit.get("trigger") or SELF_REPAIR_WAKEUP
+        return True, SELF_REPAIR_WAKEUP
+
     since_last = float("inf")
     if last_raw:
         try:
@@ -447,7 +457,8 @@ def run_duty_audit(
     cfg: FactoryConfig = dispatcher.config
     store: FactoryStore = dispatcher.store
     router: BanditRouter = dispatcher.router
-    ts = time.time() if now is None else now
+    wall_start = time.time()
+    ts = wall_start if now is None else now
 
     if audit_fn is None and not cfg.reviewer_commands:
         return None
@@ -485,6 +496,21 @@ def run_duty_audit(
     activity = json.dumps({"item": "_fleet", "title": "Factory progress", "kind": "duty_audit",
         "started_at": t0, "pid": os.getpid(), "proc_start_ticks": read_proc_start_ticks(os.getpid())})
     store.set_flag("duty_activity", activity)
+
+    def finish(payload, *, promoted=False):
+        with store.review_application():
+            wakeup = store._conn.execute(
+                "SELECT 1 FROM factory_flags WHERE key='last_duty_audit_at' AND value='0' AND updated_at>=?",
+                (wall_start,),
+            ).fetchone()
+            store.set_flag("last_duty_audit_json", json.dumps(payload, sort_keys=True))
+            if promoted:
+                store.set_flag("last_duty_audit_at", "0")
+            elif not wakeup:
+                store.set_flag("last_duty_audit_at", str(ts))
+            if store.get_flag("duty_activity") == activity:
+                store.set_flag("duty_activity", "")
+
     try:
         if recovery is not None:
             (item, event_id, review_id, ruling_id), guidance, diagnosed_revision = recovery
@@ -555,10 +581,7 @@ def run_duty_audit(
             "diagnosis": f"Duty Officer audit failed: {exc}",
             "evidence": "",
         }
-        store.set_flag("last_duty_audit_json", json.dumps(err_payload, sort_keys=True))
-        store.set_flag("last_duty_audit_at", str(ts))
-        if store.get_flag("duty_activity") == activity:
-            store.set_flag("duty_activity", "")
+        finish(err_payload)
         return err_payload
 
     dur = max(0.1, time.time() - t0)
@@ -851,8 +874,5 @@ def run_duty_audit(
         "applied_note": applied_note,
         "self_repair": self_repair_result,
     }
-    store.set_flag("last_duty_audit_json", json.dumps(result_payload, sort_keys=True))
-    store.set_flag("last_duty_audit_at", str(ts))
-    if store.get_flag("duty_activity") == activity:
-        store.set_flag("duty_activity", "")
+    finish(result_payload, promoted=(self_repair_result or {}).get("status") == "landed")
     return result_payload

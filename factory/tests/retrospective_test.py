@@ -4,6 +4,8 @@ import tempfile
 import unittest
 
 from factory.config import FactoryConfig
+from factory.dispatcher import Dispatcher
+from factory.duty_officer import SELF_REPAIR_WAKEUP, run_duty_audit, should_run_duty_audit
 from factory.state import FactoryStore
 from factory import retrospective as retro
 from factory.worker import write_worker_brief
@@ -140,6 +142,30 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertEqual(row.status, "paused_diagnosis")
         events = self.store.list_inbox_events(unresolved_only=True)
         self.assertTrue(any("Retrospective stopped retries" in e["summary"] for e in events))
+
+    def test_retrospective_promotion_wakes_duty_after_an_in_flight_audit_finishes(self):
+        self._record_failed_run("sample-run", 1, failure_class="worker_exit:1")
+        run = retro.needs_retrospective(self.store, "item-1")
+        disp = Dispatcher(self.cfg, self.store)
+        now = 100_000.0
+        self.store.set_flag("last_duty_audit_at", str(now - 10))
+
+        def audit(*_):
+            rec = retro.run_retrospective_for_run(
+                self.cfg, self.store, run,
+                invoke=lambda *_, **__: (_sample_retro_json(disposition="factory_or_harness_fix"), "claude", "opus"),
+                self_repair_fn=lambda *_, **__: dict(status="landed", commit_sha="b" * 40),
+            )
+            self.assertEqual(rec["self_repair"]["status"], "landed")
+            self.assertEqual(self.store.get_flag("last_duty_audit_at"), "0")
+            self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=now + 1), (False, "in_flight_guard"))
+            return json.dumps(dict(action="healthy", diagnosis="Audit complete"))
+
+        self.assertEqual(run_duty_audit(disp, force=True, audit_fn=audit, now=now)["action"], "healthy")
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "0")
+        self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=now + 1), (True, SELF_REPAIR_WAKEUP))
+        self.store.set_flag("last_duty_audit_started_at", str(now + 1))
+        self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=now + 2), (False, "in_flight_guard"))
 
     def test_compact_versioned_chord_diff_replaces_copied_lines_with_delta(self):
         import subprocess

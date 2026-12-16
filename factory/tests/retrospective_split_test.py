@@ -609,26 +609,29 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 count = len(drafts)
                 self.assertIn("at least 2, ordered" if count <= 3 else "JSON targeted edits", prompt)
                 scope = patches[0]["scope"]
-                scope.update(changed_paths=[p for p in sources if count > 3 or p not in ("constructor.rs", "registration.rs")],
-                             owners=["owner.rs::build"], tests=["check.rs::check must run and pass"],
+                scope.update(changed_paths=[p for p in sources if p not in ("constructor.rs", "check.rs")],
+                             owners=["owner.rs::build"], tests=["Run the exact check test"],
                              split_recommendation="All build callers must adopt the new argument together.")
                 scope["callers"] = [p for p in scope["changed_paths"] if p != "owner.rs"]
-                reply = {"patches": (patches[:1] if count == 1 else patches[:5] if count <= 3 else patches),
+                reply = {"patches": (patches[:1] if count == 1 else [patches[1], patches[0], *patches[2:5]]),
                          "final_tests": [{"package": "sample", "harness": "lib", "name": "check"}]}
                 if count > 3:
+                    scope["estimated_diff_chars"] = 200_000
                     reply = dict(source_digest=re.search(r"with source_digest ([a-f0-9]{64})", prompt)[1],
                                  patch_updates=[patches[0], *patches[5:]], patch_order=[p["item"] for p in patches])
             else:
                 if interrupt_review:
                     raise RuntimeError("simulated reviewer outage")
                 receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
-                self.assertIn("registrations and required tests against pinned source", prompt)
+                self.assertIn("no circular dependencies or reliance on a later patch", prompt)
                 payload = json.loads(prompt.splitlines()[-1])
-                required = {p.name for p in kwargs["worktree_path"].glob("*.rs") if "build()" in p.read_text()}
-                self.assertEqual(required, set(sources))
-                complete = required <= set(payload["patches"][0]["scope"]["changed_paths"])
-                self.assertEqual("Advisory for sample-0" in prompt, complete)
-                reply = dict(verdict="approve" if complete else "reject", receipt=receipt, notes="Assign missing caller")
+                foundation = next(p for p in payload["patches"] if p["item"] == "sample-0")
+                self.assertEqual(set(sources) - set(foundation["scope"]["changed_paths"]), {"constructor.rs", "check.rs"})
+                ordered = payload["patches"][0]["item"] == "sample-0"
+                self.assertEqual("Advisory for sample-0" in prompt, ordered)
+                reply = dict(verdict="approve" if ordered else "reject", receipt=receipt,
+                             notes="Foundation checkpoint precedes its dependents." if ordered else
+                                   "Move the foundation checkpoint before its dependents.")
             return kwargs["selected"][0], "sample", "high", json.dumps(reply)
 
         with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
@@ -640,11 +643,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertIn(occupancy, drafts[-1])
 
             def audit(_, prompt):
-                for evidence in (occupancy, '"distinct_paths": 24', '"estimated_diff_chars": 199995', "Assign missing caller",
+                for evidence in (occupancy, '"distinct_paths": 24', '"estimated_diff_chars": 199995', "Move the foundation checkpoint",
                                  "footprint: 1 distinct paths", "'reviewer_rejected_plan': 2"):
                     self.assertIn(evidence, prompt)
                 return json.dumps(dict(action="route_flat_replacement", item=key[0], event_id=event,
-                                       review_id=review, ruling_id=ruling, fix_scope="Assign callers to the sixth patch."))
+                                       review_id=review, ruling_id=ruling, fix_scope="Put the foundation checkpoint first."))
 
             interrupt_review = True
             result = run_duty_audit(self.dispatcher, quotas=self.quotas, force=True, audit_fn=audit)
@@ -659,7 +662,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "simulated restart"):
                     route(self.dispatcher, *key, quotas=self.quotas)
             self.assertEqual(list_revisions(self.store, *key)[-1]["verdict"], "approve")
-            self.assertIn("Assign callers to the sixth patch.", drafts[-1])
+            self.assertIn("Put the foundation checkpoint first.", drafts[-1])
             self.assertEqual(route(self.dispatcher, *key), [p["item"] for p in patches])
             self.assertEqual(len(drafts), 4)
             self.assertEqual(self.eligible(), [patches[0]["item"]])
@@ -719,11 +722,18 @@ class RetrospectiveSplitTests(unittest.TestCase):
             pool = kwargs["selected"][0]
             pools.append(pool)
             if kwargs["suffix"].startswith("_draft"):
+                self.assertIn("primary ownership cut", prompt)
+                self.assertIn("directly affected callers and tests surfaced by the workspace build/typechecker gate", prompt)
+                self.assertIn("every upheld review/Chair finding", prompt)
                 reply = draft
             else:
                 self.assertIn("Independently verify", prompt)
+                self.assertIn("ordered, independently verifiable checkpoints", prompt)
+                self.assertIn("coverage of the parent spec and every upheld review/Chair finding", prompt)
+                self.assertIn("exact final tests, and intact pins, recovery SHA, serial prerequisites and downstream holds", prompt)
+                self.assertIn("Do not reject solely because an incidental caller file, constructor call site or exact test-harness path", prompt)
                 receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
-                reply = {"verdict": "approve", "notes": "Traced both imports and the callers to buildable patches.",
+                reply = {"verdict": "approve", "notes": "Verified that both import edges have buildable checkpoints.",
                          "receipt": receipt_override or receipt}
                 scopes.append(prompt)
             return pool, "planner", "high", json.dumps(reply)
@@ -748,6 +758,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertIn(scope["split_recommendation"], warnings[0])
         scope.update(changed_paths=paths, estimated_diff_chars=199_999)
         self.assertEqual(_plan_choices(draft["patches"], 2), [])
+        with self.assertRaisesRegex(ValueError, "cover every upheld finding"):
+            _plan_choices([first_patch, {**second_patch, "findings": [1]}], 2)
         receipt_override = "stale"
         self.assertEqual(audit()["action"], "flat_replacement_deferred")
         self.assertEqual(self.eligible(), [])
@@ -772,6 +784,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/master", newer)
         run = self.dispatcher.dispatch_one("opaque-ids", base_sha=base, quotas=self.quotas,
                                            launcher=lambda *_: (4100, 4100))
+        for clause in ("planned path list represents the primary ownership cut", "callers and tests surfaced",
+                       "workspace build/typechecker gate", "Independent cold code review", "lossless raw diff parts",
+                       "bound receipts", "Exact passing tests", "independent parent completion review"):
+            self.assertIn(clause, run.worker_packet)
         self.assertEqual(self.store.get_run(run.run_id)["base_sha"], base)
         self.git("checkout", "--detach", base)
         over = self.commit("compiler.rs", "fn oversized() {}\n" + " // large\n" * 23_000)
