@@ -104,3 +104,15 @@ class DispatchConfigRefreshTests(unittest.TestCase):
             from factory.cli import build_parser
             args = build_parser().parse_args(command[3:])
             self.assertEqual((args.command, args.max_ticks, args.state_db), ("daemon", 2, options[-1]))
+
+    def test_daemon_reloads_when_a_detached_role_promotes_factory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            options = ["--config", str(self.write_config(root)), "--state-db", str(root / "override.db")]
+            with (patch("factory.split_review._factory_revision", side_effect=["before", "after"]),
+                  patch("factory.cli.Dispatcher.tick", return_value=TickSummary((), None, (), 0)) as tick,
+                  patch("factory.cli.time.sleep"), patch("factory.cli.os.execv", side_effect=SystemExit) as restart,
+                  self.assertRaises(SystemExit)):
+                main([*options, "daemon", "--max-ticks", "2"])
+            tick.assert_called_once()
+            self.assertEqual(restart.call_args.args[1][-2:], ["--max-ticks", "1"])

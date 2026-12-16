@@ -7,8 +7,11 @@ import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
+import sys
 import tempfile
+import textwrap
 import time
 import unittest
 from unittest.mock import patch
@@ -17,6 +20,7 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
+from factory.duty_officer import run_duty_audit
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain
 from factory.reviewer import review_completed_run
@@ -26,6 +30,7 @@ from factory.split_review import (
     split_review_in_flight,
 )
 from factory.split_review_cargo import WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks
+from factory.split_review_handoff import drain_in_progress
 from factory.state import FactoryStore
 
 
@@ -842,6 +847,173 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertFalse(self.store.list_reviews(item=PARENT))
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
+
+    def test_promotion_drains_a_reviewer_launched_without_revision_checks(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        cases = tuple(f"closure::case_{number:03}" for number in range(129))
+        self.reject_for_execution(head, cases=cases)
+        prior, = self.store.list_reviews(item=PARENT)
+        spec = self.spec.spec_sha256
+        run_dir = self.cfg.runs_dir / f"split-review-{spec}-{head}-after-{prior['id']}"
+        logs = run_dir / "cargo-logs"
+        logs.mkdir(parents=True)
+        checkout = run_dir / ".claude" / "worktrees" / run_dir.name
+        checkout.parent.mkdir(parents=True)
+        self.git("worktree", "add", "--detach", str(checkout), head)
+        root = self.repo.parent / "factory-checkout"
+        self.git("worktree", "add", "--detach", str(root), self.master)
+        (root / "factory").mkdir()
+        (root / "factory" / "__init__.py").touch()
+        # Emulate the old CLI: it holds the inherited flock and submits each
+        # exact test separately in a blocking subprocess with a step log.
+        (root / "factory" / "cli.py").write_text(textwrap.dedent(f"""\
+            import os
+            from pathlib import Path
+            import subprocess
+            import sys
+
+            os.set_inheritable(int(sys.argv[-1]), False)
+            for step, case in enumerate({cases[:2]!r}, 1):
+                with (Path({str(logs)!r}) / f"step-{{step}}.log").open("wb") as out:
+                    subprocess.run([sys.executable, "-B", {str(root / "cargo_client.py")!r}, case],
+                                   cwd={str(checkout)!r}, stdout=out, stderr=out, check=True)
+            """))
+        release = root / "finish-cargo"
+        finished = root / "finished-cargo"
+        (root / "cargo_client.py").write_text(textwrap.dedent(f"""\
+            from pathlib import Path
+            import sys
+            import time
+
+            print("test " + sys.argv[1] + " ... ok", flush=True)
+            while not Path({str(release)!r}).exists():
+                time.sleep(0.01)
+            Path({str(finished)!r}).touch()
+            """))
+
+        def wait_for(predicate):
+            deadline = time.monotonic() + 5
+            while not predicate():
+                self.assertLess(time.monotonic(), deadline, "Detached review did not reach expected state")
+                time.sleep(0.01)
+
+        with _claim_path(self.store).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            legacy = subprocess.Popen(
+                [sys.executable, "-B", "-m", "factory.cli", "--state-db", str(self.store.db_path),
+                 "review-split", "--parent", PARENT, "--landed-sha", head, "--claim-fd", str(lock.fileno())],
+                cwd=root, env={**os.environ, "PYTHONPATH": str(root)}, pass_fds=(lock.fileno(),),
+                start_new_session=True,
+            )
+
+        def cleanup():
+            release.touch()
+            if legacy.poll() is None:
+                os.killpg(legacy.pid, signal.SIGKILL)
+                legacy.wait(timeout=5)
+
+        self.addCleanup(cleanup)
+        first_log = logs / "step-1.log"
+        wait_for(lambda: first_log.exists() and cases[0] in first_log.read_text())
+        self.assertTrue(split_review_in_flight(self.store))
+        runner = root / "replacement-cargo"
+        cfg = replace(self.cfg, cargo_runner=runner)
+        dispatcher = Dispatcher(cfg, self.store)
+        commands, stages = [], []
+        real_run = subprocess.run
+        fingerprint = _capture_fingerprint(self.repo)
+
+        def promote(*_):
+            self.git("-C", str(root), "commit", "--allow-empty", "-m", "Promote Factory")
+            return {"status": "landed", "commit_sha": self.git("-C", str(root), "rev-parse", "HEAD")}
+
+        def batch(argv, **kwargs):
+            if argv[0] != str(runner):
+                return real_run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            self.assertEqual(args, ("test", "--no-fail-fast", "--", "--exact", *cases[1:]))
+            self.assertTrue(split_review_in_flight(self.store))
+            self.assertEqual(self.git("-C", str(kwargs["cwd"]), "rev-parse", "HEAD"), head)
+            self.cargo_receipt("batch", head, fingerprint, args, checkout=kwargs["cwd"])
+            for case in cases[1:]:
+                kwargs["stdout"].write(f"test {case} ... ok\n".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        def approve(**kwargs):
+            stages.append(kwargs["suffix"])
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn("Complete changed paths (28)", prompt)
+            self.assertIn(f"Sealed spec SHA-256: {spec}", prompt)
+            self.assertIn(f"Landed SHA: {head}", prompt)
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none", "notes": "Verified the pinned change.",
+            })
+
+        with (patch("factory.split_review._FACTORY_ROOT", root),
+              patch("factory.cli.load_config", return_value=cfg),
+              patch("factory.split_review_cargo.subprocess.run", side_effect=batch),
+              patch("factory.split_review._invoke_one_cli_reviewer", side_effect=approve),
+              patch("factory.split_review.launch_claimed_role", return_value=True) as launch):
+            run_duty_audit(dispatcher, force=True, self_repair_fn=promote, audit_fn=lambda *_: json.dumps({
+                "action": "flag_factory_bug", "item": PARENT, "diagnosis": "Legacy reviewer keeps the claim",
+                "fix_scope": "Recover split-review claims after promotion.",
+            }))
+            incident, = [ev for ev in self.store.list_inbox_events(unresolved_only=True)
+                         if ev["summary"].startswith("Duty Officer flagged Factory bug")]
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+            self.assertTrue(drain_in_progress(self.store))
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+            self.assertIsNone(legacy.poll())
+            self.assertFalse(finished.exists())
+            launch.assert_not_called()
+
+            # The independent runner retains evidence even when the reviewer
+            # never returns from wait() to rename its local step log.
+            legacy_args = ("test", cases[0], "--no-fail-fast", "--", "--exact")
+            receipt = self.cargo_receipt("legacy", head, fingerprint, legacy_args, checkout=checkout)
+            evidence = self.cfg.cargo_offload_dir / "jobs" / "caller" / "legacy" / "evidence.log"
+            evidence.parent.mkdir(parents=True)
+            evidence.write_bytes(first_log.read_bytes())
+            retained = receipt.read_bytes()
+            release.touch()
+            wait_for(finished.exists)
+
+            def retired():
+                schedule_split_review(dispatcher, config_path=None)
+                return legacy.poll() is not None
+
+            wait_for(retired)
+            self.assertEqual(legacy.returncode, -signal.SIGKILL)
+            self.assertFalse((logs / "step-2.log").exists())
+            self.assertIn(incident["id"], {ev["id"] for ev in self.store.list_inbox_events(unresolved_only=True)})
+            if not launch.called:
+                self.assertTrue(schedule_split_review(dispatcher, config_path=None))
+            launch.assert_called_once()
+            launch_args = launch.call_args.args[-1]
+            self.assertEqual(launch_args, ["review-split", "--parent", PARENT, "--landed-sha", head,
+                                           "--factory-revision", _factory_revision(), "--spec-sha", spec])
+            fd = os.open(_claim_path(self.store), os.O_WRONLY)
+            self.assertEqual(main([*launch_args[:-1], "0" * 64, "--claim-fd", str(fd)]), 0)
+            self.assertIn(incident["id"], {ev["id"] for ev in self.store.list_inbox_events(unresolved_only=True)})
+            self.assertEqual(commands, [])
+            fd = os.open(_claim_path(self.store), os.O_WRONLY)
+            self.assertEqual(main([*launch_args, "--claim-fd", str(fd)]), 0)
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+            launch.assert_called_once()
+
+        self.assertEqual(receipt.read_bytes(), retained)
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(stages, ["_execution-evidence", "_part-1", "_part-2", "_full-spec"])
+        verdict = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(set(verdict["reviewed_files"]),
+                         set(self.git("diff", "--name-only", self.master, head).splitlines()))
+        self.assertEqual(len(verdict["reviewed_files"]), 28)
+        self.assertEqual({result["job"] for result in verdict["cargo_results"]}, {"legacy", "batch"})
+        closed = next(ev for ev in self.store.list_inbox_events() if ev["id"] == incident["id"])
+        self.assertEqual(closed["resolution"], "Replacement claimed sealed split review")
 
     def check_execution_receipts(self, *, legacy):
         _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10) if legacy else (1, 1, 1))

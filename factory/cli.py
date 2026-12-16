@@ -129,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     split_review_p.add_argument("--parent", required=True)
     split_review_p.add_argument("--landed-sha", required=True)
     split_review_p.add_argument("--factory-revision")
+    split_review_p.add_argument("--spec-sha")
     split_review_p.add_argument("--claim-fd", type=int, required=True)
 
     replay_split_p = sub.add_parser("replay-split-rejection", help="Record a saved independent split-review rejection")
@@ -230,6 +231,12 @@ def main(argv: list[str] | None = None) -> int:
 
     resolved_cfg_path = Path(args.config).resolve() if args.config else cfg._source_path
     if args.command == "daemon":
+        from .split_review import _factory_revision
+
+        try:
+            loaded_revision = _factory_revision()
+        except (OSError, subprocess.SubprocessError):
+            loaded_revision = None
         ticks = 0
         while args.max_ticks <= 0 or ticks < args.max_ticks:
             if ticks:
@@ -251,6 +258,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.max_ticks > 0 and ticks >= args.max_ticks:
                 break
             time.sleep(max(1.0, args.interval_sec))
+            if not restart and loaded_revision is not None:
+                try:
+                    restart = _factory_revision() != loaded_revision
+                except (OSError, subprocess.SubprocessError):
+                    pass
             if restart:
                 command = [sys.executable, "-m", "factory.cli", *(sys.argv[1:] if argv is None else argv)]
                 if args.max_ticks > 0:
@@ -527,7 +539,7 @@ def main(argv: list[str] | None = None) -> int:
             from .split_review import run_claimed_split_review
 
             run_claimed_split_review(dispatcher, args.parent, args.landed_sha, args.claim_fd,
-                                     factory_revision=args.factory_revision)
+                                     factory_revision=args.factory_revision, spec_sha=args.spec_sha)
             return 0
 
         if args.command == "replay-split-rejection":

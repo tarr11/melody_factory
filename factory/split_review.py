@@ -32,6 +32,10 @@ from .split_review_cargo import (
     _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
     missing_cargo_checks, missing_test_cases, required_cargo_checks,
 )
+from .split_review_handoff import (
+    STAGE, ReviewTarget, claim_path as _claim_path, drain_in_progress, drain_legacy_cargo, find_holder,
+    reconcile_incidents,
+)
 from .state import FactoryStore, dispatch_lock
 from .usage import unwrap_cli_output_and_usage
 from .worker import file_claim_held, launch_claimed_role
@@ -39,7 +43,6 @@ from .worker import file_claim_held, launch_claimed_role
 if TYPE_CHECKING:
     from .dispatcher import Dispatcher
 
-STAGE = "split_completion_review"
 RETRY_DELAY_SEC = 300
 PART_LIMIT = 64_000
 _DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
@@ -52,10 +55,6 @@ class FactoryRevisionChanged(RuntimeError):
 
 def _factory_revision() -> str:
     return _git(_FACTORY_ROOT, "rev-parse", "--verify", "HEAD").decode().strip()
-
-
-def _claim_path(store: FactoryStore) -> Path:
-    return store.db_path.with_name(store.db_path.name + ".split-review.lock")
 
 
 def split_review_in_flight(store: FactoryStore) -> bool:
@@ -168,17 +167,70 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
 
 def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, now: float | None = None) -> bool:
     """Reconcile persisted landings each tick, including after a dispatcher restart."""
+    store = dispatcher.store
+    now = time.time() if now is None else now
     try:
-        ready = next(_pending(dispatcher, time.time() if now is None else now), None)
-        if ready is None:
-            return False
-        parent, chain, _ = ready
-        return launch_claimed_role(dispatcher.config, config_path, _claim_path(dispatcher.store),
-                                   ["review-split", "--parent", parent.item, "--landed-sha", chain[-1][1],
-                                    "--factory-revision", _factory_revision()])
+        coordination = _claim_path(store).with_suffix(".supervisor.lock")
+        with coordination.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            if drain_in_progress(store):
+                drain_legacy_cargo(store, _FACTORY_ROOT)
+            incidents = reconcile_incidents(store)
+            if split_review_in_flight(store):
+                if not drain_in_progress(store) and (holder := find_holder(store, _FACTORY_ROOT)):
+                    if holder.revision is None:
+                        ready = next(_pending(dispatcher, now, parent_id=holder.parent), None)
+                        if ready and (target := _review_target(ready)).head == holder.head:
+                            drain_legacy_cargo(store, _FACTORY_ROOT, holder=holder, target=target,
+                                               runs=dispatcher.config.effective_runs_dir)
+                return False
+            ready = None
+            for target in incidents:
+                candidate = next(_pending(dispatcher, now, parent_id=target.parent), None)
+                if candidate and _review_target(candidate) == target:
+                    ready = candidate
+                    break
+            if ready is None:
+                ready = next(_pending(dispatcher, now), None)
+            if ready is None:
+                return False
+            target = _review_target(ready)
+            args = ["review-split", "--parent", target.parent, "--landed-sha", target.head,
+                    "--factory-revision", _factory_revision()]
+            if target in incidents:
+                args.extend(["--spec-sha", target.spec])
+            return launch_claimed_role(dispatcher.config, config_path, _claim_path(store), args)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"warning: split review launch failed: {exc}", file=sys.stderr, flush=True)
         return False
+
+
+def _review_target(ready) -> ReviewTarget:
+    parent, chain, prior = ready
+    return ReviewTarget(parent.item, parent.spec_sha256, chain[-1][1], prior["id"] if prior else 0)
+
+
+def promotion_review_target(dispatcher: Dispatcher, parent_id: str) -> ReviewTarget | None:
+    """Snapshot the review a Duty repair is meant to unblock before promoting it."""
+    store = dispatcher.store
+    if not parent_id or not split_review_in_flight(store):
+        return None
+    holder = find_holder(store, _FACTORY_ROOT)
+    if not holder or holder.parent != parent_id:
+        return None
+    parent, split = store.get_item(parent_id), get_split(store, parent_id)
+    chain = landed_chain(store, dispatcher.config.repo_root, parent_id)
+    if (not parent or not split or split["completion_review_json"]
+            or parent.spec_sha256 != split["spec_sha"] or not chain or chain[-1][1] != holder.head):
+        return None
+    prior = store._conn.execute(
+        "SELECT MAX(id) FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=?",
+        (parent_id, STAGE, parent.spec_sha256, holder.head),
+    ).fetchone()[0]
+    return ReviewTarget(parent_id, parent.spec_sha256, holder.head, prior or 0)
 
 
 def _gate_ranges(store, repo, chain):
@@ -697,6 +749,7 @@ def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
 
 def run_claimed_split_review(
     dispatcher: Dispatcher, parent_id: str, landed_sha: str, claim_fd: int, *, factory_revision: str | None = None,
+    spec_sha: str | None = None,
 ) -> None:
     store = dispatcher.store
     with os.fdopen(claim_fd, "a") as lock:
@@ -719,14 +772,17 @@ def run_claimed_split_review(
                 print(f"Yielding split review {parent_id} at {landed_sha}: {exc}", file=sys.stderr, flush=True)
                 return
             target = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
-        if target is None:
-            return
+            if target is None:
+                return
+            pin = _review_target(target)
+            if pin.head != landed_sha or (spec_sha is not None and pin.spec != spec_sha):
+                return
+            if spec_sha is not None:
+                verify_untouched_spec(pin.spec, target[0].spec_text)
+                reconcile_incidents(store, resumed=pin)
         parent, chain, prior = target
         spec, head = parent.spec_sha256, chain[-1][1]
-        if head != landed_sha:
-            return
-        suffix = f"-after-{prior['id']}" if prior else ""
-        run_dir = dispatcher.config.effective_runs_dir / f"split-review-{spec}-{head}{suffix}"
+        run_dir = pin.run_dir(dispatcher.config.effective_runs_dir)
         unavailable = f"Split completion review unavailable at {head}"
         try:
             run_dir.mkdir(parents=True, exist_ok=True)

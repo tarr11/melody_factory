@@ -587,6 +587,10 @@ def run_duty_audit(
             if already_handled:
                 applied_note = f"[Factory Bug already self-repaired or staged ({bug_key})] {decision.diagnosis}"
             elif attempts_so_far < MAX_SELF_REPAIR_ATTEMPTS:
+                from .split_review import promotion_review_target
+                from .split_review_handoff import track_incident
+
+                review_target = promotion_review_target(dispatcher, decision.item)
                 retro_record = {
                     "retro_id": bug_key,
                     "item": decision.item or "_fleet",
@@ -613,11 +617,10 @@ def run_duty_audit(
                 if r_status == "landed":
                     applied_note = f"[Factory Bug -> Self-Repair Landed {r_sha}] {decision.diagnosis}"
                     if event_id is not None:
-                        with store._conn:
-                            store._conn.execute(
-                                "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? WHERE id=?",
-                                (f"duty_self_repair_landed:{r_sha or bug_key}", ts, event_id),
-                            )
+                        if review_target is not None:
+                            track_incident(store, review_target, event_id=event_id)
+                        else:
+                            store.resolve_inbox_event(event_id, f"duty_self_repair_landed:{r_sha or bug_key}", now=ts)
                 elif r_status == "staged":
                     applied_note = f"[Factory Bug -> Self-Repair Staged {r_sha} for promotion] {decision.diagnosis}"
                     store.add_inbox_event(
