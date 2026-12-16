@@ -44,7 +44,106 @@ CREATE TABLE IF NOT EXISTS self_repairs (
     finished_at REAL
 );
 CREATE INDEX IF NOT EXISTS self_repairs_retro_idx ON self_repairs(retro_id, created_at);
+CREATE TABLE IF NOT EXISTS self_repair_recoveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    repair_id TEXT NOT NULL,
+    event_id INTEGER,
+    item TEXT NOT NULL,
+    baseline_status TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'awaiting_recovery',
+    created_at REAL NOT NULL,
+    resolved_at REAL
+);
+CREATE INDEX IF NOT EXISTS self_repair_recoveries_status_idx ON self_repair_recoveries(status, created_at);
 """
+
+RECOVERY_TIMEOUT_SEC = 1800.0
+
+
+def ensure_recovery_table(store: FactoryStore) -> None:
+    store._conn.executescript(SELF_REPAIR_SCHEMA)
+
+
+def record_pending_recovery(
+    store: FactoryStore,
+    *,
+    repair_id: str,
+    event_id: int | None,
+    item: str,
+    baseline_status: str,
+    commit_sha: str,
+    now: float | None = None,
+) -> int:
+    """Record a promoted self-repair that still needs live-tick recovery proof before closing its incident."""
+    ensure_recovery_table(store)
+    ts = time.time() if now is None else now
+    with store._conn:
+        cur = store._conn.execute(
+            """INSERT INTO self_repair_recoveries(
+                   repair_id, event_id, item, baseline_status, commit_sha, status, created_at
+               ) VALUES (?,?,?,?,?,'awaiting_recovery',?)""",
+            (repair_id, event_id, item, baseline_status, commit_sha, ts),
+        )
+    return int(cur.lastrowid or 0)
+
+
+def reconcile_self_repair_recoveries(
+    store: FactoryStore,
+    *,
+    now: float | None = None,
+    timeout_sec: float = RECOVERY_TIMEOUT_SEC,
+) -> list[dict[str, Any]]:
+    """Verify whether promoted self-repairs actually unblocked their target item on live state."""
+    ensure_recovery_table(store)
+    ts = time.time() if now is None else now
+    pending = store._conn.execute(
+        "SELECT * FROM self_repair_recoveries WHERE status='awaiting_recovery' ORDER BY id ASC"
+    ).fetchall()
+    outcomes: list[dict[str, Any]] = []
+    for rec in pending:
+        item = str(rec["item"])
+        row = store.get_item(item)
+        recovered = False
+        if row is not None:
+            if row.status in {"running", "reviewing", "ready_to_land", "landed"}:
+                recovered = True
+            elif row.status != str(rec["baseline_status"]):
+                recovered = True
+            else:
+                # Check if a flat replacement plan or a new child run started after promotion.
+                has_plan = store._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='flat_split_plans'"
+                ).fetchone()
+                if has_plan and store._conn.execute(
+                    "SELECT 1 FROM flat_split_plans WHERE item=?", (item,)
+                ).fetchone():
+                    recovered = True
+                elif store._conn.execute(
+                    "SELECT 1 FROM runs WHERE item=? AND started_at > ? LIMIT 1",
+                    (item, float(rec["created_at"])),
+                ).fetchone():
+                    recovered = True
+        if recovered:
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE self_repair_recoveries SET status='recovered', resolved_at=? WHERE id=?",
+                    (ts, rec["id"]),
+                )
+                if rec["event_id"] is not None:
+                    store._conn.execute(
+                        "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? WHERE id=? AND resolved=0",
+                        (f"duty_self_repair_recovered:{str(rec['commit_sha'])[:12]}", ts, int(rec["event_id"])),
+                    )
+            outcomes.append({"id": rec["id"], "item": item, "status": "recovered"})
+        elif ts - float(rec["created_at"]) >= timeout_sec:
+            with store._conn:
+                store._conn.execute(
+                    "UPDATE self_repair_recoveries SET status='recovery_failed', resolved_at=? WHERE id=?",
+                    (ts, rec["id"]),
+                )
+            outcomes.append({"id": rec["id"], "item": item, "status": "recovery_failed"})
+    return outcomes
 
 MAX_SELF_REPAIR_FILES = 12
 MAX_SELF_REPAIR_DIFF_CHARS = 80_000

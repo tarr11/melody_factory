@@ -325,6 +325,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "factory_repo_root": "/tmp/factory",
             "trigger_reason": "periodic_90m_audit",
             "base_sha": "deadbeef",
+            "recurrence_rule_text": "Recurrence rule generated from validator.",
         }
         for p in files:
             rendered = render_prompt(p.stem, **sample_vars)

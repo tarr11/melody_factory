@@ -201,10 +201,21 @@ def should_run_duty_audit(
         return (False, "no_active_work")
 
     # 2. Zero landings in the last 3 hours while work is active
-    landed_recently = any(
-        it.status == "landed" and (ts - float(it.updated_at or 0.0)) < STALL_LANDING_WINDOW_SEC
-        for it in items
-    )
+    # Count real product landings from `landings` (not cumulative review status flips on work_items).
+    has_landings_table = store._conn.execute("SELECT 1 FROM landings LIMIT 1").fetchone() is not None
+    if has_landings_table:
+        landed_recently = (
+            store._conn.execute(
+                "SELECT 1 FROM landings WHERE gate_exit_code = 0 AND landed_sha IS NOT NULL AND created_at > ? LIMIT 1",
+                (ts - STALL_LANDING_WINDOW_SEC,),
+            ).fetchone()
+            is not None
+        )
+    else:
+        landed_recently = any(
+            it.status == "landed" and (ts - float(it.updated_at or 0.0)) < STALL_LANDING_WINDOW_SEC
+            for it in items
+        )
     if not landed_recently and since_last >= STALL_MIN_RECHECK_SEC:
         return (True, "zero_landings_in_3h")
 
@@ -381,10 +392,19 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
         return False, "Deferred escalation: dispatcher tick is busy"
 
 
-def _duty_bug_key(diagnosis: str, fix_scope: str) -> str:
-    """Stable deduplication key for a Duty Officer Factory bug report."""
-    norm = " ".join((fix_scope or diagnosis).lower().split())[:240]
-    digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:12]
+def _duty_bug_key(diagnosis: str, fix_scope: str, *, item: str = "", trigger: str = "") -> str:
+    """Stable deduplication key for a Duty Officer Factory bug report.
+
+    When tied to a concrete work item, key off (item, trigger_kind) rather than
+    free-form LLM prose so rewording the same diagnosis does not reset the attempt budget.
+    """
+    clean_item = (item or "").strip()
+    if clean_item and clean_item != "_fleet":
+        trig_base = (trigger or "audit").split(":", 1)[0].strip().lower() or "audit"
+        raw = f"item:{clean_item}|trigger:{trig_base}"
+    else:
+        raw = " ".join((fix_scope or diagnosis).lower().split())[:240]
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
     return f"duty-bug-{digest}"
 
 
@@ -542,7 +562,13 @@ def run_duty_audit(
         from .flat_split import route
 
         try:
-            patches = route(dispatcher, decision.item, *decision.flat_replacement, quotas=quotas)
+            patches = route(
+                dispatcher,
+                decision.item,
+                *decision.flat_replacement,
+                quotas=quotas,
+                guidance=(decision.fix_scope or decision.diagnosis or "").strip(),
+            )
             applied_note = f"Reviewed flat replacement queued: {', '.join(patches)}"
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             applied_action = "flat_replacement_deferred"
@@ -601,7 +627,7 @@ def run_duty_audit(
 
         # Autonomously attempt bounded Factory self-repair (up to MAX_SELF_REPAIR_ATTEMPTS)
         # when the bug is inside the Factory repo and an execution path is available.
-        bug_key = _duty_bug_key(decision.diagnosis, decision.fix_scope)
+        bug_key = _duty_bug_key(decision.diagnosis, decision.fix_scope, item=decision.item, trigger=trigger_reason)
         if external_host_bug:
             applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
         elif self_repair_fn is not None or (audit_fn is None and bool(cfg.reviewer_commands)):
@@ -644,12 +670,28 @@ def run_duty_audit(
                 r_sha = str((self_repair_result or {}).get("commit_sha") or "")[:12]
                 r_err = str((self_repair_result or {}).get("error") or "")[:240]
                 if r_status == "landed":
-                    applied_note = f"[Factory Bug -> Self-Repair Landed {r_sha}] {decision.diagnosis}"
-                    if event_id is not None:
-                        if review_target is not None:
+                    target_row = store.get_item(decision.item) if decision.item and decision.item != "_fleet" else None
+                    if review_target is not None:
+                        applied_note = f"[Factory Bug -> Self-Repair Promoted {r_sha}, awaiting review handoff] {decision.diagnosis}"
+                        if event_id is not None:
                             track_incident(store, review_target, event_id=event_id)
-                        else:
-                            store.resolve_inbox_event(event_id, f"duty_self_repair_landed:{r_sha or bug_key}", now=ts)
+                    elif target_row is not None and target_row.status not in {"landed", "running", "reviewing"}:
+                        from .self_repair import record_pending_recovery
+
+                        applied_note = f"[Factory Bug -> Self-Repair Promoted {r_sha}, awaiting live recovery of {target_row.item}] {decision.diagnosis}"
+                        record_pending_recovery(
+                            store,
+                            repair_id=str((self_repair_result or {}).get("repair_id") or bug_key),
+                            event_id=event_id,
+                            item=target_row.item,
+                            baseline_status=target_row.status,
+                            commit_sha=r_sha or bug_key,
+                            now=time.time(),
+                        )
+                    else:
+                        applied_note = f"[Factory Bug -> Self-Repair Landed {r_sha}] {decision.diagnosis}"
+                        if event_id is not None:
+                            store.resolve_inbox_event(event_id, f"duty_self_repair_landed:{r_sha or bug_key}", now=time.time())
                 elif r_status == "staged":
                     applied_note = f"[Factory Bug -> Self-Repair Staged {r_sha} for promotion] {decision.diagnosis}"
                     store.add_inbox_event(

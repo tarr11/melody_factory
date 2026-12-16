@@ -1360,6 +1360,9 @@ class Dispatcher:
         from .split_review import schedule_split_review
         schedule_split_review(self, config_path=config_path, now=now)
 
+        from .self_repair import reconcile_self_repair_recoveries
+        reconcile_self_repair_recoveries(self.store, now=now)
+
         from .idle_health import reconcile as reconcile_idle
         reconcile_idle(self.store, now=now, diagnosis_available=bool(config_path and self.config.reviewer_commands))
 

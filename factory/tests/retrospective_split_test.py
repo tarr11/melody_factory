@@ -323,7 +323,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertIn("opaque IDs first", prompt)
             pool = kwargs["selected"][0]
             pools.append(pool)
-            if kwargs["suffix"] == "_draft":
+            if kwargs["suffix"].startswith("_draft"):
                 reply = draft
             else:
                 self.assertIn("Independently verify", prompt)

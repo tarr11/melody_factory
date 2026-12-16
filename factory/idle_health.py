@@ -139,19 +139,28 @@ def reconcile(store, *, now=None, diagnosis_available=True):
         if incident['state'] == 'awaiting_decision':
             incident.update(state='investigating',since=ts,summary='Factory is idle. Diagnosis is requested for the remaining blockers.')
         audit = json.loads(store.get_flag('last_duty_audit_json') or '{}')
-        same_audit = audit.get('trigger') == 'idle:' + key and audit.get('at',0) >= incident['since']
+        duty_busy = bool((store.get_flag('duty_activity') or '').strip())
+        same_audit = (
+            audit.get('at', 0) >= incident['since']
+            and (
+                audit.get('trigger') == 'idle:' + key
+                or str(audit.get('trigger') or '').startswith(('zero_landings_in_3h', 'paused_items_without_progress'))
+            )
+        )
         reason = None
         if same_audit:
             action = audit.get('action')
-            if action in {'enqueue_master_fix','retry_gap_recovery','pause_and_flag_item'}:
+            if action in {'enqueue_master_fix', 'retry_gap_recovery', 'pause_and_flag_item', 'route_flat_replacement'}:
                 if ts - audit['at'] < REPAIR_GRACE_SEC:
-                    incident.update(state='repairing',summary='Factory is idle. Waiting for the attempted recovery to resume work.')
+                    incident.update(state='repairing', summary='Factory is idle. Waiting for the attempted recovery to resume work.')
                 else:
-                    reason = 'The attempted repair did not resume work. ' + audit.get('diagnosis','')
+                    reason = 'The attempted repair did not resume work. ' + audit.get('diagnosis', '')
             else:
                 reason = (audit.get('diagnosis') or 'The Duty Officer could not resume work.')
                 if action == 'healthy':
                     reason = 'The Duty Officer reported healthy, but no work resumed. ' + reason
+        elif duty_busy:
+            incident.update(state='investigating', summary='Factory is idle. Duty Officer diagnosis/repair is currently active.')
         elif ts - incident['since'] >= AUDIT_DEADLINE_SEC:
             reason = 'The Duty Officer did not complete a diagnosis within its deadline.'
         elif not diagnosis_available and ts - incident['since'] >= IDLE_GRACE_SEC:
@@ -162,6 +171,14 @@ def reconcile(store, *, now=None, diagnosis_available=True):
                 detail=json.dumps({'incident':key,'blocked_items':roots,'diagnosis':reason,
                                    'audit':audit if same_audit else None},sort_keys=True),push_notify=True,now=ts)
             incident.update(state='needs_owner',summary=summary,event_id=event)
+        elif reason and same_audit and incident.get('state') == 'needs_owner' and 'did not complete a diagnosis' in str(incident.get('summary') or ''):
+            summary = 'Factory is idle and needs intervention: ' + reason[:240]
+            incident['summary'] = summary
+            if incident.get('event_id'):
+                store._conn.execute(
+                    'UPDATE inbox_events SET summary=?, detail=? WHERE id=? AND resolved=0',
+                    (summary, json.dumps({'incident': key, 'blocked_items': roots, 'diagnosis': reason, 'audit': audit}, sort_keys=True), incident['event_id']),
+                )
         _save(store,incident,ts)
         return incident
 

@@ -484,16 +484,40 @@ def run_retrospective_for_run(
     evidence_bits.append(_failed_patch_context(config.repo_root, run))
     evidence_text = "\n".join(evidence_bits)
 
+    from .retrospective_split import split_depth
+
+    current_split_depth = split_depth(store, item_id)
+    run_round = int(run.get("round_number") or 0)
+    failure_cls = str(run.get("failure_class") or "")
+    first_item_occurrence_allows_fix = (
+        (run_round <= 1 and failure_cls.startswith("review_reject:"))
+        or current_split_depth >= max_split_depth
+    )
+    if first_item_occurrence_allows_fix:
+        recurrence_rule_text = (
+            "Check the prior retrospectives below. On the first occurrence of a `pattern_key` for THIS item "
+            f"(round={run_round}, split_depth={current_split_depth}/{max_split_depth}), `item_fix` IS permitted "
+            "when the reviewer cited concrete code/test defects. If the same `pattern_key` has already recurred "
+            "on this item (or `>= 2` times without a first-occurrence exception), `item_fix` is forbidden — escalate "
+            "to `split_item`, `factory_or_harness_fix`, or `spec_conflict`."
+        )
+    else:
+        recurrence_rule_text = (
+            "Check the prior retrospectives below. If the same `pattern_key` has already occurred `>= 2` times "
+            "(`recurrence_count >= 2`), you are mechanically forbidden from choosing `item_fix` — you MUST escalate "
+            "to `split_item`, `factory_or_harness_fix`, or `spec_conflict`."
+        )
+
     prompt = render_prompt(
         "retrospective_facilitator",
         item_id=item_id,
         item_title=row.title,
         run_id=run_id,
-        round_number=run.get("round_number") or 0,
+        round_number=run_round,
         pool=run.get("pool") or "",
         model=run.get("model") or "",
         effort=run.get("effort") or "",
-        failure_class=run.get("failure_class") or "",
+        failure_class=failure_cls,
         exit_code=run.get("exit_code"),
         repo_root=str(config.repo_root),
         factory_repo_root=str(config.repo_root.parent / "factory"),
@@ -502,6 +526,7 @@ def run_retrospective_for_run(
         evidence_text=evidence_text,
         prior_retros_text=prior_text,
         active_guidance_text=guidance_text,
+        recurrence_rule_text=recurrence_rule_text,
     )
 
     prompt += (
@@ -522,9 +547,6 @@ def run_retrospective_for_run(
         "holds the rejected parent and its dependents for full-spec verification at the final landing. "
         "Use depends_on for additional prerequisites and preserve all existing holds.\n"
     )
-    from .retrospective_split import split_depth
-
-    current_split_depth = split_depth(store, item_id)
     if current_split_depth >= max_split_depth:
         prompt += (
             f"\nNOTE: {item_id} is already at retrospective split depth {current_split_depth} "
@@ -544,15 +566,7 @@ def run_retrospective_for_run(
     ).fetchall()
     prior_same_ids = [str(r["retro_id"]) for r in prior_same]
     prior_same_for_item = sum(1 for r in prior_same if str(r["item"]) == item_id)
-    run_round = int(run.get("round_number") or 0)
-    failure_cls = str(run.get("failure_class") or "")
-    allow_first_round_review_fix = (
-        prior_same_for_item == 0
-        and (
-            (run_round <= 1 and failure_cls.startswith("review_reject:"))
-            or current_split_depth >= max_split_depth
-        )
-    )
+    allow_first_round_review_fix = prior_same_for_item == 0 and first_item_occurrence_allows_fix
     parsed = validate_retrospective_payload(
         raw_reply,
         prior_same_pattern_count=len(prior_same_ids),
