@@ -372,21 +372,30 @@ class RetrospectiveSplitTests(unittest.TestCase):
         for predecessor, successor in zip(children[1:], successors):
             self.assertIn(predecessor, self.store.get_item(successor).depends_on)
 
-    def test_flat_route_capacity_ratchet_and_six_patch_install(self):
+    def test_seven_checkpoint_install(self):
+        self.check_flat_install(7)
+
+    def test_fifteen_checkpoint_install(self):
+        self.check_flat_install(15)
+
+    def check_flat_install(self, width):
+        sources = {"owner.rs": "pub fn build() {}",
+                   "constructor.rs": "fn new() { build(); }",
+                   "registration.rs": "fn register() { build(); }",
+                   "check.rs": "#[test] #[ignore] fn check() { build(); }"}
+        sources.update({f"caller_{i}.rs": "fn call() { build(); }" for i in range(21)})
+        for path, body in sources.items():
+            (self.repo / path).write_text(body + "\n")
+        self.git("add", ".")
         children, _, _, event, review, ruling = self.prepare_flat_replacement()
         key = children[1], event, review, ruling
-        patches = [self.proposed_slice(f"sample-{i}", 24, 199_995) for i in range(6)]
+        patches = [self.proposed_slice(f"sample-{i}", 24, 199_995) for i in range(width)]
         for part in patches:
             part["findings"] = [1, 2]
         with self.assertRaisesRegex(ValueError, "2–5"):
-            execute_split_item(self.store, key[0], patches, retro_id="sample")
-        with self.assertRaisesRegex(ValueError, "2–6"):
-            _plan_choices(patches + patches[:1], 2)
-        with self.assertRaisesRegex(ValueError, "2–6"):
-            execute_split_item(self.store, key[0], patches + patches[:1], retro_id="sample", _flat_receipt=({}, {}))
-
+            execute_split_item(self.store, key[0], patches[:6], retro_id="sample")
+        patches[0]["spec_text"] += "\nChange build() to build(value: u32) and update affected uses."
         drafts = []
-        approve = False
         interrupt_review = False
 
         def invoke(**kwargs):
@@ -394,15 +403,26 @@ class RetrospectiveSplitTests(unittest.TestCase):
             if kwargs["suffix"].startswith("_draft"):
                 drafts.append(prompt)
                 self.assertIn("footprint: 1 distinct paths", prompt)
-                self.assertIn("2–6, ordered", prompt)
+                self.assertIn("at least 2, ordered", prompt)
                 count = len(drafts)
-                reply = {"patches": (patches * 2 if count == 1 else patches[:5] if count <= 3 else patches),
+                scope = patches[0]["scope"]
+                scope.update(changed_paths=[p for p in sources if count > 3 or p not in ("constructor.rs", "registration.rs")],
+                             owners=["owner.rs::build"], tests=["check.rs::check must run and pass"],
+                             split_recommendation="All build callers must adopt the new argument together.")
+                scope["callers"] = [p for p in scope["changed_paths"] if p != "owner.rs"]
+                reply = {"patches": (patches[:1] if count == 1 else patches[:5] if count <= 3 else patches),
                          "final_tests": [{"package": "sample", "harness": "lib", "name": "check"}]}
             else:
                 if interrupt_review:
                     raise RuntimeError("simulated reviewer outage")
                 receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
-                reply = dict(verdict="approve" if approve else "reject", receipt=receipt, notes="Assign missing caller")
+                self.assertIn("registrations and required tests against pinned source", prompt)
+                payload = json.loads(prompt.splitlines()[-1])
+                required = {p.name for p in kwargs["worktree_path"].glob("*.rs") if "build()" in p.read_text()}
+                self.assertEqual(required, set(sources))
+                complete = required <= set(payload["patches"][0]["scope"]["changed_paths"])
+                self.assertEqual("Advisory for sample-0" in prompt, complete)
+                reply = dict(verdict="approve" if complete else "reject", receipt=receipt, notes="Assign missing caller")
             return kwargs["selected"][0], "sample", "high", json.dumps(reply)
 
         with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
@@ -410,11 +430,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Duty diagnosis required.*draft_validation_error.*reviewer_rejected_plan"):
                     route(self.dispatcher, *key, quotas=self.quotas, max_revisions=attempts)
             self.assertEqual(len(drafts), 3)
-            occupancy = "120 path assignments, 24 distinct paths, 96 repeat assignments"
+            occupancy = "119 path assignments, 47 distinct paths, 72 repeat assignments"
             self.assertIn(occupancy, drafts[-1])
 
             def audit(_, prompt):
-                for evidence in (occupancy, '"spare_files": 0', '"spare_chars": 4', "Assign missing caller",
+                for evidence in (occupancy, '"distinct_paths": 24', '"estimated_diff_chars": 199995', "Assign missing caller",
                                  "footprint: 1 distinct paths", "'reviewer_rejected_plan': 2"):
                     self.assertIn(evidence, prompt)
                 return json.dumps(dict(action="route_flat_replacement", item=key[0], event_id=event,
@@ -428,7 +448,6 @@ class RetrospectiveSplitTests(unittest.TestCase):
             with self.store._conn:
                 self.store._conn.execute("DELETE FROM factory_flags WHERE key LIKE 'flat_split_diagnosis:%'")
             interrupt_review = False
-            approve = True
             with patch("factory.flat_split.execute_split_item", side_effect=RuntimeError("simulated restart")):
                 with self.assertRaisesRegex(RuntimeError, "simulated restart"):
                     route(self.dispatcher, *key, quotas=self.quotas)
@@ -436,6 +455,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertIn("Assign callers to the sixth patch.", drafts[-1])
             self.assertEqual(route(self.dispatcher, *key), [p["item"] for p in patches])
             self.assertEqual(len(drafts), 4)
+            self.assertEqual(self.eligible(), [patches[0]["item"]])
 
     def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
         children, base, rejected, event_id, review_id, ruling_id = self.prepare_flat_replacement()
@@ -512,9 +532,15 @@ class RetrospectiveSplitTests(unittest.TestCase):
             with self.subTest(file_count=len(changed), chars=chars):
                 scope.update(changed_paths=changed, estimated_diff_chars=chars,
                              split_recommendation="Land callers with their owner.")
-                self.assertEqual(audit()["action"], "flat_replacement_deferred")
-                self.assertEqual(self.eligible(), [])
+                rationale = scope.pop("split_recommendation")
+                with self.assertRaisesRegex(ValueError, "recommendation"):
+                    _plan_choices(draft["patches"], 2)
+                scope["split_recommendation"] = rationale
+                warnings = _plan_choices(draft["patches"], 2)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(scope["split_recommendation"], warnings[0])
         scope.update(changed_paths=paths, estimated_diff_chars=199_999)
+        self.assertEqual(_plan_choices(draft["patches"], 2), [])
         receipt_override = "stale"
         self.assertEqual(audit()["action"], "flat_replacement_deferred")
         self.assertEqual(self.eligible(), [])
@@ -542,12 +568,13 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(self.store.get_run(run.run_id)["base_sha"], base)
         self.git("checkout", "--detach", base)
         over = self.commit("compiler.rs", "fn oversized() {}\n" + " // large\n" * 23_000)
-        size_rejection = review_completed_run(
+        size_review = review_completed_run(
             config=self.cfg, store=self.store, item=self.store.get_item("opaque-ids"),
             run_id=run.run_id, worktree_path=self.repo, base_sha=base, head_sha=over, worker_pool="codex",
-            reviewer_fn=lambda *_: self.fail("Oversized patch reached cold review"),
+            reviewer_fn=lambda *_: json.dumps(dict(verdict="reject", notes="Missing caller",
+                                                   split_recommendation="Move the caller with its definition.")),
         )
-        self.assertEqual(size_rejection.reviewer_model, "flat-replacement-size-gate")
+        self.assertEqual(size_review.reviewer_model, "injected-cold-reviewer")
         self.git("checkout", "--detach", newer)
         opaque = self.commit("ids.rs", "pub struct PackageId(u32);\n")
         self.store.finish_run_record(run.run_id, status="succeeded", exit_code=0, head_sha=opaque)
@@ -583,6 +610,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
         with patch("factory.split_review.ensure_required_cargo_checks", side_effect=cargo):
             approved = self.review_decision(self.dispatcher, blocked)
         for invalid, error in (
+            ({**approved, "cargo_results": [approved["cargo_results"][0],
+                {**approved["cargo_results"][1], "tests": [{"name": "refs::resolve", "status": "ignored"}]}]},
+             "focused|Cargo|test"),
             ({**approved, "production_import_audit": ""}, "production import audit"),
             ({**approved, "cargo_results": approved["cargo_results"][:1]}, "matching Cargo receipts"),
             ({**approved, "cargo_results": approved["cargo_results"][1:]}, "matching Cargo receipts"),

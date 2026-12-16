@@ -77,6 +77,8 @@ class BackgroundReviewTest(unittest.TestCase):
                 "from pathlib import Path\n"
                 "prompt = Path(sys.argv[1])\n"
                 "answer = dict(verdict='approve', rejection_reason='none', notes='Checked')\n"
+                "if 'Advisory size warning' in prompt.read_text():\n"
+                "    answer['split_recommendation'] = 'The fixture and its callers build together.'\n"
                 f"match = re.search({RECEIPT_RE.pattern!r}, prompt.read_text())\n"
                 "if match:\n"
                 "    with Path('part-calls').open('a') as calls:\n"

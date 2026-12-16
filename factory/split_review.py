@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from .bandit import PoolQuotaSnapshot
 from .flat_split import completion_context, completion_requirements, missing_focused_tests, seals_current
+from .prompts import REVIEW_PART_CHARS
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, evidence_cases, get_split, landed_chain,
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from .dispatcher import Dispatcher
 
 RETRY_DELAY_SEC = 300
-PART_LIMIT = 64_000
 _DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
 _FACTORY_ROOT = Path(__file__).resolve().parents[1]
 
@@ -303,7 +303,7 @@ def _patch_parts(repo, base, head):
     if not patch:
         raise ValueError(f"Empty combined landed diff at {head}")
     diff = patch.decode("utf-8", errors="backslashreplace")
-    return hashlib.sha256(patch).hexdigest(), list(_review_parts(diff, PART_LIMIT))
+    return hashlib.sha256(patch).hexdigest(), list(_review_parts(diff, REVIEW_PART_CHARS))
 
 
 def _part_files(repo, base, head, chunks):
@@ -492,7 +492,7 @@ def _review_inputs(dispatcher, parent, chain, run_id):
     part_files = _part_files(repo, base, head, chunks)
     chars = sum(len(body) for _, _, body in chunks)
     warn_large_review_diff(store, parent.item, run_id, STAGE, diff_sha, files=len({path for files in part_files for path in files}),
-                           raw_chars=chars, review_chars=chars, cap=PART_LIMIT, truncated=False)
+                           raw_chars=chars, review_chars=chars, cap=REVIEW_PART_CHARS, truncated=False)
     return dispatcher.config, gates, diff_sha, chunks, part_files
 
 

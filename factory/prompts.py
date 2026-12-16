@@ -8,6 +8,7 @@ import re
 import shlex
 
 MAX_REVIEW_DIFF_CHARS = 400_000
+REVIEW_PART_CHARS = 64_000
 
 PROMPTS_DIR = Path(__file__).resolve().parents[1] / "prompts"
 _PLACEHOLDER_RE = re.compile(r"\{\{([a-zA-Z0-9_]+)\}\}")

@@ -488,7 +488,8 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         chair_prompts: list[str] = []
 
         def fake_reviewer(_prompt, _item, _diff):
-            return json.dumps({"verdict": "reject", "rejection_reason": "bug", "notes": "Check caller.rs"})
+            return json.dumps({"verdict": "reject", "rejection_reason": "bug", "notes": "Check caller.rs",
+                               "split_recommendation": "Remove the module and its declaration together."})
 
         def fake_chair(prompt_text, _item):
             chair_prompts.append(prompt_text)

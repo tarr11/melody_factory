@@ -312,7 +312,6 @@ def _next_slice_position(store, parent):
 
 
 MIN_FLAT_REPLACEMENT_PATCHES = 2
-MAX_FLAT_REPLACEMENT_PATCHES = 6
 
 
 def execute_split_item(
@@ -324,8 +323,8 @@ def execute_split_item(
 ) -> list[str]:
     """Validate and install the entire split before exposing any child to dispatch."""
     if _flat_receipt is not None:
-        if not MIN_FLAT_REPLACEMENT_PATCHES <= len(slices) <= MAX_FLAT_REPLACEMENT_PATCHES:
-            raise ValueError(f"A flat replacement requires {MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES} slices")
+        if len(slices) < MIN_FLAT_REPLACEMENT_PATCHES:
+            raise ValueError(f"A flat replacement requires at least {MIN_FLAT_REPLACEMENT_PATCHES} slices")
     elif not 2 <= len(slices) <= 5:
         raise ValueError("A split requires 2–5 slices")
     if max_depth is not None and split_depth(store, parent_item_id) >= max_depth:

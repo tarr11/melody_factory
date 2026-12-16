@@ -17,7 +17,7 @@ from .reviewer import (
     select_cross_vendor_reviewer,
 )
 from .retrospective_split import (
-    MIN_FLAT_REPLACEMENT_PATCHES, MAX_FLAT_REPLACEMENT_PATCHES,
+    MIN_FLAT_REPLACEMENT_PATCHES,
     COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, execute_split_item, get_split,
 )
 from .spec import validate_acceptance_spec, verify_untouched_spec
@@ -84,8 +84,9 @@ def _pins(store, item, event_id, review_id, ruling_id):
 
 
 def _plan_choices(patches, finding_count):
-    if not isinstance(patches, list) or not MIN_FLAT_REPLACEMENT_PATCHES <= len(patches) <= MAX_FLAT_REPLACEMENT_PATCHES:
-        raise ValueError(f"A flat replacement requires {MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES} ordered patches")
+    if not isinstance(patches, list) or len(patches) < MIN_FLAT_REPLACEMENT_PATCHES:
+        raise ValueError(f"A flat replacement requires at least {MIN_FLAT_REPLACEMENT_PATCHES} ordered patches")
+    warnings = []
     assigned = set()
     for patch in patches:
         if (not isinstance(patch, dict)
@@ -93,9 +94,9 @@ def _plan_choices(patches, finding_count):
                        for key in ("item", "title", "spec_text"))
                 or not isinstance(patch.get("scope"), dict)):
             raise ValueError("Each replacement patch needs an identity, spec and scope map")
-        _, oversized, _ = _assess_slice_scope(patch["item"], patch["scope"])
+        _, oversized, rationale = _assess_slice_scope(patch["item"], patch["scope"])
         if oversized:
-            raise ValueError(f"{patch['item']}: {oversized}; submit a smaller patch")
+            warnings.append(f"Advisory for {patch['item']}: {oversized}. {rationale}")
         for path in patch["scope"]["changed_paths"]:
             if path.strip() != path or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts:
                 raise ValueError(f"Invalid repository path {path!r}")
@@ -106,6 +107,7 @@ def _plan_choices(patches, finding_count):
         assigned.update(findings)
     if assigned != set(range(1, finding_count + 1)):
         raise ValueError("The patches must cover every upheld finding")
+    return warnings
 
 
 def _focused_commands(tests):
@@ -364,7 +366,7 @@ def _footprint(repo, pins):
 def _occupancy(rev):
     patches = json.loads(rev["payload_json"]).get("patches")
     paths = []
-    spare = []
+    measurements = []
     if not isinstance(patches, list):
         return f"Revision {rev['revision']} occupancy unavailable."
     for patch in patches:
@@ -374,10 +376,9 @@ def _occupancy(rev):
         assigned = {p.strip() for p in scope["changed_paths"] if isinstance(p, str)}
         paths.extend(assigned)
         chars = scope.get("estimated_diff_chars")
-        spare.append(dict(item=patch.get("item"), spare_files=LARGE_REVIEW_FLAG_FILES - 1 - len(assigned),
-                          spare_chars=LARGE_REVIEW_FLAG_CHARS - 1 - chars if type(chars) is int else None))
+        measurements.append(dict(item=patch.get("item"), distinct_paths=len(assigned), estimated_diff_chars=chars))
     return (f"Revision {rev['revision']} occupancy: {len(paths)} path assignments, {len(set(paths))} distinct paths, "
-            f"{len(paths) - len(set(paths))} repeat assignments. Per-patch spare capacity: {json.dumps(spare)}")
+            f"{len(paths) - len(set(paths))} repeat assignments. Per-patch measurements: {json.dumps(measurements)}")
 
 
 def _diagnosis_key(key):
@@ -586,6 +587,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         receipt = latest["plan_digest"]
                         patches = payload["patches"]
                         drafter = payload["author"]
+                        warnings = _plan_choices(patches, pins["finding_count"])
                     else:
                         failures = _failures(prior_revs, watermark)
                         if sum(failures.values()) >= 3:
@@ -597,22 +599,27 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         draft_label = "draft" if attempt_idx == 0 else f"draft_r{rev_num}"
                         draft, drafter = ask(draft_label, (
                             footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
-                            + f"Return JSON with patches ({MIN_FLAT_REPLACEMENT_PATCHES}–{MAX_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. Start with the prerequisite change "
+                            + f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. Start with the prerequisite change "
                             "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
                             "from shared identity types, put the opaque IDs in the first patch. Assign every remaining "
                             "forbidden production import and its callers in the same patch as any signature or field removal. "
                             "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
                             "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
                             "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
-                            f"Every patch must be strictly below {LARGE_REVIEW_FLAG_FILES} files and {LARGE_REVIEW_FLAG_CHARS} "
-                            "raw diff characters. The specs must name the production import edges, callers and tests "
+                            "Before partitioning, inventory each affected definition, production caller, constructor, "
+                            "registration and required test against pinned source. For each changed interface, assign "
+                            "all affected uses to its checkpoint or name the compatibility entry, owner and retirement checkpoint. "
+                            "Each patch must deliver a distinct, independently verifiable checkpoint against its landed predecessor. "
+                            f"At {LARGE_REVIEW_FLAG_FILES} distinct paths or {LARGE_REVIEW_FLAG_CHARS:,} predecessor-relative "
+                            "raw diff characters, include scope.split_recommendation explaining a buildable cut or why edits "
+                            "belong together. These inclusive thresholds are advisory. The specs must name the production import edges, callers and tests "
                             "they own and preserve the seals, existing prerequisites and unrelated behavior. final_tests "
                             "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
                         ))
                         patches = draft.get("patches")
                         tests = draft.get("final_tests")
                         try:
-                            _plan_choices(patches, pins["finding_count"])
+                            warnings = _plan_choices(patches, pins["finding_count"])
                             _focused_commands(tests)
                             # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
                             parent_langs = set(store.get_item(item).allowed_languages or ())
@@ -649,10 +656,13 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
                         "Check the first patch can build on the assigned base and breaks the cycle with opaque IDs "
                         "when required, then check every forbidden production import and caller has an assigned "
-                        "patch, estimates are below both review thresholds, and focused tests cover the final audit. "
+                        "patch. Verify the inventory of definitions, production callers, constructors, registrations and required tests against pinned source. "
+                        "Check every changed interface has all affected uses in its checkpoint or a compatibility entry, owner and retirement checkpoint. "
+                        "Require a distinct independently verifiable result per landed predecessor and exact final tests. "
+                        f"{LARGE_REVIEW_FLAG_FILES} paths or {LARGE_REVIEW_FLAG_CHARS:,} raw characters trigger advisory split rationale review. "
                         "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
                         f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
-                        f"{json.dumps(payload)}\n"
+                        + "\n".join(warnings) + f"\n{json.dumps(payload)}\n"
                     )
                     review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])
                     review["reviewer"] = list(reviewer)

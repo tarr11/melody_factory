@@ -35,7 +35,7 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
-from .prompts import MAX_REVIEW_DIFF_CHARS, render_prompt, review_diff_context
+from .prompts import MAX_REVIEW_DIFF_CHARS, REVIEW_PART_CHARS, render_prompt, review_diff_context
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
     DESIGN_MAX_BYTES,
@@ -388,9 +388,16 @@ def decode_reviewer_json(raw_output: str, *, strict: bool = False) -> dict[str, 
     return parsed
 
 
-def parse_reviewer_json(raw_output: str) -> tuple[str, str, str]:
+def parse_reviewer_json(raw_output: str, *, require_split_rationale: bool = False) -> tuple[str, str, str]:
     """Extract and validate `(verdict, rejection_reason, notes)` from reviewer output."""
-    return validate_reviewer_verdict(decode_reviewer_json(raw_output))
+    parsed = decode_reviewer_json(raw_output)
+    verdict, reason, notes = validate_reviewer_verdict(parsed)
+    if require_split_rationale:
+        rationale = parsed.get("split_recommendation")
+        if not isinstance(rationale, str) or not rationale.strip():
+            raise ValueError("Large review requires split_recommendation")
+        notes += f"\nSplit recommendation: {rationale.strip()}"
+    return verdict, reason, notes
 
 
 def validate_reviewer_verdict(parsed: dict[str, Any]) -> tuple[str, str, str]:
@@ -1035,11 +1042,15 @@ def _review_parts(diff: str, limit: int) -> Iterator[tuple[int, str, str]]:
         start = end
 
 
+def _large_review(files: int, raw_chars: int, review_chars: int) -> bool:
+    return files >= LARGE_REVIEW_FLAG_FILES or max(raw_chars, review_chars) >= LARGE_REVIEW_FLAG_CHARS
+
+
 def warn_large_review_diff(
     store: FactoryStore, item: str, run_id: str, stage: str, diff_sha256: str, *,
     files: int, raw_chars: int, review_chars: int, cap: int, truncated: bool, now: float | None = None,
 ) -> None:
-    if max(raw_chars, review_chars) < LARGE_REVIEW_FLAG_CHARS and files < LARGE_REVIEW_FLAG_FILES:
+    if not _large_review(files, raw_chars, review_chars):
         return
     tag = f"large_diff:{item}:{diff_sha256[:12]}"
     if any(tag in str(ev.get("detail") or "") for ev in store.list_inbox_events(unresolved_only=True)):
@@ -1105,6 +1116,7 @@ def build_cold_review_prompt(
     downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     receipt: str = "",
+    require_split_rationale: bool = False,
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -1138,10 +1150,14 @@ def build_cold_review_prompt(
     )
 
     template_name = "reviewer_design" if review_stage == "design_review" else "reviewer_diff"
+    additional_fields = f', "reviewed_part": "{receipt}"' if receipt else ""
+    if require_split_rationale:
+        additional_fields += ', "split_recommendation": "<buildable cut or why the edits belong together>"'
+        wt_header += "Advisory size warning. Explain the split recommendation for this review.\n"
     return render_prompt(
         template_name,
         reason_enum=reason_enum,
-        receipt_field=f', "reviewed_part": "{receipt}"' if receipt else "",
+        receipt_field=additional_fields,
         review_stage=review_stage,
         allowed_languages=allowed,
         spec_sha256=item.spec_sha256 or "none",
@@ -1581,28 +1597,12 @@ def review_completed_run(
         if len(rename_compacted) > MAX_REVIEW_DIFF_CHARS
         else rename_compacted
     )
+    distinct_paths = len(set(changed_paths))
     warn_large_review_diff(
         store, item.item, run_id, review_stage, diff_sha256,
-        files=len(changed_paths), raw_chars=len(unified_diff), review_chars=len(review_diff),
+        files=distinct_paths, raw_chars=len(unified_diff), review_chars=len(review_diff),
         cap=MAX_REVIEW_DIFF_CHARS, truncated=len(review_diff) > MAX_REVIEW_DIFF_CHARS, now=now,
     )
-    if (max(len(unified_diff), len(review_diff)) >= LARGE_REVIEW_FLAG_CHARS
-            or len(changed_paths) >= LARGE_REVIEW_FLAG_FILES) and store._conn.execute(
-        "SELECT 1 FROM flat_split_patches WHERE item=?", (item.item,),
-    ).fetchone():
-        notes = (f"Reviewed replacement patch exceeds the review footprint limit "
-                 f"({len(changed_paths)} files, {len(unified_diff):,} raw / {len(review_diff):,} review characters).")
-        finish_review(
-            run_id=run_id, item=item.item, stage=review_stage, reviewer_pool="mechanical",
-            reviewer_model="flat-replacement-size-gate", spec_sha256=spec_sha, diff_sha256=diff_sha256,
-            review_base_sha=base_sha, review_head_sha=head_sha, verdict="reject",
-            rejection_reason="unverified_claim", notes=notes, duration_sec=0, now=now,
-        )
-        return ReviewOutcome(
-            verdict="reject", rejection_reason="unverified_claim", notes=notes, reviewer_pool="mechanical",
-            reviewer_model="flat-replacement-size-gate", diff_sha256=diff_sha256,
-            changed_paths=changed_paths, duration_sec=0,
-        )
     from .development_plans import review_context as development_review_context
     try:
         development_context = development_review_context(store, config, run_id)
@@ -1634,7 +1634,10 @@ def review_completed_run(
 
     from .retrospective_split import get_slice, slice_scope_context
     slice_context = slice_scope_context(store, item.item)
-    prompt = build_cold_review_prompt(unified_diff=review_diff, **prompt_args) + development_context + slice_context
+    large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
+    prompt = build_cold_review_prompt(
+        unified_diff=review_diff, require_split_rationale=large_review, **prompt_args,
+    ) + development_context + slice_context
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
 
@@ -1724,7 +1727,7 @@ def review_completed_run(
             model=reviewer_model,
             cards=config.model_cards,
         )
-        verdict, reason, notes = parse_reviewer_json(unwrapped_reply)
+        verdict, reason, notes = parse_reviewer_json(unwrapped_reply, require_split_rationale=large_review)
         eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, 0.05))
     elif review_stage == "design_review" and len(config.reviewer_commands) >= 2:
         dual = select_dual_red_team_reviewers(
@@ -1794,7 +1797,7 @@ def review_completed_run(
                 continue
             r_pool, r_model, r_eff, r_unwrapped, u_i, dur_i = result
             try:
-                v_i, r_i, n_i = parse_reviewer_json(r_unwrapped)
+                v_i, r_i, n_i = parse_reviewer_json(r_unwrapped, require_split_rationale=large_review)
             except ValueError as exc:
                 _record_role_error(review_stage, dual[idx_r], dur_i, exc)
                 review_errors.append(exc)
@@ -1896,7 +1899,7 @@ def review_completed_run(
         if post_head != head_sha or post_dirty:
             raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
         try:
-            verdict, reason, notes = parse_reviewer_json(unwrapped_reply)
+            verdict, reason, notes = parse_reviewer_json(unwrapped_reply, require_split_rationale=large_review)
         except ValueError as exc:
             _record_role_error(review_stage, selected, dur_single, exc)
             raise
@@ -2132,7 +2135,7 @@ def review_completed_run(
             return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
 
         part_diff = unified_diff if split_slice else rename_compacted
-        parts = list(enumerate(_review_parts(part_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1))
+        parts = list(enumerate(_review_parts(part_diff, min(REVIEW_PART_CHARS, MAX_REVIEW_DIFF_CHARS)), 1))
         batch_size = 4 if reviewer_fn is None else 1
 
         def _eval_part(

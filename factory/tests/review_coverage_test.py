@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from factory.config import FactoryConfig
 from factory.dispatcher import Dispatcher
-from factory.reviewer import review_completed_run
+from factory.reviewer import parse_reviewer_json, review_completed_run
+from factory.split_review import _part_files, _part_receipt, _patch_parts, validate_split_approval
 from factory.state import FactoryStore
 from factory.tests.chair_test import _init_repo
 from factory.worker import poll_and_advance_runs
@@ -49,6 +50,85 @@ def _part_reviewer(calls, attest):
 
 
 class ReviewCoverageTests(unittest.TestCase):
+    def test_actual_size_boundaries_and_lossless_overview_overflow(self):
+        for files, chars in ((24, 199_999), (25, 199_999), (24, 200_000), (1, 400_000), (1, 400_001)):
+            with self.subTest(files=files, chars=chars), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, _, base = _init_repo(root)
+
+                def git(*args):
+                    return subprocess.check_output(["git", "-C", str(repo), *args], text=True)
+
+                for i in range(files):
+                    (repo / f"module_{i}.txt").write_text(f"module {i}\n")
+                git("add", ".")
+                padding = chars - len(git("diff", "--cached", "--no-renames", base))
+                (repo / "module_0.txt").write_text("x" * padding + "module 0\n")
+                git("commit", "-am", "candidate")
+                head = git("rev-parse", "HEAD").strip()
+                raw = git("diff", "--no-renames", base, head)
+                self.assertEqual(len(raw), chars)
+                cfg = FactoryConfig.default_for_root(root / "state", repo_root=repo)
+                store = FactoryStore(cfg.state_db_path)
+                self.addCleanup(store.close)
+                store.upsert_item("sample", "Sample", requires_spec=False)
+                parts = []
+                warned = files >= 25 or chars >= 200_000
+
+                def review(prompt, _, body):
+                    reply = dict(verdict="approve", notes="Checked all changes")
+                    receipt = RECEIPT_RE.search(prompt)
+                    if receipt:
+                        parts.append(body)
+                        reply["reviewed_part"] = receipt[1]
+                    else:
+                        self.assertEqual("Advisory size warning" in prompt, warned)
+                        self.assertEqual("diff truncated at 400000" in prompt, chars > 400_000)
+                        if warned:
+                            with self.assertRaisesRegex(ValueError, "split_recommendation"):
+                                parse_reviewer_json(json.dumps(reply), require_split_rationale=True)
+                            reply["split_recommendation"] = "Update callers with the interface."
+                    return json.dumps(reply)
+
+                outcome = review_completed_run(config=cfg, store=store, run_id="review", item=store.get_item("sample"),
+                    base_sha=base, head_sha=head, worktree_path=repo, worker_pool="codex", reviewer_fn=review)
+                self.assertTrue(outcome.approved, outcome.notes)
+                events = [e for e in store.list_inbox_events() if e["summary"].startswith("Large review diff")]
+                self.assertEqual(bool(events), warned)
+                if chars > 400_000:
+                    self.assertEqual("".join(parts), raw)
+                    self.assertEqual(max(map(len, parts)), 64_000)
+                else:
+                    self.assertEqual(parts, [])
+
+    def test_split_approval_checks_manifest_across_chunk_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _, base = _init_repo(root)
+            for name, content in (("a.txt", "a\n" * 30_000), ("b.txt", "b\n")):
+                (repo / name).write_text(content)
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "candidate"], check=True)
+            head, tree = subprocess.check_output(
+                ["git", "-C", str(repo), "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
+            cfg = replace(FactoryConfig.default_for_root(root / "state", repo_root=repo),
+                          reviewer_commands={"local": ("unused",)})
+            store = FactoryStore(cfg.state_db_path)
+            self.addCleanup(store.close)
+            store.record_landing_receipt(candidate_sha=head, tree_sha=tree, base_sha=base, items=["sample"])
+            diff_sha, chunks = _patch_parts(repo, base, head)
+            files = _part_files(repo, base, head, chunks)
+            self.assertEqual(files, [["a.txt"], ["a.txt", "b.txt"]])
+            parts = [dict(offset=offset, receipt=_part_receipt("spec", head, diff_sha, offset, body),
+                          verdict="approve", rejection_reason="none", notes="Checked", reviewer="local:model:high")
+                     for offset, _, body in chunks]
+            review = dict(base_sha=base, diff_sha256=diff_sha, parts=parts, part_files=files,
+                          gated_ranges=[dict(item="sample", base=base, landing=head, batch_items=["sample"])])
+            for change, error in ((dict(parts=parts[:1]), "every patch part"),
+                                  (dict(part_files=[["a.txt"], ["a.txt"]]), "changed file coverage")):
+                with self.assertRaisesRegex(ValueError, error):
+                    validate_split_approval(store, cfg, "parent", "spec", [("sample", head)], {**review, **change})
+
     def test_omitted_deleted_body_requires_every_bound_part(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
