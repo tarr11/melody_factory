@@ -556,7 +556,7 @@ def _build_plain_summary(
         sha = str(it.get("head_sha") or "")[:10]
         return f"Completed and landed onto master ({sha}) after {max(1, total)} attempt(s)."
     if status == "ready_to_land":
-        return "Code changes passed cold cross-vendor review and are queued for batch push-gate landing."
+        return "Code changes passed independent cold review and are queued for batch push-gate landing."
 
     parts: list[str] = []
     if runs:

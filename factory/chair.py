@@ -183,28 +183,11 @@ def select_chair_reviewer(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     round_number: int = 1,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Route Review Chair via BanditRouter (`review_chair` class, Tier-3 model-card ceiling)."""
-    if not config.reviewer_commands:
-        return None
-    avail_pools = set(config.reviewer_commands.keys())
-    if router is not None:
-        for cls_name in ("review_chair", "design_review"):
-            try:
-                choice = router.select_arm(
-                    cls_name,
-                    quotas or {},
-                    round_number=max(1, int(round_number)),
-                    allowed_pools=avail_pools,
-                )
-                p = choice.arm.pool
-                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort, pool=p)
-                return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
-            except RuntimeError:
-                continue
-    non_ex = [p for p in config.reviewer_commands if not (quotas and p in quotas and quotas[p].exhausted)]
-    p0 = non_ex[0] if non_ex else next(iter(config.reviewer_commands))
-    m0, e0 = config.reviewer_models.get(p0, ("default-chair", "high"))
-    return p0, m0, config.resolve_cli_model(m0, e0, pool=p0), e0, config.reviewer_commands[p0]
+    from .reviewer import select_cross_vendor_reviewer
+
+    return select_cross_vendor_reviewer(
+        config, None, router=router, quotas=quotas, review_stage="review_chair",
+    )
 
 
 def build_chair_prompt(

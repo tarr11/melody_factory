@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import random
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -61,7 +61,7 @@ def _spec_text() -> str:
 
 
 class BanditAllRolesAndTokenCostTests(unittest.TestCase):
-    def test_intra_family_model_rates_and_half_token_preference_at_full_headroom(self) -> None:
+    def test_intra_family_rates_and_strongest_preference(self) -> None:
         by_key = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
         # Within Codex family: terra < sol < astra per MTok
         self.assertLess(by_key["codex:terra"].output_usd_per_mtok, by_key["codex:sol"].output_usd_per_mtok)
@@ -70,8 +70,8 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         self.assertLess(by_key["claude:haiku"].output_usd_per_mtok, by_key["claude:sonnet"].output_usd_per_mtok)
         self.assertLess(by_key["claude:sonnet"].output_usd_per_mtok, by_key["claude:fable"].output_usd_per_mtok)
 
-        # Equal pass rate (25/25) at 100% pool headroom: Astra using half the tokens/cost of Fable wins systematically
-        router = BanditRouter(explore_rate=0.0, rng=random.Random(42))
+        # Observations stay available without changing the configured preference.
+        router = BanditRouter()
         a_key = "review_chair:astra:xhigh:codex"
         f_key = "review_chair:fable:xhigh:claude"
         for _ in range(25):
@@ -88,7 +88,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         for _ in range(100):
             ch = router.select_arm("review_chair", quotas, round_number=2)
             wins[ch.arm.pool] += 1
-        self.assertGreater(wins["codex"], 80)
+        self.assertEqual(wins["codex"], 100)
 
     def test_claude_and_codex_json_usage_unwrapping_and_pricing(self) -> None:
         inner_verdict = json.dumps(
@@ -146,7 +146,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                     "codex": ("/bin/echo", "{prompt_path}"),
                 },
             )
-            router = BanditRouter(build_arms_from_model_cards(), explore_rate=0.0, rng=random.Random(7))
+            router = BanditRouter(build_arms_from_model_cards())
             sel = select_chair_reviewer(cfg, router=router, round_number=2)
             assert sel is not None
             self.assertIn(sel[0], {"claude", "codex"})
@@ -218,15 +218,48 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 store.close()
 
 
+    def test_threaded_review_persists_429_without_lowering_design_capability(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base, head = _init_repo(root)
+            stub = root / "review.py"
+            stub.write_text(
+                "import json,sys\n"
+                "if 'carbon' in sys.argv[1]:\n"
+                "    sys.exit('HTTP 429 rate_limit_error')\n"
+                "print(json.dumps(dict(verdict='approve', rejection_reason='none', notes='checked')))\n"
+            )
+            commands = {p: (sys.executable, str(stub), "{model}") for p in ("agy", "codex", "claude")}
+            cfg = FactoryConfig(root / "state.db", root / "wt", root / "gaps", repo_root=repo,
+                                pools={p: PoolConfig(p) for p in commands}, reviewer_commands=commands)
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                store.upsert_item("eng", "Engine v0", pipeline_stage="design")
+                store.attach_spec(validate_acceptance_spec(_spec_text(), approved_by="Doug"))
+                store.record_run_start(run_id="threaded", item="eng", worktree_slug="eng", round_number=1,
+                                       arm_key="architectural_design:astra:xhigh:codex", pid=999, pgid=999)
+                quotas = {p: PoolQuotaSnapshot(p, 90 if p == "agy" else 70, 4) for p in commands}
+                result = review_completed_run(
+                    config=cfg, store=store, run_id="threaded", item=store.get_item("eng"),
+                    base_sha=base, head_sha=head, worktree_path=repo, worker_pool="codex",
+                    router=BanditRouter(cfg.arms), review_stage="design_review", quotas=quotas,
+                )
+                self.assertTrue(result.approved)
+                self.assertEqual(store.active_model_cooldowns(), {"agy:carbon"})
+                self.assertEqual(set(result.reviewer_pool.split("+")), {"codex", "claude"})
+                self.assertIn("astra", result.reviewer_model.split("+"))
+            finally:
+                store.close()
+
     def test_remaining_pct_gates_one_percent_reserve_only_without_distorting_cost(self) -> None:
-        router = BanditRouter(explore_rate=0.0, rng=random.Random(99))
+        router = BanditRouter()
         # Equal pass rate & equal $0.50 USD cost on codex vs claude
         for _ in range(30):
             router.record_outcome("review_chair:astra:xhigh:codex", clean_land=True, cost_usd=0.50, wall_minutes=3.0)
             router.record_outcome("review_chair:fable:xhigh:claude", clean_land=True, cost_usd=0.50, wall_minutes=3.0)
 
         # Even if claude is at 5% remaining (> 1% reserve) and codex is at 95% remaining,
-        # remaining_pct does NOT penalize claude's cost; both win ~50/50!
+        # both are eligible, but the preferred model wins every time.
         quotas = {
             "codex": PoolQuotaSnapshot("codex", remaining_pct=95.0, hours_until_reset=4.5, reserve_pct=1.0),
             "claude": PoolQuotaSnapshot("claude", remaining_pct=5.0, hours_until_reset=4.5, reserve_pct=1.0),
@@ -237,8 +270,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         for _ in range(200):
             ch = router.select_arm("review_chair", quotas, round_number=2)
             picks[ch.arm.pool] += 1
-        self.assertGreater(picks["claude"], 65)
-        self.assertGreater(picks["codex"], 65)
+        self.assertEqual(picks, {"codex": 200, "claude": 0})
 
         # Once claude hits <= 1.0% reserve, it is cleanly gated out (100% -> codex)!
         quotas_at_reserve = {
@@ -257,7 +289,7 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
         from factory.metrics import MetricsSnapshot, compute_quantified_telemetry
         from factory.web import render_telemetry_tab
 
-        router = BanditRouter(explore_rate=0.0)
+        router = BanditRouter()
         router.record_outcome("design_review:astra:xhigh:codex", clean_land=True, cost_usd=1.40, wall_minutes=5.6)
         router.record_outcome("design_review:fable:xhigh:claude", clean_land=True, cost_usd=6.36, wall_minutes=11.0)
         snap = MetricsSnapshot(20, 2, 1.0, 10.0, 2.0, 0, 0, 0, True)
@@ -291,14 +323,14 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 s_est.close()
 
 
-    def test_opus_and_terra_are_active_and_sampled_on_round_one(self) -> None:
+    def test_opus_and_terra_are_active_at_supported_levels(self) -> None:
         from factory.config import load_config
 
         arms = build_arms_from_model_cards()
         opus_classes = {a.task_class for a in arms if a.pool == "claude" and a.model == "opus"}
         terra_classes = {a.task_class for a in arms if a.pool == "codex" and a.model == "terra"}
         self.assertGreaterEqual(len(opus_classes), 12)
-        self.assertGreaterEqual(len(terra_classes), 12)
+        self.assertEqual(terra_classes, {"mechanical_sync"})
         # Verify opus is 3x cheaper than fable per MTok on card priors
         cards = {c.card_key: c for c in DEFAULT_MODEL_CARDS}
         self.assertLess(cards["claude:opus"].cost_prior_usd_for("high"), cards["claude:fable"].cost_prior_usd_for("high"))
@@ -314,18 +346,9 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             self.assertEqual(ext_cfg.resolve_cli_model("opus"), "opus")
             self.assertEqual(ext_cfg.resolve_cli_model("terra"), "gpt-6.1-terra")
 
-        # Verify Round-1 Thompson sampling can directly pick terra and opus without blocking
-        router = BanditRouter(arms, rng=random.Random(42))
-        quotas = {
-            "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
-            "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),
-            "agy": PoolQuotaSnapshot("agy", 90.0, 4.0),
-        }
-        seen_models = {router.select_arm("single_module_rust", quotas, round_number=1).arm.model for _ in range(120)}
-        self.assertIn("terra", seen_models)
-        self.assertIn("opus", seen_models)
-
-
+        router = BanditRouter(arms)
+        self.assertEqual(router.select_arm("mechanical_sync", {}, allowed_pools={"codex"}).arm.model, "terra")
+        self.assertTrue(router.has_available_arm("design_review", {}, allowed_pools={"claude"}))
 
     def test_reserve_pct_threshold_excludes_pool_across_all_roles(self) -> None:
         from factory.bandit import BanditRouter, PoolQuotaSnapshot
@@ -349,7 +372,6 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 "claude": ("claude", "{prompt_path}"),
                 "codex": ("codex", "{prompt_path}"),
             },
-            reviewer_models={"agy": ("carbon", "high"), "claude": ("opus", "high"), "codex": ("astra", "high")},
         )
         router = BanditRouter(cfg.arms)
         quotas = {
@@ -428,7 +450,6 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
                 "pi": ("pi", "{model}"),
                 "claude": ("claude", "{model}"),
             },
-            reviewer_models={"agy": ("carbon", "high"), "pi": ("carbon", "high"), "claude": ("opus", "high")},
         )
         self.assertEqual(cfg.resolve_cli_model("carbon", "high", pool="agy"), "gemini-4-carbon-high")
         self.assertEqual(cfg.resolve_cli_model("carbon", "high", pool="pi"), "google-ai-ultra/gemini-4-carbon:high")

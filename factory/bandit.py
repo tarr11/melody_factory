@@ -1,24 +1,9 @@
-"""Model-card-driven, quota-aware Thompson-sampling router over (melody_class, model, effort, pool) (#9).
-
-Key properties:
-  - Separates Melody task classes (`MELODY_CLASSES` across design, design_review, build,
-    diff_review, and diagnosis) from vendor model-card capability profiles (`ModelCardSpec`).
-  - Mechanically enforces upward model-card ceilings (never routes small/fast models above
-    what their vendor card advertises),
-    while allowing strong models at `low`/`medium` effort (`astra+low`, `fable+low`) to compete
-    in lighter classes when minimal thinking tokens burn less quota.
-  - Derives live pass-rate and quota-burn posteriors directly from SQLite `runs` (`GROUP BY`
-    `melody_class, pool, model, effort`) with zero stale cache rebuilds.
-  - Explores least-tested eligible models on every round, balancing distinct-item
-    coverage before effort coverage; retries retain all eligible candidates.
-  - Zero penalty on `SCORE_GAP` (`exit 42`) or host signal aborts (`137`, `-15`).
-"""
+"""Card-based routing. Historical outcomes are retained for reporting only."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import math
-import random
 import re
 import threading
 import time
@@ -38,6 +23,7 @@ MELODY_CLASSES: tuple[str, ...] = (
     "score_ui",
     "score_workflow",
     "single_module_rust",
+    "factory_repair",
     "cross_crate_plumbing",
     "compiler_k3_core",
     # Post-code verification & exception stages
@@ -57,30 +43,31 @@ MELODY_CLASS_STAGE: dict[str, str] = {
     "score_ui": "build",
     "score_workflow": "build",
     "single_module_rust": "build",
+    "factory_repair": "build",
     "cross_crate_plumbing": "build",
     "compiler_k3_core": "build",
     "diff_review": "diff_review",
     "diagnosis": "diagnosis",
 }
 
-# Minimum model-card ceiling_tier required to be eligible for each Melody task class.
-# Open by default (tier 1 across all classes) so the bandit explores all models and
-# effort strengths and filters weak/expensive arms empirically rather than by static guesses.
-MELODY_CLASS_MIN_MODEL_TIER: dict[str, int] = {
-    "scoped_spec_draft": 1,
-    "architectural_design": 1,
-    "design_review": 1,
-    "review_chair": 1,
-    "product_proxy": 1,
-    "mechanical_sync": 1,
-    "score_ui": 1,
-    "score_workflow": 1,
-    "single_module_rust": 1,
-    "cross_crate_plumbing": 1,
-    "compiler_k3_core": 1,
-    "diff_review": 1,
-    "diagnosis": 1,
-}
+# These levels describe the work. A card's ceiling is independent of reasoning effort.
+FOCUSED, MIDDLE, STRONGEST = 1, 2, 3
+LEVEL_NAMES = {FOCUSED: "focused", MIDDLE: "middle", STRONGEST: "strongest"}
+PREFERRED_MODEL = {STRONGEST: "astra", MIDDLE: "neon"}
+STRONGEST_TASKS = frozenset({
+    "architectural_design", "compiler_k3_core", "design_review", "review_chair", "diagnosis",
+})
+EFFORT_ORDER = ("xhigh", "high", "medium", "low")
+
+
+def task_level(task_class: str) -> int:
+    task_class = normalize_melody_class(task_class)
+    if task_class == "mechanical_sync":
+        return FOCUSED
+    if task_class in STRONGEST_TASKS:
+        return STRONGEST
+    return MIDDLE
+
 
 LEGACY_CLASS_ALIASES: dict[str, str] = {
     "standard": "single_module_rust",
@@ -161,13 +148,13 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ModelCardSpec(
         pool="codex",
         model="terra",
-        supported_efforts=("low", "medium", "high"),
+        supported_efforts=("low", "medium", "high", "xhigh"),
         ceiling_tier=1,
         effort_quota_priors={"low": 0.4, "medium": 0.7, "high": 1.1},
         input_usd_per_mtok=0.40,
         cached_input_usd_per_mtok=0.10,
         output_usd_per_mtok=1.60,
-        summary="Mini model for focused, mechanical edits and formatting",
+        summary="Focused visual understanding and computer use",
     ),
     ModelCardSpec(
         pool="codex",
@@ -189,9 +176,9 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
         input_usd_per_mtok=2.50,
         cached_input_usd_per_mtok=0.625,
         output_usd_per_mtok=15.00,
-        summary="Frontier model for demanding systems reasoning, design, and cold review (default effort: low)",
+        summary="Frontier model for demanding systems reasoning, design, and cold review",
     ),
-    # Anthropic / Claude (Anthropic Model & Effort Docs; `fable` replaces `opus`)
+    # Anthropic / Claude (Anthropic Model & Effort Docs)
     ModelCardSpec(
         pool="claude",
         model="haiku",
@@ -240,7 +227,7 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ModelCardSpec(
         pool="agy",
         model="hydrogen",
-        supported_efforts=("high",),
+        supported_efforts=("high", "xhigh"),
         ceiling_tier=1,
         effort_quota_priors={"high": 0.6},
         input_usd_per_mtok=0.30,
@@ -306,16 +293,19 @@ DEFAULT_MODEL_CARDS: tuple[ModelCardSpec, ...] = (
     ),
 )
 
-# Canonical Melody class -> eligible `pool:model:effort` candidates (with optional `:tier` override).
-# Tier 1 = cheap/low-effort discovery candidate, Tier 2 = workhorse for the class, Tier 3 = frontier candidate (not a retry restriction).
-DEFAULT_CLASS_ROUTING: dict[str, tuple[str, ...]] = {
-    cls: tuple(
-        f"{card.pool}:{card.model}:{effort}"
-        for card in DEFAULT_MODEL_CARDS
-        for effort in card.supported_efforts
-    )
-    for cls in MELODY_CLASS_MIN_MODEL_TIER
-}
+def default_class_routing(cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec]) -> dict[str, tuple[str, ...]]:
+    """Expand the cards for existing per-class telemetry. No per-class model menus."""
+    choices = []
+    for card in cards:
+        effort = next((e for e in EFFORT_ORDER if e in card.supported_efforts), None)
+        if effort is None:
+            raise ValueError(f"{card.card_key} has no supported effort at or below xhigh")
+        choices.append((card.ceiling_tier, f"{card.card_key}:{effort}"))
+    return {cls: tuple(key for tier, key in choices if tier >= task_level(cls))
+            for cls in MELODY_CLASSES}
+
+
+DEFAULT_CLASS_ROUTING = default_class_routing(DEFAULT_MODEL_CARDS)
 
 
 @dataclass(frozen=True)
@@ -338,9 +328,15 @@ class PoolQuotaSnapshot:
         return max(short_term, weekly)
 
     @property
-    def exhausted(self) -> bool:
+    def headroom(self) -> float:
+        # Preserve the pool floor on both windows, including net weekly capacity.
         floor = 0.0 if self.cancelling else max(0.0, self.reserve_pct)
-        return self.remaining_pct <= floor or self.weekly_remaining_pct <= floor
+        weekly = self.weekly_remaining_pct if self.weekly_remaining_pct is not None else 100.0
+        return min(self.remaining_pct, weekly) - floor
+
+    @property
+    def exhausted(self) -> bool:
+        return self.headroom <= 0.0
 
 
 _AGY_5H_RE = re.compile(
@@ -372,6 +368,8 @@ def parse_agy_usage_text(
     rem_wk = 100.0
     hrs_wk = 168.0
     mw = _AGY_WEEK_RE.search(text)
+    if not (m5 or mw):
+        raise ValueError("quota command did not report a usage window")
     if mw:
         pct = float(mw.group(1))
         rem_wk = pct if "remaining" in mw.group(0).lower() else max(0.0, 100.0 - pct)
@@ -491,7 +489,7 @@ class ArmSpec:
     model: str  # e.g. "hydrogen", "neon", "carbon", "terra", "sol", "astra", "haiku", "sonnet", "fable"
     effort: str  # e.g. "low", "medium", "high", "xhigh", "max"
     pool: str  # e.g. "codex", "claude", "agy"
-    tier: int  # within-class role: 1 = cheaper discovery, 2 = workhorse, 3 = frontier candidate
+    tier: int  # Maximum work level supported by the model.
     quota_prior_pct: float = 2.0
     cost_prior_usd: float = 0.25
 
@@ -515,13 +513,13 @@ def build_arms_from_model_cards(
     Mechanically enforces:
       1. Every referenced `pool:model` exists in `model_cards` (when `allowed_pools` includes `pool`).
       2. Every `effort` is advertised in `card.supported_efforts`.
-      3. Upward pruning: `card.ceiling_tier >= MELODY_CLASS_MIN_MODEL_TIER[melody_class]`.
+      3. Upward pruning: `card.ceiling_tier >= task_level(melody_class)`.
     """
     cards_by_key = {card.card_key: card for card in model_cards}
-    routing = DEFAULT_CLASS_ROUTING if class_routing is None else class_routing
+    routing = default_class_routing(model_cards) if class_routing is None else class_routing
     built: list[ArmSpec] = []
     for melody_class, specs in routing.items():
-        min_tier = MELODY_CLASS_MIN_MODEL_TIER.get(melody_class, 1)
+        min_tier = task_level(melody_class)
         for raw in specs:
             parts = [p.strip() for p in str(raw).split(":")]
             if len(parts) not in (3, 4):
@@ -544,19 +542,10 @@ def build_arms_from_model_cards(
                     f"model card {pool}:{model} does not advertise effort={effort!r} "
                     f"(supported: {list(card.supported_efforts)})"
                 )
-            if card.ceiling_tier < min_tier:
-                raise ValueError(
-                    f"upward model-card violation: {pool}:{model} (ceiling_tier={card.ceiling_tier}) "
-                    f"cannot be routed to {melody_class!r} (requires ceiling_tier>={min_tier})"
-                )
-            if explicit_tier is not None:
-                arm_tier = explicit_tier
-            elif effort == "low" or card.ceiling_tier == 1:
-                arm_tier = 1
-            elif effort in {"xhigh", "max"} or card.ceiling_tier == 3:
-                arm_tier = 3
-            else:
-                arm_tier = 2
+            # Legacy explicit menus can restrict eligibility, never raise a card ceiling.
+            arm_tier = card.ceiling_tier if explicit_tier is None else min(explicit_tier, card.ceiling_tier)
+            if arm_tier < min_tier:
+                continue
             built.append(
                 ArmSpec(
                     task_class=melody_class,
@@ -580,15 +569,15 @@ def validate_arms_against_model_cards(
     for arm in arms:
         card = cards_by_key.get(f"{arm.pool}:{arm.model}")
         if card is None:
-            continue
+            raise ValueError(f"no model card for {arm.pool}:{arm.model}")
         if arm.effort not in card.supported_efforts:
             raise ValueError(
                 f"model card {arm.pool}:{arm.model} does not advertise effort={arm.effort!r} "
                 f"(supported: {list(card.supported_efforts)})"
             )
         norm_cls = normalize_melody_class(arm.task_class)
-        min_tier = MELODY_CLASS_MIN_MODEL_TIER.get(norm_cls, 1)
-        if card.ceiling_tier < min_tier:
+        min_tier = task_level(norm_cls)
+        if arm.tier > card.ceiling_tier or min(arm.tier, card.ceiling_tier) < min_tier:
             raise ValueError(
                 f"upward model-card violation: {arm.pool}:{arm.model} (ceiling_tier={card.ceiling_tier}) "
                 f"cannot be routed to {arm.task_class!r} (requires ceiling_tier>={min_tier})"
@@ -616,32 +605,23 @@ class ArmPosterior:
 @dataclass(frozen=True)
 class RoutingChoice:
     arm: ArmSpec
-    mode: str  # "thompson", "explore"; historical records may contain "escalate"
-    sampled_score: float
-    scarcity_penalty: float
+    mode: str
+    level: str = ""
+    reason: str = ""
 
 
 class BanditRouter:
-    """Thompson-sampling router balancing clean-landing probability against pool scarcity."""
+    """Deterministic selector with a separate historical ledger for telemetry."""
 
     def __init__(
         self,
         arms: list[ArmSpec] | tuple[ArmSpec, ...] = DEFAULT_ARMS,
         *,
-        explore_rate: float = 0.125,
-        cost_scale: float = 0.0,
-        token_cost_scale: float = 0.08,
-        rng: random.Random | None = None,
+        saturated_pools: set[str] | None = None,
     ) -> None:
-        if not (0.0 <= explore_rate <= 0.50):
-            raise ValueError(f"explore_rate must be in [0.0, 0.5], got {explore_rate}")
-        self.explore_rate = explore_rate
-        self.cost_scale = cost_scale
-        self.token_cost_scale = token_cost_scale
-        self._rng = rng or random.Random()
+        self.saturated_pools = saturated_pools or set()
         self._lock = threading.RLock()
         self._cooled_models: set[str] = set()
-        self.trial_items: dict[str, set[str]] = {}
         self.posteriors: dict[str, ArmPosterior] = {
             arm.arm_key: ArmPosterior(
                 arm=arm,
@@ -652,7 +632,7 @@ class BanditRouter:
         }
         # Historical evidence remains reportable, but only configuration (or an
         # explicit registration) grants permission to route new work to an arm.
-        self._configured_arm_keys = set(self.posteriors)
+        self._configured_arms = {arm.arm_key: arm for arm in arms}
 
     def register_arm(self, arm: ArmSpec) -> None:
         with self._lock:
@@ -665,10 +645,7 @@ class BanditRouter:
                 ),
             )
             post.arm = arm
-            self._configured_arm_keys.add(arm.arm_key)
-
-    def _configured_posteriors(self) -> list[ArmPosterior]:
-        return [post for key, post in self.posteriors.items() if key in self._configured_arm_keys]
+            self._configured_arms[arm.arm_key] = arm
 
     def load_posterior(
         self,
@@ -741,11 +718,6 @@ class BanditRouter:
                 post.ewma_cost_usd = max(0.005, float(avg_c))
                 post.has_measured_cost = True
 
-    def set_trial_items(self, trials: dict[str, set[str]]) -> None:
-        """Distinct items attempted, including active runs, independently of reward."""
-        with self._lock:
-            self.trial_items = trials
-
     def set_model_cooldowns(self, cooled: set[str] | frozenset[str]) -> None:
         with self._lock:
             self._cooled_models = set(cooled)
@@ -758,175 +730,80 @@ class BanditRouter:
         with self._lock:
             return frozenset(self._cooled_models)
 
-    def has_available_arm(
-        self,
-        task_class: str,
-        quotas: dict[str, PoolQuotaSnapshot],
-        *,
-        exclude_pools: set[str] | frozenset[str] | None = None,
-        allowed_pools: set[str] | frozenset[str] | None = None,
-    ) -> bool:
-        with self._lock:
-            return self._has_available_arm_unlocked(
-                task_class, quotas, exclude_pools=exclude_pools, allowed_pools=allowed_pools
-            )
+    def has_available_arm(self, task_class: str, quotas: dict[str, PoolQuotaSnapshot], **filters: Any) -> bool:
+        return self.choose(task_class, quotas, **filters) is not None
 
-    def _has_available_arm_unlocked(
-        self,
-        task_class: str,
-        quotas: dict[str, PoolQuotaSnapshot],
-        *,
-        exclude_pools: set[str] | frozenset[str] | None = None,
-        allowed_pools: set[str] | frozenset[str] | None = None,
-    ) -> bool:
-        blocked = exclude_pools or frozenset()
-        configured = self._configured_posteriors()
-        has_exact = any(p.arm.task_class == task_class for p in configured)
-        effective_class = task_class if has_exact else normalize_melody_class(task_class)
-        return any(
-            post.arm.task_class == effective_class
-            and post.arm.pool not in blocked
-            and f"{post.arm.pool}:{post.arm.model}" not in self._cooled_models
-            and (allowed_pools is None or post.arm.pool in allowed_pools)
-            and not quotas.get(
-                post.arm.pool,
-                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
-            ).exhausted
-            for post in configured
-        )
+    def select_arm(self, task_class: str, quotas: dict[str, PoolQuotaSnapshot], **filters: Any) -> RoutingChoice:
+        choice = self.choose(task_class, quotas, **filters)
+        if choice is None:
+            raise RuntimeError(f"no eligible model with available capacity for {task_class!r}")
+        return choice
 
-    def select_arm(
+    def choose(
         self,
         task_class: str,
         quotas: dict[str, PoolQuotaSnapshot],
         *,
-        round_number: int = 1,
-        exclude_pools: set[str] | frozenset[str] | None = None,
+        level: int | None = None,
+        exclude_pools: set[str] | frozenset[str] = frozenset(),
         allowed_pools: set[str] | frozenset[str] | None = None,
         avoid_arm_keys: set[str] | frozenset[str] | None = None,
-        optimize_wall_time: bool = False,
-    ) -> RoutingChoice:
-        with self._lock:
-            return self._select_arm_unlocked(
-                task_class,
-                quotas,
-                round_number=round_number,
-                exclude_pools=exclude_pools,
-                allowed_pools=allowed_pools,
-                avoid_arm_keys=avoid_arm_keys,
-                optimize_wall_time=optimize_wall_time,
-            )
-
-    def _select_arm_unlocked(
-        self,
-        task_class: str,
-        quotas: dict[str, PoolQuotaSnapshot],
-        *,
+        avoid_pools: tuple[set[str], ...] = (),
+        tried: set[str] | frozenset[str] = frozenset(),
+        blockers: set[str] | None = None,
         round_number: int = 1,
-        exclude_pools: set[str] | frozenset[str] | None = None,
-        allowed_pools: set[str] | frozenset[str] | None = None,
-        avoid_arm_keys: set[str] | frozenset[str] | None = None,
         optimize_wall_time: bool = False,
-    ) -> RoutingChoice:
-        blocked = exclude_pools or frozenset()
-        configured = self._configured_posteriors()
-        has_exact = any(p.arm.task_class == task_class for p in configured)
-        effective_class = task_class if has_exact else normalize_melody_class(task_class)
+    ) -> RoutingChoice | None:
+        """Availability, dispatch and failover use identical eligibility and ordering.
 
-        candidates = [
-            post
-            for post in configured
-            if post.arm.task_class == effective_class
-            and post.arm.pool not in blocked
-            and f"{post.arm.pool}:{post.arm.model}" not in self._cooled_models
-            and (allowed_pools is None or post.arm.pool in allowed_pools)
-            and not quotas.get(
-                post.arm.pool,
-                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
-            ).exhausted
-        ]
-        if not candidates:
-            raise RuntimeError(
-                f"no non-exhausted bandit arms available for task_class={task_class!r} "
-                f"(resolved={effective_class!r})"
-            )
-        if avoid_arm_keys:
-            filtered = [p for p in candidates if p.arm.arm_key not in avoid_arm_keys]
-            if filtered:
-                candidates = filtered
-
-        # On serial critical-path bottlenecks, trade token efficiency for wall-clock speed & first-pass probability:
-        # skip cheap low-effort exploration and focus on tier>=2 non-low arms when available.
-        if optimize_wall_time:
-            strong = [p for p in candidates if p.arm.tier >= 2 and p.arm.effort != "low"]
-            if strong:
-                candidates = strong
-            return self._score_and_pick(candidates, quotas, mode="wall_time", optimize_wall_time=True)
-
-        # Choose models before efforts; retries retain all eligible candidates.
-        if self._rng.random() < self.explore_rate:
-            families: dict[tuple[str, str], list[ArmPosterior]] = {}
-            for post in candidates:
-                families.setdefault((post.arm.pool, post.arm.model), []).append(post)
-            def coverage(posts: list[ArmPosterior]) -> int:
-                return len(set().union(*(self.trial_items.get(p.arm.arm_key, set()) for p in posts)))
-            least = min(coverage(posts) for posts in families.values())
-            family = self._rng.choice([posts for posts in families.values() if coverage(posts) == least])
-            least_arm = min(len(self.trial_items.get(p.arm.arm_key, set())) for p in family)
-            post = self._rng.choice([p for p in family if len(self.trial_items.get(p.arm.arm_key, set())) == least_arm])
-            return RoutingChoice(post.arm, "explore", post.alpha / (post.alpha + post.beta), 0.0)
-
-        return self._score_and_pick(candidates, quotas, mode="thompson", optimize_wall_time=False)
-
-    def _score_and_pick(
-        self,
-        pool_candidates: list[ArmPosterior],
-        quotas: dict[str, PoolQuotaSnapshot],
-        *,
-        mode: str,
-        optimize_wall_time: bool = False,
-    ) -> RoutingChoice:
-        best_choice: RoutingChoice | None = None
-        best_utility = float("-inf")
-        measured_costs = sorted(
-            p.ewma_cost_usd for p in pool_candidates if p.has_measured_cost and p.ewma_cost_usd > 0.0
-        )
-        peer_median_cost = measured_costs[len(measured_costs) // 2] if measured_costs else 0.0
-        for post in pool_candidates:
-            snap = quotas.get(
-                post.arm.pool,
-                PoolQuotaSnapshot(post.arm.pool, 100.0, 5.0),
-            )
-            sampled_prob = self._rng.betavariate(post.alpha, post.beta)
-            # Remaining % only gates the 1% reserve (`exhausted`); cost uses pure API-equivalent USD ($1 = $1 across pools).
-            # Arms without measured token cost cannot undercut measured peers via cheap priors.
-            effective_cost_usd = (
-                post.ewma_cost_usd
-                if post.has_measured_cost
-                else max(post.ewma_cost_usd, peer_median_cost)
-            )
-            quota_penalty = (self.cost_scale * snap.scarcity_weight() * post.ewma_quota_pct) if self.cost_scale > 0.0 else 0.0
-            token_penalty = (
-                0.0
-                if (snap.cancelling or optimize_wall_time)
-                else (self.token_cost_scale * math.log1p(max(0.0, effective_cost_usd)))
-            )
-            cancelling_bonus = 0.12 if snap.cancelling else 0.0
-            penalty = quota_penalty + token_penalty
-            speed_weight = 0.004 if optimize_wall_time else 0.002
-            speed_penalty = speed_weight * min(post.ewma_wall_min, 60.0)
-            utility = sampled_prob + cancelling_bonus - penalty - speed_penalty
-            if utility > best_utility:
-                best_utility = utility
-                best_choice = RoutingChoice(
-                    arm=post.arm,
-                    mode=mode,
-                    sampled_score=sampled_prob,
-                    scarcity_penalty=penalty,
+        Round and serial status do not change model preferences or effort.
+        """
+        with self._lock:
+            arms = self._configured_arms.values()
+            cls = task_class if any(a.task_class == task_class for a in arms) else normalize_melody_class(task_class)
+            required = max(task_level(cls), level or FOCUSED)
+            preferred = PREFERRED_MODEL.get(required)
+            ranked = []
+            for arm in arms:
+                if arm.task_class != cls or arm.tier < required:
+                    continue
+                model_key = f"{arm.pool}:{arm.model}"
+                snap = quotas.get(arm.pool)
+                reason = None
+                if arm.pool in exclude_pools or (allowed_pools is not None and arm.pool not in allowed_pools):
+                    continue
+                if arm.pool in self.saturated_pools:
+                    reason = f"{arm.pool} has no open slots"
+                elif model_key in self._cooled_models or model_key in tried:
+                    reason = f"{model_key} is cooling down"
+                elif quotas and snap is None:
+                    reason = f"{arm.pool} has no quota reading"
+                elif snap and snap.exhausted:
+                    reason = f"{arm.pool} has no usable quota"
+                if reason:
+                    if blockers is not None:
+                        blockers.add(reason)
+                    continue
+                # Cross-vendor review precedes model preference. Stable ordering
+                # resolves exact ties without reading scores or drawing samples.
+                rank = (
+                    tuple(arm.pool in group for group in avoid_pools),
+                    bool(avoid_arm_keys and arm.arm_key in avoid_arm_keys),
+                    arm.model != preferred,
+                    -(snap.headroom if snap else 0.0),
+                    arm.tier,
+                    EFFORT_ORDER.index(arm.effort) if arm.effort in EFFORT_ORDER else len(EFFORT_ORDER),
+                    arm.arm_key,
                 )
-        if best_choice is None:
-            raise RuntimeError("bandit candidate list unexpectedly empty")
-        return best_choice
+                ranked.append((rank, arm))
+            if not ranked:
+                if blockers is not None and not blockers:
+                    blockers.add(f"no compatible runner for {LEVEL_NAMES[required]} work")
+                return None
+            _, arm = min(ranked, key=lambda pair: pair[0])
+            reason = "preferred" if arm.model == preferred else "capacity"
+            level_name = LEVEL_NAMES[required]
+            return RoutingChoice(arm, f"{level_name}_{reason}", level_name, reason)
 
     def record_outcome(
         self,

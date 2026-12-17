@@ -62,12 +62,11 @@ def build_bandit_payload(config: FactoryConfig, store: FactoryStore, *, period_i
         item = items.get(run['item'])
         recent.append({"run_id": run['run_id'], "item": run['item'],
                        "title": item.title if item else run['item'],
-                       "model": run.get('model') or 'unknown', "effort": run.get('effort'),
+                       "model": run.get('cli_model') or run.get('model') or 'unknown', "effort": run.get('effort'),
                        "pool": run.get('pool'), "round": run['round_number'],
                        "mode": run.get('routing_mode'), "status": run['status'],
                        "phase": run.get('current_phase'), "exit_code": run.get('exit_code')})
     return {"period": period, "periods": store.list_learning_periods(), "evidence": evidence, "coverage": coverage, "recent": recent,
-            "explore_rate": config.explore_rate,
             "progress": build_progress(store.list_learning_periods(), store.learning_progress_records())}
 
 
@@ -158,13 +157,11 @@ def render_bandit_story(data: dict[str, Any]) -> str:
         models = ', '.join(r['model'].capitalize() for r in rows if r['distinct_tasks'] == least)
         task_word = "task" if least == 1 else "tasks"
         gaps.append(f"<li><strong>{esc(task_name(cls))}:</strong> {esc(models)} — tried on {least} distinct {task_word} each.</li>")
-    rate = data.get('explore_rate')
-    rate_text = f"About {100 * rate:g}% of eligible choices" if rate is not None else 'Some eligible choices'
     doing = (
-        '<section class="card bandit-story"><h2>What we’re trying next</h2>'
-        f'<p>{esc(rate_text)} try models with less experience on distinct tasks. '
-        'Other choices use observed success, cost and speed, with randomness to keep testing alternatives. '
-        'Retries also allow exploration.</p>'
+        '<section class="card bandit-story"><h2>How models are chosen</h2>'
+        '<p>Strongest work prefers Astra. Middle work prefers Neon. Focused work uses available capacity. '
+        'The Factory requests xhigh where supported and prefers a different vendor for review. '
+        'Past results inform policy reviews. They have no effect on individual assignments.</p>'
         + ('<h3>Where we need more comparisons</h3><ul>' + ''.join(gaps) + '</ul>' if gaps else
            '<p class="muted">Comparison gaps will appear as work is attempted.</p>')
         + '<p class="muted">These are gaps in our evidence, not a scheduled queue. Task eligibility, '
@@ -175,6 +172,12 @@ def render_bandit_story(data: dict[str, Any]) -> str:
                  '<p>These observations are preserved for comparison, not used to choose today’s models.</p>'
                  '<a class="item-link" href="/telemetry">View the current learning period</a></section>')
     reasons = {
+        'strongest_preferred': 'Strongest work selected Astra.',
+        'strongest_capacity': 'Strongest work used another qualified model with available capacity.',
+        'middle_preferred': 'Middle work selected Neon.',
+        'middle_capacity': 'Middle work used another qualified model with available capacity.',
+        'focused_capacity': 'Focused work used available capacity.',
+        'wall_time': 'Previous policy prioritized elapsed time for a serial dependency.',
         'explore': 'Exploration — selected from models tried on fewer distinct tasks.',
         'thompson': 'Learned choice — randomized selection using success, cost and speed.',
         'escalate': 'Previous policy — restricted this retry to the highest model tier.',

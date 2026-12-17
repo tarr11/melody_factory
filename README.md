@@ -2,7 +2,7 @@
 
 *The autonomous software factory used to build [runmelody.dev](https://runmelody.dev).*
 
-A deterministic, SQLite-backed software factory that turns short, human-approved **Acceptance Specs** into verified commits on `master` — combining isolated git worktrees, cross-vendor adversarial review, a scope-enforcing Review Chair, closed-loop Thompson-sampling model routing, automatic Best-of-2 racing on serial bottlenecks, a Whole-Factory Duty Officer, autonomous gap recovery, and a read-only Tailscale observability UI.
+A deterministic, SQLite-backed software factory that turns short, human-approved **Acceptance Specs** into verified commits on `master` — combining isolated git worktrees, independent adversarial review, a scope-enforcing Review Chair, deterministic model routing, automatic Best-of-2 racing on serial bottlenecks, a Whole-Factory Duty Officer, autonomous gap recovery, and a read-only Tailscale observability UI.
 
 ---
 
@@ -14,7 +14,7 @@ Most multi-agent setups put an LLM "coordinator" in a chat loop paraphrasing ins
 
 ```mermaid
 flowchart LR
-    Spec["Sealed Acceptance Spec<br/>(SHA-256 in SQLite)"] --> Disp["Deterministic Dispatcher<br/>& Bandit Router"]
+    Spec["Sealed Acceptance Spec<br/>(SHA-256 in SQLite)"] --> Disp["Deterministic Dispatcher<br/>& Model Router"]
     Disp --> Worker["Isolated Git Worktree<br/>(setsid Session)"]
     Worker --> PyGates["<1s Mechanical Gates<br/>(Languages, Stubs, Links, Quality)"]
     PyGates --> ColdRev["Cross-Vendor Cold Review<br/>(Different Model Pool)"]
@@ -35,18 +35,15 @@ flowchart LR
 2. **Deterministic Lifecycle, DAG Pipelining & Bounded Cargo Offload (`factory/dispatcher.py`, `factory/worker.py`, `factory/runner_shim.py`, `factory/pc_cargo.py`)**
    - *Why:* Ad-hoc `pkill` / wall-clock kills left orphan build processes and wiped multi-round WIP, while unfiltered whole-crate test runs crawled for hours on a single core.
    - *What:* Launches workers in `setsid` process groups with `/proc` starttime-verified locks (auto-checkpointing WIP before stop), pipelines `depends_on` successors onto `ready_to_land` commits, runs `push-gate` asynchronously, backs off concurrency on host pressure, and enforces a 15-minute post-compile test cap while leaving compilation uncapped.
-3. **Serial-Bottleneck Wall-Time Mode & Best-of-2 Racing (`factory/dispatcher.py`, `factory/bandit.py`)**
-   - *Why:* Deep serial dependency chains left most slots idle while cheap-model exploration burned 2+ hours of fleet wall time on a single failed round.
-   - *What:* When one blocking item holds up downstream work with idle slots and healthy quota (`>=20%` weekly), the Factory trades token efficiency for wall-clock speed (`mode="wall_time"`) and launches a 2nd strong racer in an isolated `<slug>-race2` worktree; the first to pass review lands and cleanly stops its sibling.
-4. **Sub-Second Mechanical Gates & Cross-Vendor Cold Review (`factory/reviewer.py`)**
-   - *Why:* Same-vendor reviewers share blind spots, and letting language, stub, link, or function-length violations reach cold review or `push-gate` wasted 60-minute runs and poisoned Bandit stats.
-   - *What:* Sub-second gates check clean worktrees, sealed `allowed_languages`, zero production stubs, design conciseness, Markdown links/anchors/paths, and extended quality ratchets before invoking a cold reviewer on a **different vendor pool** (with transitive downstream DAG context injected so reviewers never demand later-slice work).
+3. **Optional serial racing (`factory/dispatcher.py`)**
+   - A single blocking item can use a second isolated worktree when the queue has no other ready work, slots are open and quota is healthy. Both attempts use the same capability requirement. The second prefers a different eligible route. The first to pass review advances and the Factory stops its sibling.
+4. **Mechanical gates and independent review (`factory/reviewer.py`)**
+   - The Factory checks worktree integrity, sealed languages, production stubs, design size, links and quality limits before requesting a fresh, read-only review. A qualified reviewer from a different vendor gets priority. If none is available, the Factory uses a fresh session with the same vendor. AGY and Pi both use Gemini.
 5. **Review Chair (`factory/chair.py`)**
    - *Why:* Strict adversarial reviewers inevitably flag out-of-scope nitpicks or future-stage work, causing expensive reviewer ping-pong.
    - *What:* Zero cost on clean passes; invoked only on rejections to separate `upheld` in-scope defects from `out_of_bounds` scope creep, persisting settled rulings in SQLite so topics are never re-litigated.
-6. **Closed-Loop Multi-Role Bandit & Learning Periods (`factory/bandit.py`, `factory/usage.py`)**
-   - *Why:* Hand-curated model tiers go stale as models evolve and waste frontier tokens on cheap roles like Review Chair, while mixing runs across major prompt changes corrupts learned scores.
-   - *What:* Open-pool Thompson sampling across pools, models, and effort levels for every role (`Passes / $1` + wall time), discounting cross-arm relay wins (`0.5`), avoiding immediate retries on a just-failed arm, auto-pruning stale cooldowns when quota refills, and isolating clean observations via named learning periods (`start-learning-period`).
+6. **Model cards and routing history (`factory/bandit.py`, `factory/usage.py`)**
+   - Every runner uses the [same selection rules](#model-selection). Named learning periods retain success, duration, rework and usage data for policy reviews. These measurements do not change dispatch decisions.
 7. **Steward & Whole-Factory Duty Officer (`factory/steward.py`, `factory/duty_officer.py`)**
    - *Why:* Per-item retries miss fleet-wide silent stalls (orchestration bugs, red `master` with no repair item, or JSON-buffered `0B` logs fooling naive stall detectors).
    - *What:* **Steward** (`0` tokens when healthy) wakes on repeated failures or **20-minute inactivity** (checking `worker.log`, git edits/commits, offload jobs, and live CLI JSONL transcripts). **Duty Officer** runs periodic read-only frontier audits to surface systemic stalls or Factory bugs (`flag_factory_bug`).
@@ -88,7 +85,7 @@ Every agent prompt lives as a standalone Markdown template in [`prompts/`](promp
 | `factory/pc_cargo.py` | Bounded Cargo offload wrapper enforcing the 15-minute post-compile test execution cap |
 | `factory/reviewer.py` | Sub-second mechanical gates (languages, stubs, links, extended quality) + cold cross-vendor review |
 | `factory/chair.py` | Review Chair scope & altitude arbiter (`upheld` / `out_of_bounds` / `escalate`) |
-| `factory/bandit.py` | Model cards, open-pool Thompson sampling, and serial-bottleneck wall-time routing |
+| `factory/bandit.py` | Model cards, eligibility, deterministic model selection and historical outcomes |
 | `factory/steward.py` | Transcript-aware inactivity detector and exception-triggered failure diagnostician |
 | `factory/duty_officer.py` | Periodic read-only Whole-Factory shipping & health auditor |
 | `factory/gap_recovery.py` | Autonomous `SCORE_GAP` draft → Proxy → cold spec review → materialization pipeline |
@@ -112,9 +109,27 @@ Because this factory was built specifically to develop **Melody** and the **Scor
 - **Strict `allowed_languages` path gating (`factory/spec.py`):** Enforces our rule that `.score` tasks cannot silently fall back to writing Rust. For a typical repo, you can relax or omit language restrictions per spec.
 - **Remote Cargo offload & Melody task classes (`factory/pc_cargo.py`, `factory/bandit.py`, `factory/plan_registry.py`):** Tailored to a large Rust workspace with SSH build boxes and our SQLite release-plan/debt format; adapt the build wrapper, task classes, and `prompts/` templates to match your own toolchain.
 
-The core loop — **sealed specs, isolated git worktrees, cross-vendor cold review + Review Chair, open-pool Bandit routing, Steward / Duty Officer monitoring, Product Proxy, and the read-only Web UI** — is completely project-agnostic.
+The core loop — **sealed specs, isolated git worktrees, independent review + Review Chair, card-based routing, Steward / Duty Officer monitoring, Product Proxy, and the read-only Web UI** — is completely project-agnostic.
 
 ---
+
+## Model selection
+
+| Work | Examples | First choice |
+| --- | --- | --- |
+| Strongest | Architecture, compiler invariants, deep diagnosis, final design review | Astra 6.3 |
+| Middle | Routine engineering, multi-module implementation, ordinary review | Gemini 4 Neon |
+| Focused | Mechanical updates, formatting, extraction | Any qualified model |
+
+The operation establishes the minimum level. A spec or design that calls for breaking a dependency cycle can raise it even if its reporting class is cross-crate plumbing. A settled caller update in that class stays in the middle. Model cards set capability independently of effort. Each runner requests `xhigh` or the highest supported effort below it.
+
+The selector removes routes that lack a compatible command, a free slot, usable quota or sufficient capability. It also skips models on cooldown. After reviewer independence and the level preference, remaining choices use the greater available percentage after reserves, measured against the tighter of the short and weekly windows. Exact ties use the closest qualifying level and a stable key. A rate limit cools that pool and model. If no qualified route remains, the Factory waits or reports the blocker. It never reduces the required level to obtain capacity.
+
+Use `route-model --item ITEM` to inspect the choice for a stored work item or `route-model --task-class diagnosis` to inspect a role. The output includes level, reason, pool, effort and resolved CLI model. The command does not launch a worker.
+
+When migrating a host, remove the old `[class_routing]` and `[reviewer_models]` tables and `explore_rate`. Legacy class lists and explicit `[[arms]]` still restrict eligible choices. Verify version and effort aliases in `[model_cli_ids]` against both worker and read-only commands. Preserve the original mapping for historical runs when adding a version-specific telemetry mapping. Keep the previous configuration with the matching revision for rollback.
+
+On each model release, review its card, supported effort, runner identifier and affected preferences in `factory/bandit.py` and `factory/config.py`. Compare verified outcomes, rework, elapsed time and total quota per completed task before changing a preference. Run the test suite and preview representative choices before deployment.
 
 ## Quick Start
 
@@ -128,7 +143,7 @@ python3 -B test.py
 python3 -B -m factory.cli --config /path/to/factory.toml status
 python3 -B -m factory.cli --config /path/to/factory.toml telemetry
 
-# 3. Start a new bandit learning period after material prompt/routing changes
+# 3. Optionally mark a new reporting period after material prompt or routing changes
 python3 -B -m factory.cli --config /path/to/factory.toml start-learning-period \
   --name "Period name" --reason "Describe the material change"
 

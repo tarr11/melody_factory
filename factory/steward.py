@@ -559,32 +559,12 @@ def select_steward_arm(
     round_number: int = 2,
     exclude_pools: set[str] | None = None,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Route Factory Steward via BanditRouter (`diagnosis` class)."""
-    if not config.reviewer_commands:
-        return None
-    avail_pools = set(config.reviewer_commands.keys())
-    blocked = exclude_pools or set()
-    if blocked and not (avail_pools - blocked):
-        blocked = set()
-    if router is not None:
-        for cls_name in ("diagnosis", "review_chair", "diff_review"):
-            try:
-                choice = router.select_arm(
-                    cls_name,
-                    quotas or {},
-                    round_number=max(1, int(round_number)),
-                    exclude_pools=blocked,
-                    allowed_pools=avail_pools,
-                )
-                p = choice.arm.pool
-                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort, pool=p)
-                return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
-            except RuntimeError:
-                continue
-    non_ex = [p for p in (avail_pools - blocked) if not (quotas and p in quotas and quotas[p].exhausted)]
-    p0 = non_ex[0] if non_ex else next(iter(avail_pools - blocked))
-    m0, e0 = config.reviewer_models.get(p0, ("default-steward", "high"))
-    return p0, m0, config.resolve_cli_model(m0, e0, pool=p0), e0, config.reviewer_commands[p0]
+    from .reviewer import select_cross_vendor_reviewer
+
+    return select_cross_vendor_reviewer(
+        config, None, router=router, quotas=quotas, review_stage="diagnosis",
+        avoid_pools=(exclude_pools or set(),),
+    )
 
 
 def build_steward_prompt(
@@ -883,6 +863,7 @@ def run_steward_sweep(
                         git_common = gc.stdout.strip()
                 exec_cwd = wt_path if wt_path.is_dir() else cfg.repo_root
                 s_pool, s_model, s_eff, raw_out = _invoke_one_cli_reviewer(
+                    review_stage="diagnosis", avoid_pools=(wedged_pool or set(),),
                     selected=sel,
                     run_dir=s_dir,
                     prompt_path=p_path,

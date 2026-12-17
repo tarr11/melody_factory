@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import replace
 import fcntl
 from functools import lru_cache
 import hashlib
@@ -273,27 +272,6 @@ def _slice_excluded_pools(store, gate):
     return excluded
 
 
-def _independent_reviewer_commands(store, config, gates):
-    excluded = set()
-    for gate in gates:
-        excluded.update(_slice_excluded_pools(store, gate))
-    return {pool: cmd for pool, cmd in config.reviewer_commands.items() if pool not in excluded}
-
-
-def _pool_has_quota(quotas, pool):
-    snap = quotas.get(pool)
-    if snap is None:
-        return True
-    cancelling = bool(snap.get("cancelling", False) if isinstance(snap, dict) else getattr(snap, "cancelling", False))
-    if cancelling:
-        return False
-    reserve = float(snap.get("reserve_pct", 0.0) if isinstance(snap, dict) else snap.reserve_pct)
-    rem = float(snap.get("remaining_pct", 0.0) if isinstance(snap, dict) else snap.remaining_pct)
-    raw_wrem = snap.get("weekly_remaining_pct") if isinstance(snap, dict) else snap.weekly_remaining_pct
-    wrem = float(raw_wrem) if raw_wrem is not None else 100.0
-    return rem > reserve and wrem > reserve
-
-
 def _git(repo, *args):
     return subprocess.check_output(["git", "-C", str(repo), *args], stderr=subprocess.PIPE)
 
@@ -509,30 +487,15 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
     quotas = {pool: PoolQuotaSnapshot(**quota) for pool, quota in load_persisted_quotas(store).items()}
     if not quotas:
         quotas = collect_live_quotas(cfg)
-    def _eligible_commands(cmds):
-        return {p: c for p, c in cmds.items() if _pool_has_quota(quotas, p)}
-
-    # Prefer cross-vendor reviewers when healthy, but never block on cross-vendor availability:
-    # fall back cleanly to non-final-slice reviewers, then any healthy configured reviewer pool.
-    candidate_sets = [
-        _eligible_commands(_independent_reviewer_commands(store, dispatcher.config, gates)),
-        _eligible_commands({
-            p: c for p, c in dispatcher.config.reviewer_commands.items()
-            if p not in _slice_excluded_pools(store, gates[-1])
-        }) if len(gates) > 1 else {},
-        _eligible_commands(dispatcher.config.reviewer_commands),
-    ]
-    selected = None
-    for cmds in candidate_sets:
-        if not cmds:
-            continue
-        candidate_cfg = replace(dispatcher.config, reviewer_commands=cmds)
-        selected = select_cross_vendor_reviewer(
-            candidate_cfg, None, router=dispatcher.router, quotas=quotas
-        )
-        if selected is not None:
-            cfg = candidate_cfg
-            break
+    # Prefer a vendor untouched by the entire split, then one outside the final
+    # slice. Keep all eligible pools available for cold review on 429.
+    used = set().union(*(_slice_excluded_pools(store, gate) for gate in gates))
+    avoid = (used, _slice_excluded_pools(store, gates[-1]))
+    excluded = {pool for pool, snapshot in quotas.items() if snapshot.cancelling}
+    selected = select_cross_vendor_reviewer(
+        cfg, None, router=dispatcher.router, quotas=quotas,
+        review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded,
+    )
     if selected is None:
         raise ValueError("No configured reviewer with available quota is available")
 
@@ -604,6 +567,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 ensure_current_factory()
             pool, model, effort, raw = _invoke_one_cli_reviewer(
                 selected=selected, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
+                review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded,
                 run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
                 run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
             )

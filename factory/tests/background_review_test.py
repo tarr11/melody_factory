@@ -93,6 +93,7 @@ class BackgroundReviewTest(unittest.TestCase):
             config_path = root / "config.json"
             config_path.write_text(json.dumps({
                 "state_db_path": "unused.sqlite3", "repo_root": str(repo), "worktrees_root": str(root),
+                "pools": {"codex": {}, "agy": {}, "claude": {}},
                 "reviewer_commands": {"claude": [sys.executable, str(reviewer), "{prompt_path}"]},
             }))
             cfg = replace(load_config(config_path), state_db_path=root / "state.sqlite3")

@@ -91,7 +91,7 @@ class ReviewPipelineFixesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg, store = self._make_cfg_and_store(Path(tmp))
             try:
-                router = BanditRouter(cfg.arms, explore_rate=0.0)
+                router = BanditRouter(cfg.arms)
                 quotas = {
                     "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
                     "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),

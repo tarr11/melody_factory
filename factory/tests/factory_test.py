@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import random
 import signal
 import tempfile
 import time
@@ -181,7 +180,7 @@ class DispatcherStateMachineTests(unittest.TestCase):
             pass
 
     def test_zero_penalty_score_gap_parks_and_queues_compiler_item(self) -> None:
-        router = BanditRouter(rng=random.Random(7))
+        router = BanditRouter()
         disp = Dispatcher(self.cfg, self.store, router=router)
         quotas = {"codex": PoolQuotaSnapshot("codex", 90.0, 4.0), "agy": PoolQuotaSnapshot("agy", 90.0, 4.0)}
 
@@ -245,7 +244,7 @@ class DispatcherStateMachineTests(unittest.TestCase):
 
         # Round 2 failure -> triggers exception agent -> typed RerunAction records diagnosis & escalates round 3
         r2 = disp.dispatch_one("R6-10.01", base_sha="1" * 40, quotas=quotas, launcher=lambda *_: (602, 602))
-        self.assertIn(r2.routing.mode, ("explore", "thompson"))
+        self.assertEqual(r2.routing.mode, "middle_preferred")
         self.assertEqual(disp.complete_run(r2.run_id, exit_code=1, failure_signature="E0425"), "queued")
         self.assertIn("missing import", self.store.get_item("R6-10.01").diagnosis_note or "")
 
@@ -374,7 +373,7 @@ class DispatcherStateMachineTests(unittest.TestCase):
 
 
 class BanditAndConfigTests(unittest.TestCase):
-    def test_quota_parsers_cancelling_pool_and_exploration_rate(self) -> None:
+    def test_quota_parsers_and_deterministic_capacity_tie_break(self) -> None:
         agy_snap = parse_agy_usage_text("agy", "5h window: 35% used (3.5h until reset)\nweekly: 20% used (100h)")
         self.assertAlmostEqual(agy_snap.remaining_pct, 65.0)
         self.assertAlmostEqual(agy_snap.weekly_remaining_pct, 80.0)
@@ -391,7 +390,7 @@ class BanditAndConfigTests(unittest.TestCase):
             ArmSpec("score_app", "neon", "high", "codex-expiring", tier=2),
             ArmSpec("score_app", "fable", "high", "agy", tier=3),
         )
-        router = BanditRouter(arms, explore_rate=0.125, cost_scale=0.25, rng=random.Random(12345))
+        router = BanditRouter(arms)
         # Seed mature posteriors so tier-2 arms have identical quality, isolating scarcity preference
         for a in arms:
             router.load_posterior(a, alpha=20.0, beta=2.0, observations=22, ewma_quota_pct=4.0, ewma_wall_min=8.0)
@@ -401,25 +400,10 @@ class BanditAndConfigTests(unittest.TestCase):
             "codex-expiring": cancelling,
             "codex-main": scarce,
         }
-        explore_picks = 0
-        expiring_vs_scarce = {"codex-expiring": 0, "codex-main": 0}
-        trials = 400
-        for _ in range(trials):
-            c = router.select_arm("score_app", quotas, round_number=1)
-            if c.mode == "explore":
-                explore_picks += 1
-            if c.arm.pool in expiring_vs_scarce:
-                expiring_vs_scarce[c.arm.pool] += 1
-
-        # Exploration lands near 10-15%
-        self.assertGreater(explore_picks / trials, 0.07)
-        self.assertLess(explore_picks / trials, 0.20)
-        # Cancelling pool (0 scarcity) strongly preferred over 95%-used scarce pool
-        self.assertGreater(expiring_vs_scarce["codex-expiring"], expiring_vs_scarce["codex-main"] * 3)
-
-        # Retry routing keeps the full eligible candidate set.
-        r2 = router.select_arm("score_app", quotas, round_number=2)
-        self.assertIn(r2.mode, ("explore", "thompson"))
+        for r in (1, 2, 7):
+            pick = router.select_arm("score_app", quotas, round_number=r)
+            self.assertEqual(pick.arm.pool, "codex-expiring")
+            self.assertEqual(pick.mode, "middle_preferred")
 
     def test_external_toml_config_and_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

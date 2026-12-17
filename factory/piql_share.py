@@ -237,7 +237,13 @@ def build_piql_share_payload(
         effort = "default"
 
     harness, host = _POOL_HARNESS_HOST.get(pool, ("custom", pool))
-    model_id = resolve_piql_model_id(pool, model, piql_cfg)
+    # Prefer a configured version-specific mapping. Old runs retain their
+    # existing alias mapping, even after a runner upgrades that alias.
+    version = str(run.get("cli_model") or "")
+    if version and f"{pool}:{version}" in piql_cfg.model_ids:
+        model_id = resolve_piql_model_id(pool, version, piql_cfg)
+    else:
+        model_id = resolve_piql_model_id(pool, model, piql_cfg)
     harness_ver = _detect_harness_version(pool, config, piql_cfg)
 
     task_class = str(run.get("task_class") or (item.task_class if item else "") or "single_module_rust").strip()

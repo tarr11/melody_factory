@@ -11,17 +11,16 @@ from pathlib import Path
 from factory.bandit import PoolQuotaSnapshot
 from factory.retrospective_split import dispatch_base
 from factory.spec import validate_acceptance_spec
-from factory.split_review import _pool_has_quota, _slice_excluded_pools
+from factory.split_review import _slice_excluded_pools
 from factory.split_review_cargo import WORKSPACE_CHECK, required_cargo_checks
 from factory.state import FactoryStore
 
 
 class Tier2AuditFixesTest(unittest.TestCase):
-    def test_pool_has_quota_handles_none_weekly_and_cancelling(self) -> None:
-        self.assertTrue(_pool_has_quota({"codex": {"remaining_pct": 50.0, "reserve_pct": 5.0, "weekly_remaining_pct": None}}, "codex"))
-        self.assertFalse(_pool_has_quota({"codex": {"remaining_pct": 50.0, "reserve_pct": 5.0, "weekly_remaining_pct": 50.0, "cancelling": True}}, "codex"))
-        snap = PoolQuotaSnapshot(pool_id="agy", remaining_pct=80.0, hours_until_reset=5.0, cancelling=False, weekly_remaining_pct=60.0, reserve_pct=5.0)
-        self.assertTrue(_pool_has_quota({"agy": snap}, "agy"))
+    def test_quota_handles_unreported_weekly_capacity(self) -> None:
+        snapshot = PoolQuotaSnapshot("codex", 50, 3, weekly_remaining_pct=None, reserve_pct=5)
+        self.assertEqual(snapshot.headroom, 45)
+        self.assertFalse(snapshot.exhausted)
 
     def test_slice_excluded_pools_accepts_design_stage_landed_slice(self) -> None:
         with tempfile.TemporaryDirectory() as td:

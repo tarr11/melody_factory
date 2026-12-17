@@ -33,6 +33,7 @@ from urllib.parse import parse_qs, quote, quote_plus, unquote, urlparse
 import zlib
 
 from .config import FactoryConfig
+from .bandit import PoolQuotaSnapshot
 from .dispatcher import Dispatcher
 from . import push
 from .quota import collect_live_quotas, load_persisted_quotas
@@ -626,6 +627,15 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     pool_quotas = load_persisted_quotas(store)
     if not pool_quotas:
         pool_quotas = {pid: asdict(s) for pid, s in collect_live_quotas(config, None).items()}
+    snapshots = {pool: PoolQuotaSnapshot(**values) for pool, values in pool_quotas.items()}
+    for entry in inbox.get("queued_or_paused", []):
+        if entry["status"] != "queued" or entry.get("waiting_on"):
+            continue
+        blockers: set[str] = set()
+        if not config.worker_commands:
+            entry["routing_blocker"] = "No worker commands configured."
+        elif disp.worker_choice(rows[entry["item"]], snapshots, blockers=blockers) is None:
+            entry["routing_blocker"] = "Waiting for a worker. " + ", ".join(sorted(blockers)) + "."
     raw_duty = store.get_flag("last_duty_audit_json", "")
     duty_audit: dict[str, Any] | None = None
     if raw_duty:
@@ -1090,7 +1100,7 @@ def render_moving_tab(payload: dict[str, Any]) -> str:
         elif entry["status"] == "parked_score_gap":
             reason = "Waiting for a missing compiler capability to be repaired."
         elif entry["status"] == "queued":
-            reason = "Queued; no worker assigned."
+            reason = entry.get("routing_blocker") or "Queued. No worker assigned."
         else:
             reason = "Paused; see item details for the recorded decision."
         waiting.append(f"<p><strong>{_overview_link(entry)}</strong><br><span class='muted'>{_esc(reason)}</span></p>")

@@ -147,11 +147,11 @@ class Dispatcher:
         self.config = config
         self.store = store
         self._custom_router = router is not None
-        self.router = router or BanditRouter(config.arms, explore_rate=config.explore_rate)
+        self.router = router or BanditRouter(config.arms)
         if not self._custom_router:
-            # The current period can be empty: never fall back to old cached scores.
+            # Load the historical ledger for reports. Choices use configured cards only.
             self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
-        self.router.set_trial_items(self.store.query_arm_trial_items())
+        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns())
         self.metrics = metrics or MetricsLedger(
             first_pass_min=config.first_pass_budget_min,
@@ -228,7 +228,7 @@ class Dispatcher:
     def telemetry_report(self, *, now: float | None = None, period_id: int | None = None) -> QuantifiedTelemetry:
         report_router = self.router
         if period_id is not None:
-            report_router = BanditRouter(self.config.arms, explore_rate=self.config.explore_rate)
+            report_router = BanditRouter(self.config.arms)
             report_router.hydrate_from_live_rows(self.store.query_live_arm_stats(period_id))
         elif not self._custom_router:
             report_router.hydrate_from_live_rows(self.store.query_live_arm_stats())
@@ -251,6 +251,9 @@ class Dispatcher:
     def _active_pool_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
         for r in self.store.list_active_runs():
+            # A completed worker awaiting review no longer occupies its slot.
+            if (self.config.effective_runs_dir / r["run_id"] / "exit.json").is_file():
+                continue
             p = str(r.get("pool") or "")
             if p:
                 counts[p] = counts.get(p, 0) + 1
@@ -263,26 +266,17 @@ class Dispatcher:
             if active_by_pool.get(pid, 0) >= pcfg.max_slots
         }
 
-    def _open_pools_for_class(
-        self,
-        task_class: str,
-        quotas: dict[str, PoolQuotaSnapshot],
-        saturated_pools: set[str],
-    ) -> list[str]:
-        candidates = sorted(
-            {
-                post.arm.pool
-                for post in self.router.posteriors.values()
-                if post.arm.pool not in saturated_pools
-                and self.router.has_available_arm(
-                    task_class,
-                    quotas,
-                    exclude_pools=saturated_pools,
-                    allowed_pools={post.arm.pool},
-                )
-            }
+    def worker_choice(
+        self, row: WorkItemRow, quotas: dict[str, PoolQuotaSnapshot], *,
+        saturated: set[str] | None = None, avoid_arms: set[str] | None = None,
+        blockers: set[str] | None = None,
+    ) -> RoutingChoice | None:
+        """Same selection for queue admission, launch, and CLI inspection."""
+        return self.router.choose(
+            row.task_class, quotas, level=row.routing_level,
+            allowed_pools=self.config.runner_pools(review=False) if self.config.worker_commands else None,
+            exclude_pools=saturated or set(), avoid_arm_keys=avoid_arms, blockers=blockers,
         )
-        return candidates
 
     @staticmethod
     def _is_dep_satisfied_for_start(dep_row: WorkItemRow | None) -> bool:
@@ -350,6 +344,7 @@ class Dispatcher:
             return []
 
         sim_pool_counts = self._active_pool_counts()
+        self.router.saturated_pools = self._saturated_pools(sim_pool_counts)
         all_by_id = {it.item: it for it in self.store.list_items()}
         if sleep_state == "sleeping":
             from .sleep_mode import SLEEP_GROUP_ID
@@ -391,19 +386,9 @@ class Dispatcher:
                 continue
 
             saturated = self._saturated_pools(sim_pool_counts)
-            open_pools = self._open_pools_for_class(row.task_class, quotas, saturated)
-            if not open_pools:
+            choice = self.worker_choice(row, quotas, saturated=saturated)
+            if choice is None:
                 continue
-            if self.config.pools:
-                class_pool_headroom = sum(
-                    max(0, self.config.pools[p].max_slots - sim_pool_counts.get(p, 0))
-                    for p in open_pools
-                    if p in self.config.pools
-                )
-                if any(p not in self.config.pools for p in open_pools):
-                    class_pool_headroom += available_slots
-                if class_pool_headroom <= 0:
-                    continue
 
             is_repair = row.tier == 1
             if not self.is_master_green() and not is_repair:
@@ -422,9 +407,9 @@ class Dispatcher:
                 repair_used += 1
                 admitted = True
 
-            if admitted and len(open_pools) == 1:
-                sole = open_pools[0]
-                sim_pool_counts[sole] = sim_pool_counts.get(sole, 0) + 1
+            if admitted:
+                pool = choice.arm.pool
+                sim_pool_counts[pool] = sim_pool_counts.get(pool, 0) + 1
 
         return selected
 
@@ -505,7 +490,6 @@ class Dispatcher:
         cmd_builder: Callable[[WorkItemRow, RoutingChoice, Path], list[str]] | None = None,
         worktree_slug_override: str | None = None,
         allow_concurrent_race: bool = False,
-        optimize_wall_time: bool | None = None,
         extra_exclude_pools: set[str] | frozenset[str] | None = None,
         extra_avoid_arm_keys: set[str] | frozenset[str] | None = None,
         now: float | None = None,
@@ -592,33 +576,11 @@ class Dispatcher:
                     f"--- END PREREQUISITE DESIGN REFERENCE: {dependency} ---\n"
                 )
 
-        if not self._custom_router:
-            self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
-        self.router.set_trial_items(self.store.query_arm_trial_items())
-        saturated = set(self._saturated_pools(self._active_pool_counts()))
-        if extra_exclude_pools:
-            saturated.update(extra_exclude_pools)
-        if row.pipeline_stage == "build":
-            reserved = self._reserved_split_reviewer_pools(item_id, quotas)
-            if reserved and self.router.has_available_arm(
-                row.task_class, quotas, exclude_pools=saturated | reserved
-            ):
-                saturated.update(reserved)
-        avoid_arms: set[str] = set(extra_avoid_arm_keys or ())
-        recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
-        if recent_item_runs:
-            last_r = recent_item_runs[0]
-            if str(last_r.get("status") or "") in {"failed", "stopped"} and last_r.get("arm_key"):
-                avoid_arms.add(str(last_r["arm_key"]))
-        eff_wall_time = self.is_serial_bottleneck(item_id) if optimize_wall_time is None else bool(optimize_wall_time)
-        routing = self.router.select_arm(
-            row.task_class,
-            quotas,
-            round_number=next_round,
-            exclude_pools=saturated,
-            avoid_arm_keys=avoid_arms or None,
-            optimize_wall_time=eff_wall_time,
-        )
+        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
+        routing = self.worker_choice(row, quotas, saturated=set(extra_exclude_pools or ()),
+                                     avoid_arms=set(extra_avoid_arm_keys or ()))
+        if routing is None:
+            raise RuntimeError(f"no eligible worker with available capacity for {row.task_class!r}")
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
@@ -647,6 +609,7 @@ class Dispatcher:
                 )
             t_wt0 = time.time()
             branch_name = f"factory/{slug}"
+            recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
             had_resumable_prior = bool(
                 recent_item_runs
                 and (
@@ -760,6 +723,9 @@ class Dispatcher:
                 stage=row.pipeline_stage,
                 task_class=routing.arm.task_class,
                 routing_mode=routing.mode,
+                cli_model=self.config.resolve_cli_model(
+                    routing.arm.model, routing.arm.effort, pool=routing.arm.pool,
+                ),
                 arm_key=routing.arm.arm_key,
                 pid=pid,
                 pgid=pgid,
@@ -790,82 +756,6 @@ class Dispatcher:
             pid=pid,
             pgid=pgid,
         )
-
-    def _reserved_split_reviewer_pools(
-        self,
-        item_id: str,
-        quotas: dict[str, PoolQuotaSnapshot],
-    ) -> set[str]:
-        """Reserve an untouched healthy reviewer pool across all slices of a retrospective split."""
-        if not self.config.reviewer_commands:
-            return set()
-        from .retrospective_split import get_slice
-        from .reviewer import _vendor_family_pools
-
-        sl = get_slice(self.store, item_id)
-        if sl is None:
-            return set()
-        root_parent = str(sl["parent"])
-        seen_parents: set[str] = {root_parent}
-        while True:
-            up = get_slice(self.store, root_parent)
-            if up is None or str(up["parent"]) in seen_parents:
-                break
-            root_parent = str(up["parent"])
-            seen_parents.add(root_parent)
-
-        # Collect all slice descendants under root_parent
-        descendants: set[str] = set()
-        frontier = [root_parent]
-        while frontier:
-            cur = frontier.pop()
-            rows = self.store._conn.execute(
-                "SELECT item FROM retrospective_slices WHERE parent=?", (cur,)
-            ).fetchall()
-            for r in rows:
-                child = str(r["item"])
-                if child not in descendants:
-                    descendants.add(child)
-                    frontier.append(child)
-
-        used_families: set[str] = set()
-        for sibling in descendants:
-            for run in self.store._conn.execute(
-                "SELECT DISTINCT pool FROM runs WHERE item=? AND stage='build' "
-                "AND status IN ('succeeded', 'plumbing_ready', 'running')",
-                (sibling,),
-            ).fetchall():
-                pool = str(run["pool"] or "").strip()
-                if pool:
-                    used_families.update(_vendor_family_pools(pool))
-
-        def _healthy(pool_id: str) -> bool:
-            snap = quotas.get(pool_id)
-            if snap is None:
-                return True
-            if snap.exhausted:
-                return False
-            wrem = snap.weekly_remaining_pct
-            return wrem is None or wrem > snap.reserve_pct
-
-        untouched = [
-            p for p in sorted(self.config.reviewer_commands)
-            if _healthy(p) and not (_vendor_family_pools(p) & used_families)
-        ]
-        if not untouched:
-            return set()
-        # Reserve the single remaining untouched reviewer pool (or highest-headroom untouched reviewer
-        # when 2+ reviewer pools exist) so split completion review never loses strict cross-vendor independence.
-        if len(untouched) == 1:
-            return set(_vendor_family_pools(untouched[0]))
-        best = max(
-            untouched,
-            key=lambda p: (
-                float(quotas[p].weekly_remaining_pct) if p in quotas and quotas[p].weekly_remaining_pct is not None else 100.0,
-                float(quotas[p].remaining_pct) if p in quotas else 100.0,
-            ),
-        )
-        return set(_vendor_family_pools(best))
 
     def _dispatch_eligible_batch(
         self,
@@ -942,7 +832,7 @@ class Dispatcher:
             if item_base is None:
                 continue
             saturated = self._saturated_pools(self._active_pool_counts())
-            if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=saturated):
+            if self.worker_choice(row, quotas, saturated=saturated) is None:
                 continue
             try:
                 run = self.dispatch_one(
@@ -1039,7 +929,7 @@ class Dispatcher:
             if not candidate_pools:
                 continue
             exclude_pools = (set(self.config.worker_commands.keys()) - candidate_pools) | saturated
-            if not self.router.has_available_arm(row.task_class, quotas, exclude_pools=exclude_pools):
+            if self.worker_choice(row, quotas, saturated=exclude_pools) is None:
                 continue
 
             if self.store.is_worktree_locked(
@@ -1055,7 +945,6 @@ class Dispatcher:
                     quotas=quotas,
                     worktree_slug_override=race_slug,
                     allow_concurrent_race=True,
-                    optimize_wall_time=True,
                     extra_exclude_pools=exclude_pools,
                     extra_avoid_arm_keys={primary_arm} if primary_arm else None,
                     now=now,
@@ -1168,6 +1057,7 @@ class Dispatcher:
         reconcile_gap_prerequisites(self.store, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
+        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         if quotas is None and self.config.worker_commands:
             ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)

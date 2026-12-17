@@ -128,7 +128,7 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
                     "agy": ("rev-agy",),
                 },
             )
-            router = BanditRouter(cfg.arms, explore_rate=0.0)
+            router = BanditRouter(cfg.arms)
             quotas = {
                 "codex": PoolQuotaSnapshot("codex", 90.0, 4.0),
                 "claude": PoolQuotaSnapshot("claude", 90.0, 4.0),

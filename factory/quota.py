@@ -297,15 +297,20 @@ def probe_pool_quota(
                         weekly_remaining_pct=max(0.0, parsed.weekly_remaining_pct - reserve),
                     )
                 return parsed
-        except (OSError, subprocess.SubprocessError):
+        except (OSError, subprocess.SubprocessError, ValueError):
             pass
 
+    # An unavailable meter is not evidence of a full subscription. Only pools
+    # with no configured meter get the unmetered default.
+    metered = bool(pool.quota_command or pool.session_dir or
+                   (pool.usage_tsv_key and config.usage_history_tsv))
+    remaining = 0.0 if metered else max(0.0, 100.0 - reserve)
     return PoolQuotaSnapshot(
         pool_id=pool.pool_id,
-        remaining_pct=max(0.0, 100.0 - reserve),
+        remaining_pct=remaining,
         hours_until_reset=pool.reset_window_hours,
         cancelling=pool.cancelling,
-        weekly_remaining_pct=max(0.0, 100.0 - reserve),
+        weekly_remaining_pct=remaining,
         weekly_hours_until_reset=168.0,
         reserve_pct=pool.reserve_pct,
     )

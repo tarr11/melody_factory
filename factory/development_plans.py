@@ -282,12 +282,12 @@ def review_context(store, config, run_id):
 def role(config,store,stage,prompt,run,author=None):
     from .dispatcher import Dispatcher
     from .quota import collect_live_quotas
-    from .reviewer import select_cross_vendor_reviewer,_invoke_one_cli_reviewer,_vendor_family_pools
+    from .reviewer import select_cross_vendor_reviewer,_invoke_one_cli_reviewer
     from .usage import unwrap_cli_output_and_usage
     dispatcher=Dispatcher(config,store); quotas=collect_live_quotas(config,store)
     role_class={'draft':'architectural_design','review':'design_review','observe':'diagnosis'}[stage]
     selected=select_cross_vendor_reviewer(config,author,router=dispatcher.router,quotas=quotas,review_stage=role_class)
-    if selected is None or (author and selected[0] in _vendor_family_pools(author)):
+    if selected is None:
         raise RuntimeError('An independent development-plan reviewer is unavailable')
     quota=quotas.get(selected[0])
     if quota and (quota.remaining_pct<=0 or (quota.weekly_remaining_pct is not None and quota.weekly_remaining_pct<=0)):
@@ -298,9 +298,7 @@ def role(config,store,stage,prompt,run,author=None):
     pool,model,effort,raw=_invoke_one_cli_reviewer(selected=selected,run_dir=run_dir,prompt_path=path,
         worktree_path=wt,git_common=str(config.repo_root/'.git'),run_id=run['run_id'],item_id=run['item'],
         suffix=f'_development_{stage}',config=config,store=store,router=dispatcher.router,
-        quotas=quotas,worker_pool=author,require_success=True)
-    if author and pool in _vendor_family_pools(author):
-        raise RuntimeError('Development-plan failover lost reviewer independence')
+        quotas=quotas,worker_pool=author,review_stage=role_class,require_success=True)
     result,usage=unwrap_cli_output_and_usage(raw,pool=pool,model=model,cards=config.model_cards)
     store.record_role_arm_outcome(run_id=run['run_id'],item=run['item'],melody_class=role_class,
         pool=pool,model=model,effort=effort,succeeded=True,duration_sec=time.time()-before,

@@ -25,6 +25,7 @@ from typing import Any
 from .bandit import ArmPosterior, ArmSpec, normalize_melody_class
 from .metrics import RunMetricRecord
 from .spec import (
+    work_level,
     AcceptanceSpec,
     canonicalize_spec_text,
     classify_melody_task,
@@ -641,6 +642,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("runs", "stage", "TEXT NOT NULL DEFAULT 'build'"),
     ("runs", "task_class", "TEXT"),
     ("runs", "routing_mode", "TEXT"),
+    ("runs", "cli_model", "TEXT"),
     ("runs", "model", "TEXT"),
     ("runs", "effort", "TEXT"),
     ("runs", "pool", "TEXT"),
@@ -716,6 +718,11 @@ class WorkItemRow:
     depends_on: tuple[str, ...] = ()
     atomic_group: str | None = None
     updated_at: float = 0.0
+
+    @property
+    def routing_level(self) -> int:
+        return work_level(self.task_class, title=self.title,
+                          spec_text=self.spec_text or "", design_text=self.design_text or "")
 
 
 SCHEMA_SQL += """
@@ -1515,6 +1522,7 @@ class FactoryStore:
         stage: str = "build",
         task_class: str | None = None,
         routing_mode: str | None = None,
+        cli_model: str | None = None,
         model: str | None = None,
         effort: str | None = None,
         pool: str | None = None,
@@ -1532,9 +1540,9 @@ class FactoryStore:
                     run_id, item, worktree_slug, round_number, stage, task_class, arm_key,
                     model, effort, pool, base_sha,
                     pid, pgid, proc_start_ticks, status, current_phase,
-                    last_heartbeat_at, log_path, quota_before_pct, started_at, routing_mode
+                    last_heartbeat_at, log_path, quota_before_pct, started_at, routing_mode, cli_model
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'worker_exec', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', 'worker_exec', ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -1556,6 +1564,7 @@ class FactoryStore:
                     quota_before_pct,
                     ts,
                     routing_mode,
+                    cli_model,
                 ),
             )
             self._conn.execute(
@@ -3669,9 +3678,11 @@ class FactoryStore:
 
         alias_models: dict[str, tuple[str, str | None]] = {
             "gpt-6.2-astra": ("astra", None),
+            "gpt-6.3-astra": ("astra", None),
             "gpt-6.2-sol": ("sol", None),
             "gpt-6.1-terra": ("terra", None),
             "gemini-4-hydrogen-high": ("hydrogen", "high"),
+            "gemini-4-hydrogen-xhigh": ("hydrogen", "xhigh"),
             "gemini-4-neon-medium": ("neon", "medium"),
             "gemini-4-neon-high": ("neon", "high"),
             "gemini-4-neon-xhigh": ("neon", "xhigh"),

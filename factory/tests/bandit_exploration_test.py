@@ -1,6 +1,5 @@
-"""Behavioral regression tests for exploration and delayed diagnosis credit."""
+"""Behavioral regression tests for model selection and delayed diagnosis credit."""
 from contextlib import closing
-import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,35 +10,27 @@ from factory.dispatcher import Dispatcher
 from factory.state import FactoryStore
 
 
-class ExploreRandom(random.Random):
-    def random(self):
-        return 0.0
-
-
-class ExplorationTests(unittest.TestCase):
-    def test_exploration_balances_models_then_efforts_on_retries(self):
+class RoutingTests(unittest.TestCase):
+    def test_retries_keep_effort_and_respect_capability_and_cooldown(self):
         arms = [ArmSpec("diagnosis", "astra", e, "codex", tier=3) for e in ("high", "xhigh")]
-        arms += [ArmSpec("diagnosis", "sol", "high", "codex", tier=2)]
-        router = BanditRouter(arms, explore_rate=0.125, rng=ExploreRandom(1))
-        # Astra has repeated successes on one task; Sol has no trial at all.
+        arms += [ArmSpec("diagnosis", "sol", "xhigh", "codex", tier=2)]
+        router = BanditRouter(arms)
         for _ in range(50):
             router.record_outcome(arms[0].arm_key, clean_land=True)
-        router.set_trial_items({arms[0].arm_key: {"same-task"}})
-        self.assertEqual(router.select_arm("diagnosis", {}, round_number=9).arm.model, "sol")
-        # After Sol has seen two distinct tasks, Astra gets a new effort trial.
-        router.set_trial_items({arms[0].arm_key: {"same-task"}, arms[2].arm_key: {"a", "b"}})
-        self.assertEqual(router.select_arm("diagnosis", {}, round_number=9).arm.effort, "xhigh")
+        self.assertEqual(router.select_arm("diagnosis", {}, round_number=9).arm, arms[1])
         router.set_model_cooldowns({"codex:astra"})
-        self.assertEqual(router.select_arm("diagnosis", {}, round_number=9).arm.model, "sol")
+        self.assertFalse(router.has_available_arm("diagnosis", {}))
+        with self.assertRaisesRegex(RuntimeError, "no eligible"):
+            router.select_arm("diagnosis", {}, round_number=9)
 
-    def test_successful_cheaper_repair_remains_eligible_without_exploration(self):
+    def test_observations_do_not_override_preference(self):
         arms = [ArmSpec("diagnosis", "astra", "xhigh", "codex", tier=3),
-                ArmSpec("diagnosis", "sol", "high", "codex", tier=2)]
-        router = BanditRouter(arms, explore_rate=0, rng=random.Random(4))
+                ArmSpec("diagnosis", "carbon", "high", "agy", tier=3)]
+        router = BanditRouter(arms)
         for _ in range(100):
             router.record_outcome(arms[0].arm_key, clean_land=False)
             router.record_outcome(arms[1].arm_key, clean_land=True)
-        self.assertEqual(router.select_arm("diagnosis", {}, round_number=2).arm.model, "sol")
+        self.assertEqual(router.select_arm("diagnosis", {}, round_number=2).arm.model, "astra")
 
     def test_retry_success_survives_router_reload(self):
         with tempfile.TemporaryDirectory() as tmp:

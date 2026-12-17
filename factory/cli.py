@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+from .bandit import MELODY_CLASS_STAGE, normalize_melody_class
 from .config import load_config
 from .dispatcher import Dispatcher, FactoryRepairPromoted, _default_is_pgid_alive
 from .quota import collect_live_quotas
@@ -111,9 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
     app_p.add_argument("--item", required=True)
     app_p.add_argument("--approved-by", required=True)
 
-    route_p = sub.add_parser("route-model", help="Select a bandit arm for a task class and round")
-    route_p.add_argument("--task-class", default="standard")
-    route_p.add_argument("--round", type=int, default=1)
+    route_p = sub.add_parser("route-model", help="Explain the model choice for an item or task class")
+    route_target = route_p.add_mutually_exclusive_group()
+    route_target.add_argument("--item")
+    route_target.add_argument("--task-class", default="standard")
 
     stop_p = sub.add_parser("stop-run", help="Stop a running lane strictly by recorded session run_id")
     stop_p.add_argument("--run-id", required=True)
@@ -418,9 +420,27 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "route-model":
-            quotas = collect_live_quotas(cfg, store)
-            choice = dispatcher.router.select_arm(args.task_class, quotas, round_number=args.round)
-            print(json.dumps(asdict(choice), indent=2, sort_keys=True))
+            quotas = collect_live_quotas(cfg)
+            blockers: set[str] = set()
+            if args.item:
+                row = store.get_item(args.item)
+                if row is None:
+                    raise ValueError(f"unknown item {args.item!r}")
+                if not cfg.worker_commands:
+                    raise ValueError("No worker commands configured")
+                choice = dispatcher.worker_choice(row, quotas, blockers=blockers)
+            else:
+                stage = MELODY_CLASS_STAGE.get(normalize_melody_class(args.task_class))
+                allowed = cfg.runner_pools(review=stage not in {"design", "build"})
+                if args.task_class == "factory_repair":
+                    from .self_repair import REPAIR_WORKER_POOLS
+                    allowed = set(REPAIR_WORKER_POOLS)
+                choice = dispatcher.router.choose(args.task_class, quotas, allowed_pools=allowed, blockers=blockers)
+            if choice is None:
+                raise ValueError("No eligible model — " + ", ".join(sorted(blockers)))
+            arm = choice.arm
+            cli_model = cfg.resolve_cli_model(arm.model, arm.effort, pool=arm.pool)
+            print(json.dumps({**asdict(choice), "cli_model": cli_model}, indent=2, sort_keys=True))
             return 0
 
         if args.command == "stop-run":

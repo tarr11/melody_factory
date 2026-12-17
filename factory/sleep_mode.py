@@ -271,6 +271,7 @@ def _default_consolidator_call(
     work_dir = config.repo_root if config.repo_root.is_dir() else Path.cwd()
     try:
         pool, model, _effort, raw = _invoke_one_cli_reviewer(
+            review_stage="diagnosis",
             selected=selected,
             run_dir=run_dir,
             prompt_path=prompt_path,

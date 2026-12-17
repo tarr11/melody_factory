@@ -367,7 +367,6 @@ class SleepModeTests(unittest.TestCase):
                     "reviewer_commands": {
                         "codex": (sys.executable, str(stub_script)),
                     },
-                    "reviewer_models": {"codex": ("astra", "medium")},
                 }
             )
             store = FactoryStore(cfg.state_db_path)

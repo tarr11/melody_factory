@@ -920,7 +920,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
             complete_split(self.store, self.cfg, PARENT, {**review, "spec_sha256": "stale"})
         with self.assertRaisesRegex(ValueError, "final landed SHA"):
             complete_split(self.store, self.cfg, PARENT, {**review, "landed_sha": later})
-        dispatcher = Dispatcher(replace(self.cfg, reviewer_commands={"claude": ("unused",)}), self.store)
+        dispatcher = Dispatcher(replace(self.cfg, pools={"claude": PoolConfig("claude")}, arms=(),
+                                        reviewer_commands={"claude": ("unused",)}), self.store)
         self.assertEqual(complete_split(self.store, dispatcher.config, PARENT, self.review_decision(dispatcher)), sha)
         self.assertEqual(set(self.eligible()), {"html", "testgen"})
         self.assertEqual(get_split(self.store, PARENT)["rejected_head"], REJECTED_HEAD)
@@ -1129,7 +1130,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         bodies = []
 
         def reviewer(**kwargs):
-            self.assertEqual(set(kwargs["config"].reviewer_commands), {"agy"})
+            self.assertEqual(kwargs["selected"][0], "agy")
             checkout = kwargs["worktree_path"]
             self.assertEqual(subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip(),
                              head)
@@ -2179,7 +2180,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         )
         self.assertEqual(sib_res["disposition"], "item_fix")
 
-    def test_split_slice_reserves_untouched_reviewer_pool(self):
+    def test_future_split_review_does_not_reserve_the_preferred_worker(self):
         cfg = replace(
             self.cfg,
             pools={"codex": PoolConfig("codex"), "agy": PoolConfig("agy")},
@@ -2194,9 +2195,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
             arm_key="standard:sol:high:codex", pool="codex", pid=125, pgid=125, base_sha=self.master,
         )
         self.store.finish_run_record("r-first", status="succeeded", exit_code=0, head_sha=self.master)
-        reserved = disp._reserved_split_reviewer_pools(second, self.quotas)
-        self.assertIn("agy", reserved)
-        self.assertNotIn("codex", reserved)
+        row = replace(self.store.get_item(second), task_class="single_module_rust",
+                      title="Update callers", spec_text="Apply settled change")
+        self.assertEqual(disp.worker_choice(row, self.quotas).arm.pool, "agy")
 
     def test_split_review_falls_back_to_same_vendor_when_cross_vendor_exhausted(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))

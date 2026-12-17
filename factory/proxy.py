@@ -104,28 +104,11 @@ def select_proxy_arm(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     round_number: int = 2,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Route Doug's Proxy via BanditRouter (`product_proxy` class, Tier-3 ceiling)."""
-    if not config.reviewer_commands:
-        return None
-    avail_pools = set(config.reviewer_commands.keys())
-    if router is not None:
-        for cls_name in ("product_proxy", "review_chair", "design_review"):
-            try:
-                choice = router.select_arm(
-                    cls_name,
-                    quotas or {},
-                    round_number=max(1, int(round_number)),
-                    allowed_pools=avail_pools,
-                )
-                p = choice.arm.pool
-                cli_m = config.resolve_cli_model(choice.arm.model, choice.arm.effort, pool=p)
-                return p, choice.arm.model, cli_m, choice.arm.effort, config.reviewer_commands[p]
-            except RuntimeError:
-                continue
-    non_ex = [p for p in avail_pools if not (quotas and p in quotas and quotas[p].exhausted)]
-    p0 = non_ex[0] if non_ex else next(iter(avail_pools))
-    m0, e0 = config.reviewer_models.get(p0, ("default-proxy", "high"))
-    return p0, m0, config.resolve_cli_model(m0, e0, pool=p0), e0, config.reviewer_commands[p0]
+    from .reviewer import select_cross_vendor_reviewer
+
+    return select_cross_vendor_reviewer(
+        config, None, router=router, quotas=quotas, review_stage="product_proxy",
+    )
 
 
 def build_proxy_prompt(
@@ -234,7 +217,8 @@ def adjudicate_escalation_via_proxy(
         decision = parse_proxy_json(unwrapped, fallback_recommendation=recommendation)
     elif config.reviewer_commands:
         sel = select_proxy_arm(config, router=router, quotas=quotas, round_number=max(2, item.round_count))
-        assert sel is not None
+        if sel is None:
+            raise RuntimeError("no qualified product proxy with available capacity")
         p_dir = config.effective_runs_dir / (run_id or f"proxy-{item.item}-{int(t0)}")
         p_dir.mkdir(parents=True, exist_ok=True)
         p_path = p_dir / "proxy_prompt.md"
@@ -244,6 +228,7 @@ def adjudicate_escalation_via_proxy(
         exec_cwd = wt_path if wt_path.is_dir() else config.repo_root
         git_common = str(config.repo_root / ".git")
         p_pool, p_model, p_eff, raw_out = _invoke_one_cli_reviewer(
+            review_stage="product_proxy",
             selected=sel,
             run_dir=p_dir,
             prompt_path=p_path,

@@ -29,10 +29,6 @@ from .usage import UsageMetrics, unwrap_cli_output_and_usage
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
 FACTORY_REPO_ROOT = Path(__file__).resolve().parent.parent
 
-# Frontier reasoning models first; strong fallback models (opus/neon) used only when no frontier arm is available.
-FRONTIER_DUTY_MODELS: frozenset[str] = frozenset({"fable", "astra", "carbon"})
-FALLBACK_DUTY_MODELS: frozenset[str] = frozenset({"opus", "neon"})
-
 VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
     {
         "healthy",
@@ -81,45 +77,15 @@ def select_frontier_duty_arm(
     exclude_pools: set[str] | None = None,
     now: float | None = None,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Pick the healthiest available frontier reasoning model (fable/astra/carbon only)."""
-    ts = time.time() if now is None else now
-    excluded = exclude_pools or set()
-    cooldowns = store.active_model_cooldowns(now=ts)
-    candidates: list[tuple[int, float, int, str, str, str]] = []
+    from .dispatcher import Dispatcher
+    from .reviewer import select_cross_vendor_reviewer
 
-    seen: set[tuple[str, str]] = set()
-    for arm in config.arms:
-        if arm.pool in excluded or arm.pool not in config.reviewer_commands:
-            continue
-        if arm.model in FRONTIER_DUTY_MODELS:
-            model_tier = 2
-        elif arm.model in FALLBACK_DUTY_MODELS:
-            model_tier = 1
-        else:
-            continue
-        if (arm.pool, arm.model) in seen:
-            continue
-        seen.add((arm.pool, arm.model))
-        if f"{arm.pool}:{arm.model}" in cooldowns:
-            continue
-        if quotas and arm.pool in quotas:
-            q = quotas[arm.pool]
-            if q.cancelling or q.remaining_pct <= q.reserve_pct or q.weekly_remaining_pct <= q.reserve_pct:
-                continue
-            headroom = min(float(q.remaining_pct), float(q.weekly_remaining_pct))
-        else:
-            headroom = 50.0
-        # Prefer pools whose read-only sandbox allows full shell/sqlite inspection (codex, agy, pi, then claude).
-        shell_pref = 2 if arm.pool in {"codex", "agy", "pi"} else 1
-        effort = "high"
-        candidates.append((model_tier, headroom, shell_pref, arm.pool, arm.model, effort))
-
-    if not candidates:
-        return None
-    candidates.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
-    _, _, _, pool, model, effort = candidates[0]
-    cli_model = config.resolve_cli_model(model, effort, pool=pool)
-    return (pool, model, cli_model, effort, config.reviewer_commands[pool])
+    router = Dispatcher(config, store).router
+    router.set_model_cooldowns(store.active_model_cooldowns(now=now))
+    return select_cross_vendor_reviewer(
+        config, None, router=router, quotas=quotas, review_stage="diagnosis",
+        exclude_pools=exclude_pools or set(),
+    )
 
 
 def should_run_duty_audit(
@@ -544,6 +510,7 @@ def run_duty_audit(
             p_path.write_text(prompt, encoding="utf-8")
             git_common = str(cfg.repo_root / ".git")
             d_pool, d_model, d_eff, raw_out = _invoke_one_cli_reviewer(
+                review_stage="diagnosis",
                 selected=sel,
                 run_dir=d_dir,
                 prompt_path=p_path,

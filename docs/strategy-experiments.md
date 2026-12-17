@@ -20,7 +20,7 @@ the default; at most 10% use experimental strategies, with separate absolute
 spend and concurrency caps. Review the concrete caps before activation.
 Existing production work is not automatically reassigned.
 
-## Current code and the gap
+## Baseline at c58fe2f and the gap
 
 - factory/bandit.py: ArmSpec describes task class, model, effort and pool.
   select_arm explores under-sampled models, but its normal path also randomizes

@@ -12,6 +12,14 @@ web_bind_port = 8780
 # host[:port] the browser uses so the Host/Origin checks accept it:
 # web_extra_hosts = ["my-machine.example.ts.net:8443"]
 
+# Default preferences are Astra for the strongest work and Neon for the middle.
+# The runner templates must pass {model} and, for separate effort flags, {effort}.
+# For example, Codex uses "-m", "{model}", "-c", "model_reasoning_effort={effort}".
+# Gemini runner IDs already encode effort. Override a version only after checking its card.
+# [model_cli_ids]
+# astra = "gpt-6.3-astra"
+# "agy:neon:xhigh" = "gemini-4-neon-xhigh"
+
 [pools.codex]
 max_slots = 6
 reset_window_hours = 5.0

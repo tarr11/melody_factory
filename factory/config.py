@@ -17,8 +17,7 @@ import tomllib
 from typing import Any
 
 from .bandit import (
-    DEFAULT_ARMS,
-    DEFAULT_CLASS_ROUTING,
+    default_class_routing,
     DEFAULT_MODEL_CARDS,
     FORBIDDEN_MODELS,
     ArmSpec,
@@ -84,7 +83,6 @@ class FactoryConfig:
     diagnosis_pause_failures: int = 2
     first_pass_budget_min: float = 0.70
     median_gate_wait_budget_max_min: float = 15.0
-    explore_rate: float = 0.125
     web_bind_host: str = "127.0.0.1"
     web_bind_port: int = 8780
     web_extra_hosts: tuple[str, ...] = ()
@@ -92,14 +90,10 @@ class FactoryConfig:
     enable_serial_racing: bool = False
     pools: dict[str, PoolConfig] = field(default_factory=dict)
     model_cards: tuple[ModelCardSpec, ...] = DEFAULT_MODEL_CARDS
-    class_routing: dict[str, tuple[str, ...]] = field(
-        default_factory=lambda: dict(DEFAULT_CLASS_ROUTING)
-    )
     arms: tuple[ArmSpec, ...] = ()
     model_cli_ids: dict[str, str] = field(default_factory=dict)
     worker_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
     reviewer_commands: dict[str, tuple[str, ...]] = field(default_factory=dict)
-    reviewer_models: dict[str, tuple[str, str]] = field(default_factory=dict)
     piql: PiqlConfig | None = None
     cargo_log_archive_dir: Path | None = None
     cargo_runner: Path | None = None
@@ -121,20 +115,18 @@ class FactoryConfig:
         for k, v in self.model_cli_ids.items():
             _reject_forbidden_model(k.split(":")[0], "model_cli_ids")
             _reject_forbidden_model(v, "model_cli_ids")
-        for pool_id, (rev_m, _rev_e) in self.reviewer_models.items():
-            _reject_forbidden_model(rev_m, f"reviewer_models.{pool_id}")
         if not self.arms:
-            if self.pools:
-                compiled = build_arms_from_model_cards(
-                    self.model_cards,
-                    self.class_routing,
-                    allowed_pools=set(self.pools.keys()),
-                )
-                object.__setattr__(self, "arms", compiled)
-            else:
-                object.__setattr__(self, "arms", DEFAULT_ARMS)
+            compiled = build_arms_from_model_cards(self.model_cards, allowed_pools=set(self.pools) or None)
+            object.__setattr__(self, "arms", compiled)
         else:
             validate_arms_against_model_cards(self.arms, self.model_cards)
+
+    def runner_pools(self, *, review: bool) -> set[str]:
+        commands = self.reviewer_commands if review else self.worker_commands
+        return {
+            pool for pool, cmd in commands.items()
+            if cmd and (not self.pools or (pool in self.pools and self.pools[pool].max_slots > 0))
+        }
 
     @property
     def effective_runs_dir(self) -> Path:
@@ -175,7 +167,13 @@ class FactoryConfig:
                 resolved = self.model_cli_ids[key]
                 _reject_forbidden_model(resolved, "model_cli_ids")
                 return resolved
-        _reject_forbidden_model(model_name, "model_cli_ids")
+        if pool == "codex":
+            return {"astra": "gpt-6.3-astra", "sol": "gpt-6.2-sol",
+                    "terra": "gpt-6.1-terra"}.get(model_name, model_name)
+        if pool in {"agy", "pi"} and model_name in {"hydrogen", "neon", "carbon"} and effort:
+            if pool == "pi":
+                return f"google-ai-ultra/gemini-4-{model_name}:{effort}"
+            return f"gemini-4-{model_name}-{effort}"
         return model_name
 
     @classmethod
@@ -192,11 +190,6 @@ class FactoryConfig:
             runs_dir=root / "runs",
             fetch_origin_on_worktree_setup=False,
             pools=pools,
-            arms=build_arms_from_model_cards(
-                DEFAULT_MODEL_CARDS,
-                DEFAULT_CLASS_ROUTING,
-                allowed_pools=set(pools.keys()),
-            ),
         )
 
 
@@ -267,12 +260,12 @@ def _parse_model_cards(raw: Any) -> tuple[ModelCardSpec, ...]:
     return tuple(cards)
 
 
-def _parse_class_routing(raw: Any) -> dict[str, tuple[str, ...]]:
+def _parse_class_routing(raw: Any, cards: tuple[ModelCardSpec, ...]) -> dict[str, tuple[str, ...]]:
     if not raw:
-        return dict(DEFAULT_CLASS_ROUTING)
+        return default_class_routing(cards)
     if not isinstance(raw, dict):
         raise ValueError("class_routing must be a mapping of melody_class -> list of 'pool:model:effort'")
-    out = dict(DEFAULT_CLASS_ROUTING)
+    out = default_class_routing(cards)
     for cls_name, entries in raw.items():
         if not isinstance(entries, list) or not entries:
             raise ValueError(f"class_routing.{cls_name} must be a non-empty list")
@@ -309,25 +302,6 @@ def _parse_arms(
             )
         )
     return tuple(parsed)
-
-
-def _parse_reviewer_models(raw: Any) -> dict[str, tuple[str, str]]:
-    if not raw:
-        return {}
-    if not isinstance(raw, dict):
-        raise ValueError("reviewer_models must be a mapping of pool_id -> {model, effort}")
-    out: dict[str, tuple[str, str]] = {}
-    for pool_id, val in raw.items():
-        if isinstance(val, dict):
-            model = str(val["model"])
-            effort = str(val.get("effort", "high"))
-        elif isinstance(val, list) and len(val) == 2:
-            model, effort = str(val[0]), str(val[1])
-        else:
-            raise ValueError(f"reviewer_models.{pool_id} must specify model and effort")
-        _reject_forbidden_model(model, f"reviewer_models.{pool_id}")
-        out[str(pool_id)] = (model, effort)
-    return out
 
 
 def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | None = None) -> FactoryConfig:
@@ -378,10 +352,6 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
     if not pools:
         pools = FactoryConfig.default_for_root(base_dir).pools
 
-    explore_rate = float(data.get("explore_rate", 0.125))
-    if not (0.0 <= explore_rate <= 0.50):
-        raise ValueError(f"explore_rate out of range [0.0, 0.5]: {explore_rate}")
-
     raw_model_ids = data.get("model_cli_ids", {})
     if not isinstance(raw_model_ids, dict):
         raise ValueError("model_cli_ids must be a mapping")
@@ -405,8 +375,13 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         raise ValueError("deferred_check_cmd must be a list of non-empty strings")
 
     model_cards = _parse_model_cards(data.get("model_cards"))
-    class_routing = _parse_class_routing(data.get("class_routing"))
-    arms = _parse_arms(data.get("arms"), model_cards, class_routing, set(pools.keys()))
+    # Treat legacy pins as restrictions until the host configuration is migrated.
+    class_routing = _parse_class_routing(data.get("class_routing"), model_cards)
+    arms = _parse_arms(data.get("arms"), model_cards, class_routing, set(pools))
+    if not arms:
+        raise ValueError("no qualified routes for the configured pools and model cards")
+    if any(arm.pool not in pools for arm in arms):
+        raise ValueError("explicit arm references an unconfigured pool")
 
     piql_cfg: PiqlConfig | None = None
     raw_piql = data.get("piql")
@@ -451,7 +426,6 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         diagnosis_pause_failures=int(data.get("diagnosis_pause_failures", 2)),
         first_pass_budget_min=float(data.get("first_pass_budget_min", 0.70)),
         median_gate_wait_budget_max_min=float(data.get("median_gate_wait_budget_max_min", 15.0)),
-        explore_rate=explore_rate,
         web_bind_host=str(data.get("web_bind_host", "127.0.0.1")),
         web_bind_port=int(data.get("web_bind_port", 8780)),
         web_extra_hosts=_parse_web_extra_hosts(data.get("web_extra_hosts")),
@@ -459,12 +433,10 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         enable_serial_racing=bool(data.get("enable_serial_racing", False)),
         pools=pools,
         model_cards=model_cards,
-        class_routing=class_routing,
         arms=arms,
         model_cli_ids=model_cli_ids,
         worker_commands=_parse_command_map(data.get("worker_commands"), "worker_commands"),
         reviewer_commands=_parse_command_map(data.get("reviewer_commands"), "reviewer_commands"),
-        reviewer_models=_parse_reviewer_models(data.get("reviewer_models")),
         piql=piql_cfg,
         _source_path=path,
         _source_sha256=hashlib.sha256(raw).hexdigest(),

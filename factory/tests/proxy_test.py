@@ -231,7 +231,7 @@ class DougProxyTests(unittest.TestCase):
                 self.assertEqual(store.active_model_cooldowns(now=2900.0), set())
 
                 arms = build_arms_from_model_cards()
-                router = BanditRouter(arms, explore_rate=0.0)
+                router = BanditRouter(arms)
                 router.set_model_cooldowns(store.active_model_cooldowns(now=1500.0))
                 quotas = {
                     "claude": PoolQuotaSnapshot("claude", 100.0, 5.0),
@@ -262,7 +262,6 @@ class DougProxyTests(unittest.TestCase):
                     repo_root=root,
                     pools={"claude": PoolConfig("claude"), "codex": PoolConfig("codex"), "agy": PoolConfig("agy", reserve_pct=5.0)},
                     reviewer_commands={"claude": cmd_tpl, "codex": cmd_tpl, "agy": cmd_tpl},
-                    reviewer_models={"claude": ("fable", "high"), "codex": ("astra", "high"), "agy": ("carbon", "high")},
                 )
                 p_file = root / "prompt.md"
                 p_file.write_text("review prompt", encoding="utf-8")
@@ -282,7 +281,7 @@ class DougProxyTests(unittest.TestCase):
                     now=1500.0,
                 )
                 self.assertEqual(out_pool, "codex")
-                self.assertEqual(out_model, "astra")
+                self.assertEqual((out_model, _eff), ("sol", "xhigh"))
                 self.assertIn('"verdict": "approve"', raw)
                 cooled_after = store.active_model_cooldowns(now=1500.0)
                 self.assertIn("claude:fable", cooled_after)

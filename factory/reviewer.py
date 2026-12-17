@@ -1,17 +1,19 @@
-"""Pre-landing mechanical diff gates and cold cross-vendor adversarial reviewer.
+"""Pre-landing mechanical diff gates and cold adversarial reviewer.
 
 Enforces three independent layers before any worker branch can reach `ready_to_land`:
   1. Sealed SQLite `allowed_languages` + `docs/plan-reviews/` tamper check + non-empty diff.
   2. Static production anti-stub scanner on added diff lines (`/bin/true` runner stubs,
      `todo!()`, `unimplemented!()`, `NotImplementedError` in non-test files).
-  3. Cold read-only adversarial diff review on a different vendor pool than the worker,
+  3. Cold read-only adversarial diff review, preferably from another vendor,
      given ONLY the untouched SQLite Acceptance Spec, `CLAUDE.md`, and `git diff`,
      persisted with structured `rejection_reason` into SQLite `reviews` and `phase_spans`.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -21,6 +23,7 @@ import re
 import subprocess
 import sys
 import time
+from threading import get_ident
 from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot, parse_429_cooldown_seconds
@@ -462,101 +465,26 @@ def select_cross_vendor_reviewer(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     review_stage: str = "diff_review",
     round_number: int = 1,
+    level: int | None = None,
+    exclude_pools: set[str] | frozenset[str] = frozenset(),
+    avoid_pools: tuple[set[str], ...] = (),
+    tried: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Pick `(reviewer_pool, canonical_model, cli_model, effort, argv_template)` cross-vendor from worker."""
-    if not config.reviewer_commands:
-        return None
-    avail_pools = set(config.reviewer_commands.keys())
-    same_vendor = _vendor_family_pools(worker_pool)
-    blocked = same_vendor if (same_vendor and len(avail_pools - same_vendor) > 0) else (
-        {worker_pool} if (worker_pool and len(avail_pools - {worker_pool}) > 0) else set()
+    """Select a qualified read-only runner. Diversity is a preference after eligibility."""
+    if quotas is None:
+        from .quota import collect_live_quotas
+        quotas = collect_live_quotas(config)
+    router = router or BanditRouter(config.arms)
+    choice = router.choose(
+        review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
+        exclude_pools=exclude_pools, tried=tried,
+        avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
     )
-
-    if router is not None:
-        try:
-            choice = router.select_arm(
-                review_stage,
-                quotas or {},
-                round_number=max(1, int(round_number)),
-                exclude_pools=blocked,
-                allowed_pools=avail_pools,
-            )
-            chosen_pool = choice.arm.pool
-            canonical_model = choice.arm.model
-            effort = choice.arm.effort
-            cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
-            return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
-        except RuntimeError:
-            # For single-turn read-only reviews, relax the multi-turn worker reserve_pct floor
-            # (allowing pools with >0% remaining 5h & weekly quota) to preserve vendor independence.
-            if quotas:
-                from dataclasses import replace
-
-                relaxed = {
-                    pid: (
-                        replace(q, reserve_pct=0.0)
-                        if q.remaining_pct > 0.0
-                        and (q.weekly_remaining_pct is None or q.weekly_remaining_pct > 0.0)
-                        else q
-                    )
-                    for pid, q in quotas.items()
-                }
-                try:
-                    choice = router.select_arm(
-                        review_stage,
-                        relaxed,
-                        round_number=max(1, int(round_number)),
-                        exclude_pools=blocked,
-                        allowed_pools=avail_pools,
-                    )
-                    chosen_pool = choice.arm.pool
-                    canonical_model = choice.arm.model
-                    effort = choice.arm.effort
-                    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
-                    return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
-                except RuntimeError:
-                    pass
-            # Cross-vendor is preferred, never required: fall back to any configured pool with quota.
-            if blocked:
-                try:
-                    choice = router.select_arm(
-                        review_stage,
-                        quotas or {},
-                        round_number=max(1, int(round_number)),
-                        exclude_pools=set(),
-                        allowed_pools=avail_pools,
-                    )
-                    chosen_pool = choice.arm.pool
-                    canonical_model = choice.arm.model
-                    effort = choice.arm.effort
-                    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
-                    return chosen_pool, canonical_model, cli_model, effort, config.reviewer_commands[chosen_pool]
-                except RuntimeError:
-                    pass
-
-    non_exhausted = [
-        p for p in config.reviewer_commands
-        if not (quotas and p in quotas and quotas[p].exhausted)
-    ]
-    if worker_pool and not any(p not in blocked for p in non_exhausted) and quotas:
-        non_exhausted = [
-            p for p in config.reviewer_commands
-            if p not in quotas
-            or (
-                quotas[p].remaining_pct > 0.0
-                and (quotas[p].weekly_remaining_pct is None or quotas[p].weekly_remaining_pct > 0.0)
-            )
-        ]
-    pool_source = non_exhausted if non_exhausted else list(config.reviewer_commands)
-    preferred_pools = [p for p in pool_source if p not in blocked]
-    chosen_pool = preferred_pools[0] if preferred_pools else pool_source[0]
-    template = config.reviewer_commands[chosen_pool]
-    if chosen_pool in config.reviewer_models:
-        canonical_model, effort = config.reviewer_models[chosen_pool]
-    else:
-        canonical_model, effort = ("default-reviewer", "high")
-    cli_model = config.resolve_cli_model(canonical_model, effort, pool=chosen_pool)
-    return chosen_pool, canonical_model, cli_model, effort, template
+    if choice is None:
+        return None
+    arm = choice.arm
+    cli = config.resolve_cli_model(arm.model, arm.effort, pool=arm.pool)
+    return arm.pool, arm.model, cli, arm.effort, config.reviewer_commands[arm.pool]
 
 
 def select_dual_red_team_reviewers(
@@ -568,91 +496,18 @@ def select_dual_red_team_reviewers(
     review_stage: str = "design_review",
     round_number: int = 1,
 ) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
-    """Select up to 2 independent reviewer pools using learned routing on every round."""
-    first = select_cross_vendor_reviewer(
-        config,
-        worker_pool,
-        router=router,
-        quotas=quotas,
-        review_stage=review_stage,
-        round_number=max(1, round_number),
-    )
-    if first is None:
-        return []
-    chosen = [first]
-    first_pool = first[0]
-    remaining_pools = {
-        p for p in config.reviewer_commands.keys()
-        if p != first_pool and not (quotas and p in quotas and quotas[p].exhausted)
-    }
-    if remaining_pools - {worker_pool}:
-        remaining_pools.discard(worker_pool)
-    if not remaining_pools:
-        return chosen
-    # First reviewer is already strictly cross-vendor from `worker_pool`; second red-teamer
-    # routes via BanditRouter across all remaining configured pools (penalizing slow/timing-out arms empirically).
-    if router is not None:
-        try:
-            choice2 = router.select_arm(
-                review_stage,
-                quotas or {},
-                round_number=max(1, round_number),
-                exclude_pools={first_pool},
-                allowed_pools=remaining_pools,
-            )
-            p2 = choice2.arm.pool
-            m2 = choice2.arm.model
-            e2 = choice2.arm.effort
-            cli2 = config.resolve_cli_model(m2, e2, pool=p2)
-            chosen.append((p2, m2, cli2, e2, config.reviewer_commands[p2]))
-            return chosen
-        except RuntimeError:
-            pass
-
-    p2 = sorted(remaining_pools)[0]
-    m2, e2 = config.reviewer_models.get(p2, ("default-reviewer", "high"))
-    chosen.append((p2, m2, config.resolve_cli_model(m2, e2, pool=p2), e2, config.reviewer_commands[p2]))
+    """Use two distinct pools when available, preferring independent vendors."""
+    chosen = []
+    for _ in range(2):
+        selected = select_cross_vendor_reviewer(
+            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+            exclude_pools={r[0] for r in chosen},
+            avoid_pools=tuple(_vendor_family_pools(r[0]) for r in chosen),
+        )
+        if selected is None:
+            break
+        chosen.append(selected)
     return chosen
-
-
-def _next_429_failover_reviewer(
-    *,
-    config: FactoryConfig | None,
-    router: BanditRouter | None,
-    quotas: dict[str, PoolQuotaSnapshot] | None,
-    worker_pool: str | None,
-    effort: str,
-    tried: set[str],
-) -> tuple[str, str, str, str, tuple[str, ...]] | None:
-    """Pick the best non-cooled, non-exhausted fallback `(pool, model, cli_model, effort, argv)` on 429."""
-    if config is None or not config.reviewer_commands:
-        return None
-    cooled = set(router.cooled_models()) if router is not None else set()
-    non_ex = [
-        p for p in config.reviewer_commands
-        if not (quotas and p in quotas and quotas[p].exhausted)
-    ]
-    if not non_ex:
-        return None
-    ordered_pools = [p for p in non_ex if p != worker_pool] + [p for p in non_ex if p == worker_pool]
-
-    cards_by_pool: dict[str, list[Any]] = {}
-    for card in sorted(config.model_cards, key=lambda c: (-c.ceiling_tier, c.input_usd_per_mtok)):
-        if card.ceiling_tier >= 2:
-            cards_by_pool.setdefault(card.pool, []).append(card)
-
-    for p in ordered_pools:
-        def_m, def_e = config.reviewer_models.get(p, ("default-reviewer", effort))
-        cand_models: list[tuple[str, str]] = [(def_m, effort if effort else def_e)]
-        for c in cards_by_pool.get(p, ()):
-            eff_use = effort if effort in c.supported_efforts else c.supported_efforts[-1]
-            cand_models.append((c.model, eff_use))
-        for m, eff_use in cand_models:
-            key = f"{p}:{m}"
-            if key in tried or key in cooled:
-                continue
-            return p, m, config.resolve_cli_model(m, eff_use, pool=p), eff_use, config.reviewer_commands[p]
-    return None
 
 
 def _invoke_one_cli_reviewer(
@@ -671,11 +526,24 @@ def _invoke_one_cli_reviewer(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     worker_pool: str | None = None,
     now: float | None = None,
+    review_stage: str = "diff_review",
+    level: int | None = None,
+    avoid_pools: tuple[set[str], ...] = (),
+    exclude_pools: set[str] | frozenset[str] = frozenset(),
     _tried: set[str] | None = None,
+    pending_cooldowns: deque[tuple[str, str, float, float]] | None = None,
     require_success: bool = False,
 ) -> tuple[str, str, str, str]:
-    reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+    # A multipart review may reuse a choice made before a previous part hit 429.
     tried = set(_tried) if _tried is not None else set()
+    if config is not None and router is not None and f"{selected[0]}:{selected[1]}" in router.cooled_models():
+        selected = select_cross_vendor_reviewer(
+            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+            level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=exclude_pools,
+        )
+        if selected is None:
+            raise RuntimeError(f"no qualified {review_stage} runner with available capacity")
+    reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
     tried.add(f"{reviewer_pool}:{reviewer_model}")
     tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
     result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
@@ -744,17 +612,15 @@ def _invoke_one_cli_reviewer(
     if cooldown_s is not None:
         if store is not None:
             store.record_model_cooldown(reviewer_pool, reviewer_model, cooldown_s, now=now)
+        elif pending_cooldowns is not None:
+            pending_cooldowns.append((reviewer_pool, reviewer_model, cooldown_s, time.time() if now is None else now))
         if router is not None:
             router.mark_model_cooled_down(reviewer_pool, reviewer_model)
         result_path.unlink(missing_ok=True)
-        nxt = _next_429_failover_reviewer(
-            config=config,
-            router=router,
-            quotas=quotas,
-            worker_pool=worker_pool,
-            effort=reviewer_effort,
-            tried=tried,
-        )
+        nxt = select_cross_vendor_reviewer(
+            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+            level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=exclude_pools,
+        ) if config is not None else None
         if nxt is not None:
             return _invoke_one_cli_reviewer(
                 selected=nxt,
@@ -771,26 +637,8 @@ def _invoke_one_cli_reviewer(
                 quotas=quotas,
                 worker_pool=worker_pool,
                 now=now,
-                _tried=tried,
-                require_success=require_success,
-            )
-        if reviewer_pool == "claude" and reviewer_model != "opus" and "claude:opus" not in tried:
-            return _invoke_one_cli_reviewer(
-                selected=(reviewer_pool, "opus", "opus", reviewer_effort, argv_template),
-                run_dir=run_dir,
-                prompt_path=prompt_path,
-                worktree_path=worktree_path,
-                git_common=git_common,
-                run_id=run_id,
-                item_id=item_id,
-                suffix=suffix,
-                config=config,
-                store=store,
-                router=router,
-                quotas=quotas,
-                worker_pool=worker_pool,
-                now=now,
-                _tried=tried,
+                review_stage=review_stage, level=level, avoid_pools=avoid_pools,
+                exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success,
             )
         raise RuntimeError(
@@ -1548,7 +1396,7 @@ def review_completed_run(
                 duration_sec=t_eq1 - t0,
             )
 
-    # Layer 3: Cold cross-vendor subtractive & runtime pre-screen
+    # Layer 3: Cold subtractive & runtime pre-screen
     rev_start = time.time()
     stat_proc = subprocess.run(
         ["git", "-C", str(worktree_path), "diff", "--stat", "--no-renames", base_sha, head_sha],
@@ -1668,6 +1516,21 @@ def review_completed_run(
                 wall_minutes=max(0.1, dur_s / 60.0),
             )
 
+    # SQLite belongs to the calling thread. Child threads immediately cool the
+    # shared router, then the owner persists their observations even on error.
+    owner_thread = get_ident()
+    pending_cooldowns: deque[tuple[str, str, float, float]] = deque()
+
+    @contextmanager
+    def _review_threads(count: int) -> Iterator[ThreadPoolExecutor]:
+        try:
+            with ThreadPoolExecutor(max_workers=count) as executor:
+                yield executor
+        finally:
+            while pending_cooldowns:
+                pool, model, seconds, observed_at = pending_cooldowns.popleft()
+                store.record_model_cooldown(pool, model, seconds, now=observed_at)
+
     def _invoke_tracked_reviewer(
         sel: tuple[str, str, str, str, tuple[str, ...]],
         *,
@@ -1676,9 +1539,10 @@ def review_completed_run(
         g_common: str,
         role_cls: str,
         suffix: str = "",
-        in_worker_thread: bool = False,
+        other_review_pools: frozenset[str] = frozenset(),
     ) -> tuple[str, str, str, str, UsageMetrics, float]:
         t_arm0 = time.time()
+        in_worker_thread = get_ident() != owner_thread
         try:
             p_i, m_i, eff_i, raw_i = _invoke_one_cli_reviewer(
                 selected=sel,
@@ -1691,9 +1555,13 @@ def review_completed_run(
                 suffix=suffix,
                 config=config,
                 store=None if in_worker_thread else store,
+                pending_cooldowns=pending_cooldowns,
                 router=router,
                 quotas=quotas,
-                worker_pool=worker_pool,
+                worker_pool=worker_pool if role_cls != "review_chair" else None,
+                review_stage=role_cls,
+                level=item.routing_level if role_cls == "diff_review" else None,
+                exclude_pools=other_review_pools,
                 now=now,
                 # Partial verdict output cannot make a failed process authoritative.
                 require_success=True,
@@ -1753,7 +1621,7 @@ def review_completed_run(
 
         t_dual0 = time.time()
         review_errors: list[Exception] = []
-        with ThreadPoolExecutor(max_workers=len(dual)) as ex:
+        with _review_threads(len(dual)) as ex:
             futs = [
                 ex.submit(
                     _invoke_tracked_reviewer,
@@ -1762,7 +1630,7 @@ def review_completed_run(
                     p_path=prompt_path,
                     g_common=git_common,
                     role_cls=review_stage,
-                    in_worker_thread=True,
+                    other_review_pools=frozenset(r[0] for r in dual if r[0] != sel[0]),
                 )
                 for sel in dual
             ]
@@ -1860,7 +1728,7 @@ def review_completed_run(
             worker_pool,
             router=router,
             quotas=quotas,
-            review_stage=review_stage,
+            review_stage=review_stage, level=item.routing_level,
             round_number=round_number,
         )
         if selected is None:
@@ -2114,7 +1982,7 @@ def review_completed_run(
         if reviewer_fn is None:
             part_reviewer = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
-                round_number=round_number,
+                round_number=round_number, level=item.routing_level,
             )
             if part_reviewer is None:
                 raise RuntimeError("no independent reviewer for omitted changes")
@@ -2125,7 +1993,7 @@ def review_completed_run(
                 part_path.write_text(part_prompt, encoding="utf-8")
                 return _invoke_tracked_reviewer(
                     part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
-                    role_cls=review_stage, suffix=f"_{label}", in_worker_thread=True,
+                    role_cls=review_stage, suffix=f"_{label}",
                 )
             started = time.monotonic()
             reply, usage = unwrap_cli_output_and_usage(
@@ -2190,7 +2058,7 @@ def review_completed_run(
         for batch_start in range(0, len(parts), batch_size):
             batch = parts[batch_start : batch_start + batch_size]
             if len(batch) > 1:
-                with ThreadPoolExecutor(max_workers=len(batch)) as pool_exec:
+                with _review_threads(len(batch)) as pool_exec:
                     batch_results = list(
                         pool_exec.map(lambda p: _eval_part(p[0], p[1][0], p[1][1], p[1][2]), batch)
                     )

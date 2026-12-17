@@ -375,7 +375,6 @@ class GapRecoveryTests(unittest.TestCase):
         role_cmd = (sys.executable, "-B", str(role), "{prompt_path}")
         worker_cmd = (sys.executable, "-B", str(worker), "{worktree}")
         self.cfg = replace(self.cfg, reviewer_commands={p: role_cmd for p in self.quotas},
-                           reviewer_models={"codex": ("astra", "high"), "agy": ("hydrogen", "high")},
                            worker_commands={p: worker_cmd for p in self.quotas})
         self.disp = Dispatcher(self.cfg, self.store)
         # No test writes repair approval. Only actual role processes can cause it.

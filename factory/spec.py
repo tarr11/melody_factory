@@ -21,7 +21,7 @@ import hashlib
 from pathlib import Path, PurePosixPath
 import re
 
-from .bandit import MELODY_CLASS_SET
+from .bandit import MELODY_CLASS_SET, STRONGEST, task_level
 
 ALLOWED_LANGUAGE_TOKENS: frozenset[str] = frozenset(
     {"score", "rust", "python", "shell", "web", "sql", "docs"}
@@ -148,6 +148,23 @@ def _strip_non_goals(text: str) -> str:
         if not in_non_goals:
             out_lines.append(line)
     return "\n".join(out_lines)
+
+
+_ARCH_BOUNDARY_RE = re.compile(
+    r"(?i)\b(?:reverse dependenc(?:y|ies)|dependency (?:cycles?|inversion)|"
+    r"compiler invariants?|architectural (?:boundar(?:y|ies)|refactor|design))\b"
+)
+
+
+def work_level(task_class: str, *, title: str = "", spec_text: str = "", design_text: str = "") -> int:
+    """A reporting class such as cross-crate plumbing can hide architectural work."""
+    level = task_level(task_class)
+    if level == STRONGEST:
+        return level
+    scope = "\n".join((title, _strip_non_goals(spec_text), _strip_non_goals(design_text)))
+    if _ARCH_DESIGN_RE.search(scope) or _ARCH_BOUNDARY_RE.search(scope):
+        return STRONGEST
+    return level
 
 
 def classify_melody_task(

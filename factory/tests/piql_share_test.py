@@ -80,6 +80,13 @@ class PiqlShareTests(unittest.TestCase):
                 self.assertEqual(payload["outcome"]["tokens_out"], 3500)
                 self.assertEqual(payload["outcome"]["cost_usd_per_task"], 0.6125)
                 self.assertEqual(payload["outcome"]["latency_ms_p50"], 125500)
+                piql_cfg.model_ids["claude:fable-next"] = "anthropic/claude-fable-next"
+                upgraded = build_piql_share_payload(
+                    run={**run, "cli_model": "fable-next"}, item=row, latest_review=None,
+                    config=cfg, piql_cfg=piql_cfg,
+                )
+                self.assertEqual(upgraded["config"]["model"], "anthropic/claude-fable-next")
+                self.assertEqual(payload["config"]["model"], "anthropic/claude-fable-5-2")
             finally:
                 store.close()
 

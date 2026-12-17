@@ -2,7 +2,6 @@
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
-import random
 import tempfile
 import unittest
 
@@ -17,7 +16,7 @@ class RoutingAuthorityTests(unittest.TestCase):
     retired = (
         ArmSpec("architectural_design", "astra", "low", "codex", tier=3),
         ArmSpec("architectural_design", "sol", "high", "codex", tier=2),
-        ArmSpec("architectural_design", "haiku", "high", "claude", tier=1),
+        ArmSpec("architectural_design", "opus", "high", "claude", tier=3),
     )
 
     def history(self, arms):
@@ -26,9 +25,9 @@ class RoutingAuthorityTests(unittest.TestCase):
                 for a in arms]
 
     def test_history_stays_visible_but_only_configured_arm_can_be_selected(self):
-        for explore, wall_time in ((0, False), (0.5, False), (0, True)):
-            with self.subTest(explore=explore, wall_time=wall_time):
-                router = BanditRouter([self.active], explore_rate=explore, rng=random.Random(4))
+        for wall_time in (False, True):
+            with self.subTest(wall_time=wall_time):
+                router = BanditRouter([self.active])
                 for _ in range(2):
                     router.hydrate_from_live_rows(self.history([self.active, *self.retired]))
                     for arm in (self.active, *self.retired):

@@ -41,7 +41,7 @@ class LearningPeriodTests(unittest.TestCase):
         fresh = Dispatcher(self.cfg, self.store)
         self.assertEqual(fresh.router.posteriors[key].observations, 0)
         self.assertFalse(fresh.router.posteriors[key].has_measured_cost)
-        self.assertEqual(fresh.router.trial_items, {})
+        self.assertEqual(self.store.query_arm_trial_items(), {})
         # A retired historical model cannot become a new eligible arm on late completion.
         keys = set(fresh.router.posteriors)
         fresh.router.record_outcome("compiler_k3_core:retired:xhigh:codex",

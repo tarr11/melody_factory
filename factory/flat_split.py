@@ -677,8 +677,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
             with _pinned_worktree(repo, checkout_path, base) as checkout:
                 def ask(label, instructions, author_pool=None):
                     renew()
+                    role = "design_review" if author_pool else "architectural_design"
                     selected = select_cross_vendor_reviewer(
-                        config, author_pool, router=dispatcher.router, quotas=quotas, review_stage="diagnosis",
+                        config, author_pool, router=dispatcher.router, quotas=quotas, review_stage=role,
                     )
                     if not selected:
                         raise ValueError(f"No available reviewer for flat replacement {label}")
@@ -689,7 +690,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         run_dir=run_dir, prompt_path=prompt, worktree_path=checkout,
                         git_common=_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip(),
                         run_id=run_dir.name, item_id=item, suffix=f"_{label}", require_success=True,
-                        worker_pool=author_pool,
+                        worker_pool=author_pool, review_stage=role,
                     )
                     _verify_checkout(checkout, base)
                     reply, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)

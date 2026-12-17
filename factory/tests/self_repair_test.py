@@ -372,7 +372,21 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIn("-mod big_dead;\n", compacted)
         self.assertIn(" pub fn live() {}\n", compacted)
 
-    def test_default_run_repair_worker_uses_real_bandit_select_arm(self) -> None:
+    def test_rate_limit_retries_clean_repair_only_on_sandboxed_runners(self):
+        from unittest.mock import patch
+        from factory.bandit import PoolQuotaSnapshot
+
+        quota = {p: PoolQuotaSnapshot(p, 80, 4) for p in ("codex", "agy")}
+        limited = subprocess.CalledProcessError(1, ["stub"], stderr="HTTP 429 rate_limit_error")
+        with patch.object(sr, "_launch_repair_worker", side_effect=[limited, None]) as launch:
+            result = sr._default_run_repair_worker(
+                self.cfg, self.store, self.fake_factory, self.root / "brief", quotas=quota,
+            )
+        self.assertEqual(result, ("codex", "astra"))
+        self.assertEqual([c.args[-1].model for c in launch.call_args_list], ["sol", "astra"])
+        self.assertEqual(self.store.active_model_cooldowns(), {"codex:sol"})
+
+    def test_default_run_repair_worker_uses_sandboxed_runners(self) -> None:
         from unittest.mock import patch
         from factory.bandit import PoolQuotaSnapshot
 
@@ -411,9 +425,10 @@ class SelfRepairAndSplitTests(unittest.TestCase):
                 brief,
                 quotas=quotas,
             )
-        self.assertIn(pool, {"codex", "claude"})
-        self.assertTrue(bool(model))
+        self.assertEqual((pool, model), ("codex", "sol"))
         self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("gpt-6.2-sol", seen_cmds[0])
+        self.assertIn("model_reasoning_effort=xhigh", seen_cmds[0])
         cmd = seen_cmds[0]
         self.assertTrue(Path(cmd[0]).name == "bwrap", f"expected bwrap wrapper, got {cmd[:3]}")
         self.assertIn("--tmpfs", cmd)

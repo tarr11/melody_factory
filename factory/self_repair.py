@@ -1,8 +1,8 @@
-"""Bounded autonomous Factory self-repair with cross-vendor review and full test.py gate.
+"""Bounded autonomous Factory self-repair with independent review and full test.py gate.
 
 When a concluded Retrospective identifies `factory_or_harness_fix`, this module executes a
 strictly scoped repair in an isolated Factory worktree, runs a mechanical
-safety guard, obtains an independent cross-vendor cold code review, runs the full `test.py`
+safety guard, obtains an independent cold code review, runs the full `test.py`
 suite, and merges only if every check passes. Escalates to the owner on 2 failures or any
 reserved gate/security boundary violation.
 """
@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .bandit import ArmSpec, parse_429_cooldown_seconds
 from .config import FactoryConfig
 from .development_plans import obj as extract_json_obj
 from .state import FactoryStore
@@ -180,6 +181,7 @@ def reconcile_self_repair_recoveries(
 MAX_SELF_REPAIR_FILES = 12
 MAX_SELF_REPAIR_DIFF_CHARS = 80_000
 MAX_SELF_REPAIR_ATTEMPTS = 2
+REPAIR_WORKER_POOLS = frozenset({"codex", "claude"})
 
 _FORBIDDEN_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unittest skip decorator", re.compile(r"^\+.*@unittest\.skip", re.MULTILINE)),
@@ -305,14 +307,29 @@ def _default_run_repair_worker(
 
     dispatcher = Dispatcher(config, store)
     live_quotas = quotas if quotas is not None else collect_live_quotas(config, store)
-    choice = dispatcher.router.select_arm(
-        "single_module_rust",
-        live_quotas,
-        allowed_pools={"codex", "claude"},
-    )
-    pool = choice.arm.pool
-    model = choice.arm.model
-    effort = choice.arm.effort
+    base = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True)
+    while True:
+        arm = dispatcher.router.select_arm(
+            "factory_repair", live_quotas, allowed_pools=REPAIR_WORKER_POOLS,
+        ).arm
+        try:
+            _launch_repair_worker(config, worktree, prompt_path, arm)
+            return arm.pool, arm.model
+        except subprocess.CalledProcessError as exc:
+            cooldown = parse_429_cooldown_seconds(f"{exc.stdout}\n{exc.stderr}")
+            if cooldown is None:
+                raise
+            store.record_model_cooldown(arm.pool, arm.model, cooldown)
+            dispatcher.router.mark_model_cooled_down(arm.pool, arm.model)
+            # A partial edit or commit belongs to the existing bounded attempt.
+            # Only reroute a clean, untouched checkout.
+            if (subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True) != base
+                    or subprocess.check_output(["git", "-C", str(worktree), "status", "--porcelain"])):
+                raise
+
+
+def _launch_repair_worker(config: FactoryConfig, worktree: Path, prompt_path: Path, arm: ArmSpec) -> None:
+    pool, model, effort = arm.pool, arm.model, arm.effort
     cli_model = config.resolve_cli_model(model, effort=effort, pool=pool)
 
     git_common_raw = subprocess.check_output(
@@ -359,7 +376,6 @@ def _default_run_repair_worker(
         subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=900, check=True)
     else:
         raise RuntimeError(f"Unsupported pool for self-repair worker: {pool}")
-    return pool, model
 
 
 def _default_review_repair_diff(
@@ -373,10 +389,10 @@ def _default_review_repair_diff(
     item_id: str,
     quotas: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, str]:
-    """Run an independent cross-vendor cold code review on the Factory self-repair diff."""
+    """Run an independent cold code review on the Factory self-repair diff."""
     from .dispatcher import Dispatcher
     from .quota import collect_live_quotas
-    from .reviewer import select_cross_vendor_reviewer, _invoke_one_cli_reviewer, _vendor_family_pools
+    from .reviewer import select_cross_vendor_reviewer, _invoke_one_cli_reviewer
     from .usage import unwrap_cli_output_and_usage
 
     dispatcher = Dispatcher(config, store)
@@ -544,7 +560,7 @@ def execute_factory_self_repair(
 
         review_prompt_path = tmp_dir / "review-prompt.md"
         review_prompt_path.write_text(
-            "You are the independent cross-vendor cold code reviewer for a bounded Factory self-repair.\n"
+            "You are the independent cold code reviewer for a bounded Factory self-repair.\n"
             "Verify: (1) the diff fixes the 5-Whys root cause, (2) a focused regression test covers it, "
             "(3) NO gate, review requirement, or security boundary is weakened, and (4) no private paths/secrets appear.\n"
             'Respond with ONLY JSON: {"verdict": "approve" | "reject", "notes": "..."}\n\n'

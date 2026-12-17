@@ -165,7 +165,7 @@ class ArchitectureGapsTest(unittest.TestCase):
                 for idx in range(3):
                     iid = f"SLOT-{idx}"
                     store.upsert_item(iid, f"Slot item {idx}", tier=2, task_class="single_module_rust", requires_spec=False)
-                disp = Dispatcher(cfg, store, router=BanditRouter(arms, explore_rate=0.0))
+                disp = Dispatcher(cfg, store, router=BanditRouter(arms))
                 # Exhaust agy so ONLY codex (max_slots=1) is eligible!
                 quotas = {
                     "codex": PoolQuotaSnapshot("codex", 80.0, 4.0),

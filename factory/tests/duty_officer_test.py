@@ -14,7 +14,6 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import (
-    FRONTIER_DUTY_MODELS,
     build_duty_prompt,
     parse_duty_json,
     run_duty_audit,
@@ -111,16 +110,10 @@ class DutyOfficerTests(unittest.TestCase):
                 sel = select_frontier_duty_arm(cfg, store=store, quotas=quotas, now=now)
                 self.assertIsNotNone(sel)
                 assert sel is not None
-                self.assertIn(sel[1], FRONTIER_DUTY_MODELS)
-                self.assertEqual((sel[0], sel[1]), ("agy", "carbon"))
-
-                # Cool down agy:carbon -> should pick codex:astra (80% headroom)
-                store.record_model_cooldown("agy", "carbon", now + 3600.0, now=now)
+                self.assertEqual(sel[:4], ("codex", "astra", "gpt-6.3-astra", "xhigh"))
+                store.record_model_cooldown("codex", "astra", now + 3600.0, now=now)
                 sel2 = select_frontier_duty_arm(cfg, store=store, quotas=quotas, now=now)
-                self.assertIsNotNone(sel2)
-                assert sel2 is not None
-                self.assertEqual((sel2[0], sel2[1]), ("codex", "astra"))
-                self.assertNotIn("opus", FRONTIER_DUTY_MODELS)
+                self.assertEqual((sel2[0], sel2[1], sel2[3]), ("agy", "carbon", "high"))
             finally:
                 store.close()
 
@@ -529,21 +522,21 @@ class DutyOfficerTests(unittest.TestCase):
         )
         self.assertEqual(rc_timeout, 124)
 
-    def test_wall_time_bandit_mode_and_serial_bottleneck_racing(self) -> None:
+    def test_serial_bottleneck_preserves_work_level_and_racing(self) -> None:
         from factory.bandit import ArmSpec, BanditRouter
 
-        # 1. Wall-time bandit mode skips low/tier-1 arms and drops token cost penalty
+        # 1. Serial work keeps the same capability requirements as normal dispatch
         arms = (
             ArmSpec("compiler_k3_core", "haiku", "low", "claude", tier=1, cost_prior_usd=0.05),
             ArmSpec("compiler_k3_core", "fable", "high", "claude", tier=3, cost_prior_usd=12.0),
         )
-        router = BanditRouter(arms, explore_rate=0.5, token_cost_scale=0.5)
+        router = BanditRouter(arms)
         quotas = {
             "claude": PoolQuotaSnapshot(pool_id="claude", remaining_pct=100.0, hours_until_reset=5.0, weekly_remaining_pct=40.0),
         }
         for _ in range(10):
             choice = router.select_arm("compiler_k3_core", quotas, optimize_wall_time=True)
-            self.assertEqual(choice.mode, "wall_time")
+            self.assertEqual(choice.mode, "strongest_capacity")
             self.assertEqual(choice.arm.model, "fable")
 
         # 2. Serial bottleneck detection & Best-of-2 sibling lifecycle

@@ -377,6 +377,7 @@ def _default_invoke_facilitator(
     work_dir = wt if wt.is_dir() else config.repo_root
     before = time.time()
     pool, model, effort, raw = _invoke_one_cli_reviewer(
+        review_stage="diagnosis",
         selected=selected,
         run_dir=run_dir,
         prompt_path=prompt_path,
