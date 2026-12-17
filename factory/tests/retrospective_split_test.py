@@ -1,5 +1,5 @@
 from contextlib import closing, redirect_stdout
-from dataclasses import replace
+from dataclasses import asdict, replace
 import fcntl
 import hashlib
 import io
@@ -55,6 +55,7 @@ from factory.split_review_cargo import (
 from factory.split_review_handoff import drain_in_progress
 from factory.self_repair import reconcile_self_repair_recoveries, record_pending_recovery
 from factory.state import FactoryStore
+from factory.worker import build_real_merge_and_gate_fn
 
 
 PARENT = "compiler-layer-extraction"
@@ -1013,6 +1014,59 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(due_recovery(self.cfg, self.store, now=30_000))
         self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=30_000)[1], MULTIPART_REVIEW_RECOVERY)
         self.assertEqual(len(calls), asked)
+
+    def test_approval_closed_before_spec_change_stamps_is_reclaimed_and_lands(self):
+        item, successor, _, _, _, head, worktree, parts, historical = self.terminal_multipart_patch()
+        subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "-B", f"factory/{item}"], check=True)
+        calls = self.approving_reviewers(parts, historical)
+
+        def alerted():
+            return item in [event["item"] for event in self.store.list_open_needs_you()]
+
+        self.assertTrue(alerted())
+        # Rows sealed before the column existed hold NULL after migration.
+        with self.store._conn:
+            self.store._conn.execute("UPDATE work_items SET spec_changed_at=NULL")
+        # Record the approval as the earlier code did: no promotion, and no `spec_changed_at` in the row pin.
+        with patch("factory.multipart_recovery.asdict",
+                   lambda row: {k: v for k, v in asdict(row).items() if k != "spec_changed_at"}), \
+             patch("factory.multipart_recovery._promote_approved_recovery",
+                   lambda *args, **_: {"status": "review_closed"}):
+            self.assertEqual(self.run_terminal_multipart_audit(10_000), {"status": "review_closed"})
+        asked, parked = len(calls), self.store.get_item(item)
+        failed = self.store.get_run("terminal-patch")
+
+        # The older form still pins every other fact: an owner note or a later spec change makes it stale.
+        for column, value in (("diagnosis_note", "feedback(Doug): defer this"), ("spec_changed_at", 10_001.0)):
+            with self.subTest(column=column):
+                with self.store._conn:
+                    self.store._conn.execute(f"UPDATE work_items SET {column}=? WHERE item=?", (value, item))
+                self.assertIsNone(due_recovery(self.cfg, self.store, now=10_060))
+                with self.store._conn:
+                    self.store._conn.execute(
+                        f"UPDATE work_items SET {column}=? WHERE item=?", (getattr(parked, column), item))
+
+        result = self.run_terminal_multipart_audit(10_060)
+        self.assert_queued_for_landing(item, head, result)
+        self.assertEqual(len(calls), asked)
+        run = self.store.get_run("terminal-patch")
+        self.assertEqual({k: v for k, v in run.items() if k not in {"status", "exit_code", "failure_class"}},
+                         {k: v for k, v in failed.items() if k not in {"status", "exit_code", "failure_class"}})
+        self.assertFalse(alerted())
+
+        # The real serial landing applies the approved patch, gates and pushes it, and frees the successor.
+        remote = self.repo.parent / "remote.git"
+        self.git("init", "-q", "--bare", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-q", "origin", f"{self.master}:refs/heads/master")
+        self.assertNotIn(successor, self.eligible())
+        gate = build_real_merge_and_gate_fn(self.cfg, self.store, gate_cmd=("true",))
+        outcome = self.dispatcher.land_ready_batch(merge_and_gate_fn=gate)
+        self.assertEqual((outcome.landed, outcome.items), (True, (item,)), outcome)
+        self.assertEqual(self.git("--git-dir", str(remote), "show", "master:audit.rs"),
+                         self.git("show", f"{head}:audit.rs"))
+        self.assertEqual(self.store.get_item(item).status, "landed")
+        self.assertIn(successor, self.eligible())
 
     def assert_rejection_is_never_promoted(self, ruling, status):
         item, _, _, _, _, head, worktree, parts, historical = self.terminal_multipart_patch()

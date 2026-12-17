@@ -32,10 +32,14 @@ def _key(run_id):
     return f"multipart_review_recovery:{run_id}"
 
 
-def _parked_item_identity(row):
+def _parked_item_identity(row, *, before_spec_stamp=False):
     fields = asdict(row)
     # A newly published Chair ruling can change this derived routing signal.
     fields.pop("repeated_split")
+    # Recoveries recorded before `spec_changed_at` existed pinned the row without it. A row stamped
+    # since then has had its approved spec changed, so it keeps the field and cannot match them.
+    if before_spec_stamp and fields.get("spec_changed_at") is None:
+        fields.pop("spec_changed_at", None)
     return fields
 
 
@@ -95,7 +99,13 @@ def _candidate(store, source, state):
         raise ValueError("Multipart recovery requires an installed flat patch")
     _, outer, slot = _paused_slice(store, row.item)
     patch = _installed_patch_pins(store, row, outer, installed)
-    generation = digest([source, run, _parked_item_identity(row), _parked_item_identity(outer), slot, patch])
+    generation, unstamped = (
+        digest([source, run, *(_parked_item_identity(held, before_spec_stamp=old) for held in (row, outer)),
+                slot, patch])
+        for old in (False, True)
+    )
+    if state.get("generation") == unstamped:
+        generation = unstamped
     if state.get("generation", generation) != generation:
         raise ValueError("Multipart recovery candidate or held seals changed")
     if state.get("review_id") is not None and state["reviewed"] != digest([latest, dict(ruling) if ruling else None]):
