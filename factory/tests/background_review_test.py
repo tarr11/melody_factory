@@ -16,7 +16,7 @@ from factory.config import load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
 from factory.retrospective_split import COMPLETION_HOLD, execute_split_item
-from factory.reviewer import MAX_REVIEW_DIFF_CHARS, _review_parts
+from factory.reviewer import MAX_REVIEW_DIFF_CHARS, _coverage_receipt, _review_parts, sealed_review_spec_identity
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore, read_proc_start_ticks
 from factory.tests.chair_test import _init_repo, _spec_text
@@ -60,11 +60,6 @@ class BackgroundReviewTest(unittest.TestCase):
             git("commit", "-qm", "large split candidate")
             head = git("rev-parse", "HEAD").strip()
             raw_diff = git("diff", "--no-renames", base, head)
-            expected_receipts = {
-                hashlib.sha256(f"{base}:{head}:{offset}:".encode() + body.encode()).hexdigest()
-                for offset, _, body in _review_parts(raw_diff, min(64_000, MAX_REVIEW_DIFF_CHARS))
-            }
-            self.assertGreater(len(expected_receipts), 4)
             git("worktree", "add", "--detach", str(root / "small"), base)
             (root / "small" / "addition.txt").write_text("Independent change\n")
             git("-C", str(root / "small"), "add", ".")
@@ -117,6 +112,13 @@ class BackgroundReviewTest(unittest.TestCase):
                         {"item": item, "title": item, "task_class": "standard", "depends_on": [],
                          "spec_text": spec(item)} for item in ("slow", "successor")
                     ], retro_id="test-split")
+                    identity = ("run-slow", "slow", "diff_review", sealed_review_spec_identity(store.get_item("slow")),
+                                base, head, hashlib.sha256(raw_diff.encode()).hexdigest())
+                    expected_receipts = {
+                        _coverage_receipt(identity, f"part:{i}:{offset}", body)
+                        for i, (offset, _, body) in enumerate(_review_parts(raw_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1)
+                    }
+                    self.assertGreater(len(expected_receipts), 4)
                     store.upsert_item("small", "Small", requires_spec=False, hold_landing=True)
                     for item, slug, pid in (("slow", "repo", 999999), ("small", "small", worker.pid)):
                         store.record_run_start(run_id=f"run-{item}", item=item, worktree_slug=slug,
@@ -164,7 +166,7 @@ class BackgroundReviewTest(unittest.TestCase):
                     self.assertEqual(len(receipts), len(expected_receipts))
                     self.assertEqual(set(receipts), expected_receipts)
                     self.assertEqual(
-                        {r["diff_sha256"] for r in store.list_reviews(item="slow") if r["reviewer_pool"] == "claude"},
+                        {r["diff_sha256"] for r in store.list_reviews(item="slow") if r["notes"].startswith("Part ")},
                         expected_receipts,
                     )
                     self.assertEqual(len(store.list_reviews(item="small")), 1)

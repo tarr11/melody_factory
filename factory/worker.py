@@ -34,7 +34,7 @@ from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
-from .reviewer import ReviewOutcome, review_completed_run
+from .reviewer import ReviewOutcome, review_completed_run, sealed_review_spec_identity
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
@@ -692,14 +692,6 @@ class ReviewResult:
     ended_at: float
 
 
-def _spec_identity(row: WorkItemRow) -> str:
-    sealed = (
-        row.spec_sha256, row.spec_text, row.requires_spec, row.allowed_languages, row.spec_approved_by,
-        row.spec_approved_at, row.design_sha256, row.design_text, row.design_approved_by,
-    )
-    return hashlib.sha256(json.dumps(sealed).encode()).hexdigest()
-
-
 def file_claim_held(path: Path) -> bool:
     try:
         with path.open("rb") as lock:
@@ -765,7 +757,7 @@ def _review_is_stale(dispatcher, claim: ReviewClaim, *, now=None) -> str | None:
     if retired is not None:
         return retired
     row = store.get_item(claim.item)
-    if (row is None or _spec_identity(row) != claim.spec_identity
+    if (row is None or sealed_review_spec_identity(row) != claim.spec_identity
             or (run["item"], run["worktree_slug"], run["stage"], run["round_number"],
                 run["base_sha"], run["head_sha"]) != (claim.item, claim.slug, claim.stage,
                 claim.round_number, claim.base_sha, claim.head_sha)):
@@ -1004,7 +996,7 @@ def poll_and_advance_runs(
             cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
             est_cost_usd=w_usage.est_cost_usd, now=now)
         claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
-                            _spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
+                            sealed_review_spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
         if background_reviews and reviewer_fn is None:
             if len(reviewing) >= MAX_CONCURRENT_REVIEWS:
                 outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing"})
@@ -1110,6 +1102,15 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             if actual != expected or not (exact_patch or mechanical_rejection):
                 state = _pause_changed_candidate(store, run, "verdict does not match the claimed patch", now=now)
                 return {"run_id": run_id, "item": item_id, "state": state}
+            if final_chair:
+                chair_verdict = "escalate" if rev_opt.escalated_question else rev_opt.verdict
+                expected_chair = (run_id, item_id, claim.review_stage, spec_sha, chair_verdict, rev_opt.rejection_reason)
+                actual_chair = tuple(final_chair.get(key) for key in (
+                    "run_id", "item", "stage", "spec_sha256", "final_verdict", "rejection_reason",
+                ))
+                if actual_chair != expected_chair or not exact_patch or rev_opt.plumbing_failure:
+                    state = _pause_changed_candidate(store, run, "Chair ruling does not match the claimed verdict", now=now)
+                    return {"run_id": run_id, "item": item_id, "state": state}
             status = subprocess.run(["git", "-C", str(wt_path), "status", "--porcelain"],
                                     capture_output=True, text=True, check=False)
             branch = subprocess.run(["git", "-C", str(wt_path), "symbolic-ref", "-q", "HEAD"],
@@ -1158,9 +1159,11 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             # No candidate verdict: keep the pinned run so no new round or worker is spent.
             attempts = store._conn.execute(
                 """SELECT COUNT(*) FROM reviews
-                   WHERE run_id=? AND item=? AND review_head_sha=? AND review_base_sha=? AND spec_sha256=?
+                   WHERE run_id=? AND item=? AND stage=? AND review_head_sha=? AND review_base_sha=?
+                     AND spec_sha256=? AND diff_sha256=?
                      AND instr(notes, ?) = 1""",
-                (run_id, item_id, head_sha, base_sha, final_review["spec_sha256"], f"[{rev.plumbing_failure}]"),
+                (run_id, item_id, claim.review_stage, head_sha, base_sha, final_review["spec_sha256"],
+                 final_review["diff_sha256"], f"[{rev.plumbing_failure}]"),
             ).fetchone()[0]
             state = "reviewing"
             if attempts < MAX_RECEIPT_REVIEW_ATTEMPTS:

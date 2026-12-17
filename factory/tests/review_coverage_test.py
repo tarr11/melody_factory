@@ -359,7 +359,7 @@ class ReviewCoverageTests(unittest.TestCase):
             self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
             self.assertEqual(len(calls), 3)
             self.assertIsNone(store.get_item('s1').review_verdict)
-            self.assertEqual(store.latest_review_for_item('s1')['verdict'], 'approve')
+            self.assertIsNone(store.latest_review_for_item('s1'))
 
     def test_worker_keeps_the_round_and_bounds_receipt_retries(self):
         with tempfile.TemporaryDirectory() as tmp:

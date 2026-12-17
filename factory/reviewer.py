@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
 import json
@@ -25,6 +25,7 @@ import sys
 import time
 from threading import get_ident
 from typing import Any, Callable
+from uuid import uuid4
 
 from .bandit import BanditRouter, PoolQuotaSnapshot, parse_429_cooldown_seconds
 from .chair import (
@@ -65,6 +66,21 @@ _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
 _SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
+_UNATTESTED_FINDING = "[unattested part finding] "
+_PART_REFUSED = "[incomplete part review] "
+_ReviewEntry = tuple[str, str, str, str, str, str, UsageMetrics, float]
+
+
+def sealed_review_spec_identity(item: WorkItemRow) -> str:
+    sealed = (
+        item.spec_sha256, item.spec_text, item.requires_spec, item.allowed_languages, item.spec_approved_by,
+        item.spec_approved_at, item.design_sha256, item.design_text, item.design_approved_by,
+    )
+    return hashlib.sha256(json.dumps(sealed).encode()).hexdigest()
+
+
+def _coverage_receipt(identity: tuple[str, ...], part: str, body: str) -> str:
+    return hashlib.sha256(json.dumps(("cold-review-v1", identity, part, body)).encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -944,7 +960,7 @@ def warn_large_review_diff(
 
 
 def _part_receipt_state(reply: str, receipt: str) -> str:
-    """Classify an approving part reply's attestation.
+    """Classify a part reply's attestation.
 
     "empty" means the reviewer sent the key but declined to attest; "missing" means
     the key is absent or malformed, so the reviewer can be asked once more.
@@ -963,7 +979,7 @@ def _part_receipt_state(reply: str, receipt: str) -> str:
         value = evidence["reviewed_part"]
         if not value or (isinstance(value, str) and not value.strip()):
             return "empty"
-    if evidence.get("verdict") == "approve" and evidence.get("reviewed_part") == receipt:
+    if evidence.get("verdict") in ("approve", "reject") and evidence.get("reviewed_part") == receipt:
         return "ok"
     return "missing"
 
@@ -1505,10 +1521,58 @@ def review_completed_run(
 
     from .retrospective_split import get_slice, slice_scope_context
     slice_context = slice_scope_context(store, item.item)
+    split_slice = get_slice(store, item.item) is not None
+    needs_part_review = split_slice or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
     large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
     prompt = build_cold_review_prompt(
         unified_diff=review_diff, require_split_rationale=large_review, **prompt_args,
     ) + development_context + slice_context
+    audit_probe = (
+        "\nWhen reviewing a source audit, independently reproduce possible false negatives at this revision. "
+        "For Rust, check that cfg exclusions stop at the excluded element, that direct definitions remain "
+        "visible through glob exports and aliases, and that precise-capture `use<...>` bounds do not consume "
+        "subsequent imports or references. Cite the source and the observed result for relevant probes.\n"
+    )
+    if needs_part_review:
+        prompt += audit_probe
+
+    # Keep coverage in the existing review log, with a stage that cannot serve
+    # as a landing verdict. The versioned digest excludes legacy, unbound rows.
+    coverage_stage = f"{review_stage}_coverage"
+    identity = (run_id, item.item, review_stage, sealed_review_spec_identity(item), base_sha, head_sha, diff_sha256)
+    saved: dict[str, list[_ReviewEntry]] = {}
+    for row in store._conn.execute(
+        """SELECT * FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
+           AND review_base_sha=? AND review_head_sha=? ORDER BY id""",
+        (run_id, item.item, coverage_stage, spec_sha, base_sha, head_sha),
+    ):
+        usage = UsageMetrics(
+            uncached_input_tokens=row["input_tokens"], cached_tokens=row["cached_tokens"],
+            output_tokens=row["output_tokens"], est_cost_usd=row["est_cost_usd"],
+        )
+        saved.setdefault(row["diff_sha256"], []).append((
+            row["reviewer_pool"], row["reviewer_model"], row["reviewer_effort"], row["verdict"],
+            row["rejection_reason"], row["notes"], usage, row["duration_sec"],
+        ))
+
+    def _save_coverage(receipt: str, entry: _ReviewEntry) -> None:
+        pool, model, effort, verdict, reason, notes, usage, duration = entry
+        store.record_review(
+            run_id=run_id, item=item.item, stage=coverage_stage, spec_sha256=spec_sha,
+            review_base_sha=base_sha, review_head_sha=head_sha, diff_sha256=receipt,
+            reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
+            verdict=verdict, rejection_reason=reason, notes=notes, duration_sec=duration,
+            input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
+            output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
+            update_item_verdict=False, now=now,
+        )
+        saved.setdefault(receipt, []).append(entry)
+
+    overview_receipts = [
+        _coverage_receipt(identity, f"overview:{i}:{MAX_REVIEW_DIFF_CHARS}", review_diff)
+        for i in range(2)
+    ]
+    attempt = uuid4().hex
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
 
@@ -1563,6 +1627,7 @@ def review_completed_run(
         role_cls: str,
         suffix: str = "",
         other_review_pools: frozenset[str] = frozenset(),
+        retry_on_timeout: bool = False,
     ) -> tuple[str, str, str, str, UsageMetrics, float]:
         t_arm0 = time.time()
         in_worker_thread = get_ident() != owner_thread
@@ -1575,7 +1640,7 @@ def review_completed_run(
                 git_common=g_common,
                 run_id=run_id,
                 item_id=item.item,
-                suffix=suffix,
+                suffix=f"{suffix}_{attempt}" if retry_on_timeout else suffix,
                 config=config,
                 store=None if in_worker_thread else store,
                 pending_cooldowns=pending_cooldowns,
@@ -1588,6 +1653,7 @@ def review_completed_run(
                 now=now,
                 # Partial verdict output cannot make a failed process authoritative.
                 require_success=True,
+                retry_on_timeout=retry_on_timeout,
             )
             dur_s = max(0.01, time.time() - t_arm0)
             unwrapped_i, usage_i = unwrap_cli_output_and_usage(
@@ -1604,11 +1670,26 @@ def review_completed_run(
                 _record_role_error(role_cls, sel, max(0.01, time.time() - t_arm0), exc)
             raise
 
+    if reviewer_fn is None:
+        run_dir = config.effective_runs_dir / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        git_common = subprocess.check_output(
+            ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            text=True,
+        ).strip()
+
     reviewer_effort = "high"
     rev_usage = UsageMetrics()
-    eval_entries: list[tuple[str, str, str, str, str, str, UsageMetrics, float]] = []
+    eval_entries: list[_ReviewEntry] = []
 
-    if reviewer_fn is not None:
+    if overview_receipts[0] in saved:
+        eval_entries = [saved[key][0] for key in overview_receipts if key in saved]
+        reviewer_pool = "+".join(e[0] for e in eval_entries)
+        reviewer_model = "+".join(e[1] for e in eval_entries)
+        reviewer_effort = eval_entries[0][2]
+        entry = next((e for e in eval_entries if e[3] == "reject"), eval_entries[0])
+        verdict, reason, notes = entry[3:6]
+    elif reviewer_fn is not None:
         reviewer_pool = "injected"
         reviewer_model = "injected-cold-reviewer"
         raw_reply = reviewer_fn(prompt, item, unified_diff)
@@ -1631,16 +1712,8 @@ def review_completed_run(
         )
         if not dual:
             raise RuntimeError("no cold adversarial reviewer configured")
-        run_dir = config.effective_runs_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = run_dir / "review_prompt.md"
         prompt_path.write_text(prompt, encoding="utf-8")
-        git_common = subprocess.run(
-            ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
 
         t_dual0 = time.time()
         review_errors: list[Exception] = []
@@ -1758,22 +1831,15 @@ def review_completed_run(
             raise RuntimeError(
                 "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
             )
-        run_dir = config.effective_runs_dir / run_id
-        run_dir.mkdir(parents=True, exist_ok=True)
         prompt_path = run_dir / "review_prompt.md"
         prompt_path.write_text(prompt, encoding="utf-8")
-        git_common = subprocess.run(
-            ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout.strip()
         reviewer_pool, reviewer_model, reviewer_effort, unwrapped_reply, rev_usage, dur_single = _invoke_tracked_reviewer(
             selected,
             r_dir=run_dir,
             p_path=prompt_path,
             g_common=git_common,
             role_cls=review_stage,
+            retry_on_timeout=needs_part_review,
         )
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -1805,6 +1871,15 @@ def review_completed_run(
                 cost_usd=rev_usage.est_cost_usd,
             )
 
+    needs_part_review |= any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
+    if needs_part_review and overview_receipts[0] not in saved:
+        with store.review_application():
+            for receipt, entry in zip(overview_receipts, eval_entries):
+                _save_coverage(receipt, entry)
+    if needs_part_review:
+        # For multipart review the overview is already metered in its own rows.
+        rev_usage = UsageMetrics()
+
     rev_end = time.time()
     store.record_phase_span(
         run_id=run_id,
@@ -1817,11 +1892,153 @@ def review_completed_run(
     escalated_q: str | None = None
     escalated_rec: str | None = None
 
+    part_blocker: _ReviewEntry | None = None
+    unattested_parts: list[int] = []
+    if needs_part_review:
+        part_diff = unified_diff if split_slice else rename_compacted
+        parts = [
+            (index, offset, location, body, _coverage_receipt(identity, f"part:{index}:{offset}", body))
+            for index, (offset, location, body) in enumerate(
+                _review_parts(part_diff, min(REVIEW_PART_CHARS, MAX_REVIEW_DIFF_CHARS)), 1
+            )
+        ]
+        # An overruled finding without a receipt still needs an attested read.
+        retry_unattested = store._conn.execute(
+            """SELECT 1 FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
+               AND review_base_sha=? AND review_head_sha=? AND diff_sha256=? AND instr(notes, ?) = 1""",
+            (run_id, item.item, review_stage, spec_sha, base_sha, head_sha, diff_sha256, f"[{REVIEW_RECEIPT_MISSING}]"),
+        ).fetchone()
+        pending = [
+            part for part in parts
+            if not saved.get(part[4]) or (
+                retry_unattested and all(e[5].startswith(_UNATTESTED_FINDING) for e in saved[part[4]])
+            )
+        ]
+        part_reviewer = None
+        if pending and reviewer_fn is None:
+            part_reviewer = select_cross_vendor_reviewer(
+                config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+                round_number=round_number, level=item.routing_level,
+            )
+            if part_reviewer is None:
+                raise NoPoolSlot("no independent reviewer for omitted changes")
+
+        def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
+            if reviewer_fn is None:
+                part_path = run_dir / f"review_{label}.md"
+                part_path.write_text(part_prompt, encoding="utf-8")
+                return _invoke_tracked_reviewer(
+                    part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
+                    role_cls=review_stage, suffix=f"_{label}", retry_on_timeout=True,
+                )
+            started = time.monotonic()
+            reply, usage = unwrap_cli_output_and_usage(
+                reviewer_fn(part_prompt, item, body), pool=reviewer_pool, model=reviewer_model,
+                cards=config.model_cards,
+            )
+            return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
+
+        batch_size = 1
+        if part_reviewer is not None:
+            pool = part_reviewer[0]
+            limit = config.pools[pool].max_slots if pool in config.pools else 4
+            batch_size = max(1, min(4, limit - pool_counts(config)[pool]))
+
+        def _eval_part(
+            index: int, offset: int, location: str, body: str, receipt: str,
+        ) -> _ReviewEntry:
+            part_prompt = build_cold_review_prompt(
+                unified_diff=body, receipt=receipt, **prompt_args
+            ) + development_context + slice_context + audit_probe + (
+                f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
+                "Review every change in this part, including deleted lines. `reviewed_part` is a required key "
+                "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
+                'If you only sampled it, set it to "".'
+            )
+            pool, model, effort, reply, usage, duration = _ask_part(part_prompt, body, f"part_{index}")
+            part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
+            state = _part_receipt_state(reply, receipt)
+            if part_verdict == "approve" and state == "missing" and not _SPOT_CHECK_RE.search(part_notes):
+                # The CLI reviewers are stateless, so re-run this part once with the same selection.
+                pool, model, effort, reply, again, again_duration = _ask_part(
+                    part_prompt + "\nYour previous reply for this part omitted or garbled `reviewed_part`. "
+                    "Review the part again and respond with ONLY the JSON object, including that key.",
+                    body, f"part_{index}_reask",
+                )
+                usage = UsageMetrics(
+                    uncached_input_tokens=usage.uncached_input_tokens + again.uncached_input_tokens,
+                    cached_tokens=usage.cached_tokens + again.cached_tokens,
+                    output_tokens=usage.output_tokens + again.output_tokens,
+                    est_cost_usd=round(usage.est_cost_usd + again.est_cost_usd, 6),
+                )
+                duration += again_duration
+                part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
+                state = _part_receipt_state(reply, receipt)
+            tag = ""
+            spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
+            if state != "ok" or spot_checked:
+                if part_verdict == "reject":
+                    tag = _UNATTESTED_FINDING
+                else:
+                    tag = f"[{REVIEW_RECEIPT_MISSING}] " if state == "missing" and not spot_checked else _PART_REFUSED
+                    part_verdict, part_reason = "reject", "unverified_claim"
+                    part_notes = f"Incomplete independent review of part {index}: {part_notes}"
+            return pool, model, effort, part_verdict, part_reason, f"{tag}Part {index} at {offset}: {part_notes}", usage, duration
+
+        def _collect_part(receipt: str, entry: _ReviewEntry) -> None:
+            nonlocal part_blocker
+            if entry[5].startswith(f"[{REVIEW_RECEIPT_MISSING}] "):
+                part_blocker = part_blocker or entry
+            else:
+                _save_coverage(receipt, entry)
+                if entry[5].startswith(_PART_REFUSED):
+                    part_blocker = entry
+
+        for start in range(0, len(pending), batch_size):
+            batch = pending[start : start + batch_size]
+            if len(batch) == 1:
+                part = batch[0]
+                _collect_part(part[4], _eval_part(*part))
+            else:
+                failures: list[Exception] = []
+                with _review_threads(len(batch)) as executor:
+                    futures = {executor.submit(_eval_part, *part): part[4] for part in batch}
+                    for future in as_completed(futures):
+                        try:
+                            entry = future.result()
+                        except Exception as exc:
+                            failures.append(exc)
+                        else:
+                            _collect_part(futures[future], entry)
+                if failures:
+                    raise failures[0]
+            if part_blocker:
+                break
+
+        for index, _, _, _, receipt in parts:
+            entries = saved.get(receipt, [])
+            if entries and all(e[5].startswith(_UNATTESTED_FINDING) for e in entries):
+                unattested_parts.append(index)
+            seen_findings = set()
+            for entry in entries:
+                if entry[5].startswith(_PART_REFUSED):
+                    part_blocker = part_blocker or entry
+                elif entry[3] == "reject" and entry[5] not in seen_findings:
+                    eval_entries.append(entry)
+                    seen_findings.add(entry[5])
+
+        if not part_blocker and any(receipt not in saved for *_, receipt in parts):
+            raise RuntimeError("missing independent patch coverage")
+
+    rej_entries = [entry for entry in eval_entries if entry[3] == "reject"]
+    if needs_part_review and rej_entries:
+        verdict, reason = "reject", rej_entries[0][4]
+        notes = " || ".join(entry[5] for entry in rej_entries)
+    chair_record = None
     # Layer 4: Review Chair (Scope & Altitude Arbiter) — runs ONLY when >= 1 cold reviewer rejected
     should_run_chair = verdict == "reject" and (chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands)))
     if should_run_chair:
         chair_t0 = time.time()
-        rej_entries = [e for e in eval_entries if e[3] != "approve"]
         rej_tuples = [(e[0], e[1], e[4], e[5]) for e in rej_entries]
 
         chair_prompt = build_chair_prompt(
@@ -1865,17 +2082,11 @@ def review_completed_run(
                 quotas=quotas,
                 round_number=round_number,
             )
+            if chair_sel is None and needs_part_review:
+                raise NoPoolSlot("no Chair available to adjudicate multipart review findings")
             if chair_sel is not None:
-                run_dir = config.effective_runs_dir / run_id
-                run_dir.mkdir(parents=True, exist_ok=True)
                 chair_prompt_path = run_dir / "chair_prompt.md"
                 chair_prompt_path.write_text(chair_prompt, encoding="utf-8")
-                git_common = subprocess.run(
-                    ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                ).stdout.strip()
                 c_pool, c_model, c_eff, unwrapped_chair, chair_usage, dur_chair = _invoke_tracked_reviewer(
                     chair_sel,
                     r_dir=run_dir,
@@ -1883,6 +2094,7 @@ def review_completed_run(
                     g_common=git_common,
                     role_cls="review_chair",
                     suffix="_chair",
+                    retry_on_timeout=needs_part_review,
                 )
                 try:
                     chair_decision = parse_chair_json(
@@ -1916,7 +2128,7 @@ def review_completed_run(
                 detail=f"{chair_decision.chair_pool}:{chair_decision.chair_model}:{chair_decision.final_verdict}"
                 f"(+{len(chair_decision.upheld)}/-{len(chair_decision.out_of_bounds)})",
             )
-            (record_final_chair or store.record_chair_ruling)(
+            chair_record = dict(
                 run_id=run_id,
                 item=item.item,
                 stage=review_stage,
@@ -1990,135 +2202,29 @@ def review_completed_run(
                 directives = "; ".join(f"({i}) {u.directive}" for i, u in enumerate(chair_decision.upheld, 1))
                 notes = f"[Chair Upheld ({len(chair_decision.upheld)} in-bounds, {len(chair_decision.out_of_bounds)} ruled out of bounds)] {directives}"
 
-    # A compacted overview (including a Chair ruling) cannot attest to omitted bodies.
-    # Git-SHA-verified byte-identical moves/copies (`rename_compacted`) omit zero changed lines,
-    # so only require chunked part review when substantive hunks were omitted, truncated, or spot-checked.
-    split_slice = get_slice(store, item.item) is not None
-    needs_part_review = (
-        split_slice
-        or review_diff != rename_compacted
-        or len(review_diff) > MAX_REVIEW_DIFF_CHARS
-        or any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
-    )
     plumbing_failure: str | None = None
-    if verdict == "approve" and needs_part_review:
-        if reviewer_fn is None:
-            part_reviewer = select_cross_vendor_reviewer(
-                config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
-                round_number=round_number, level=item.routing_level,
-            )
-            if part_reviewer is None:
-                raise RuntimeError("no independent reviewer for omitted changes")
+    if verdict == "approve" and part_blocker:
+        _, _, _, verdict, reason, notes, _, _ = part_blocker
+        if notes.startswith(f"[{REVIEW_RECEIPT_MISSING}]"):
+            plumbing_failure = REVIEW_RECEIPT_MISSING
+        chair_record = None
+    elif verdict == "approve" and unattested_parts:
+        plumbing_failure = REVIEW_RECEIPT_MISSING
+        verdict, reason = "reject", "unverified_claim"
+        notes = f"[{plumbing_failure}] Need coverage receipts after Chair review of parts {unattested_parts}"
+        chair_record = None
+    elif verdict == "approve" and needs_part_review:
+        coverage = "covered" if chair_record else "approved"
+        notes = f"{notes} | Independent reviewers {coverage} all {len(parts)} raw patch parts."
 
-        def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
-            if reviewer_fn is None:
-                part_path = run_dir / f"review_{label}.md"
-                part_path.write_text(part_prompt, encoding="utf-8")
-                return _invoke_tracked_reviewer(
-                    part_reviewer, r_dir=run_dir, p_path=part_path, g_common=git_common,
-                    role_cls=review_stage, suffix=f"_{label}",
-                )
-            started = time.monotonic()
-            reply, usage = unwrap_cli_output_and_usage(
-                reviewer_fn(part_prompt, item, body), pool=reviewer_pool, model=reviewer_model,
-                cards=config.model_cards,
-            )
-            return reviewer_pool, reviewer_model, reviewer_effort, reply, usage, time.monotonic() - started
-
-        part_diff = unified_diff if split_slice else rename_compacted
-        parts = list(enumerate(_review_parts(part_diff, min(REVIEW_PART_CHARS, MAX_REVIEW_DIFF_CHARS)), 1))
-        batch_size = 1
-        if reviewer_fn is None:
-            pool = part_reviewer[0]
-            limit = config.pools[pool].max_slots if pool in config.pools else 4
-            batch_size = max(1, min(4, limit - pool_counts(config)[pool]))
-
-        def _eval_part(
-            index: int, offset: int, location: str, body: str,
-        ) -> tuple[int, int, str, str, str, str, str, str, str, str, UsageMetrics, float, str | None]:
-            receipt = hashlib.sha256(f"{base_sha}:{head_sha}:{offset}:".encode() + body.encode()).hexdigest()
-            part_prompt = build_cold_review_prompt(
-                unified_diff=body, receipt=receipt, **prompt_args
-            ) + development_context + slice_context + (
-                f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
-                "Review every change in this part, including deleted lines. `reviewed_part` is a required key "
-                "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
-                'If you only sampled it, set it to "".'
-            )
-            pool, model, effort, reply, usage, duration = _ask_part(part_prompt, body, f"part_{index}")
-            part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
-            state = _part_receipt_state(reply, receipt) if part_verdict == "approve" else "ok"
-            if state == "missing" and not _SPOT_CHECK_RE.search(part_notes):
-                # The CLI reviewers are stateless, so re-run this part once with the same selection.
-                pool, model, effort, reply, again, again_duration = _ask_part(
-                    part_prompt + "\nYour previous reply for this part omitted or garbled `reviewed_part`. "
-                    "Review the part again and respond with ONLY the JSON object, including that key.",
-                    body, f"part_{index}_reask",
-                )
-                usage = UsageMetrics(
-                    usage.uncached_input_tokens + again.uncached_input_tokens,
-                    usage.cached_tokens + again.cached_tokens,
-                    usage.output_tokens + again.output_tokens,
-                    round(usage.est_cost_usd + again.est_cost_usd, 6),
-                )
-                duration += again_duration
-                part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
-                state = _part_receipt_state(reply, receipt) if part_verdict == "approve" else "ok"
-            tag = ""
-            part_plumbing: str | None = None
-            spot_checked = bool(_SPOT_CHECK_RE.search(part_notes))
-            if part_verdict == "approve" and (state != "ok" or spot_checked):
-                part_verdict, part_reason = "reject", "unverified_claim"
-                part_notes = (
-                    f"[gate rewrote reviewer approve -> reject] Incomplete independent review of part {index}: "
-                    f"{part_notes}"
-                )
-                if state == "missing" and not spot_checked:
-                    part_plumbing = REVIEW_RECEIPT_MISSING
-                    tag = f"[{part_plumbing}] "
-            return (
-                index, offset, receipt, pool, model, effort,
-                part_verdict, part_reason, part_notes, tag, usage, duration, part_plumbing,
-            )
-
-        rejected_part = False
-        for batch_start in range(0, len(parts), batch_size):
-            batch = parts[batch_start : batch_start + batch_size]
-            if len(batch) > 1:
-                with _review_threads(len(batch)) as pool_exec:
-                    batch_results = list(
-                        pool_exec.map(lambda p: _eval_part(p[0], p[1][0], p[1][1], p[1][2]), batch)
-                    )
-            else:
-                idx0, (off0, loc0, body0) = batch[0]
-                batch_results = [_eval_part(idx0, off0, loc0, body0)]
-            for (
-                index, offset, receipt, pool, model, effort,
-                part_verdict, part_reason, part_notes, tag, usage, duration, part_plumbing,
-            ) in batch_results:
-                store.record_review(
-                    run_id=run_id, item=item.item, stage=review_stage, reviewer_pool=pool, reviewer_model=model,
-                    reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=receipt, verdict=part_verdict,
-                    rejection_reason=part_reason, notes=f"{tag}Part {index} at {offset}: {part_notes}",
-                    duration_sec=duration,
-                    input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
-                    output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd, update_item_verdict=False, now=now,
-                )
-                if part_verdict != "approve" and not rejected_part:
-                    verdict, reason, notes = part_verdict, part_reason, tag + part_notes
-                    plumbing_failure = part_plumbing
-                    rejected_part = True
-            if rejected_part:
-                break
-        if not rejected_part and parts:
-            notes = f"{notes} | Independent reviewers approved all {len(parts)} raw patch parts."
-
-    if verdict == "approve":
+    if verdict == "approve" or needs_part_review:
         current_head = subprocess.check_output(["git", "-C", str(worktree_path), "rev-parse", "HEAD"], text=True)
         dirty = subprocess.check_output(["git", "-C", str(worktree_path), "status", "--porcelain"])
         if current_head.strip() != head_sha or dirty:
             raise RuntimeError("candidate changed during independent review")
 
+    if chair_record is not None:
+        (record_final_chair or store.record_chair_ruling)(**chair_record)
     final_end = time.time()
     finish_review(
         run_id=run_id,

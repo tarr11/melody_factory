@@ -1882,7 +1882,7 @@ class FactoryStore:
         """Return candidate findings whose run completed review."""
         row = self._conn.execute(
             """SELECT v.* FROM reviews v LEFT JOIN runs r ON r.run_id = v.run_id
-               WHERE v.item = ? AND v.notes NOT LIKE ?
+               WHERE v.item = ? AND v.notes NOT LIKE ? AND v.stage NOT GLOB '*_coverage'
                  AND (r.status IS NULL OR (r.status NOT IN ('stopped', 'reviewer_error')
                       AND (r.status != 'running' OR r.head_sha IS NULL)))
                ORDER BY v.id DESC LIMIT 1""",
