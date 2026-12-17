@@ -22,7 +22,7 @@ import sqlite3
 import time
 from typing import Any
 
-from .bandit import ArmPosterior, ArmSpec, normalize_melody_class
+from .bandit import STRONGEST, ArmPosterior, ArmSpec, normalize_melody_class
 from .metrics import RunMetricRecord
 from .spec import (
     work_level,
@@ -344,6 +344,8 @@ CREATE TABLE IF NOT EXISTS chair_rulings (
     duration_sec REAL NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS chair_rulings_run_idx ON chair_rulings(run_id);
 
 CREATE TABLE IF NOT EXISTS score_gaps (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -718,11 +720,32 @@ class WorkItemRow:
     depends_on: tuple[str, ...] = ()
     atomic_group: str | None = None
     updated_at: float = 0.0
+    repeated_split: bool = False
 
     @property
     def routing_level(self) -> int:
+        if self.repeated_split:
+            return STRONGEST
         return work_level(self.task_class, title=self.title,
                           spec_text=self.spec_text or "", design_text=self.design_text or "")
+
+
+# The retrospective recurrence count is fleet-wide. Require an earlier round
+# on this exact seal, then a split decision for the same upheld defect.
+_ITEM_SELECT = """
+SELECT w.*, EXISTS (
+    SELECT 1 FROM retrospectives t
+    JOIN chair_rulings c ON c.run_id=t.run_id AND c.item=t.item
+    WHERE t.item=w.item AND c.spec_sha256=w.spec_sha256
+      AND c.stage='diff_review' AND c.final_verdict='reject'
+      AND t.failure_class GLOB 'review_reject:*'
+      AND t.status='concluded' AND t.root_cause_class IN ('item_code','spec_too_large')
+      AND t.disposition IN ('item_fix','split_item')
+    GROUP BY t.pattern_key
+    HAVING MIN(t.round_number) < MAX(CASE WHEN t.disposition='split_item' THEN t.round_number END)
+) AS repeated_split
+FROM work_items w
+"""
 
 
 SCHEMA_SQL += """
@@ -1359,7 +1382,7 @@ class FactoryStore:
 
     def get_item(self, item: str) -> WorkItemRow | None:
         row = self._conn.execute(
-            "SELECT * FROM work_items WHERE item = ?",
+            _ITEM_SELECT + " WHERE item = ?",
             (item,),
         ).fetchone()
         return self._decode_item(row) if row else None
@@ -1367,11 +1390,11 @@ class FactoryStore:
     def list_items(self, *, status: str | None = None) -> list[WorkItemRow]:
         if status is None:
             rows = self._conn.execute(
-                "SELECT * FROM work_items ORDER BY tier ASC, created_at ASC, item ASC"
+                _ITEM_SELECT + " ORDER BY tier ASC, created_at ASC, item ASC"
             ).fetchall()
         else:
             rows = self._conn.execute(
-                "SELECT * FROM work_items WHERE status = ? ORDER BY tier ASC, created_at ASC, item ASC",
+                _ITEM_SELECT + " WHERE status = ? ORDER BY tier ASC, created_at ASC, item ASC",
                 (status,),
             ).fetchall()
         return [self._decode_item(r) for r in rows]
@@ -1416,6 +1439,7 @@ class FactoryStore:
             depends_on=tuple(json.loads(row["depends_on_json"] or "[]")) if "depends_on_json" in row.keys() else (),
             atomic_group=row["atomic_group"] if "atomic_group" in row.keys() else None,
             updated_at=float(row["updated_at"] or 0.0),
+            repeated_split=bool(row["repeated_split"]),
         )
 
     def acquire_worktree_lock(

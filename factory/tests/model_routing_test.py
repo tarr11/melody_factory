@@ -19,6 +19,7 @@ from factory.dispatcher import Dispatcher
 from factory.pool_slots import pool_counts, reserve_slot
 from factory.quota import probe_pool_quota
 from factory.reviewer import _invoke_one_cli_reviewer, select_cross_vendor_reviewer
+from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.web import build_status_payload
 from factory.worker import build_configured_worker_command
@@ -67,6 +68,66 @@ class ModelRoutingTests(unittest.TestCase):
                         self.cfg, "codex", quotas=self.quotas, level=row.routing_level,
                     )
                     self.assertEqual(reviewer[1:4], ("carbon", "gemini-4-carbon-high", "high"))
+
+    def test_repeat_upheld_defect_escalated_to_split_raises_worker_and_review_level(self):
+        spec = validate_acceptance_spec(
+            "item: slice\nallowed_languages: rust\nOutcome: Extract types.\n"
+            "Non-goals: Change syntax.\nSketch: Keep the same CLI.\n", min_lines=5, approved_by="fixture",
+        )
+        self.store.attach_spec(spec)
+        conn = self.store._conn
+        for number, cause, decision in [(1, "item_code", "item_fix"), (2, "spec_too_large", "split_item")]:
+            run = f"attempt-{number}"
+            self.store.record_chair_ruling(
+                run_id=run, item="slice", stage="diff_review", spec_sha256=spec.spec_sha256,
+                chair_pool="codex", chair_model="astra", final_verdict="reject", rejection_reason="bug",
+                upheld=[{"finding": "Missed a production import."}], out_of_bounds=[],
+                escalate_question=None, escalate_recommendation=None, chair_summary="Confirmed.", duration_sec=1,
+            )
+            with conn:
+                conn.execute(
+                    """INSERT INTO retrospectives(retro_id, run_id, item, round_number, failure_class,
+                           root_cause_class, pattern_key, timeline_json, local_rationality, whys_json,
+                           recurrence_count, disposition, actions_json, created_at)
+                       VALUES (?, ?, 'slice', ?, 'review_reject:bug', ?, 'missed_import', '[]', '', '[]', 5, ?, '[]', 0)""",
+                    (run, run, number, cause, decision),
+                )
+            if number == 1:
+                self.assertEqual(self.dispatcher.worker_choice(self.store.get_item("slice"), self.quotas).arm.model, "neon")
+
+        for change in (
+            "UPDATE retrospectives SET item='sibling' WHERE round_number=1",
+            "UPDATE retrospectives SET round_number=1",
+            "UPDATE retrospectives SET pattern_key='another_issue' WHERE round_number=1",
+            "UPDATE retrospectives SET status='pending_split' WHERE round_number=2",
+            "UPDATE retrospectives SET disposition='item_fix'",
+            "UPDATE retrospectives SET root_cause_class='harness_or_tooling' WHERE round_number=1",
+            "UPDATE chair_rulings SET spec_sha256='old' WHERE run_id='attempt-1'",
+            "UPDATE chair_rulings SET final_verdict='approve' WHERE run_id='attempt-1'",
+        ):
+            with self.subTest(change=change):
+                conn.execute("SAVEPOINT unrelated")
+                try:
+                    conn.execute(change)
+                    choice = self.dispatcher.worker_choice(self.store.get_item("slice"), self.quotas)
+                    self.assertEqual(choice.arm.model, "neon")
+                finally:
+                    conn.execute("ROLLBACK TO unrelated")
+                    conn.execute("RELEASE unrelated")
+
+        self.store.update_item_state("slice", status="queued", round_count=2, consecutive_failures=0,
+                                     last_failure_sig=None, diagnosis_note="Reviewed patch revision")
+        row = self.store.get_item("slice")
+        self.assertEqual(self.store.list_items(status="queued"), [row])
+        self.assertEqual(self.store.list_items(), [row])
+        self.assertEqual((row.task_class, row.routing_level), ("cross_crate_plumbing", STRONGEST))
+        self.assertEqual(select_cross_vendor_reviewer(
+            self.cfg, "codex", quotas=self.quotas, level=row.routing_level,
+        )[1], "carbon")
+        run = self.dispatcher.dispatch_one("slice", base_sha="a" * 40, quotas=self.quotas,
+                                           launcher=lambda *_: (987654, 987654))
+        record = self.store.get_run(run.run_id)
+        self.assertEqual((record["cli_model"], record["effort"]), ("gpt-6.3-astra", "xhigh"))
 
     def test_dispatch_records_resolved_version_and_releases_slot_after_worker_exits(self):
         run = self.dispatcher.dispatch_one("slice", base_sha="a" * 40, quotas=self.quotas,

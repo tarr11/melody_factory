@@ -24,8 +24,9 @@ from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
 from factory.flat_split import (
-    _diagnosis_key, _install_patch_revision, _patch_choices, _pins, _plan_choices, _record_revision,
-    _redraft_key, completion_requirements, duty_route_context, install_slices, list_revisions, route, validate_install,
+    _diagnosis_key, _install_patch_revision, _normalize_draft_acceptance, _patch_choices, _pins, _plan_choices,
+    _record_revision, _redraft_key, completion_requirements, duty_route_context, install_slices, list_revisions,
+    route, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
@@ -774,6 +775,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(ValueError, "requires ordered"):
             _patch_choices(scopes[::-1], pins["finding_count"])
+        for invalid in ([], [" "], ["valid", ""], ["valid", 1], [{}], None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "acceptance evidence"):
+                malformed = [dict(scopes[0], acceptance=invalid), *scopes[1:]]
+                _normalize_draft_acceptance(malformed)
+                _patch_choices(malformed, pins["finding_count"])
         self.store._conn.execute("SAVEPOINT stale_plan")
         try:
             self.store._conn.execute("UPDATE flat_split_plans SET review_json=? WHERE item=?",
@@ -799,8 +805,11 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertIn(pin, prompt)
             self.assertEqual(self.store.get_item(first).status, "paused_diagnosis")
             if label == "_draft":
-                reply = {"scopes": scopes, "final_tests": [test]}
+                self.assertIn("acceptance (a nonempty string", prompt)
+                audit = dict(scopes[0], acceptance=[scopes[0]["acceptance"], "Reject hidden imports."])
+                reply = {"scopes": [audit, *scopes[1:]], "final_tests": [test]}
             else:
+                self.assertIn(json.dumps(scopes[0]["acceptance"] + "\nReject hidden imports."), prompt)
                 receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
                 receipts[label] = receipt
                 self.assertTrue(kwargs["require_success"])
@@ -845,6 +854,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((installed["item"], installed["rejected_head"]), (first, failed))
         payload = json.loads(installed["payload_json"])
+        self.assertEqual(digest(payload), json.loads(installed["review_json"])["receipt"])
+        self.assertEqual(payload["scopes"][0]["acceptance"], scopes[0]["acceptance"] + "\nReject hidden imports.")
         del payload["pins"]["installed_patch"]
         before = list(self.store._conn.iterdump())
         with self.assertRaisesRegex(ValueError, "requires installed patch evidence"):
@@ -865,6 +876,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         run = self.dispatcher.dispatch_one(first, base_sha=base, quotas=self.quotas, launcher=lambda *_: (4100, 4100))
         self.assertIn("Verify each scope in order on the same buildable candidate", run.worker_packet)
         self.assertIn(scopes[0]["acceptance"], run.worker_packet)
+        self.assertIn("Reject hidden imports.", run.worker_packet)
         self.assertIn(scopes[1]["acceptance"], run.worker_packet)
         self.assertIn(scopes[2]["acceptance"], run.worker_packet)
         self.assertEqual(self.eligible(), [])

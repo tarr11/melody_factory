@@ -178,6 +178,15 @@ _PATCH_SCOPES = {
 }
 
 
+def _normalize_draft_acceptance(scopes):
+    """Normalize only new drafts, before hashing, persistence or independent review."""
+    if isinstance(scopes, list):
+        for part in scopes:
+            evidence = part.get("acceptance") if isinstance(part, dict) else None
+            if isinstance(evidence, list) and evidence and all(isinstance(s, str) and s.strip() for s in evidence):
+                part["acceptance"] = "\n".join(evidence)
+
+
 def _patch_choices(scopes, finding_count):
     if (not isinstance(scopes, list) or any(
             not isinstance(part, dict) or set(part) != {"kind", "scope", "findings", "acceptance"}
@@ -996,8 +1005,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 "Return JSON with scopes and final_tests. Supply scopes in order: audit, ownership, diagnostics. "
                                 "Each entry has kind, scope (changed_paths, owners, callers, tests, estimated_diff_chars and "
                                 f"split_recommendation at {LARGE_REVIEW_FLAG_FILES} paths or {LARGE_REVIEW_FLAG_CHARS:,} chars), "
-                                "findings (one-based indices), and acceptance "
-                                "(concrete evidence the candidate must produce). Assign every upheld finding. "
+                                "findings (an array of one-based indices), and acceptance "
+                                "(a nonempty string describing concrete evidence the candidate must produce). "
+                                "Assign every upheld finding. "
                                 "Provide additive exact final_tests with package, harness and name. The installed plan's "
                                 "existing exact tests and full acceptance still apply.\n"
                                 + "\n".join(f"{kind}: {criteria}" for kind, criteria in _PATCH_SCOPES.items()) + "\n"
@@ -1049,6 +1059,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             if installed:
                                 if set(draft) != {"scopes", "final_tests"}:
                                     raise ValueError("A flat patch revision may propose only review scopes and additive tests")
+                                _normalize_draft_acceptance(payload["scopes"])
                                 warnings = _patch_choices(payload["scopes"], pins["finding_count"])
                             else:
                                 if prior_plan:

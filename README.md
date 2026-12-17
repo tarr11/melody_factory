@@ -123,6 +123,8 @@ The core loop — **sealed specs, isolated git worktrees, independent review + R
 
 The operation establishes the minimum level. A spec or design that calls for breaking a dependency cycle can raise it even if its reporting class is cross-crate plumbing. A settled caller update in that class stays in the middle. Model cards set capability independently of effort. Each runner requests `xhigh` or the highest supported effort below it.
 
+If the Chair upholds the same defect in separate rounds on the same item and sealed spec, and the later retrospective calls for a split, implementation and diff review require the strongest level. The Factory matches the retrospective pattern key. A split decision on one item leaves its siblings' levels unchanged.
+
 The selector removes routes that lack a compatible command, a free slot, usable quota or sufficient capability. It also skips models on cooldown. After reviewer independence and the level preference, remaining choices use the greater available percentage after reserves, measured against the tighter of the short and weekly windows. Exact ties use the closest qualifying level and a stable key. A rate limit cools that pool and model. If no qualified route remains, the Factory waits or reports the blocker. It never reduces the required level to obtain capacity.
 
 Use `route-model --item ITEM` to inspect the choice for a stored work item or `route-model --task-class diagnosis` to inspect a role. The output includes level, reason, pool, effort and resolved CLI model. The command does not launch a worker.
