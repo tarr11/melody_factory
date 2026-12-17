@@ -96,7 +96,7 @@ class MultipartReviewResumeTest(unittest.TestCase):
                         return subprocess.CompletedProcess(argv, 1, stdout=json.dumps(reply).encode(), stderr=b"")
                 else:
                     for probe in ("cfg exclusions", "glob exports", "precise-capture `use<...>`"):
-                        self.assertIn(probe, prompt)
+                        self.assertNotIn(probe, prompt)
                 return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(reply).encode(), stderr=b"")
 
             def spec(item):

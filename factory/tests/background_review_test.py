@@ -16,7 +16,9 @@ from factory.config import load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
 from factory.retrospective_split import COMPLETION_HOLD, execute_split_item
-from factory.reviewer import MAX_REVIEW_DIFF_CHARS, _coverage_receipt, _review_parts, sealed_review_spec_identity
+from factory.reviewer import (
+    MAX_REVIEW_DIFF_CHARS, _compact_exact_renames, _coverage_receipt, _review_parts, sealed_review_spec_identity,
+)
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore, read_proc_start_ticks
 from factory.tests.chair_test import _init_repo, _spec_text
@@ -55,11 +57,13 @@ class BackgroundReviewTest(unittest.TestCase):
             git("commit", "-qm", "split base")
             base = git("rev-parse", "HEAD").strip()
             git("mv", "original.txt", "renamed.txt")
-            (repo / "long.txt").write_text("".join(f"additional line {i}\n" for i in range(13000)))
+            (repo / "long.txt").write_text("".join(f"additional line {i}\n" for i in range(20000)))
             git("add", "long.txt")
             git("commit", "-qm", "large split candidate")
             head = git("rev-parse", "HEAD").strip()
             raw_diff = git("diff", "--no-renames", base, head)
+            self.assertGreater(len(raw_diff), MAX_REVIEW_DIFF_CHARS)
+            part_diff = _compact_exact_renames(repo, base, head, raw_diff)
             git("worktree", "add", "--detach", str(root / "small"), base)
             (root / "small" / "addition.txt").write_text("Independent change\n")
             git("-C", str(root / "small"), "add", ".")
@@ -116,7 +120,7 @@ class BackgroundReviewTest(unittest.TestCase):
                                 base, head, hashlib.sha256(raw_diff.encode()).hexdigest())
                     expected_receipts = {
                         _coverage_receipt(identity, f"part:{i}:{offset}", body)
-                        for i, (offset, _, body) in enumerate(_review_parts(raw_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1)
+                        for i, (offset, _, body) in enumerate(_review_parts(part_diff, min(64_000, MAX_REVIEW_DIFF_CHARS)), 1)
                     }
                     self.assertGreater(len(expected_receipts), 4)
                     store.upsert_item("small", "Small", requires_spec=False, hold_landing=True)

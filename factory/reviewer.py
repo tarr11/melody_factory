@@ -990,6 +990,51 @@ def _part_receipt_state(reply: str, receipt: str) -> str:
     return "missing"
 
 
+def _chair_feedback(
+    decision: ChairDecision, reports: list[_ReviewEntry | None], *, multipart: bool,
+) -> list[_ReviewEntry]:
+    """Reviewer outcomes a Chair ruling supports; repeated reports never multiply them.
+
+    Approval penalizes each overruled arm once, with its usage and duration summed.
+    Rejection credits each distinct upheld finding at most once. `reports[n - 1]` is
+    this review's entry behind report [Rn], or None for a historical finding.
+    Escalation adjudicates nothing.
+    """
+    def real(entry: _ReviewEntry | None) -> bool:
+        return entry is not None and entry[0] not in {"injected", "mechanical"}
+
+    current = [entry for entry in reports if real(entry)]
+    if decision.final_verdict == "approve":
+        arms: dict[tuple[str, str, str], _ReviewEntry] = {}
+        for entry in current:
+            total = arms.get(entry[:3])
+            if total is not None:
+                seen, more = total[6], entry[6]
+                usage = UsageMetrics(
+                    uncached_input_tokens=seen.uncached_input_tokens + more.uncached_input_tokens,
+                    cached_tokens=seen.cached_tokens + more.cached_tokens,
+                    cache_write_tokens=seen.cache_write_tokens + more.cache_write_tokens,
+                    output_tokens=seen.output_tokens + more.output_tokens,
+                    est_cost_usd=round(seen.est_cost_usd + more.est_cost_usd, 6),
+                )
+                entry = (*total[:6], usage, total[7] + entry[7])
+            arms[entry[:3]] = entry
+        return list(arms.values())
+    if decision.final_verdict != "reject" or not decision.upheld:
+        return []
+    if len(current) == 1 and not multipart:
+        return current
+    # With several reports, only an explicit [Rn] citation says whose finding was upheld.
+    credited: dict[str, _ReviewEntry] = {}
+    for ruling in decision.upheld:
+        defect = " ".join(re.sub(r"\[R\d+\]", " ", ruling.finding).split()).casefold() or ruling.directive
+        for number in map(int, re.findall(r"\[R(\d+)\]", ruling.finding)):
+            if 0 < number <= len(reports) and real(reports[number - 1]):
+                credited.setdefault(defect, reports[number - 1])
+                break
+    return list(credited.values())
+
+
 def build_cold_review_prompt(
     *,
     item: WorkItemRow,
@@ -1534,22 +1579,13 @@ def review_completed_run(
         proxy_decisions=proxy_decs,
     )
 
-    from .retrospective_split import get_slice, slice_scope_context
+    from .retrospective_split import slice_scope_context
     slice_context = slice_scope_context(store, item.item)
-    split_slice = get_slice(store, item.item) is not None
-    needs_part_review = recovering or split_slice or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
+    needs_part_review = recovering or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
     large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
     prompt = build_cold_review_prompt(
         unified_diff=review_diff, require_split_rationale=large_review, **prompt_args,
     ) + development_context + slice_context
-    audit_probe = (
-        "\nWhen reviewing a source audit, independently reproduce possible false negatives at this revision. "
-        "For Rust, check that cfg exclusions stop at the excluded element, that direct definitions remain "
-        "visible through glob exports and aliases, and that precise-capture `use<...>` bounds do not consume "
-        "subsequent imports or references. Cite the source and the observed result for relevant probes.\n"
-    )
-    if needs_part_review:
-        prompt += audit_probe
 
     # Keep coverage in the existing review log, with a stage that cannot serve
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
@@ -1913,7 +1949,7 @@ def review_completed_run(
     part_blocker: _ReviewEntry | None = None
     unattested_parts: list[int] = []
     if needs_part_review:
-        part_diff = unified_diff if recovering or split_slice else rename_compacted
+        part_diff = unified_diff if recovering else rename_compacted
         parts = [
             (index, offset, location, body, _coverage_receipt(identity, f"part:{index}:{offset}", body))
             for index, (offset, location, body) in enumerate(
@@ -1968,9 +2004,12 @@ def review_completed_run(
         ) -> _ReviewEntry:
             part_prompt = build_cold_review_prompt(
                 unified_diff=body, receipt=receipt, **prompt_args
-            ) + development_context + slice_context + audit_probe + (
+            ) + development_context + slice_context + (
                 f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
-                "Review every change in this part, including deleted lines. `reviewed_part` is a required key "
+                "Review only the changes present in this assigned raw patch part, including deleted lines in "
+                "this part. Consult repository context only as needed to verify those changes. Do not report "
+                "defects solely from files or hunks outside this part; a defect that a change in this part "
+                "causes elsewhere is still in scope. `reviewed_part` is a required key "
                 "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
                 'If you only sampled it, set it to "".'
             )
@@ -2067,8 +2106,12 @@ def review_completed_run(
     if should_run_chair:
         chair_t0 = time.time()
         rej_tuples = [(e[0], e[1], e[4], e[5]) for e in rej_entries]
+        # report_entries[n - 1] is this review's entry behind report [Rn], or None if only historical.
+        report_entries: list[_ReviewEntry | None] = list(rej_entries)
         if recovering:
+            current = dict(zip(rej_tuples, rej_entries))
             rej_tuples = list(dict.fromkeys([*rej_tuples, *prior_findings]))
+            report_entries = [current.get(report) for report in rej_tuples]
             report_ids = {f"[R{i}]" for i in range(1, len(rej_tuples) + 1)}
             rej_tuples = [(pool, model, reason, f"[R{i}] {notes}")
                           for i, (pool, model, reason, notes) in enumerate(rej_tuples, 1)]
@@ -2199,13 +2242,11 @@ def review_completed_run(
                 est_cost_usd=chair_usage.est_cost_usd,
                 now=now,
             )
-            # Closed-loop feedback onto Cold Reviewers from Chair ruling:
-            #   - If Chair overruled 100% of findings (`approve`), penalize the weed-chasing reviewer arm(s).
-            #   - If Chair upheld >= 1 finding, reward the rejecting reviewer arm(s).
+            # Closed-loop feedback onto Cold Reviewers from Chair ruling (see _chair_feedback).
             reviewer_upheld = chair_decision.final_verdict != "approve"
-            for rp_i, rm_i, reff_i, _rv_i, _rr_i, _rn_i, ru_i, rdur_i in rej_entries:
-                if rp_i in {"injected", "mechanical"}:
-                    continue
+            for rp_i, rm_i, reff_i, _rv_i, _rr_i, _rn_i, ru_i, rdur_i in _chair_feedback(
+                chair_decision, report_entries, multipart=needs_part_review,
+            ):
                 store.record_role_arm_outcome(
                     run_id=run_id,
                     item=item.item,

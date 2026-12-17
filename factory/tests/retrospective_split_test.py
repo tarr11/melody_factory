@@ -2057,7 +2057,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(self.store.get_item(PARENT), before)
         self.assertIsNone(self.store.get_item("a"))
 
-    def test_small_slice_requires_a_receipt_for_the_entire_patch(self):
+    def test_spot_checked_small_slice_requires_a_receipt_for_the_entire_patch(self):
         child = recover_event_570(self.store)[0]
         sha = self.commit("compiler.rs", "fn after() {}\n")
         calls = []
@@ -2066,7 +2066,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
             receipt = re.search(r'"reviewed_part"\s*:\s*"([a-f0-9]{64})"', prompt)
             if receipt:
                 calls.append(diff)
-            return json.dumps({"verdict": "approve", "rejection_reason": "none", "notes": "Read the patch",
+            # A fitting slice gets one pass; an admitted spot check escalates it to receipted parts.
+            return json.dumps({"verdict": "approve", "rejection_reason": "none",
+                               "notes": "Read the patch" if receipt else "Spot-checked the patch",
                                "reviewed_part": receipt.group(1) if receipt and accept_part else ""})
 
         for accept_part in (False, True):
@@ -2928,7 +2930,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                                        worktree_path=self.repo, base_sha=head, head_sha=repaired_head,
                                        worker_pool="codex", reviewer_fn=reviewer)
         self.assertEqual(outcome.verdict, "approve")
-        self.assertEqual(checked, [False, True])
+        self.assertEqual(checked, [False])
         self.store.finish_run_record(child.item, status="succeeded", exit_code=0, head_sha=repaired_head)
         self.store.record_landing_receipt(candidate_sha=repaired_head, tree_sha=self.git("rev-parse", "HEAD^{tree}"),
                                           base_sha=head, items=[child.item])
