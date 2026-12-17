@@ -39,7 +39,14 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
-from .pool_slots import NoPoolSlot, pool_counts, reserve_slot, saturated_pools
+from .pool_slots import (
+    NoPoolSlot,
+    auth_excluded_pools,
+    exclude_for_auth,
+    pool_counts,
+    reserve_slot,
+    saturated_pools,
+)
 from .prompts import MAX_REVIEW_DIFF_CHARS, REVIEW_PART_CHARS, render_prompt, review_diff_context
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
@@ -63,6 +70,19 @@ _STUB_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("production raise NotImplementedError", re.compile(r"\braise\s+NotImplementedError\b")),
 )
 _JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
+# How a CLI opens its own credential diagnosis. Always matched from the start of
+# an error message or output line, so merely mentioning credentials is not enough.
+_CLI_AUTH_MESSAGE = (
+    r"(?:failed to authenticate\b|not logged in\b|invalid (?:x-)?api[- ]key\b"
+    r"|please (?:run /login|log ?in again|sign in again)\b"
+    r"|authentication[ _](?:error|failed|required)\b"
+    r"|(?:your )?(?:login(?: session)?|session|credentials?|(?:oauth |access |refresh )token)"
+    r" (?:(?:has |have )?(?:expired|been revoked)|revoked)\b"
+    r"|(?:your )?(?:oauth |access |refresh )token (?:could not|cannot|can't) be refreshed\b"
+    r"|(?:api error:|unexpected status)\s*401\b|401 unauthorized\b)"
+)
+_CLI_AUTH_MESSAGE_RE = re.compile(_CLI_AUTH_MESSAGE, re.IGNORECASE)
+_CLI_AUTH_LINE_RE = re.compile(r"(?:(?:error|fatal|stream error):\s*)?" + _CLI_AUTH_MESSAGE, re.IGNORECASE)
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
 _SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
@@ -495,7 +515,7 @@ def select_cross_vendor_reviewer(
     choice = router.choose(
         review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
         saturated_pools=saturated_pools(config),
-        exclude_pools=exclude_pools, tried=tried,
+        exclude_pools=exclude_pools | auth_excluded_pools(config), tried=tried,
         avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
     )
     if choice is None:
@@ -526,6 +546,52 @@ def select_dual_red_team_reviewers(
             break
         chosen.append(selected)
     return chosen
+
+
+def _is_cli_auth_report(text: str) -> bool:
+    """True for a CLI's own JSON error object naming a credential failure, never for a model reply."""
+    try:
+        report = json.loads(text)
+    except ValueError:
+        return False
+    if not isinstance(report, dict) or "verdict" in report:
+        return False
+    if report.get("is_error") is True:  # `--output-format json` result envelope
+        if report.get("api_error_status") in (401, "401"):
+            return True
+        message = report.get("result") or report.get("error")
+    elif report.get("type") in ("error", "turn.failed"):  # API error body or `--json` event
+        message = report.get("error") or report.get("message")
+    else:
+        return False
+    if isinstance(message, dict):
+        message = ": ".join(str(message[key]) for key in ("type", "message") if message.get(key))
+    return bool(_CLI_AUTH_MESSAGE_RE.match(str(message or "").strip()))
+
+
+def _cli_auth_failed(replies: tuple[str, ...], stderr: str, returncode: int) -> bool:
+    """Did the CLI itself report a login failure? Text quoted inside a reply never counts."""
+    failed = returncode != 0
+    for reply in replies:
+        text = reply.strip()
+        if not text:
+            continue
+        try:
+            json.loads(text)
+        except ValueError:
+            lines = text.splitlines()
+            head = "\n".join(lines[:-1])
+            # Status lines or an event stream may precede the CLI's final report.
+            if (failed or not ("{" in head or "```" in head)) and _is_cli_auth_report(lines[-1]):
+                return True
+            # Plain diagnostics count only from a failed process that sent no JSON.
+            if failed and "{" not in text and any(map(_CLI_AUTH_LINE_RE.match, lines[-5:])):
+                return True
+        else:
+            if _is_cli_auth_report(text):
+                return True
+    # Some CLIs echo the prompt and tool output to stderr: read only its closing lines.
+    return failed and any(map(_CLI_AUTH_LINE_RE.match, stderr.rstrip().splitlines()[-5:]))
 
 
 def _invoke_one_cli_reviewer(
@@ -566,6 +632,7 @@ def _invoke_one_cli_reviewer(
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             raise subprocess.TimeoutExpired(run_id, 900)
+        auth_excluded = auth_excluded_pools(config)
         if selected is None:
             selected = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
@@ -578,7 +645,8 @@ def _invoke_one_cli_reviewer(
         reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
         selected = None
         model_key = f"{reviewer_pool}:{reviewer_model}"
-        if router is not None and model_key in router.cooled_models():
+        # A caller may reuse one selection across parts, after its login has since failed.
+        if reviewer_pool in auth_excluded or (router is not None and model_key in router.cooled_models()):
             continue
         with reserve_slot(config, reviewer_pool) as acquired:
             if not acquired:
@@ -628,10 +696,11 @@ def _invoke_one_cli_reviewer(
                 busy = set(exclude_pools)
             else:
                 break
+    stdout_text = proc.stdout.decode("utf-8", errors="replace")
     if result_path.is_file() and result_path.stat().st_size > 0:
         raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
     else:
-        raw_reply = proc.stdout.decode("utf-8", errors="replace")
+        raw_reply = stdout_text
         if raw_reply:
             result_path.write_text(raw_reply, encoding="utf-8")
     if proc.stderr:
@@ -653,14 +722,23 @@ def _invoke_one_cli_reviewer(
         except Exception:
             valid_json_reply = False
     combined_probe = f"{raw_reply}\n{stderr_text}"
-    cooldown_s = None if valid_json_reply else parse_429_cooldown_seconds(combined_probe, now=now)
-    if cooldown_s is not None:
-        if store is not None:
-            store.record_model_cooldown(reviewer_pool, reviewer_model, cooldown_s, now=now)
-        elif pending_cooldowns is not None:
-            pending_cooldowns.append((reviewer_pool, reviewer_model, cooldown_s, time.time() if now is None else now))
-        if router is not None:
-            router.mark_model_cooled_down(reviewer_pool, reviewer_model)
+    auth_failed = _cli_auth_failed((stdout_text, raw_reply), stderr_text, proc.returncode)
+    cooldown_s = None if auth_failed or valid_json_reply else parse_429_cooldown_seconds(combined_probe, now=now)
+    if auth_failed or cooldown_s is not None:
+        if auth_failed:
+            # The login is shared by every model in the pool.
+            exclude_for_auth(config, reviewer_pool)
+            exclude_pools = exclude_pools | {reviewer_pool}
+            failure = "authentication failed"
+        else:
+            if store is not None:
+                store.record_model_cooldown(reviewer_pool, reviewer_model, cooldown_s, now=now)
+            elif pending_cooldowns is not None:
+                observed_at = time.time() if now is None else now
+                pending_cooldowns.append((reviewer_pool, reviewer_model, cooldown_s, observed_at))
+            if router is not None:
+                router.mark_model_cooled_down(reviewer_pool, reviewer_model)
+            failure = "hit model quota limit (429 usage_limit_reached)"
         result_path.unlink(missing_ok=True)
         nxt = select_cross_vendor_reviewer(
             config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
@@ -688,12 +766,10 @@ def _invoke_one_cli_reviewer(
                 _timeout_error=timeout_error, deadline=deadline,
                 codex_log=codex_log,
             )
-        raise RuntimeError(
-            f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
-        )
+        raise RuntimeError(f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) {failure}")
     if require_success and proc.returncode != 0:
         raise RuntimeError(f"recovery role process failed with exit {proc.returncode}")
-    if proc.returncode != 0 and not raw_reply.strip():
+    if proc.returncode != 0:
         stderr_tail = stderr_text[-300:]
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) failed rc={proc.returncode}: {stderr_tail}"
@@ -1906,6 +1982,9 @@ def review_completed_run(
             round_number=round_number,
         )
         if selected is None:
+            excluded = auth_excluded_pools(config)
+            if excluded:
+                raise NoPoolSlot(f"no cold reviewer while authentication fails for {', '.join(sorted(excluded))}")
             raise RuntimeError(
                 "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
             )
@@ -2193,8 +2272,10 @@ def review_completed_run(
                 quotas=quotas,
                 round_number=round_number,
             )
-            if chair_sel is None and needs_part_review:
-                raise NoPoolSlot("no Chair available to adjudicate multipart review findings")
+            # A failed login delays adjudication; it never lets a finding skip the Chair.
+            if chair_sel is None and (needs_part_review or auth_excluded_pools(config)):
+                raise NoPoolSlot("no Chair available to adjudicate multipart review findings"
+                                 if needs_part_review else "no Chair available to adjudicate review findings")
             if chair_sel is not None:
                 chair_prompt_path = run_dir / "chair_prompt.md"
                 chair_prompt_path.write_text(chair_prompt, encoding="utf-8")

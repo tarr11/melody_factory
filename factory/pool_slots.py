@@ -7,8 +7,12 @@ from contextlib import closing, contextmanager, ExitStack
 import fcntl
 from pathlib import Path
 import sqlite3
+import time
 
 from .config import FactoryConfig
+
+AUTH_EXCLUSION_SEC = 300.0
+_AUTH_FLAG = "reviewer_auth_exclusion:"
 
 
 class NoPoolSlot(RuntimeError):
@@ -49,6 +53,32 @@ def saturated_pools(config: FactoryConfig, counts: dict[str, int] | None = None)
     if counts is None:
         counts = pool_counts(config)
     return {p for p, pool in config.pools.items() if counts.get(p, 0) >= pool.max_slots}
+
+
+def exclude_for_auth(config: FactoryConfig | None, pool: str) -> None:
+    """Rest a pool whose CLI login failed. Only time clears this: quota samples say nothing about credentials."""
+    if config is None or not config.state_db_path.is_file():
+        return
+    now = time.time()
+    uri = config.state_db_path.resolve().as_uri() + "?mode=rw"
+    # Review part threads cannot use the owner's store connection, so publish on our own.
+    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn, conn:
+        conn.execute(
+            """INSERT INTO factory_flags (key, value, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+            (_AUTH_FLAG + pool, str(now + AUTH_EXCLUSION_SEC), now),
+        )
+
+
+def auth_excluded_pools(config: FactoryConfig | None) -> set[str]:
+    if config is None or not config.state_db_path.is_file():
+        return set()
+    uri = config.state_db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        return {key.removeprefix(_AUTH_FLAG) for key, in conn.execute(
+            "SELECT key FROM factory_flags WHERE key GLOB ? AND CAST(value AS REAL) > ?",
+            (_AUTH_FLAG + "*", time.time()),
+        )}
 
 
 @contextmanager
