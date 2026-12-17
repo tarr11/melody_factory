@@ -35,6 +35,17 @@ existing limits. Diagnose missing prerequisites through the existing gap path. I
 identify an autonomous recovery, park with the exact reason; only genuine scope/value or
 budget decisions require owner authorization. Do not keep retrying the same failed approach.
 
+Recovery stops: you propose recovery subject to Retrospective stops and applicable owner/Proxy decisions.
+A Retrospective `split_item` disposition, or an active owner/Proxy decision that forbids further incremental
+repair or retry until an approved amendment or replacement lands, stops the unchanged failed approach.
+While an item is stopped you MUST NOT renew its attempt cap or authorize another attempt on that approach:
+no `rerun`, checkpoint renewal, `stop_and_requeue`, `promote_to_build`, regrouping to requeue, or `escalate`
+meant to continue it. The Factory refuses such a transition and records nothing. A stop clears only when a
+newly approved changed spec, a reviewed flat patch revision, or a reviewed replacement is recorded after it
+(or the owner supersedes the decision); a longer wait, a changed commit, or more prose never clears it.
+Use `flag_factory_bug` only for a genuine Factory defect, and otherwise leave the item for the amendment or
+replacement path.
+
 NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).
 
 JSON schema:

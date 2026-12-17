@@ -345,6 +345,8 @@ class Dispatcher:
         for row in queued:
             if not admission_allowed(self.store, row.item, landing=False):
                 continue
+            if self.store.recovery_stop(row.item) is not None:
+                continue
             if len(selected) >= available_slots:
                 break
             if row.depends_on:
@@ -490,6 +492,9 @@ class Dispatcher:
             raise ValueError(f"item {item_id!r} is {row.status!r}, expected 'queued'")
         if not row.on_milestone and row.round_count >= row.max_rounds:
             raise ValueError(f"item {item_id!r} reached max_rounds ({row.max_rounds})")
+        stop = self.store.recovery_stop(item_id)
+        if stop is not None:
+            raise ValueError(f"item {item_id!r} may not renew its failed approach: {stop.reason}")
         if (
             row.consecutive_failures >= self.config.diagnosis_pause_failures
             and not row.diagnosis_note
@@ -1538,6 +1543,8 @@ class Dispatcher:
                     reset_for_build=True,
                     now=ts,
                 )
+                # A recovery stop leaves the build reset undone; the item then waits instead of re-queueing.
+                reset_refused = self.store.get_item(item_id).status != "queued"
                 post = self.router.record_outcome(
                     arm_key,
                     learning_eligible=self.store.run_in_active_learning_period(run_id),
@@ -1560,6 +1567,9 @@ class Dispatcher:
                         now=ts,
                     )
                     return "ready_to_land"
+                if reset_refused:
+                    self.store.update_item_state(item_id, status="paused_diagnosis", now=ts)
+                    return "paused_diagnosis"
                 return "queued"
 
             if not branch_ref or not head_sha:
@@ -1676,13 +1686,14 @@ class Dispatcher:
             cluster_size=cluster_size,
         )
         if trigger is None:
-            self.store.update_item_state(
+            if not self.store.update_item_state(
                 item_id,
                 status="queued",
                 consecutive_failures=new_failures,
                 last_failure_sig=sig,
                 now=ts,
-            )
+            ):
+                return "paused_diagnosis"
             return "queued"
 
         if self._exception_handler is None:
@@ -1708,14 +1719,15 @@ class Dispatcher:
         )
         decision = parse_exception_decision(self._exception_handler(ctx), ctx)
         if isinstance(decision, RerunAction):
-            self.store.update_item_state(
+            if not self.store.update_item_state(
                 item_id,
                 status="queued",
                 consecutive_failures=new_failures,
                 last_failure_sig=sig,
                 diagnosis_note=f"{decision.diagnosis} | fix: {decision.fix_scope}",
                 now=ts,
-            )
+            ):
+                return "paused_diagnosis"
             return "queued"
         if isinstance(decision, ParkAction):
             if decision.queue_compiler_item:
@@ -1763,7 +1775,7 @@ class Dispatcher:
                 now=ts,
             )
             if p_dec.action == "decide_and_continue":
-                self.store.update_item_state(
+                if not self.store.update_item_state(
                     item_id,
                     status="queued",
                     consecutive_failures=0,
@@ -1771,7 +1783,8 @@ class Dispatcher:
                     park_reason=None,
                     diagnosis_note=f"[Doug's Proxy — unreviewed guess]: {p_dec.decision_made} (Why: {p_dec.why})",
                     now=ts,
-                )
+                ):
+                    return "paused_diagnosis"
                 return "queued"
             self.store.update_item_state(
                 item_id,

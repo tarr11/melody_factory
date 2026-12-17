@@ -333,6 +333,11 @@ def detect_steward_incidents(
                     severity_round=max(2, row.round_count)))
             continue
 
+        # A recovery stop (owner/Proxy prohibition or unresolved Retrospective split_item) leaves nothing for
+        # Steward to renew; waking it would spend tokens on a decision the store must refuse.
+        if row.status in {"paused_diagnosis", "queued"} and store.recovery_stop(row.item) is not None:
+            continue
+
         # 2. Paused whole-path diagnosis (2nd+ consecutive failure)
         # Never re-run Steward on an item already parked for `[Factory Plumbing]` or whose latest run_id was already diagnosed.
         if (
@@ -809,7 +814,8 @@ def run_steward_sweep(
     for pending in store.list_items():
         if (pending.status == "paused_diagnosis" and not pending.on_milestone
                 and pending.round_count >= pending.max_rounds
-                and checkpoint_now - pending.updated_at >= PROGRESS_CHECKPOINT_SECONDS):
+                and checkpoint_now - pending.updated_at >= PROGRESS_CHECKPOINT_SECONDS
+                and store.recovery_stop(pending.item) is None):
             store.expire_progress_checkpoint(pending, now=checkpoint_now)
 
     if steward_fn is None and not cfg.reviewer_commands:
@@ -1001,6 +1007,13 @@ def run_steward_sweep(
             if fresh_row != row or fresh_row.status != "paused_diagnosis":
                 continue
 
+        # A stop recorded while Steward deliberated binds the whole decision. Only reporting a Factory bug and
+        # stopping a wedged worker leave the stopped approach unrenewed.
+        if (not is_fleet_incident and inc.kind != "score_gap" and decision.action != "flag_factory_bug"
+                and not (inc.kind == "runaway_lane" and decision.action == "stop_and_requeue")
+                and store.recovery_stop(row.item) is not None):
+            continue
+
         checkpoint = (inc.kind == "paused_diagnosis" and not row.on_milestone
                       and row.round_count >= row.max_rounds)
         if checkpoint and decision.action not in {"rerun", "park", "flag_factory_bug"}:
@@ -1073,21 +1086,23 @@ def run_steward_sweep(
                     store.save_bandit_posterior(post, now=now)
                 except KeyError:
                     pass
-            store.update_item_state(
+            if not store.update_item_state(
                 row.item,
                 status="queued",
                 consecutive_failures=0,
                 diagnosis_note=note_str,
                 now=now,
-            )
+            ):
+                continue
         elif decision.action == "rerun":
-            store.update_item_state(
+            if not store.update_item_state(
                 row.item,
                 status="queued",
                 consecutive_failures=0,
                 diagnosis_note=note_str,
                 now=now,
-            )
+            ):
+                continue
         elif decision.action == "promote_to_build":
             code_langs = set(row.allowed_languages) - {"docs"}
             doc_chunks: list[str] = []
@@ -1106,35 +1121,42 @@ def run_steward_sweep(
                     reset_for_build=True,
                     now=now,
                 )
-                store.update_item_state(
+                if not store.update_item_state(
                     row.item,
                     status="queued",
                     consecutive_failures=0,
                     park_reason=None,
                     diagnosis_note=f"[Steward -> Build Test Requirements] {decision.diagnosis} | Mandatory tests: {decision.fix_scope}",
                     now=now,
-                )
-            else:
-                store.update_item_state(
-                    row.item,
-                    status="queued",
-                    consecutive_failures=0,
-                    diagnosis_note=note_str,
-                    now=now,
-                )
-        elif decision.action == "group_coupled_items":
-            grp = decision.atomic_group or f"batch-{row.group_id or row.item}"
-            targets = decision.coupled_items or inc.sibling_items or (row.item,)
-            for t_item in targets:
-                if store.get_item(t_item) is not None:
-                    store.set_item_edges(t_item, atomic_group=grp, now=now)
-            store.update_item_state(
+                ):
+                    continue
+            elif not store.update_item_state(
                 row.item,
                 status="queued",
                 consecutive_failures=0,
                 diagnosis_note=note_str,
                 now=now,
-            )
+            ):
+                continue
+        elif decision.action == "group_coupled_items":
+            grp = decision.atomic_group or f"batch-{row.group_id or row.item}"
+            targets = decision.coupled_items or inc.sibling_items or (row.item,)
+            # One write transaction: no member is grouped or requeued unless none of them is stopped.
+            with store.review_application():
+                stopped = any(store.recovery_stop(name) is not None for name in dict.fromkeys((row.item, *targets)))
+                if not stopped:
+                    for t_item in targets:
+                        if store.get_item(t_item) is not None:
+                            store.set_item_edges(t_item, atomic_group=grp, now=now)
+                    store.update_item_state(
+                        row.item,
+                        status="queued",
+                        consecutive_failures=0,
+                        diagnosis_note=note_str,
+                        now=now,
+                    )
+            if stopped:
+                continue
         elif decision.action == "park" and not checkpoint:
             # `park` means a suspected compiler prerequisite, not a product decision.
             # Reuse verified gap recovery: no implementation or scope is authorized here.
@@ -1207,14 +1229,15 @@ def run_steward_sweep(
                 now=now,
             )
             if p_dec.action == "decide_and_continue":
-                store.update_item_state(
+                if not store.update_item_state(
                     row.item,
                     status="queued",
                     consecutive_failures=0,
                     park_reason=None,
                     diagnosis_note=f"[Doug's Proxy — unreviewed guess]: {p_dec.decision_made} (Why: {p_dec.why})",
                     now=now,
-                )
+                ):
+                    continue
             else:
                 store.update_item_state(
                     row.item,

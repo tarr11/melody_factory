@@ -679,7 +679,85 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("chair_rulings", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("chair_rulings", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
     ("bandit_posteriors", "ewma_cost_usd", "REAL NOT NULL DEFAULT 0.25"),
+    # The moment an approved spec last differed from the one approved before it (see _SPEC_CHANGE_TRIGGERS).
+    ("work_items", "spec_changed_at", "REAL"),
+    ("work_items", "approved_spec_sha256", "TEXT"),
+    ("proxy_decisions", "overridden_at", "REAL"),
 )
+
+# Every writer that seals or reseals a spec (attach_spec, approve_spec, reviewed handoffs, gap recovery and
+# flat patch amendments) sets `updated_at` in the same UPDATE, so one trigger stamps them all. A changed
+# approved spec is the only spec event that may clear a recovery stop; re-approving the same text, or
+# attaching an unapproved draft, is not.
+_SPEC_CHANGE_TRIGGERS: tuple[str, ...] = (
+    """CREATE TRIGGER IF NOT EXISTS work_items_remember_approved_spec
+       AFTER UPDATE OF spec_sha256, spec_approved_by ON work_items
+       WHEN NEW.spec_approved_by IS NULL AND OLD.spec_approved_by IS NOT NULL
+            AND OLD.approved_spec_sha256 IS NULL AND OLD.spec_sha256 IS NOT NULL
+       BEGIN
+           UPDATE work_items SET approved_spec_sha256 = OLD.spec_sha256 WHERE item = NEW.item;
+       END""",
+    """CREATE TRIGGER IF NOT EXISTS work_items_stamp_spec_change
+       AFTER UPDATE OF spec_sha256, spec_approved_by ON work_items
+       WHEN NEW.spec_approved_by IS NOT NULL AND NEW.spec_sha256 IS NOT NULL
+            AND NEW.spec_sha256 IS NOT COALESCE(
+                OLD.approved_spec_sha256, CASE WHEN OLD.spec_approved_by IS NOT NULL THEN OLD.spec_sha256 END)
+       BEGIN
+           UPDATE work_items SET spec_changed_at = NEW.updated_at, approved_spec_sha256 = NEW.spec_sha256
+           WHERE item = NEW.item;
+       END""",
+)
+
+# A recovery stop is recognized from the recorded decision text. It must forbid further repair or retry
+# of the current approach; `incremental` repair needs no further qualifier, a bare retry must be scoped to
+# the unchanged approach or to a pending amendment/replacement.
+_RECOVERY_ACTION_RE = re.compile(
+    r"incremental\s+(?:repair|patch|fix)\w*"
+    r"|(?:further|more|another|additional|repeated|continued)\s+(?:[\w-]+\s+){0,2}?"
+    r"(?:repairs?|patch(?:es|ing)?|fix(?:es|ing)?|retr(?:y|ies|ying)|attempts?|re-?runs?|rounds?|revisions?)"
+    r"|\bretr(?:y|ies|ying)\b|\bre-?runs?\b"
+)
+_RECOVERY_PROHIBITION_RE = re.compile(
+    r"\b(?:do not|don't|must not|should not|shall not|may not|cannot|can't|never|stop(?:s|ped|ping)?"
+    r"|halt(?:s|ed|ing)?|cease(?:s|d)?|freeze|frozen"
+    r"|prohibit(?:s|ed|ing)?|forbid(?:s|den|ding)?|disallow(?:s|ed|ing)?|block(?:s|ed|ing)?|suspend(?:s|ed|ing)?"
+    r"|no (?:further|more|another|additional|incremental)|not (?:allowed|authori[sz]ed|permitted|to))\b"
+)
+_RECOVERY_SCOPE_RE = re.compile(
+    r"\b(?:until|unless|before)\b[^.;!?]{0,120}?\b(?:amend\w*|replac\w*|re-?plan\w*|redesign\w*"
+    r"|new (?:approved )?(?:spec|plan)|revised (?:spec|plan)|approved (?:spec|plan))"
+    r"|\b(?:under|on|with|using) (?:the |this |that )?(?:current|existing|unchanged|same|installed|present|failed)"
+    r" (?:flat )?(?:plan|approach|spec|design|strategy)\b"
+    r"|\bunchanged (?:flat )?(?:plan|approach|spec)\b"
+)
+
+
+def prohibits_recovery(text: str | None) -> bool:
+    """True when a recorded owner/Proxy decision forbids more repair or retry of the current approach."""
+    clean = " ".join((text or "").lower().replace("\u2019", "'").split())
+    scoped = _RECOVERY_SCOPE_RE.search(clean) is not None
+    return any(
+        _RECOVERY_ACTION_RE.search(sentence) and _RECOVERY_PROHIBITION_RE.search(sentence)
+        and (scoped or "incremental" in sentence)
+        for sentence in re.split(r"(?<=[.;!?])\s+", clean)
+    )
+
+
+def _mentions_item(text: str | None, name: str) -> bool:
+    return re.search(rf"(?<![\w.-])(?:{re.escape(name)})(?![\w-]|\.\w)", text or "", re.IGNORECASE) is not None
+
+
+@dataclass(frozen=True)
+class RecoveryStop:
+    """An active prohibition on renewing the unchanged failed approach of one item."""
+
+    kind: str  # "owner_decision" | "retrospective"
+    source: str
+    since: float
+    reason: str
+
+    def __str__(self) -> str:
+        return self.reason
 
 
 @dataclass(frozen=True)
@@ -721,6 +799,7 @@ class WorkItemRow:
     atomic_group: str | None = None
     updated_at: float = 0.0
     repeated_split: bool = False
+    spec_changed_at: float | None = None
 
     @property
     def routing_level(self) -> int:
@@ -797,6 +876,89 @@ class FactoryStore:
         self._conn.commit()
 
     @contextmanager
+    def _immediate_tx(self):
+        """Own a write transaction, or join the one a caller (e.g. `review_application`) already holds."""
+        with self._conn:
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            yield
+
+    def recovery_stop(self, item: str) -> RecoveryStop | None:
+        """Return the active stop forbidding another attempt on `item`'s unchanged failed approach, or None.
+
+        Two sources stop an item. An owner/Proxy decision (item-scoped, on the item's installed flat plan, or a
+        fleet decision naming either) that forbids further incremental repair or retry until an approved
+        amendment or replacement lands; and its newest Retrospective when that disposition is `split_item`.
+        A stop at time `since` clears only for work recorded strictly after `since`: a changed approved spec
+        (`spec_changed_at`), a reviewed flat patch revision, or an installed replacement. A decision also ends
+        once its status is no longer active (deferred, superseded) or the owner's override lifts it.
+        Callers inside a write transaction see it consistently with their own writes.
+        """
+        if self._conn.execute("SELECT 1 FROM work_items WHERE item=?", (item,)).fetchone() is None:
+            return None
+        plan = self._conn.execute("SELECT target FROM flat_split_patches WHERE item=?", (item,)).fetchone()
+        plan_target = str(plan["target"]) if plan else None
+        for decision in self._conn.execute(
+            "SELECT * FROM proxy_decisions WHERE status IN ('proxy_decided','overridden_by_doug') "
+            "AND item IN (?,?,'_fleet') ORDER BY id",
+            (item, plan_target or item),
+        ).fetchall():
+            overridden = decision["status"] == "overridden_by_doug"
+            if not prohibits_recovery(decision["doug_override"] if overridden else decision["decision_made"]):
+                continue
+            plan_wide = bool(plan_target) and (decision["item"] == plan_target or (
+                decision["item"] == "_fleet" and _mentions_item(
+                    f"{decision['question']} {decision['decision_made']} {decision['doug_override'] or ''}",
+                    plan_target)))
+            if decision["item"] == "_fleet" and not plan_wide and not _mentions_item(
+                    f"{decision['question']} {decision['decision_made']} {decision['doug_override'] or ''}", item):
+                continue
+            since = float((decision["overridden_at"] if overridden else None) or decision["created_at"])
+            if self._recovery_cleared_after(item, since, plan_target if plan_wide else None):
+                continue
+            who = "Owner override of Proxy" if overridden else "Proxy"
+            return RecoveryStop(
+                "owner_decision", f"proxy_decision:{decision['id']}", since,
+                f"{who} decision #{decision['id']} forbids further incremental repair or retry of the unchanged "
+                f"approach until an approved amendment or replacement lands")
+        retro = self._conn.execute(
+            "SELECT t.retro_id, t.pattern_key, t.disposition, t.created_at, u.head_sha AS run_head, "
+            "u.started_at AS run_started FROM retrospectives t LEFT JOIN runs u ON u.run_id=t.run_id "
+            "WHERE t.item=? ORDER BY t.created_at DESC, t.rowid DESC LIMIT 1", (item,)).fetchone()
+        if retro is None or retro["disposition"] != "split_item":
+            return None
+        # A late diagnosis of a failure that an installed reviewed revision already answers stays advisory.
+        if retro["run_head"] and self._conn.execute(
+            "SELECT 1 FROM flat_split_patch_revisions WHERE item=? AND rejected_head=? AND installed_at>?",
+            (item, retro["run_head"], float(retro["run_started"] or 0.0)),
+        ).fetchone():
+            return None
+        since = float(retro["created_at"])
+        if self._recovery_cleared_after(item, since, None):
+            return None
+        return RecoveryStop(
+            "retrospective", f"retrospective:{retro['retro_id']}", since,
+            f"Retrospective {retro['retro_id']} ({retro['pattern_key']}) stopped retries with split_item and no "
+            f"reviewed replacement, amendment or approved changed spec has been recorded since")
+
+    def _recovery_cleared_after(self, item: str, since: float, plan_target: str | None) -> bool:
+        """Evidence of a changed approach recorded strictly after `since` (never inferred from older state)."""
+        run = self._conn.execute
+        return any((
+            run("SELECT 1 FROM work_items WHERE item=? AND spec_approved_by IS NOT NULL AND spec_changed_at>?",
+                (item, since)).fetchone(),
+            run("SELECT 1 FROM flat_split_patch_revisions WHERE item=? AND installed_at>?", (item, since)).fetchone(),
+            plan_target and run(
+                "SELECT 1 FROM flat_split_patch_revisions r JOIN flat_split_patches f ON f.item=r.item "
+                "WHERE f.target=? AND r.installed_at>?", (plan_target, since)).fetchone(),
+            run("SELECT 1 FROM retrospective_slices s JOIN work_items w ON w.item=s.item WHERE s.parent=? "
+                "AND w.created_at>? AND s.item NOT IN (SELECT item FROM split_completion_repairs)",
+                (item, since)).fetchone(),
+            run("SELECT 1 FROM flat_split_patches f JOIN work_items w ON w.item=f.item "
+                "WHERE f.target=? AND w.created_at>?", (item, since)).fetchone(),
+        ))
+
+    @contextmanager
     def review_application(self):
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -817,6 +979,8 @@ class FactoryStore:
             if col not in cols:
                 self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
                 cols.add(col)
+        for trigger in _SPEC_CHANGE_TRIGGERS:
+            self._conn.execute(trigger)
         # A subscription without a needs-you cursor (pre-existing at deploy) starts after the newest event,
         # so old unresolved needs-you rows are never pushed.
         self._conn.execute(
@@ -1126,33 +1290,39 @@ class FactoryStore:
         reset_for_build: bool = False,
         now: float | None = None,
     ) -> str:
-        """Attach an architectural/implementation design and classify build tier from design + spec."""
+        """Attach an architectural/implementation design and classify build tier from design + spec.
+
+        Under an active recovery stop a requested build reset only records the design: round, failures, status,
+        stage, class and diagnosis note stay as they are.
+        """
         ts = time.time() if now is None else now
-        existing = self.get_item(item)
-        if existing is None:
-            raise KeyError(f"work item {item!r} does not exist")
         canon = canonicalize_spec_text(raw_design_text)
         d_sha = compute_spec_sha256(canon)
         approver = approved_by.strip() if approved_by and approved_by.strip() else None
-        effective_approver = approver or existing.design_approved_by
-        next_stage = (
-            "build"
-            if existing.pipeline_stage == "design" and effective_approver
-            else existing.pipeline_stage
-        )
-        next_round = 0 if reset_for_build else existing.round_count
-        next_failures = 0 if reset_for_build else existing.consecutive_failures
-        next_status = "queued" if reset_for_build else existing.status
-        sealed_class = existing.task_class
-        if next_round == 0:
-            sealed_class = classify_melody_task(
-                spec_text=existing.spec_text,
-                design_text=canon,
-                allowed_languages=existing.allowed_languages,
-                stage=next_stage,
-                title=existing.title,
+        with self._immediate_tx():
+            existing = self.get_item(item)
+            if existing is None:
+                raise KeyError(f"work item {item!r} does not exist")
+            stopped = reset_for_build and self.recovery_stop(item) is not None
+            reset = reset_for_build and not stopped
+            effective_approver = approver or existing.design_approved_by
+            next_stage = (
+                "build"
+                if existing.pipeline_stage == "design" and effective_approver and not stopped
+                else existing.pipeline_stage
             )
-        with self._conn:
+            next_round = 0 if reset else existing.round_count
+            next_failures = 0 if reset else existing.consecutive_failures
+            next_status = "queued" if reset else existing.status
+            sealed_class = existing.task_class
+            if next_round == 0 and not stopped:
+                sealed_class = classify_melody_task(
+                    spec_text=existing.spec_text,
+                    design_text=canon,
+                    allowed_languages=existing.allowed_languages,
+                    stage=next_stage,
+                    title=existing.title,
+                )
             self._conn.execute(
                 """
                 UPDATE work_items
@@ -1177,7 +1347,7 @@ class FactoryStore:
                     next_status,
                     next_round,
                     next_failures,
-                    1 if reset_for_build else 0,
+                    1 if reset else 0,
                     ts,
                     item,
                 ),
@@ -1191,7 +1361,7 @@ class FactoryStore:
                     push_notify=True,
                     now=ts,
                 )
-            elif reset_for_build and existing.requires_spec and not existing.spec_approved_by:
+            elif reset and existing.requires_spec and not existing.spec_approved_by:
                 unresolved = self._conn.execute(
                     "SELECT 1 FROM inbox_events WHERE item = ? AND category = 'needs_you' AND resolved = 0 LIMIT 1",
                     (item,),
@@ -1440,6 +1610,7 @@ class FactoryStore:
             atomic_group=row["atomic_group"] if "atomic_group" in row.keys() else None,
             updated_at=float(row["updated_at"] or 0.0),
             repeated_split=bool(row["repeated_split"]),
+            spec_changed_at=row["spec_changed_at"] if "spec_changed_at" in row.keys() else None,
         )
 
     def acquire_worktree_lock(
@@ -2281,8 +2452,9 @@ class FactoryStore:
         rec = dict(row)
         with self._conn:
             self._conn.execute(
-                "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ? WHERE id = ?",
-                (doug_direction.strip(), decision_id),
+                "UPDATE proxy_decisions SET status = 'overridden_by_doug', doug_override = ?, overridden_at = ? "
+                "WHERE id = ?",
+                (doug_direction.strip(), ts, decision_id),
             )
             # Resolve only the question tied to this exact decision.
             self._conn.execute(
@@ -2308,14 +2480,14 @@ class FactoryStore:
             )
         if rec["source_role"] == "gap_recovery":
             return rec
-        self.update_item_state(
-            str(rec["item"]),
-            status="queued",
-            consecutive_failures=0,
-            park_reason=None,
-            diagnosis_note=f"[Doug Override of Proxy #{decision_id}]: {doug_direction.strip()}",
-            now=ts,
-        )
+        note = f"[Doug Override of Proxy #{decision_id}]: {doug_direction.strip()}"
+        if not self.update_item_state(
+            str(rec["item"]), status="queued", consecutive_failures=0, park_reason=None, diagnosis_note=note, now=ts,
+        ):
+            # An active recovery stop keeps the item where it is; the direction is still recorded.
+            held = self.get_item(str(rec["item"]))
+            if held is not None:
+                self.update_item_state(held.item, status=held.status, diagnosis_note=note, now=ts)
         return rec
 
     def list_runs_for_item(self, item: str, *, limit: int = 20) -> list[dict[str, Any]]:
@@ -2596,6 +2768,13 @@ class FactoryStore:
                 "UPDATE push_subscriptions SET last_needs_you_id=MAX(last_needs_you_id,?),needs_you_failures=? WHERE endpoint=?",
                 (event_id if completed else event_id-1,failures,endpoint))
 
+    @staticmethod
+    def _renews_attempt(current: WorkItemRow, status: str, round_count: int | None,
+                        consecutive_failures: int | None) -> bool:
+        """Does this transition authorize another attempt (queue the item, or reset its attempt counters)?"""
+        return status == "queued" and (
+            current.status != "queued" or round_count is not None or consecutive_failures is not None)
+
     def update_item_state(
         self,
         item: str,
@@ -2611,12 +2790,32 @@ class FactoryStore:
         review_verdict: Any = _UNSET,
         review_reason: Any = _UNSET,
         now: float | None = None,
-    ) -> None:
+    ) -> bool:
+        """Apply a state transition. Returns False when an active recovery stop refused it.
+
+        A refused renewal changes nothing, except that an item whose worker has just ended (running, reviewing
+        or ready_to_land) is held in paused_diagnosis with its failure evidence so it cannot be left in flight.
+        """
         ts = time.time() if now is None else now
-        current = self.get_item(item)
-        if current is None:
-            raise KeyError(f"unknown item {item!r}")
-        with self._conn:
+        with self._immediate_tx():
+            current = self.get_item(item)
+            if current is None:
+                raise KeyError(f"unknown item {item!r}")
+            stop = (self.recovery_stop(item)
+                    if self._renews_attempt(current, status, round_count, consecutive_failures) else None)
+            if stop is not None:
+                if current.status in {"running", "reviewing", "ready_to_land"}:
+                    requested = None if diagnosis_note is _UNSET else diagnosis_note
+                    note = requested or current.diagnosis_note or ""
+                    if "[Recovery stop]" not in note:
+                        note = f"{note}\n[Recovery stop] {stop.reason}".strip()
+                    self._conn.execute(
+                        "UPDATE work_items SET status='paused_diagnosis', consecutive_failures=?, "
+                        "last_failure_sig=?, diagnosis_note=?, updated_at=? WHERE item=?",
+                        (max(current.consecutive_failures, consecutive_failures or 0),
+                         current.last_failure_sig if last_failure_sig is _UNSET else last_failure_sig,
+                         note[:4000], ts, item))
+                return False
             self._conn.execute(
                 """
                 UPDATE work_items
@@ -2652,6 +2851,7 @@ class FactoryStore:
             )
             if status == "parked":
                 self._notify_round_cap_tx(item, now=ts)
+        return True
 
     def _notify_round_cap_tx(self, item: str, *, now: float) -> int | None:
         row = self.get_item(item)
@@ -2686,6 +2886,9 @@ class FactoryStore:
                 return False
             if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running'", (row.item,)).fetchone():
                 return False
+            # A stopped item already waits for its replacement; parking it would overwrite why and re-alert.
+            if self.recovery_stop(row.item) is not None:
+                return False
             self._conn.execute("UPDATE work_items SET status='parked', park_reason=?, updated_at=? WHERE item=?",
                 (f"reached {row.max_rounds}-round cap (progress assessment or autonomous repair unavailable after 15 minutes)", now, row.item))
             self._notify_round_cap_tx(row.item, now=now)
@@ -2703,6 +2906,9 @@ class FactoryStore:
                 raise ValueError("stale checkpoint assessment")
             if self._conn.execute("SELECT 1 FROM runs WHERE item=? AND status='running'", (row.item,)).fetchone():
                 raise ValueError("checkpoint has an active worker")
+            stop = self.recovery_stop(row.item)
+            if stop is not None:
+                raise ValueError(f"checkpoint cannot renew a stopped approach: {stop.reason}")
             self._conn.execute(
                 "UPDATE work_items SET status='queued', max_rounds=?, consecutive_failures=0, "
                 "diagnosis_note=?, park_reason=NULL, updated_at=? WHERE item=?",
@@ -2713,13 +2919,16 @@ class FactoryStore:
                 detail=evidence + "\nNext approach: " + fix_scope, push_notify=False, now=ts)
 
     def lift_cap_once(self, item: str, *, extra_rounds: int = 2, now: float | None = None) -> None:
-        current = self.get_item(item)
-        if current is None:
-            raise KeyError(f"unknown item {item!r}")
-        if current.cap_lifted:
-            raise ValueError(f"cap was already lifted once for {item}")
         ts = time.time() if now is None else now
-        with self._conn:
+        with self._immediate_tx():
+            current = self.get_item(item)
+            if current is None:
+                raise KeyError(f"unknown item {item!r}")
+            if current.cap_lifted:
+                raise ValueError(f"cap was already lifted once for {item}")
+            stop = self.recovery_stop(item)
+            if stop is not None:
+                raise ValueError(f"cap cannot be lifted for a stopped approach: {stop.reason}")
             self._conn.execute(
                 """
                 UPDATE work_items
