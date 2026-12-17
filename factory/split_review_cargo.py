@@ -18,6 +18,9 @@ from .hosts import offload_job_ssh
 
 
 WORKSPACE_CHECK = ("check", "--workspace", "--tests")
+MAX_EXACT_TESTS_PER_BATCH = 32
+_EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
+_STACK_CONFIG = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
 _WORKSPACE_CHECK_RE = re.compile(r"\bcargo\s+check\s+(?:--workspace\s+--tests|--tests\s+--workspace)\b")
 
@@ -242,9 +245,7 @@ def _matches_cargo_args(recorded, requested: tuple[str, ...]) -> bool:
     if actual == requested:
         return True
     # pc-cargo.sh inserts this pair immediately after the debug test subcommand.
-    if requested[:1] != ("test",) or actual != (
-        "test", "--config", 'env.RUST_MIN_STACK.value="16777216"', *requested[1:]
-    ):
+    if requested[:1] != ("test",) or actual != ("test", *_STACK_CONFIG, *requested[1:]):
         return False
     for index, arg in enumerate(requested[1:], 1):
         if arg == "--":
@@ -258,26 +259,76 @@ def _matches_cargo_args(recorded, requested: tuple[str, ...]) -> bool:
     return True
 
 
+def exact_test_batches(tests_by_target) -> list[tuple[str, ...]]:
+    commands = []
+    for target, names in tests_by_target.items():
+        names = tuple(dict.fromkeys(names))
+        for start in range(0, len(names), MAX_EXACT_TESTS_PER_BATCH):
+            commands.append(("test", *target, *_EXACT_TEST_ARGS, *names[start:start + MAX_EXACT_TESTS_PER_BATCH]))
+    return commands
+
+
+def _exact_test_selection(args):
+    """Recognize the Factory batch command, including older singleton runs."""
+    if not isinstance(args, (list, tuple)):
+        return None
+    args = tuple(args)
+    if args[:1] != ("test",) or "--" not in args:
+        return None
+    separator = args.index("--")
+    if args[separator - 1:separator + 2] != _EXACT_TEST_ARGS:
+        return None
+    names = args[separator + 2:]
+    if not names or not all(isinstance(name, str) and re.fullmatch(r"[\w:]+", name) for name in names):
+        return None
+    target = args[1:separator - 1]
+    if target[:len(_STACK_CONFIG)] == _STACK_CONFIG:
+        target = target[len(_STACK_CONFIG):]
+    if target and (not all(isinstance(arg, str) for arg in target) or _test_target(("test", *target)) != target):
+        return None
+    return target, names
+
+
+def cargo_check_overlaps(required: tuple[str, ...], recorded: tuple[str, ...]) -> bool:
+    """Identify a completed job relevant to retrying an earlier review."""
+    if _matches_cargo_args(recorded, required):
+        return True
+    expected, actual = _exact_test_selection(required), _exact_test_selection(recorded)
+    return bool(expected and actual and expected[0] == actual[0] and not set(expected[1]).isdisjoint(actual[1]))
+
+
+def _passing_test_names(result) -> set[str]:
+    if (not isinstance(result, dict) or type(result.get("exit_code")) is not int or result["exit_code"] != 0
+            or not isinstance(result.get("args"), (list, tuple)) or not result["args"] or result["args"][0] != "test"
+            or not isinstance(result.get("tests"), list)):
+        return set()
+    return {test["name"] for test in result["tests"] if isinstance(test, dict)
+            and test.get("status") == "ok" and isinstance(test.get("name"), str) and test["name"].strip()}
+
+
 def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[dict]) -> list[tuple[str, ...]]:
-    return [args for args in required if not any(
-        isinstance(result, dict) and _matches_cargo_args(result.get("args"), args) and type(result.get("exit_code")) is int
-        and result["exit_code"] == 0 and (
-            args[0] != "test" or (isinstance(result.get("tests"), list) and any(
-                isinstance(test, dict) and test.get("status") == "ok" and isinstance(test.get("name"), str)
-                and test["name"].strip() for test in result["tests"]
-            ))
-        )
-        for result in results
-    )]
+    """Find missing command checks and repack uncovered exact names by target."""
+    passed = {}
+    for result in results:
+        if (names := _passing_test_names(result)) and (selection := _exact_test_selection(result["args"])):
+            target, selected = selection
+            passed.setdefault(target, set()).update(names.intersection(selected))
+
+    checks, tests = [], {}
+    for args in required:
+        if selection := _exact_test_selection(args):
+            target, names = selection
+            covered = passed.get(target, ())
+            tests.setdefault(target, []).extend(name for name in names if name not in covered)
+        elif not any(isinstance(result, dict) and _matches_cargo_args(result.get("args"), args)
+                     and type(result.get("exit_code")) is int and result["exit_code"] == 0
+                     and (args[0] != "test" or _passing_test_names(result)) for result in results):
+            checks.append(args)
+    return checks + exact_test_batches(tests)
 
 
 def missing_test_cases(cases, results):
-    passed = {test["name"] for result in results
-              if type(result.get("exit_code")) is int and result["exit_code"] == 0
-              and isinstance(result.get("args"), list) and result["args"][:1] == ["test"]
-              and isinstance(result.get("tests"), list)
-              for test in result["tests"] if isinstance(test, dict)
-              and isinstance(test.get("name"), str) and test.get("status") == "ok"}
+    passed = {name for result in results for name in _passing_test_names(result)}
     return sorted(set(cases) - passed)
 
 
@@ -331,8 +382,7 @@ def _named_checks(cases, results):
         if len(owners) != 1:
             raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts")
         batches.setdefault(owners[0], []).append(case)
-    return [("test", *target, "--no-fail-fast", "--", "--exact", *names)
-            for target, names in sorted(batches.items())]
+    return exact_test_batches(dict(sorted(batches.items())))
 
 
 def ensure_required_cargo_checks(
@@ -353,11 +403,14 @@ def ensure_required_cargo_checks(
 
     receipts = matching()
     results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
-    checks = missing_cargo_checks(required, results)
-    checks.extend(_named_checks(cases, results))
+
+    def pending_checks():
+        yield from missing_cargo_checks(required, results)
+        yield from _named_checks(cases, results)
+
     last_step = max((int(path.stem[5:]) for path in logs.glob("step-*.log")
                      if re.fullmatch(r"step-[0-9]+", path.stem)), default=0)
-    for step, args in enumerate(checks, last_step + 1):
+    for step, args in enumerate(pending_checks(), last_step + 1):
         command = shlex.join(("cargo", *args))
         runner = config.cargo_runner
         if runner is None:
@@ -397,7 +450,10 @@ def ensure_required_cargo_checks(
         receipt = submitted[0]
         bound_log = output.rename(logs / f"{receipt.job}.log")
         evidence = _result(config, receipt, head, logs)
-        if missing_cargo_checks((args,), [evidence]):
+        if missing := missing_cargo_checks((args,), [evidence]):
+            if selection := _exact_test_selection(missing[0]):
+                raise ValueError(f"Cargo runner did not produce passing results for {selection[1]} "
+                                 f"in {command}; log: {bound_log}")
             raise ValueError(f"Cargo runner produced no named passing tests for {command}; log: {bound_log}")
         results.append(evidence)
         receipts = refreshed

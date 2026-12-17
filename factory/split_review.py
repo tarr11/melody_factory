@@ -30,7 +30,7 @@ from .reviewer import (
 )
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
-    _capture_fingerprint, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
+    _capture_fingerprint, cargo_check_overlaps, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
     missing_cargo_checks, missing_test_cases,
 )
 from .split_review_handoff import (
@@ -78,7 +78,7 @@ def _has_new_cargo_evidence(store, config, parent, head, rejection):
     required = completion_requirements(store, parent)
     candidates = [receipt for receipt in cargo_receipts(
         cargo_offload_dir(config), config.repo_root, head, after=rejection["created_at"],
-    ) if receipt.exit_code == 0 and (not required or receipt.args in required)]
+    ) if receipt.exit_code == 0 and (not required or any(cargo_check_overlaps(args, receipt.args) for args in required))]
     if not candidates:
         return False
     fingerprint = _landed_fingerprint(config.repo_root, head)
@@ -411,7 +411,8 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         raise ValueError("Invalid Cargo evidence for the pinned landed revision")
     if missing_cargo_checks(required_checks, cargo_results):
         raise ValueError("Full-spec approval requires matching Cargo receipts and named test results")
-    if required_checks and {r["source_fingerprint"] for r in cargo_results} != {_landed_fingerprint(repo, head)}:
+    flat_context = completion_context(store, parent)
+    if (required_checks or flat_context) and {r["source_fingerprint"] for r in cargo_results} != {_landed_fingerprint(repo, head)}:
         raise ValueError("Full-spec approval requires Cargo evidence from the clean landed source")
     prior = store._conn.execute(
         "SELECT id FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? "
@@ -422,7 +423,6 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
     if diverted and (not cases or prior["id"] != diverted["review_id"]):
         raise ValueError("Outstanding repair requires independent classification")
     evidence = review.get("evidence_review")
-    flat_context = completion_context(store, parent)
     if (cases or flat_context) and not already_recorded:
         part_files = review["part_files"]
         if (any(part.get("reviewed_files") != files for part, files in zip(parts, part_files))

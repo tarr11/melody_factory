@@ -24,9 +24,9 @@ from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
 from factory.flat_split import (
-    _diagnosis_key, _install_patch_revision, _normalize_draft_acceptance, _patch_choices, _pins, _plan_choices,
-    _record_revision, _redraft_key, completion_requirements, duty_route_context, install_slices, list_revisions,
-    route, validate_install,
+    _diagnosis_key, _focused_commands, _install_patch_revision, _normalize_draft_acceptance, _patch_choices,
+    _pins, _plan_choices, _record_revision, _redraft_key, completion_requirements, duty_route_context,
+    install_slices, list_revisions, route, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
@@ -37,10 +37,12 @@ from factory.reviewer import review_completed_run
 from factory.reviewed_handoffs import digest
 from factory.spec import validate_acceptance_spec
 from factory.split_review import (
-    STAGE, _claim_path, _factory_revision, _review, run_claimed_split_review, schedule_split_review,
+    STAGE, _claim_path, _factory_revision, _has_new_cargo_evidence, _review, run_claimed_split_review, schedule_split_review,
     split_review_in_flight,
 )
-from factory.split_review_cargo import WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks
+from factory.split_review_cargo import (
+    MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks,
+)
 from factory.split_review_handoff import drain_in_progress
 from factory.state import FactoryStore
 
@@ -790,6 +792,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.store._conn.execute("ROLLBACK TO stale_plan")
             self.store._conn.execute("RELEASE stale_plan")
         test = {"package": "compiler", "harness": "lib", "name": "audit::indirect_import"}
+        integration_test = dict(test, harness="dependency_audit")
         decision = {"action": "route_flat_replacement", "item": first, "event_id": event,
                     "review_id": review, "ruling_id": ruling, "fix_scope": "Trace imports before moving ownership."}
         calls = []
@@ -807,7 +810,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             if label == "_draft":
                 self.assertIn("acceptance (a nonempty string", prompt)
                 audit = dict(scopes[0], acceptance=[scopes[0]["acceptance"], "Reject hidden imports."])
-                reply = {"scopes": [audit, *scopes[1:]], "final_tests": [test]}
+                reply = {"scopes": [audit, *scopes[1:]], "final_tests": [test, original_test, integration_test]}
             else:
                 self.assertIn(json.dumps(scopes[0]["acceptance"] + "\nReject hidden imports."), prompt)
                 receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
@@ -874,6 +877,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(self.eligible(), [first])
 
         run = self.dispatcher.dispatch_one(first, base_sha=base, quotas=self.quotas, launcher=lambda *_: (4100, 4100))
+        self.assertIn(f"up to {MAX_EXACT_TESTS_PER_BATCH} names per job", run.worker_packet)
+        self.assertIn("--lib --no-fail-fast -- --exact NAME1 NAME2", run.worker_packet)
         self.assertIn("Verify each scope in order on the same buildable candidate", run.worker_packet)
         self.assertIn(scopes[0]["acceptance"], run.worker_packet)
         self.assertIn("Reject hidden imports.", run.worker_packet)
@@ -888,9 +893,19 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.land(second, fixed, final)
         self.assertEqual(landed_chain(self.store, self.repo, held), ((first, fixed), (second, final)))
         self.assertEqual(self.eligible(), [])
-        commands = completion_requirements(self.store, self.store.get_item(held))
-        self.assertEqual(commands[0], WORKSPACE_CHECK)
-        self.assertEqual([args[-1] for args in commands[1:]], [original_test["name"], test["name"]])
+        parent = self.store.get_item(held)
+        commands = completion_requirements(self.store, parent)
+        self.assertEqual(commands, (
+            WORKSPACE_CHECK,
+            ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact", "refs::resolve", test["name"]),
+            ("test", "-p", "compiler", "--test", "dependency_audit", "--no-fail-fast", "--", "--exact", test["name"]),
+        ))
+        rejection = {"created_at": time.time()}
+        partial = commands[1][:-1]
+        self.cargo_receipt("wrong-source", final, "0" * 64, partial)
+        self.assertFalse(_has_new_cargo_evidence(self.store, self.cfg, parent, final, rejection))
+        self.cargo_receipt("partial", final, _capture_fingerprint(self.repo), partial)
+        self.assertTrue(_has_new_cargo_evidence(self.store, self.cfg, parent, final, rejection))
         self.assertEqual(self.store.get_item(held).park_reason, COMPLETION_HOLD)
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
 
@@ -1063,6 +1078,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
             ({**approved, "cargo_results": [approved["cargo_results"][0],
                 {**approved["cargo_results"][1], "tests": [{"name": "refs::resolve", "status": "ignored"}]}]},
              "focused|Cargo|test"),
+            ({**approved, "cargo_results": [approved["cargo_results"][0],
+                {**approved["cargo_results"][1], "source_fingerprint": "0" * 64}]}, "clean landed source"),
             ({**approved, "production_import_audit": ""}, "production import audit"),
             ({**approved, "cargo_results": approved["cargo_results"][:1]}, "matching Cargo receipts"),
             ({**approved, "cargo_results": approved["cargo_results"][1:]}, "matching Cargo receipts"),
@@ -1778,6 +1795,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
         commands, stages = [], []
         real_run = subprocess.run
         fingerprint = _capture_fingerprint(self.repo)
+        batch_prefix = ("test", "--no-fail-fast", "--", "--exact")
+        expected_batches = [(*batch_prefix, *cases[start:start + MAX_EXACT_TESTS_PER_BATCH])
+                            for start in range(1, len(cases), MAX_EXACT_TESTS_PER_BATCH)]
 
         def promote(*_):
             self.git("-C", str(root), "commit", "--allow-empty", "-m", "Promote Factory")
@@ -1788,11 +1808,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 return real_run(argv, **kwargs)
             args = tuple(argv[1:])
             commands.append(args)
-            self.assertEqual(args, ("test", "--no-fail-fast", "--", "--exact", *cases[1:]))
             self.assertTrue(split_review_in_flight(self.store))
             self.assertEqual(self.git("-C", str(kwargs["cwd"]), "rev-parse", "HEAD"), head)
-            self.cargo_receipt("batch", head, fingerprint, args, checkout=kwargs["cwd"])
-            for case in cases[1:]:
+            self.cargo_receipt(f"batch-{len(commands)}", head, fingerprint, args, checkout=kwargs["cwd"])
+            for case in args[len(batch_prefix):]:
                 kwargs["stdout"].write(f"test {case} ... ok\n".encode())
             return subprocess.CompletedProcess(argv, 0)
 
@@ -1860,13 +1879,14 @@ class RetrospectiveSplitTests(unittest.TestCase):
             launch.assert_called_once()
 
         self.assertEqual(receipt.read_bytes(), retained)
-        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands, expected_batches)
         self.assertEqual(stages, ["_execution-evidence", "_part-1", "_part-2", "_full-spec"])
         verdict = json.loads(get_split(self.store, PARENT)["completion_review_json"])
         self.assertEqual(set(verdict["reviewed_files"]),
                          set(self.git("diff", "--name-only", self.master, head).splitlines()))
         self.assertEqual(len(verdict["reviewed_files"]), 28)
-        self.assertEqual({result["job"] for result in verdict["cargo_results"]}, {"legacy", "batch"})
+        self.assertEqual({result["job"] for result in verdict["cargo_results"]},
+                         {"legacy", *(f"batch-{i}" for i in range(1, len(expected_batches) + 1))})
         closed = next(ev for ev in self.store.list_inbox_events() if ev["id"] == incident["id"])
         self.assertEqual(closed["resolution"], "Replacement claimed sealed split review")
 
@@ -2226,6 +2246,62 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(named["source_fingerprint"], fingerprint)
             self.assertEqual(results, ensure_required_cargo_checks(config, self.repo, self.master, required, logs))
             self.assertEqual(commands, list(required))
+
+    def test_focused_batches_reuse_only_selected_passing_names_on_the_pinned_source(self):
+        root = self.repo.parent
+        runner = root / "cargo-client"
+        config = replace(self.cfg, cargo_runner=runner)
+        logs = root / "cargo-logs"
+        logs.mkdir()
+        fingerprint = _capture_fingerprint(self.repo)
+        head = self.master
+        lib_names = [f"unit::case_{i}" for i in range(40)]
+        integration_names = [lib_names[37], *(f"integration_case_{i}" for i in range(36))]
+        required = (WORKSPACE_CHECK, *_focused_commands([
+            {"package": "compiler", "harness": harness, "name": name}
+            for harness, names in (("lib", lib_names), ("integration", integration_names)) for name in names
+        ]))
+        self.assertEqual([len(args[args.index("--exact") + 1:]) for args in required[1:]], [32, 8, 32, 5])
+        lib = ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact")
+        integration = ("test", "-p", "compiler", "--test", "integration", "--no-fail-fast", "--", "--exact")
+
+        def record(job, args, *, passed=(), ignored=(), capture=fingerprint, exit_code=0):
+            self.cargo_receipt(job, head, capture, args, exit_code=exit_code)
+            (logs / f"{job}.log").write_text(
+                "".join(f"test {name} ... ok\n" for name in passed)
+                + "".join(f"test {name} ... ignored, slow\n" for name in ignored)
+            )
+
+        record("workspace", WORKSPACE_CHECK)
+        record("partial", (*lib, *lib_names[:36]), passed=[*lib_names[:34], lib_names[36]], ignored=[lib_names[34]])
+        record("integration", (*integration, *integration_names), passed=integration_names)
+        record("other-package", ("test", "-p", "other", *lib[3:], lib_names[35]), passed=[lib_names[35]])
+        record("wrong-source", (*lib, lib_names[38]), passed=[lib_names[38]], capture="0" * 64)
+        record("failed", (*lib, lib_names[38]), passed=[lib_names[38]], exit_code=101)
+        record("singleton", ("test", "--config", 'env.RUST_MIN_STACK.value="16777216"', *lib[1:], lib_names[39]),
+               passed=[lib_names[39]])
+
+        commands = []
+        run = subprocess.run
+
+        def simulate(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            self.cargo_receipt(f"retry-{len(commands)}", head, fingerprint, args, checkout=kwargs["cwd"])
+            for name in args[args.index("--exact") + 1:]:
+                status = "ignored" if len(commands) == 1 and name == lib_names[38] else "ok"
+                kwargs["stdout"].write(f"test {name} ... {status}\n".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=simulate):
+            with self.assertRaisesRegex(ValueError, f"passing results for .*{lib_names[38]}"):
+                ensure_required_cargo_checks(config, self.repo, head, required, logs)
+            results = ensure_required_cargo_checks(config, self.repo, head, required, logs)
+            self.assertEqual(results, ensure_required_cargo_checks(config, self.repo, head, required, logs))
+        self.assertEqual(commands, [(*lib, *lib_names[34:39]), (*lib, lib_names[38])])
+        self.assertNotIn("wrong-source", {result["job"] for result in results})
 
     def test_stack_config_receipt_matches_only_the_requested_filter(self):
         case = ("canonical::accepted_context::source_closure::hook_bindings::tests::"

@@ -23,7 +23,9 @@ from .retrospective_split import (
     get_slice, get_split,
 )
 from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouched_spec
-from .split_review_cargo import WORKSPACE_CHECK, missing_test_cases, required_cargo_checks
+from .split_review_cargo import (
+    MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, exact_test_batches, missing_cargo_checks, required_cargo_checks,
+)
 from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks
 from .usage import unwrap_cli_output_and_usage
 
@@ -258,7 +260,7 @@ def _patch_revisions(store, target, *, item=None):
 def _focused_commands(tests):
     if not isinstance(tests, list) or not tests:
         raise ValueError("Specify focused Cargo tests for the final candidate")
-    commands = []
+    tests_by_target = {}
     for test in tests:
         if not isinstance(test, dict):
             raise ValueError("Invalid focused Cargo test")
@@ -268,8 +270,8 @@ def _focused_commands(tests):
                 or not isinstance(name, str) or not re.fullmatch(r"[\w]+(?:::[\w]+)*", name)):
             raise ValueError("Each focused test needs a package, lib or integration harness, and exact test name")
         target = ("--lib",) if harness == "lib" else ("--test", harness)
-        commands.append(("test", "-p", package, *target, "--no-fail-fast", "--", "--exact", name))
-    return tuple(dict.fromkeys(commands))
+        tests_by_target.setdefault(("-p", package, *target), []).append(name)
+    return tuple(exact_test_batches(tests_by_target))
 
 
 def install_slices(patches):
@@ -348,6 +350,9 @@ def patch_context(store, item):
         "and green within the sealed specs. Independent cold code review verifies the actual compiled diff's "
         "scope and correctness with lossless raw diff parts and bound receipts. Exact passing tests and "
         "independent parent completion review verify cumulative completion.\n"
+        f"Batch exact tests for this patch by package and harness, up to {MAX_EXACT_TESTS_PER_BATCH} names per job. "
+        "Use the bounded Cargo offload wrapper with `test -p PACKAGE --lib --no-fail-fast -- --exact NAME1 NAME2` "
+        "or replace `--lib` with `--test HARNESS`. Each requested name must show an explicit passing result.\n"
         f"Assigned upheld findings: {json.dumps([findings[index - 1] for index in part['findings']])}\n"
         f"Outer sealed spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
         + _revision_context(revisions)
@@ -386,15 +391,11 @@ def completion_requirements(store, target):
 
 
 def missing_focused_tests(store, item, results):
-    from .split_review_cargo import _matches_cargo_args
-
     row = store._conn.execute("SELECT payload_json FROM flat_split_plans WHERE item=?", (item,)).fetchone()
     if not row:
         return []
     commands = _completion_tests(store, item, json.loads(row[0]))
-    return [args[-1] for args in commands if missing_test_cases(
-        (args[-1],), [result for result in results if _matches_cargo_args(result.get("args"), args)],
-    )]
+    return [name for args in missing_cargo_checks(commands, results) for name in args[args.index("--exact") + 1:]]
 
 
 def completion_context(store, item):
