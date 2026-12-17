@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,6 +19,7 @@ from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
+from . import duty_owner
 from .flat_split import abandoned_route, duty_route_context, route_in_flight
 from .multipart_recovery import due_recovery, recover_multipart_review
 from .reviewer import _invoke_one_cli_reviewer
@@ -46,7 +46,7 @@ PERIODIC_INTERVAL_SEC: float = 5400.0        # 90 minutes
 STALL_LANDING_WINDOW_SEC: float = 10800.0    # 3 hours with 0 landings
 STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
-IN_FLIGHT_GUARD_SEC: float = 1020.0          # 17 minutes overlap guard (> 900s CLI timeout)
+IN_FLIGHT_GUARD_SEC: float = duty_owner.IN_FLIGHT_GUARD_SEC  # launch/dead-owner retry spacing, not a cap on a live audit
 FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
 MULTIPART_REVIEW_RECOVERY = "terminal_multipart_review"
 SELF_REPAIR_WAKEUP = "factory_self_repair_promoted"
@@ -109,7 +109,10 @@ def should_run_duty_audit(
     wakeup = last_raw == "0"
     last_audit = json.loads(store.get_flag("last_duty_audit_json") or "{}") if wakeup else {}
     started_raw = store.get_flag("last_duty_audit_started_at")
-    if started_raw:
+    # A live owner keeps the slot however long it runs; a dead one frees it at once (bounded retries).
+    if duty_owner.blocked(store, now=ts):
+        return (False, "in_flight_guard")
+    if started_raw and not duty_owner.reclaimable(store):
         try:
             # A promotion resets the cooldown, but a later audit reservation still owns the slot.
             completed = float(last_audit.get("at", 0) if wakeup else last_raw or 0)
@@ -425,24 +428,58 @@ def run_duty_audit(
     self_repair_fn: Callable[[FactoryConfig, FactoryStore, dict[str, Any]], dict[str, Any]] | None = None,
     now: float | None = None,
 ) -> dict[str, Any] | None:
-    """Run a whole-factory Duty Officer audit if due (or forced), and apply its typed action."""
+    """Run a whole-factory Duty Officer audit if due (or forced), and apply its typed action.
+
+    The audit slot is owned from here until the result is published, however long the
+    diagnosis, repair, tests and independent review take (see `duty_owner`).
+    """
     cfg: FactoryConfig = dispatcher.config
     store: FactoryStore = dispatcher.store
-    router: BanditRouter = dispatcher.router
     wall_start = time.time()
     ts = wall_start if now is None else now
 
     if audit_fn is None and not cfg.reviewer_commands:
         return None
 
+    seen_result = None
     if force:
-        if route_in_flight(store):
-            return None
-        due = True
         trigger_reason = (trigger_reason_override or "").strip() or "manual_force"
     else:
+        seen_result = store.get_flag("last_duty_audit_json")
         due, trigger_reason = should_run_duty_audit(cfg, store, now=ts)
-    if not due:
+        if not due:
+            return None
+
+    token = duty_owner.claim(store, now=ts, expected_result=seen_result)
+    if token is None:
+        return None
+    try:
+        return _run_owned_audit(
+            dispatcher, token, force=force, trigger_reason=trigger_reason, quotas=quotas,
+            audit_fn=audit_fn, self_repair_fn=self_repair_fn, now=now, ts=ts, wall_start=wall_start,
+        )
+    finally:
+        duty_owner.release(store, token)
+
+
+def _run_owned_audit(
+    dispatcher: Any,
+    token: str,
+    *,
+    force: bool,
+    trigger_reason: str,
+    quotas: dict[str, PoolQuotaSnapshot] | None,
+    audit_fn: Callable[[str, str], str] | None,
+    self_repair_fn: Callable[[FactoryConfig, FactoryStore, dict[str, Any]], dict[str, Any]] | None,
+    now: float | None,
+    ts: float,
+    wall_start: float,
+) -> dict[str, Any] | None:
+    cfg: FactoryConfig = dispatcher.config
+    store: FactoryStore = dispatcher.store
+    router: BanditRouter = dispatcher.router
+
+    if force and route_in_flight(store):
         return None
 
     recovery = multipart = None
@@ -468,24 +505,22 @@ def run_duty_audit(
     t0 = time.time()
     usage = UsageMetrics()
 
-    from .state import read_proc_start_ticks
-    activity = json.dumps({"item": "_fleet", "title": "Factory progress", "kind": "duty_audit",
-        "started_at": t0, "pid": os.getpid(), "proc_start_ticks": read_proc_start_ticks(os.getpid())})
-    store.set_flag("duty_activity", activity)
-
     def finish(payload, *, promoted=False):
         with store.review_application():
             wakeup = store._conn.execute(
                 "SELECT 1 FROM factory_flags WHERE key='last_duty_audit_at' AND value='0' AND updated_at>=?",
                 (wall_start,),
             ).fetchone()
-            store.set_flag("last_duty_audit_json", json.dumps(payload, sort_keys=True))
+            # A completion delayed past a newer claim must not overwrite the newer result.
+            current = duty_owner.is_current(store, token)
+            if current:
+                store.set_flag("last_duty_audit_json", json.dumps(payload, sort_keys=True))
             if promoted:
+                # A landed repair always wakes Duty again, even when its result is stale.
                 store.set_flag("last_duty_audit_at", "0")
-            elif not wakeup:
+            elif current and not wakeup:
                 store.set_flag("last_duty_audit_at", str(ts))
-            if store.get_flag("duty_activity") == activity:
-                store.set_flag("duty_activity", "")
+            duty_owner.release_tx(store, token)
 
     try:
         if multipart is not None:
@@ -575,7 +610,11 @@ def run_duty_audit(
     external_host_bug = decision.action == "flag_factory_bug" and _is_external_to_factory_repo(decision.fix_scope)
 
     self_repair_result: dict[str, Any] | None = None
-    if decision.action == "enqueue_master_fix":
+    if not duty_owner.is_current(store, token):
+        # A newer audit took the slot during this diagnosis; applying it could act on stale evidence.
+        applied_action = "audit_superseded"
+        applied_note = "A newer Duty audit owns the slot; this diagnosis was discarded"
+    elif decision.action == "enqueue_master_fix":
         existing = store.get_item(decision.item)
         if existing is None:
             try:

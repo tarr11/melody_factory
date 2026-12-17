@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from . import duty_owner
 from .state import is_landing_capacity_notice, is_proc_zombie, read_proc_start_ticks
 
 IDLE_GRACE_SEC = 60
@@ -141,24 +142,13 @@ def reconcile(store, *, now=None, diagnosis_available=True):
         audit = json.loads(store.get_flag('last_duty_audit_json') or '{}')
         duty_started = float(store.get_flag('last_duty_audit_started_at') or 0)
         duty_act_raw = (store.get_flag('duty_activity') or '').strip()
-        duty_busy = False
-        if duty_act_raw and (ts - duty_started) < 1020.0:
-            try:
-                act_obj = json.loads(duty_act_raw)
-            except ValueError:
-                act_obj = None
-            if isinstance(act_obj, dict) and act_obj.get('pid'):
-                from .state import is_proc_zombie, read_proc_start_ticks
-                d_pid = int(act_obj['pid'])
-                d_ticks = act_obj.get('proc_start_ticks')
-                cur_ticks = read_proc_start_ticks(d_pid)
-                duty_busy = (
-                    cur_ticks is not None
-                    and (d_ticks is None or cur_ticks == int(d_ticks))
-                    and not is_proc_zombie(d_pid)
-                )
-            else:
-                duty_busy = True
+        owner_state = duty_owner.status(duty_owner.record(store))
+        if owner_state in ('live', 'dead'):
+            # A verified owner holds the audit exactly as long as its process lives, however long that is.
+            duty_busy = owner_state == 'live'
+        else:
+            # A marker without process identity can only be bounded by the launch guard.
+            duty_busy = bool(duty_act_raw) and (ts - duty_started) < duty_owner.IN_FLIGHT_GUARD_SEC
         from .duty_officer import FLAT_REPLACEMENT_RECOVERY
         from .flat_split import route_in_flight
         same_audit = (

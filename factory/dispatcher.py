@@ -1119,31 +1119,37 @@ class Dispatcher:
 
         if config_path is not None and self.config.reviewer_commands:
             from .duty_officer import should_run_duty_audit
+            from .duty_owner import launch as launch_duty_owner
 
             duty_due, _duty_reason = should_run_duty_audit(self.config, self.store, now=now)
             if duty_due:
                 ts_d = time.time() if now is None else now
-                self.store.set_flag("last_duty_audit_started_at", str(ts_d), now=ts_d)
                 d_log = self.config.effective_runs_dir / f"duty-audit-{int(ts_d)}.log"
                 d_log.parent.mkdir(parents=True, exist_ok=True)
                 with d_log.open("ab") as lf:
-                    subprocess.Popen(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-m",
-                            "factory.cli",
-                            "--config",
-                            str(config_path),
-                            "duty-audit",
-                            "--force",
-                            "--trigger-reason",
-                            _duty_reason,
-                        ],
-                        cwd=str(Path(__file__).resolve().parent.parent),
-                        stdout=lf,
-                        stderr=subprocess.STDOUT,
-                        start_new_session=True,
+                    # The child is reserved as the audit owner in the same transaction that spawns it,
+                    # so overlapping ticks cannot start a second audit.
+                    launch_duty_owner(
+                        self.store,
+                        lambda: subprocess.Popen(
+                            [
+                                sys.executable,
+                                "-B",
+                                "-m",
+                                "factory.cli",
+                                "--config",
+                                str(config_path),
+                                "duty-audit",
+                                "--force",
+                                "--trigger-reason",
+                                _duty_reason,
+                            ],
+                            cwd=str(Path(__file__).resolve().parent.parent),
+                            stdout=lf,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        ),
+                        now=ts_d,
                     )
 
         from .gap_recovery import advance_gap_recovery, has_pending_gap_recovery
