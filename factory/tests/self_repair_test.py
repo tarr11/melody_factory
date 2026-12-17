@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -7,8 +8,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from factory.config import FactoryConfig
+from factory.bandit import ArmSpec, PoolQuotaSnapshot
+from factory.config import FactoryConfig, PoolConfig
+from factory.pool_slots import pool_counts
 from factory.state import FactoryStore
 from factory.spec import validate_acceptance_spec
 from factory import retrospective as retro
@@ -154,6 +158,98 @@ class SelfRepairAndSplitTests(unittest.TestCase):
             ["git", "-C", str(self.fake_factory), "rev-parse", "self-repair/retro-staged-1-a1"], text=True
         ).strip()
         self.assertEqual(branch_sha, result["commit_sha"])
+
+    def test_independent_review_timeout_failover_is_bounded_and_requires_a_fresh_verdict(self):
+        models = {"agy": "neon", "claude": "sonnet", "codex": "sol"}
+        cfg = replace(
+            self.cfg,
+            pools={pool: PoolConfig(pool, max_slots=1) for pool in models},
+            arms=tuple(ArmSpec("diff_review", model, "high", pool, 2) for pool, model in models.items()),
+            reviewer_commands={pool: (pool, "{worktree}", "{result_path}") for pool in models},
+        )
+        prompt = self.root / "review-prompt.md"
+        review_body = b"Independently review the tested self-repair diff"
+        prompt.write_bytes(review_body)
+        stale = b'{"verdict":"approve","notes":"Stale approval"}'
+        for scenario in ("approve", "reject", "initial_reject", "stale", "no_alternative", "second_timeout"):
+            with self.subTest(scenario=scenario):
+                quotas = {pool: PoolQuotaSnapshot(pool, 90, 4) for pool in models}
+                if scenario == "no_alternative":
+                    quotas = {"agy": quotas["agy"]}
+                stale_path = self.root / "review_result_claude_self_repair_review_timeout_retry.txt"
+                stale_path.write_bytes(stale)
+                attempts = []
+                timeouts = []
+
+                def invoke(argv, *, stdin, timeout, **kwargs):
+                    pool, worktree, result = argv
+                    attempts.append(pool)
+                    self.assertEqual(Path(worktree), self.fake_factory)
+                    self.assertEqual(stdin.read(), review_body)
+                    self.assertEqual(timeout, 900)
+                    self.assertEqual(pool_counts(cfg)[pool], 1)
+                    self.assertFalse(Path(result).exists())
+                    if pool != "agy":
+                        self.assertEqual(pool_counts(cfg)["agy"], 0)
+                    if (pool == "agy" and scenario != "initial_reject") or scenario == "second_timeout":
+                        Path(result).write_bytes(stale)
+                        timeouts.append(subprocess.TimeoutExpired(argv, timeout, output=stale))
+                        raise timeouts[-1]
+                    verdict = "approve" if scenario == "approve" else "reject"
+                    output = b"" if scenario == "stale" else json.dumps({"verdict": verdict, "notes": "Checked diff"}).encode()
+                    return subprocess.CompletedProcess(argv, 0, output, b"")
+
+                def review():
+                    return sr._default_review_repair_diff(
+                        cfg, self.store, self.fake_factory, prompt,
+                        worker_pool="codex", run_id="repair", item_id="item", quotas=quotas,
+                    )
+
+                with patch("factory.reviewer.subprocess.run", side_effect=invoke):
+                    if scenario in {"no_alternative", "second_timeout"}:
+                        with self.assertRaises(subprocess.TimeoutExpired) as raised:
+                            review()
+                        self.assertIs(raised.exception, timeouts[-1])
+                    elif scenario == "stale":
+                        with self.assertRaises(ValueError):
+                            review()
+                    elif scenario == "initial_reject":
+                        self.assertEqual(review(), ("reject", "Checked diff", "agy", "neon"))
+                    else:
+                        self.assertEqual(review(), (scenario, "Checked diff", "claude", "sonnet"))
+                if scenario != "initial_reject":
+                    self.assertFalse((self.root / "review_result_agy_self_repair_review.txt").exists())
+                self.assertEqual(attempts, ["agy"] if scenario in {"no_alternative", "initial_reject"} else ["agy", "claude"])
+                self.assertFalse(any(pool_counts(cfg).values()))
+                self.assertFalse(self.store.active_model_cooldowns())
+
+    def test_same_pool_failover_ignores_a_late_result_from_the_timed_out_launcher(self):
+        cfg = replace(
+            self.cfg, pools={"agy": PoolConfig("agy", max_slots=1)},
+            reviewer_commands={"agy": ("agy", "{result_path}")},
+        )
+        prompt = self.root / "review-prompt.md"
+        prompt.write_text("Review this repair")
+        attempted_paths = []
+        stale = b'{"verdict":"approve","notes":"Late reply from the timed-out reviewer"}'
+
+        def invoke(argv, **kwargs):
+            result = Path(argv[1])
+            attempted_paths.append(result)
+            if len(attempted_paths) == 1:
+                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+            attempted_paths[0].write_bytes(stale)
+            return subprocess.CompletedProcess(argv, 0, b'{"verdict":"reject","notes":"Missing test"}', b"")
+
+        with patch("factory.reviewer.subprocess.run", side_effect=invoke):
+            result = sr._default_review_repair_diff(
+                cfg, self.store, self.fake_factory, prompt, worker_pool="codex",
+                run_id="repair", item_id="item", quotas={"agy": PoolQuotaSnapshot("agy", 90, 4)},
+            )
+        self.assertEqual(result, ("reject", "Missing test", "agy", "carbon"))
+        first, alternate = attempted_paths
+        self.assertNotEqual(first, alternate)
+        self.assertEqual(pool_counts(cfg)["agy"], 0)
 
     def test_autonomous_split_item_enqueues_slices_and_rejects_language_escalation(self):
         self.store.upsert_item("big-item", "Big multi-layer feature", requires_spec=True)

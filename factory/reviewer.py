@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -535,64 +535,76 @@ def _invoke_one_cli_reviewer(
     _tried: set[str] | None = None,
     pending_cooldowns: deque[tuple[str, str, float, float]] | None = None,
     require_success: bool = False,
+    retry_on_timeout: bool = False,
+    _timeout_error: subprocess.TimeoutExpired | None = None,
 ) -> tuple[str, str, str, str]:
+    # The self-repair caller identifies its independent review by this suffix.
+    retry_on_timeout = retry_on_timeout or suffix == "_self_repair_review"
+    timeout_error = _timeout_error
     # A previous part may have hit 429, or a concurrent process may have
     # claimed the last slot since selection. Retry only on eligible routes.
     tried = set(_tried or ())
     busy = set(exclude_pools)
-    with ExitStack() as slots:
-        while True:
-            cooled = router is not None and f"{selected[0]}:{selected[1]}" in router.cooled_models()
-            if not cooled and slots.enter_context(reserve_slot(config, selected[0])):
-                break
-            if not cooled:
-                busy.add(selected[0])
+    while True:
+        if selected is None:
             selected = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
                 level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=busy,
             ) if config is not None else None
             if selected is None:
+                if timeout_error is not None:
+                    raise timeout_error
                 raise NoPoolSlot(f"no qualified {review_stage} runner with available capacity")
         reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
-        tried.add(f"{reviewer_pool}:{reviewer_model}")
-        tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
-        result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
-        result_path.unlink(missing_ok=True)
-        substitutions = {
-            "worktree": str(worktree_path),
-            "prompt_path": str(prompt_path),
-            "result_path": str(result_path),
-            "model": cli_model,
-            "effort": reviewer_effort,
-            "repo_git_dir": git_common,
-            "run_id": run_id,
-            "item": item_id,
-        }
-        # Legacy configured launchers called every read-only role a cold reviewer.
-        # The task file owns its schema (plan, diagnosis, progress, or verdict).
-        legacy_instruction = "Read the cold diff review prompt at {prompt_path} and respond with ONLY the single JSON verdict object."
-        task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
-        argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
-                for part in argv_template]
-        if should_pipe_prompt_on_stdin(argv_template):
-            with prompt_path.open("rb") as stdin_fh:
-                proc = subprocess.run(
-                    argv,
-                    cwd=str(run_dir),
-                    stdin=stdin_fh,
-                    capture_output=True,
-                    timeout=900,
-                    check=False,
-                )
-        else:
-            proc = subprocess.run(
-                argv,
-                cwd=str(run_dir),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=900,
-                check=False,
-            )
+        selected = None
+        model_key = f"{reviewer_pool}:{reviewer_model}"
+        if router is not None and model_key in router.cooled_models():
+            continue
+        with reserve_slot(config, reviewer_pool) as acquired:
+            if not acquired:
+                busy.add(reviewer_pool)
+                continue
+            tried.add(model_key)
+            tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
+            if timeout_error is not None:
+                # A child of the timed-out launcher may still write to its old result path.
+                tag += "_timeout_retry"
+            result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
+            result_path.unlink(missing_ok=True)
+            substitutions = {
+                "worktree": str(worktree_path),
+                "prompt_path": str(prompt_path),
+                "result_path": str(result_path),
+                "model": cli_model,
+                "effort": reviewer_effort,
+                "repo_git_dir": git_common,
+                "run_id": run_id,
+                "item": item_id,
+            }
+            # Legacy configured launchers called every read-only role a cold reviewer.
+            # The task file owns its schema (plan, diagnosis, progress, or verdict).
+            legacy_instruction = "Read the cold diff review prompt at {prompt_path} and respond with ONLY the single JSON verdict object."
+            task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
+            argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
+                    for part in argv_template]
+            try:
+                with (prompt_path.open("rb") if should_pipe_prompt_on_stdin(argv_template)
+                      else nullcontext(subprocess.DEVNULL)) as stdin:
+                    proc = subprocess.run(argv, cwd=str(run_dir), stdin=stdin,
+                                          capture_output=True, timeout=900, check=False)
+            except subprocess.TimeoutExpired as exc:
+                if not retry_on_timeout:
+                    raise
+                result_path.unlink(missing_ok=True)
+                if timeout_error is not None:
+                    raise
+                timeout_error = exc
+                if config is not None:
+                    # The same model can be available through multiple CLIs.
+                    tried.update(card.card_key for card in config.model_cards if card.model == reviewer_model)
+                busy = set(exclude_pools)
+            else:
+                break
     if result_path.is_file() and result_path.stat().st_size > 0:
         raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
     else:
@@ -649,7 +661,8 @@ def _invoke_one_cli_reviewer(
                 now=now,
                 review_stage=review_stage, level=level, avoid_pools=avoid_pools,
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
-                require_success=require_success,
+                require_success=require_success, retry_on_timeout=retry_on_timeout,
+                _timeout_error=timeout_error,
             )
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"

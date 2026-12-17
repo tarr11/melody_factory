@@ -29,6 +29,7 @@ from factory.flat_split import (
     install_slices, list_revisions, route, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
+from factory.pool_slots import pool_counts, reserve_slot
 from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
@@ -286,6 +287,63 @@ class RetrospectiveSplitTests(unittest.TestCase):
             detail=f"Replace {blocked} with independently reviewed patches, opaque IDs first.",
         )
         return children, base, rejected, event_id, review_id, ruling_id
+
+    def test_flat_review_timeout_reuses_pinned_plan_and_discards_partial_approval(self):
+        children, base, _, event, review, ruling = self.prepare_flat_replacement()
+        key = children[1], event, review, ruling
+        pools = {"agy": 90, "pi": 80, "claude": 70, "codex": 60}
+        cfg = replace(
+            self.cfg,
+            pools={pool: PoolConfig(pool, max_slots=1) for pool in pools},
+            reviewer_commands={
+                pool: (pool, "{model}", "{prompt_path}", "{worktree}", "{result_path}") for pool in pools
+            },
+        )
+        quotas = {pool: PoolQuotaSnapshot(pool, pct, 4) for pool, pct in pools.items()}
+        patches = [self.proposed_slice("opaque-ids", 2, 10_000), self.proposed_slice("remove-imports", 2, 10_000)]
+        for index, patch_spec in enumerate(patches, 1):
+            patch_spec["findings"] = [index]
+        draft = {"patches": patches, "final_tests": [{"package": "compiler", "harness": "lib", "name": "refs::resolve"}]}
+        attempts = []
+        run_git = subprocess.run
+
+        def invoke(argv, **kwargs):
+            if argv[0] not in pools:
+                return run_git(argv, **kwargs)
+            pool, _, prompt, checkout, result = argv
+            body = Path(prompt).read_bytes()
+            self.assertEqual(kwargs["timeout"], 900)
+            self.assertEqual(self.git("-C", checkout, "rev-parse", "HEAD"), base)
+            if Path(prompt).stem == "draft":
+                self.assertEqual(pool, "codex")
+                reply = draft
+            else:
+                receipt = re.search(rb"exact receipt ([a-f0-9]{64})", body)[1].decode()
+                reply = {"verdict": "approve", "receipt": receipt, "notes": "Checked both checkpoints."}
+                attempts.append((pool, prompt, checkout, body))
+                if pool == "agy":
+                    partial = json.dumps(dict(reply, notes="Approval from the timed-out reviewer.")).encode()
+                    Path(result).write_bytes(partial)
+                    raise subprocess.TimeoutExpired(argv, 900, output=partial)
+                self.assertEqual(pool, "codex")
+                self.assertEqual(pool_counts(cfg)["agy"], 0)
+                self.assertEqual(pool_counts(cfg)["codex"], 1)
+                self.assertFalse(Path(result).with_name("review_result_agy_review.txt").exists())
+            return subprocess.CompletedProcess(argv, 0, json.dumps(reply).encode(), b"")
+
+        # Pi exposes the same Gemini Carbon model. Claude has no free slot.
+        with reserve_slot(cfg, "claude") as held, patch("factory.reviewer.subprocess.run", side_effect=invoke):
+            self.assertTrue(held)
+            route(Dispatcher(cfg, self.store), *key, quotas=quotas, max_revisions=1)
+        self.assertEqual([attempt[0] for attempt in attempts], ["agy", "codex"])
+        self.assertEqual(attempts[0][1:], attempts[1][1:])
+        revision, = list_revisions(self.store, *key)
+        reply = json.loads(revision["review_json"])
+        self.assertEqual(reply["reviewer"], ["codex", "astra"])
+        self.assertEqual(reply["receipt"], revision["plan_digest"])
+        self.assertEqual(revision["notes"], "Checked both checkpoints.")
+        self.assertEqual(self.eligible(), ["opaque-ids"])
+        self.assertFalse(any(pool_counts(cfg).values()))
 
     def test_flat_replacement_claim_outlives_audit_guard_and_recovers_saved_draft(self):
         children, _, _, event_id, review_id, ruling_id = self.prepare_flat_replacement()

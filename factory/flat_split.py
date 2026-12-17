@@ -935,7 +935,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         run_dir=run_dir, prompt_path=prompt, worktree_path=checkout,
                         git_common=_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip(),
                         run_id=run_dir.name, item_id=item, suffix=f"_{label}", require_success=True,
-                        worker_pool=author_pool, review_stage=role,
+                        worker_pool=author_pool, review_stage=role, retry_on_timeout=bool(author_pool),
                     )
                     _verify_checkout(checkout, base)
                     reply, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
