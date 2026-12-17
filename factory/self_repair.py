@@ -63,6 +63,7 @@ CREATE INDEX IF NOT EXISTS self_repair_recoveries_status_idx ON self_repair_reco
 """
 
 RECOVERY_TIMEOUT_SEC = 1800.0
+SELF_REPAIR_WORKER_TIMEOUT_SEC = 2700
 
 
 def ensure_recovery_table(store: FactoryStore) -> None:
@@ -366,7 +367,7 @@ def _launch_repair_worker(config: FactoryConfig, worktree: Path, prompt_path: Pa
             "-",
         ]
         stdin_text = prompt_path.read_text(encoding="utf-8")
-        subprocess.run(cmd, input=stdin_text, env=clean_env, text=True, capture_output=True, timeout=900, check=True)
+        subprocess.run(cmd, input=stdin_text, env=clean_env, text=True, capture_output=True, timeout=SELF_REPAIR_WORKER_TIMEOUT_SEC, check=True)
     elif pool == "claude":
         claude_bin = shutil.which("claude") or "claude"
         cmd = bwrap_prefix + [
@@ -379,7 +380,7 @@ def _launch_repair_worker(config: FactoryConfig, worktree: Path, prompt_path: Pa
             "--effort", effort,
             "--add-dir", str(factory_git_dir),
         ]
-        subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=900, check=True)
+        subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=SELF_REPAIR_WORKER_TIMEOUT_SEC, check=True)
     else:
         raise RuntimeError(f"Unsupported pool for self-repair worker: {pool}")
 
