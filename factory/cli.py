@@ -14,6 +14,7 @@ import time
 from .bandit import MELODY_CLASS_STAGE, normalize_melody_class
 from .config import load_config
 from .dispatcher import Dispatcher, FactoryRepairPromoted, _default_is_pgid_alive
+from .pool_slots import saturated_pools
 from .quota import collect_live_quotas
 from .spec import validate_acceptance_spec
 from .state import FactoryStore, dispatch_lock, read_proc_start_ticks
@@ -435,7 +436,10 @@ def main(argv: list[str] | None = None) -> int:
                 if args.task_class == "factory_repair":
                     from .self_repair import REPAIR_WORKER_POOLS
                     allowed = set(REPAIR_WORKER_POOLS)
-                choice = dispatcher.router.choose(args.task_class, quotas, allowed_pools=allowed, blockers=blockers)
+                choice = dispatcher.router.choose(
+                    args.task_class, quotas, allowed_pools=allowed,
+                    saturated_pools=saturated_pools(cfg), blockers=blockers,
+                )
             if choice is None:
                 raise ValueError("No eligible model — " + ", ".join(sorted(blockers)))
             arm = choice.arm

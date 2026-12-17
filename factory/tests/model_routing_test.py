@@ -1,11 +1,14 @@
 """Route selection using real card defaults, isolated SQLite state and stubbed CLIs."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +16,7 @@ from factory.bandit import ArmSpec, BanditRouter, PoolQuotaSnapshot, STRONGEST
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
+from factory.pool_slots import pool_counts, reserve_slot
 from factory.quota import probe_pool_quota
 from factory.reviewer import _invoke_one_cli_reviewer, select_cross_vendor_reviewer
 from factory.state import FactoryStore
@@ -127,6 +131,71 @@ class ModelRoutingTests(unittest.TestCase):
         self.assertIsNone(select_cross_vendor_reviewer(
             self.cfg, "codex", router=router, quotas=self.quotas, level=STRONGEST,
         ))
+
+    def test_concurrent_parts_cannot_oversubscribe_and_release_on_failure(self):
+        barrier = threading.Barrier(4, timeout=5)
+
+        def part(_):
+            with reserve_slot(self.cfg, "agy") as acquired:
+                barrier.wait()
+                return acquired
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(sum(workers.map(part, range(4))), 1)
+        self.assertEqual(pool_counts(self.cfg)["agy"], 0)
+        selected = select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas)
+        prompt = self.root / "review"
+        prompt.write_text("Check this part")
+        with patch("factory.reviewer.subprocess.run", side_effect=OSError("bad launcher")):
+            with self.assertRaisesRegex(OSError, "bad launcher"):
+                _invoke_one_cli_reviewer(
+                    selected=selected, config=self.cfg, run_dir=self.root, prompt_path=prompt,
+                    worktree_path=self.root, git_common=str(self.root), run_id="test", item_id="slice",
+                )
+        self.assertEqual(pool_counts(self.cfg)["agy"], 0)
+
+    def test_background_claim_blocks_worker_and_reviewer_until_process_exit(self):
+        selected = select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas)
+        self.assertEqual(selected[0], "agy")
+        child = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from factory.config import FactoryConfig, PoolConfig\n"
+            "from factory.pool_slots import reserve_slot\n"
+            "cfg = FactoryConfig(Path(sys.argv[1]), Path('.'), Path('.'), "
+            "pools={'agy': PoolConfig('agy', max_slots=1)})\n"
+            "with reserve_slot(cfg, 'agy') as claimed:\n"
+            "    print(claimed, flush=True)\n"
+            "    sys.stdin.readline()\n"
+            "    os._exit(0)\n"
+        )
+        with subprocess.Popen([sys.executable, "-B", "-c", child, str(self.cfg.state_db_path)],
+                              cwd=Path(__file__).resolve().parents[2], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "True")
+                busy = Dispatcher(self.cfg, self.store)
+                self.assertEqual(busy.worker_choice(self.row, self.quotas).arm.pool, "codex")
+                # The role was selected before the other process acquired capacity.
+                prompt = self.root / "review"
+                prompt.write_text("Review")
+                ok = subprocess.CompletedProcess([], 0, b'{"verdict":"approve"}', b"")
+                with patch("factory.reviewer.subprocess.run", return_value=ok) as run:
+                    result = _invoke_one_cli_reviewer(
+                        selected=selected, config=self.cfg, router=self.dispatcher.router,
+                        worker_pool="codex", quotas=self.quotas, run_dir=self.root, prompt_path=prompt,
+                        worktree_path=self.root, git_common=str(self.root), run_id="test", item_id="slice",
+                    )
+                    self.assertEqual((result[0], run.call_args.args[0][0]), ("codex", "codex"))
+                with reserve_slot(self.cfg, "codex") as acquired:
+                    self.assertTrue(acquired)
+                    self.assertIsNone(select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas))
+                    self.assertIsNone(Dispatcher(self.cfg, self.store).worker_choice(self.row, self.quotas))
+            finally:
+                proc.communicate("\n", timeout=5)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(busy.worker_choice(self.row, self.quotas).arm.pool, "agy")
+        self.assertEqual(select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas)[0], "agy")
 
     def test_preview_and_status_explain_unavailable_capacity_without_dispatch(self):
         path = self.root / "config.json"

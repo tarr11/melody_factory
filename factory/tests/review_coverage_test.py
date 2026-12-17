@@ -298,6 +298,34 @@ class ReviewCoverageTests(unittest.TestCase):
                 reviewer_fn=_part_reviewer(calls, attest))
         return outcome, store, calls, raw
 
+    def test_single_slot_cli_reviews_all_omitted_parts_serially(self):
+        import sys
+        from factory.config import PoolConfig
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, base, head, raw = _long_candidate(root)
+            stub = root / "reviewer.py"
+            stub.write_text(
+                "import json, re, sys\n"
+                f"receipt = re.search({RECEIPT_RE.pattern!r}, sys.stdin.read())\n"
+                "print(json.dumps(dict(verdict='approve', notes='checked', "
+                "reviewed_part=receipt[1] if receipt else '')))\n"
+            )
+            cfg = FactoryConfig(root / 'state.db', root / 'wts', root / 'gaps', repo_root=repo,
+                                pools={"agy": PoolConfig("agy", max_slots=1)},
+                                reviewer_commands={"agy": (sys.executable, str(stub))})
+            store = FactoryStore(cfg.state_db_path)
+            self.addCleanup(store.close)
+            store.upsert_item('s1', 'S1', requires_spec=False)
+            store.record_run_start(run_id="test", item="s1", worktree_slug="repo", round_number=1,
+                                   arm_key="standard:astra:high:codex", pool="codex", pid=10, pgid=10, base_sha=base)
+            with patch('factory.reviewer.MAX_REVIEW_DIFF_CHARS', 800):
+                outcome = review_completed_run(config=cfg, store=store, run_id="test", item=store.get_item("s1"),
+                    base_sha=base, head_sha=head, worktree_path=repo, worker_pool="codex")
+            self.assertTrue(outcome.approved, outcome.notes)
+            self.assertGreaterEqual(len(store.list_reviews(item='s1')), 5)
+            self.assertIn("raw patch parts", outcome.notes)
+
     def test_omitted_receipt_is_reasked_once_and_every_part_is_reviewed(self):
         for first in (OMIT, 'wrong'):
             with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:

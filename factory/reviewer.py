@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
@@ -38,6 +38,7 @@ from .chair import (
     select_chair_reviewer,
 )
 from .config import FactoryConfig
+from .pool_slots import NoPoolSlot, pool_counts, reserve_slot, saturated_pools
 from .prompts import MAX_REVIEW_DIFF_CHARS, REVIEW_PART_CHARS, render_prompt, review_diff_context
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
@@ -477,6 +478,7 @@ def select_cross_vendor_reviewer(
     router = router or BanditRouter(config.arms)
     choice = router.choose(
         review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
+        saturated_pools=saturated_pools(config),
         exclude_pools=exclude_pools, tried=tried,
         avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
     )
@@ -534,55 +536,63 @@ def _invoke_one_cli_reviewer(
     pending_cooldowns: deque[tuple[str, str, float, float]] | None = None,
     require_success: bool = False,
 ) -> tuple[str, str, str, str]:
-    # A multipart review may reuse a choice made before a previous part hit 429.
-    tried = set(_tried) if _tried is not None else set()
-    if config is not None and router is not None and f"{selected[0]}:{selected[1]}" in router.cooled_models():
-        selected = select_cross_vendor_reviewer(
-            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
-            level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=exclude_pools,
-        )
-        if selected is None:
-            raise RuntimeError(f"no qualified {review_stage} runner with available capacity")
-    reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
-    tried.add(f"{reviewer_pool}:{reviewer_model}")
-    tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
-    result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
-    result_path.unlink(missing_ok=True)
-    substitutions = {
-        "worktree": str(worktree_path),
-        "prompt_path": str(prompt_path),
-        "result_path": str(result_path),
-        "model": cli_model,
-        "effort": reviewer_effort,
-        "repo_git_dir": git_common,
-        "run_id": run_id,
-        "item": item_id,
-    }
-    # Legacy configured launchers called every read-only role a cold reviewer.
-    # The task file owns its schema (plan, diagnosis, progress, or verdict).
-    legacy_instruction = "Read the cold diff review prompt at {prompt_path} and respond with ONLY the single JSON verdict object."
-    task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
-    argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
-            for part in argv_template]
-    if should_pipe_prompt_on_stdin(argv_template):
-        with prompt_path.open("rb") as stdin_fh:
+    # A previous part may have hit 429, or a concurrent process may have
+    # claimed the last slot since selection. Retry only on eligible routes.
+    tried = set(_tried or ())
+    busy = set(exclude_pools)
+    with ExitStack() as slots:
+        while True:
+            cooled = router is not None and f"{selected[0]}:{selected[1]}" in router.cooled_models()
+            if not cooled and slots.enter_context(reserve_slot(config, selected[0])):
+                break
+            if not cooled:
+                busy.add(selected[0])
+            selected = select_cross_vendor_reviewer(
+                config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+                level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=busy,
+            ) if config is not None else None
+            if selected is None:
+                raise NoPoolSlot(f"no qualified {review_stage} runner with available capacity")
+        reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+        tried.add(f"{reviewer_pool}:{reviewer_model}")
+        tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
+        result_path = run_dir / (f"review_result{tag}.txt" if tag else "review_result.txt")
+        result_path.unlink(missing_ok=True)
+        substitutions = {
+            "worktree": str(worktree_path),
+            "prompt_path": str(prompt_path),
+            "result_path": str(result_path),
+            "model": cli_model,
+            "effort": reviewer_effort,
+            "repo_git_dir": git_common,
+            "run_id": run_id,
+            "item": item_id,
+        }
+        # Legacy configured launchers called every read-only role a cold reviewer.
+        # The task file owns its schema (plan, diagnosis, progress, or verdict).
+        legacy_instruction = "Read the cold diff review prompt at {prompt_path} and respond with ONLY the single JSON verdict object."
+        task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
+        argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
+                for part in argv_template]
+        if should_pipe_prompt_on_stdin(argv_template):
+            with prompt_path.open("rb") as stdin_fh:
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(run_dir),
+                    stdin=stdin_fh,
+                    capture_output=True,
+                    timeout=900,
+                    check=False,
+                )
+        else:
             proc = subprocess.run(
                 argv,
                 cwd=str(run_dir),
-                stdin=stdin_fh,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=900,
                 check=False,
             )
-    else:
-        proc = subprocess.run(
-            argv,
-            cwd=str(run_dir),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=900,
-            check=False,
-        )
     if result_path.is_file() and result_path.stat().st_size > 0:
         raw_reply = result_path.read_text(encoding="utf-8", errors="replace")
     else:
@@ -2004,7 +2014,11 @@ def review_completed_run(
 
         part_diff = unified_diff if split_slice else rename_compacted
         parts = list(enumerate(_review_parts(part_diff, min(REVIEW_PART_CHARS, MAX_REVIEW_DIFF_CHARS)), 1))
-        batch_size = 4 if reviewer_fn is None else 1
+        batch_size = 1
+        if reviewer_fn is None:
+            pool = part_reviewer[0]
+            limit = config.pools[pool].max_slots if pool in config.pools else 4
+            batch_size = max(1, min(4, limit - pool_counts(config)[pool]))
 
         def _eval_part(
             index: int, offset: int, location: str, body: str,

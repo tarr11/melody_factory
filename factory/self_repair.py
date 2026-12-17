@@ -22,6 +22,7 @@ from typing import Any
 
 from .bandit import ArmSpec, parse_429_cooldown_seconds
 from .config import FactoryConfig
+from .pool_slots import reserve_slot
 from .development_plans import obj as extract_json_obj
 from .state import FactoryStore
 
@@ -308,13 +309,18 @@ def _default_run_repair_worker(
     dispatcher = Dispatcher(config, store)
     live_quotas = quotas if quotas is not None else collect_live_quotas(config, store)
     base = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True)
+    allowed = set(REPAIR_WORKER_POOLS)
     while True:
         arm = dispatcher.router.select_arm(
-            "factory_repair", live_quotas, allowed_pools=REPAIR_WORKER_POOLS,
+            "factory_repair", live_quotas, allowed_pools=allowed,
         ).arm
         try:
-            _launch_repair_worker(config, worktree, prompt_path, arm)
-            return arm.pool, arm.model
+            with reserve_slot(config, arm.pool) as acquired:
+                if not acquired:
+                    allowed.discard(arm.pool)
+                    continue
+                _launch_repair_worker(config, worktree, prompt_path, arm)
+                return arm.pool, arm.model
         except subprocess.CalledProcessError as exc:
             cooldown = parse_429_cooldown_seconds(f"{exc.stdout}\n{exc.stderr}")
             if cooldown is None:

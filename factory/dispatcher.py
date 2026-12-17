@@ -39,6 +39,7 @@ from .metrics import (
     touches_process_surface,
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
+from .pool_slots import NoPoolSlot, pool_counts, reserve_slot, saturated_pools
 from .quota import collect_live_quotas
 from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, slice_scope_context
 from .spec import render_role_packet, validate_acceptance_spec
@@ -151,7 +152,6 @@ class Dispatcher:
         if not self._custom_router:
             # Load the historical ledger for reports. Choices use configured cards only.
             self.router.hydrate_from_live_rows(self.store.query_live_arm_stats())
-        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns())
         self.metrics = metrics or MetricsLedger(
             first_pass_min=config.first_pass_budget_min,
@@ -248,24 +248,6 @@ class Dispatcher:
 
     # --- Eligible Selection & Dispatch ---
 
-    def _active_pool_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for r in self.store.list_active_runs():
-            # A completed worker awaiting review no longer occupies its slot.
-            if (self.config.effective_runs_dir / r["run_id"] / "exit.json").is_file():
-                continue
-            p = str(r.get("pool") or "")
-            if p:
-                counts[p] = counts.get(p, 0) + 1
-        return counts
-
-    def _saturated_pools(self, active_by_pool: dict[str, int]) -> set[str]:
-        return {
-            pid
-            for pid, pcfg in self.config.pools.items()
-            if active_by_pool.get(pid, 0) >= pcfg.max_slots
-        }
-
     def worker_choice(
         self, row: WorkItemRow, quotas: dict[str, PoolQuotaSnapshot], *,
         saturated: set[str] | None = None, avoid_arms: set[str] | None = None,
@@ -275,7 +257,8 @@ class Dispatcher:
         return self.router.choose(
             row.task_class, quotas, level=row.routing_level,
             allowed_pools=self.config.runner_pools(review=False) if self.config.worker_commands else None,
-            exclude_pools=saturated or set(), avoid_arm_keys=avoid_arms, blockers=blockers,
+            saturated_pools=saturated if saturated is not None else saturated_pools(self.config),
+            avoid_arm_keys=avoid_arms, blockers=blockers,
         )
 
     @staticmethod
@@ -343,8 +326,7 @@ class Dispatcher:
         if available_slots == 0:
             return []
 
-        sim_pool_counts = self._active_pool_counts()
-        self.router.saturated_pools = self._saturated_pools(sim_pool_counts)
+        sim_pool_counts = pool_counts(self.config)
         all_by_id = {it.item: it for it in self.store.list_items()}
         if sleep_state == "sleeping":
             from .sleep_mode import SLEEP_GROUP_ID
@@ -385,7 +367,7 @@ class Dispatcher:
             if row.pipeline_stage != "design" and row.requires_spec and not row.spec_approved_by:
                 continue
 
-            saturated = self._saturated_pools(sim_pool_counts)
+            saturated = saturated_pools(self.config, sim_pool_counts)
             choice = self.worker_choice(row, quotas, saturated=saturated)
             if choice is None:
                 continue
@@ -576,11 +558,28 @@ class Dispatcher:
                     f"--- END PREREQUISITE DESIGN REFERENCE: {dependency} ---\n"
                 )
 
-        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
-        routing = self.worker_choice(row, quotas, saturated=set(extra_exclude_pools or ()),
-                                     avoid_arms=set(extra_avoid_arm_keys or ()))
-        if routing is None:
-            raise RuntimeError(f"no eligible worker with available capacity for {row.task_class!r}")
+        excluded = saturated_pools(self.config) | set(extra_exclude_pools or ())
+        while True:
+            routing = self.worker_choice(row, quotas, saturated=excluded,
+                                         avoid_arms=set(extra_avoid_arm_keys or ()))
+            if routing is None:
+                raise NoPoolSlot(f"no eligible worker with available capacity for {row.task_class!r}")
+            with reserve_slot(self.config, routing.arm.pool) as acquired:
+                if acquired:
+                    return self._launch_worker(
+                        row, routing, quotas, base_sha, slug, next_round, worker_packet, launcher, cmd_builder, now,
+                    )
+                excluded.add(routing.arm.pool)
+
+    def _launch_worker(
+        self, row: WorkItemRow, routing: RoutingChoice, quotas: dict[str, PoolQuotaSnapshot],
+        base_sha: str, slug: str, next_round: int, worker_packet: str,
+        launcher: Callable[[list[str], Path, str], tuple[int, int]] | None,
+        cmd_builder: Callable[[WorkItemRow, RoutingChoice, Path], list[str]] | None,
+        now: float | None,
+    ) -> DispatchedRun:
+        item_id = row.item
+        worktree_path = self.config.worktrees_root / slug
         run_id = f"run-{slug}-r{next_round}-{uuid.uuid4().hex[:8]}"
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
@@ -831,7 +830,7 @@ class Dispatcher:
             item_base = self.resolve_item_base_sha(row, all_by_id, default_base)
             if item_base is None:
                 continue
-            saturated = self._saturated_pools(self._active_pool_counts())
+            saturated = saturated_pools(self.config)
             if self.worker_choice(row, quotas, saturated=saturated) is None:
                 continue
             try:
@@ -841,6 +840,8 @@ class Dispatcher:
                     quotas=quotas,
                     now=now,
                 )
+            except NoPoolSlot:
+                continue
             except StaleConfigurationError:
                 break  # Next tick reloads config; this is not an item failure or a round.
             dispatched_ids.append(run.run_id)
@@ -885,7 +886,7 @@ class Dispatcher:
         if not healthy_pools:
             return []
 
-        saturated = self._saturated_pools(self._active_pool_counts())
+        saturated = saturated_pools(self.config)
         dispatched: list[str] = []
         for item_id, item_runs in runs_by_item.items():
             if len(item_runs) != 1:
@@ -1057,7 +1058,6 @@ class Dispatcher:
         reconcile_gap_prerequisites(self.store, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
-        self.router.saturated_pools = self._saturated_pools(self._active_pool_counts())
         self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))
         if quotas is None and self.config.worker_commands:
             ensure_fresh_host_samples(self.config, self.store, min_interval_sec=60.0, now=now)

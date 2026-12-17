@@ -36,6 +36,7 @@ from .config import FactoryConfig
 from .bandit import PoolQuotaSnapshot
 from .dispatcher import Dispatcher
 from . import push
+from .pool_slots import saturated_pools
 from .quota import collect_live_quotas, load_persisted_quotas
 from .state import FactoryStore, is_landing_capacity_notice
 from .web_builds import build_builds_payload, render_builds_tab
@@ -628,13 +629,14 @@ def build_status_payload(config: FactoryConfig, store: FactoryStore, *, learning
     if not pool_quotas:
         pool_quotas = {pid: asdict(s) for pid, s in collect_live_quotas(config, None).items()}
     snapshots = {pool: PoolQuotaSnapshot(**values) for pool, values in pool_quotas.items()}
+    saturated = saturated_pools(config)
     for entry in inbox.get("queued_or_paused", []):
         if entry["status"] != "queued" or entry.get("waiting_on"):
             continue
         blockers: set[str] = set()
         if not config.worker_commands:
             entry["routing_blocker"] = "No worker commands configured."
-        elif disp.worker_choice(rows[entry["item"]], snapshots, blockers=blockers) is None:
+        elif disp.worker_choice(rows[entry["item"]], snapshots, saturated=saturated, blockers=blockers) is None:
             entry["routing_blocker"] = "Waiting for a worker. " + ", ".join(sorted(blockers)) + "."
     raw_duty = store.get_flag("last_duty_audit_json", "")
     duty_audit: dict[str, Any] | None = None
