@@ -210,8 +210,9 @@ def build_duty_prompt(config: FactoryConfig, *, trigger_reason: str) -> str:
         "use action=route_flat_replacement with item, event_id, review_id and ruling_id. "
         "Use the decision event, the slice's current rejected candidate review, and the matching Chair "
         "ruling with upheld findings. Factory drafts and independently reviews the flat plan before "
-        "queuing patches at the same split depth. Include inbox decisions resolved by "
-        "duty_self_repair_landed when the code repair landed but the replacement still has no plan. "
+        "queuing patches at the same split depth. Use the same action for a paused patch in an installed flat plan. "
+        "Factory reviews the audit, ownership and diagnostics scopes in order and resumes that patch as one candidate. "
+        "Include inbox decisions resolved by duty_self_repair_landed when recovery is still outstanding. "
         "Keep the existing pause if those pins are unavailable.\n"
     )
     deferred = str(config.deferred_failed_file) if config.deferred_failed_file else "(none)"

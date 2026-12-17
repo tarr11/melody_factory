@@ -1,7 +1,8 @@
-"""Reviewed replacement plans for a paused slice at the existing split depth."""
+"""Reviewed replacement plans and patch revisions at the existing split depth."""
 
 from collections import Counter
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -18,9 +19,10 @@ from .reviewer import (
 )
 from .retrospective_split import (
     MIN_FLAT_REPLACEMENT_PATCHES,
-    COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, execute_split_item, get_split,
+    COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, dispatch_base, execute_split_item,
+    get_slice, get_split,
 )
-from .spec import validate_acceptance_spec, verify_untouched_spec
+from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouched_spec
 from .split_review_cargo import WORKSPACE_CHECK, missing_test_cases, required_cargo_checks
 from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks
 from .usage import unwrap_cli_output_and_usage
@@ -33,7 +35,45 @@ def _row(store, sql, value):
     return dict(row)
 
 
+def _installed_patch_pins(store, target, outer, installed):
+    owner = store.get_item(installed["target"])
+    held = get_split(store, installed["target"])
+    plan, approval = (json.loads(installed[key]) for key in ("payload_json", "review_json"))
+    pins = plan["pins"]
+    parts = plan["patches"]
+    index = installed["position"]
+    order = [part["item"] for part in parts]
+    predecessor = order[index - 1:index] if index > 0 else []
+    recorded = store._conn.execute(
+        "SELECT item, position FROM flat_split_patches WHERE target=? ORDER BY position", (installed["target"],),
+    ).fetchall()
+    if (not owner or not held or held["completion_review_json"] or owner.status != "paused_escalated"
+            or owner.park_reason != COMPLETION_HOLD or held["spec_sha"] != pins["slice_spec"]
+            or (pins["item"], pins["outer_item"], pins["event"]) != (owner.item, outer.item, installed["source_event"])
+            or not seals_current(store, owner.item) or held["source_event"] != pins["event"]
+            or held["rejected_head"] != pins["rejected_head"] or approval.get("verdict") != "approve"
+            or approval.get("receipt") != digest(plan) or not _normalize_review_notes(approval.get("notes"))
+            or [tuple(row) for row in recorded] != list(zip(order, range(len(order))))
+            or not 0 <= index < len(parts) or order[index] != target.item
+            or compute_spec_sha256(parts[index]["spec_text"]) != target.spec_sha256
+            or target.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *predecessor]))
+            or owner.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *order]))):
+        raise ValueError("Flat patch revision requires its current installed plan receipt, order and held seals")
+    from .reviewed_handoffs import admission_allowed
+    if (target.pipeline_stage != "build" or target.atomic_group or get_split(store, target.item)
+            or (not target.on_milestone and target.round_count >= target.max_rounds)
+            or not admission_allowed(store, target.item, landing=False)
+            or store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (target.item,)).fetchone()
+            or store._conn.execute("SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')",
+                                   (target.item,)).fetchone()):
+        raise ValueError("Flat patch revision requires an idle, admissible patch with a build round available")
+    return {"target": owner.item, "position": index, "receipt": approval["receipt"],
+            "target_spec": owner.spec_sha256, "approval": digest(approval), "paused_at": target.updated_at}
+
+
 def _pins(store, item, event_id, review_id, ruling_id):
+    if store._conn.execute("SELECT 1 FROM flat_split_patch_revisions WHERE event_id=?", (event_id,)).fetchone():
+        raise ValueError("This flat patch revision is already installed")
     target = store.get_item(item)
     slot = _row(store, "SELECT * FROM retrospective_slices WHERE item=?", item)
     outer = store.get_item(slot["parent"])
@@ -43,9 +83,8 @@ def _pins(store, item, event_id, review_id, ruling_id):
             or split["completion_review_json"] or target.spec_sha256 != slot["spec_sha"]
             or outer.spec_sha256 != split["spec_sha"]
             or not all(row.spec_approved_by and row.spec_text for row in (target, outer))
-            or list(target.depends_on) != json.loads(slot["depends_on_json"])
-            or store._conn.execute("SELECT 1 FROM flat_split_patches WHERE item=?", (item,)).fetchone()):
-        raise ValueError("Flat replacement requires a paused original slice and current parent and slice seals")
+            or list(target.depends_on) != json.loads(slot["depends_on_json"])):
+        raise ValueError("Flat replacement requires a paused slice and current parent and slice seals")
     for row in (target, outer):
         verify_untouched_spec(row.spec_sha256, row.spec_text)
 
@@ -75,39 +114,136 @@ def _pins(store, item, event_id, review_id, ruling_id):
     findings = json.loads(ruling["upheld_json"])
     if not findings:
         raise ValueError("A flat replacement requires upheld findings")
-    return {
+    pins = {
         "item": item, "outer_item": outer.item, "outer_spec": outer.spec_sha256, "slice_spec": target.spec_sha256,
         "prerequisites": list(target.depends_on), "event": event_id, "review": review_id, "ruling": ruling_id,
         "evidence": digest([event, review, ruling]), "rejected_head": head,
         "rejected_base": review["review_base_sha"], "finding_count": len(findings),
     }
+    installed = store._conn.execute(
+        "SELECT f.position, f.target, p.* FROM flat_split_patches f JOIN flat_split_plans p ON p.item=f.target "
+        "WHERE f.item=?", (item,),
+    ).fetchone()
+    if installed:
+        if store._conn.execute(
+            "SELECT 1 FROM flat_split_patch_revisions WHERE item=? AND rejected_head=?", (item, head),
+        ).fetchone():
+            raise ValueError("A flat patch revision for this rejected head is already installed")
+        if (review["stage"] != "diff_review" or event["created_at"] < max(review["created_at"], ruling["created_at"])
+                or not re.fullmatch(r"[a-f0-9]{64}", review["diff_sha256"] or "")
+                or store._conn.execute("SELECT 1 FROM flat_split_plans WHERE source_event=?", (event_id,)).fetchone()):
+            raise ValueError("Flat patch revision requires a current decision for the rejected diff")
+        pins["installed_patch"] = _installed_patch_pins(store, target, outer, installed)
+        pins["rejected_diff"] = review["diff_sha256"]
+        pins["upheld"] = findings
+    return pins
 
 
 def _plan_choices(patches, finding_count):
     if not isinstance(patches, list) or len(patches) < MIN_FLAT_REPLACEMENT_PATCHES:
         raise ValueError(f"A flat replacement requires at least {MIN_FLAT_REPLACEMENT_PATCHES} ordered patches")
-    warnings = []
-    assigned = set()
     for patch in patches:
         if (not isinstance(patch, dict)
                 or any(not isinstance(patch.get(key), str) or not patch[key].strip()
                        for key in ("item", "title", "spec_text"))
                 or not isinstance(patch.get("scope"), dict)):
             raise ValueError("Each replacement patch needs an identity, spec and scope map")
-        _, oversized, rationale = _assess_slice_scope(patch["item"], patch["scope"])
+    return _scope_choices(((patch["item"], patch) for patch in patches), finding_count, allow_empty=False)
+
+
+def _scope_choices(parts, finding_count, *, allow_empty):
+    warnings = []
+    assigned = set()
+    for name, part in parts:
+        _, oversized, rationale = _assess_slice_scope(name, part.get("scope"))
         if oversized:
-            warnings.append(f"Advisory for {patch['item']}: {oversized}. {rationale}")
-        for path in patch["scope"]["changed_paths"]:
+            warnings.append(f"Advisory for {name}: {oversized}. {rationale}")
+        for path in part["scope"]["changed_paths"]:
             if path.strip() != path or PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts:
                 raise ValueError(f"Invalid repository path {path!r}")
-        findings = patch.get("findings")
-        if (not isinstance(findings, list) or not findings or any(
+        findings = part.get("findings")
+        if (not isinstance(findings, list) or (not findings and not allow_empty) or any(
                 type(index) is not int or not 1 <= index <= finding_count for index in findings)):
-            raise ValueError("Each replacement patch must identify the upheld findings it addresses")
+            raise ValueError("Each scope must identify the upheld findings it addresses")
         assigned.update(findings)
     if assigned != set(range(1, finding_count + 1)):
         raise ValueError("The patches must cover every upheld finding")
     return warnings
+
+
+_PATCH_SCOPES = {
+    "audit": "Trace the complete production dependency and import audit, including indirect edges, exclusions and negative cases.",
+    "ownership": "Verify the sealed ownership and call paths, including affected finalization entry points and their callers.",
+    "diagnostics": "Verify failure and diagnostic behavior, including boundary cases and exact regression tests.",
+}
+
+
+def _patch_choices(scopes, finding_count):
+    if (not isinstance(scopes, list) or any(
+            not isinstance(part, dict) or set(part) != {"kind", "scope", "findings", "acceptance"}
+            or not isinstance(part["acceptance"], str) or not part["acceptance"].strip() for part in scopes)
+            or [part["kind"] for part in scopes] != list(_PATCH_SCOPES)):
+        raise ValueError("A flat patch revision requires ordered audit, ownership and diagnostics scopes with acceptance evidence")
+    return _scope_choices(((part["kind"], part) for part in scopes), finding_count, allow_empty=True)
+
+
+def _scope_receipt(receipt, kind):
+    return digest({"revision": receipt, "scope": kind})
+
+
+def _install_patch_revision(store, repo, payload, review):
+    pins = payload["pins"]
+    if not pins.get("installed_patch"):
+        raise ValueError("Flat patch revision requires installed patch evidence")
+    item, event = pins["item"], pins["event"]
+    receipt = digest(payload)
+    approvals = review.get("scopes")
+    if (review.get("verdict") != "approve" or review.get("receipt") != receipt
+            or not isinstance(approvals, list) or len(approvals) != len(_PATCH_SCOPES)
+            or any(not isinstance(entry, dict) or entry.get("kind") != kind
+                   or _classify_review(entry, _scope_receipt(receipt, kind))[0] != "approve"
+                   or not isinstance(entry.get("reviewer"), list) or len(entry["reviewer"]) != 2
+                   or not all(isinstance(value, str) and value.strip() for value in entry["reviewer"])
+                   for kind, entry in zip(_PATCH_SCOPES, approvals))):
+        raise ValueError("Each ordered patch scope requires independent approval of its exact receipt")
+    _patch_choices(payload.get("scopes"), pins["finding_count"])
+    _focused_commands(payload.get("final_tests"))
+    ts = time.time()
+    payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
+    with store.review_application():
+        approved = store._conn.execute(
+            "SELECT 1 FROM flat_split_revisions WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? "
+            "AND plan_digest=? AND verdict='approve' AND payload_json=? AND review_json=?",
+            (item, event, pins["review"], pins["ruling"], receipt, payload_json, review_json),
+        ).fetchone()
+        if not approved:
+            raise ValueError("Flat patch revision approval is missing from the reviewed revision history")
+        if (pins != _pins(store, item, event, pins["review"], pins["ruling"])
+                or payload["base"] != dispatch_base(store, repo, get_slice(store, item))):
+            raise ValueError("Flat patch revision evidence or required base changed during review")
+        _protect_recovery(repo, pins["rejected_head"])
+        store._conn.execute(
+            "INSERT INTO flat_split_patch_revisions VALUES (?,?,?,?,?,?)",
+            (event, item, pins["rejected_head"], payload_json, review_json, ts),
+        )
+        store.update_item_state(item, status="queued", consecutive_failures=0, last_failure_sig=None,
+                                diagnosis_note=f"Reviewed flat patch revision {receipt} for inbox #{event}",
+                                park_reason=None, branch_ref=None, head_sha=None, review_verdict=None,
+                                review_reason=None, now=ts)
+        store.resolve_inbox_event(event, f"Reviewed flat patch revision scheduled: {item}", now=ts)
+    return [item]
+
+
+def _protect_recovery(repo, head):
+    subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/factory/recovery/{head}", head],
+                   check=True, capture_output=True)
+
+
+def _patch_revisions(store, target, *, item=None):
+    return [json.loads(row[0]) for row in store._conn.execute(
+        "SELECT r.payload_json FROM flat_split_patch_revisions r JOIN flat_split_patches f ON r.item=f.item "
+        "WHERE f.target=? AND (? IS NULL OR r.item=?) ORDER BY r.installed_at, r.event_id", (target, item, item),
+    )]
 
 
 def _focused_commands(tests):
@@ -134,9 +270,21 @@ def install_slices(patches):
     } for patch in patches]
 
 
+def _validate_patch_specs(parent, patches, event_id):
+    parent_langs = set(parent.allowed_languages or ())
+    for patch in patches:
+        spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
+        if spec.item != patch["item"]:
+            raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
+        if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
+            raise ValueError(f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}")
+
+
 def validate_install(store, payload, review):
     pins = payload["pins"]
     item = pins["item"]
+    if store._conn.execute("SELECT 1 FROM flat_split_patches WHERE item=?", (item,)).fetchone():
+        raise ValueError("An installed flat patch cannot be replaced; use a reviewed patch revision")
     if (review.get("verdict") != "approve" or review.get("receipt") != digest(payload)
             or not isinstance(review.get("notes"), str) or not review["notes"].strip()):
         raise ValueError("Independent approval must attest to the exact replacement plan")
@@ -181,6 +329,7 @@ def patch_context(store, item):
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])
     findings = json.loads(ruling["upheld_json"])
     outer = store.get_item(pins["outer_item"])
+    revisions = _patch_revisions(store, pins["item"], item=item)
     return (
         f"\nReviewed flat replacement for {pins['item']}, inbox #{pins['event']}, ruling #{pins['ruling']}. "
         f"Rejected commit {pins['rejected_head']} is recovery evidence. Build from the assigned base.\n"
@@ -192,13 +341,38 @@ def patch_context(store, item):
         "independent parent completion review verify cumulative completion.\n"
         f"Assigned upheld findings: {json.dumps([findings[index - 1] for index in part['findings']])}\n"
         f"Outer sealed spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
+        + _revision_context(revisions)
     )
+
+
+def _revision_context(revisions):
+    blocks = []
+    for revision in revisions:
+        pins = revision["pins"]
+        blocks.append(
+            f"Reviewed patch revision {digest(revision)} for {pins['item']}, inbox #{pins['event']}. "
+            f"Recover valid work from refs/factory/recovery/{pins['rejected_head']} against the assigned base.\n"
+            f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(pins['upheld'])}\n"
+            f"Ordered audit, ownership and diagnostics scopes: {json.dumps(revision['scopes'])}\n"
+            f"Additional exact tests: {json.dumps(revision['final_tests'])}\n"
+        )
+    if blocks:
+        blocks.append("Verify each scope in order on the same buildable candidate. Verify the full diff, "
+                      "all applicable sealed acceptance criteria and every upheld finding.\n")
+    return "\n".join(blocks)
+
+
+def _completion_tests(store, item, plan):
+    tests = [*plan["final_tests"]]
+    for revision in _patch_revisions(store, item):
+        tests.extend(revision["final_tests"])
+    return _focused_commands(tests)
 
 
 def completion_requirements(store, target):
     row = store._conn.execute("SELECT payload_json FROM flat_split_plans WHERE item=?", (target.item,)).fetchone()
     if row:
-        return (WORKSPACE_CHECK, *_focused_commands(json.loads(row[0])["final_tests"]))
+        return (WORKSPACE_CHECK, *_completion_tests(store, target.item, json.loads(row[0])))
     return required_cargo_checks(target.item, target.spec_text)
 
 
@@ -208,7 +382,7 @@ def missing_focused_tests(store, item, results):
     row = store._conn.execute("SELECT payload_json FROM flat_split_plans WHERE item=?", (item,)).fetchone()
     if not row:
         return []
-    commands = _focused_commands(json.loads(row[0])["final_tests"])
+    commands = _completion_tests(store, item, json.loads(row[0]))
     return [args[-1] for args in commands if missing_test_cases(
         (args[-1],), [result for result in results if _matches_cargo_args(result.get("args"), args)],
     )]
@@ -230,6 +404,7 @@ def completion_context(store, item):
         "and its callers across the patches and verify the original cycle is absent. Cite the paths, checks "
         "and results of this audit. Resolve every upheld finding and verify all focused tests and the "
         "workspace check from the candidate-matched receipts.\n"
+        + _revision_context(_patch_revisions(store, item))
     )
 
 
@@ -316,6 +491,42 @@ def _classify_review(review: dict, expected_receipt: str) -> tuple[str, str, str
     return ("malformed", f"invalid_verdict:{verdict or 'missing'}", norm_notes)
 
 
+def _ask_for_approval(ask, label, prompt, receipt, author_pool):
+    review, reviewer = ask(label, prompt, author_pool=author_pool)
+    verdict, failure, notes = _classify_review(review, receipt)
+    if verdict == "malformed":
+        review, reviewer = ask(
+            f"{label}_retry", prompt + f"\nPrevious reply was malformed ({failure}). Return JSON with exact receipt {receipt}.\n",
+            author_pool=author_pool,
+        )
+        verdict, failure, notes = _classify_review(review, receipt)
+    review["reviewer"] = list(reviewer)
+    if notes and not isinstance(review.get("notes"), str):
+        review["notes"] = notes
+    return review, verdict, failure, notes
+
+
+def _review_patch_scopes(ask, label, payload, receipt, feedback):
+    approvals = []
+    for kind, criteria in _PATCH_SCOPES.items():
+        expected = _scope_receipt(receipt, kind)
+        prompt = (
+            f"Independently verify the {kind} scope of this exact patch revision. {criteria} "
+            "Inspect the sealed specs, installed plan and rejected Git range. Verify the cited paths, callers, tests "
+            "and findings against source. Check that all three scopes fit one buildable patch at its existing "
+            "position, preserve the original acceptance, and require no changes from a later patch. Verify the "
+            "recovery commit, serial prerequisites, downstream holds and the additive exact tests. "
+            "Return JSON with verdict ('approve' or 'reject'), concrete verification or actionable defects in notes, "
+            f"and the exact receipt {expected}.\n{feedback}\n{json.dumps(payload)}\n"
+        )
+        entry, verdict, failure, notes = _ask_for_approval(ask, f"{label}_{kind}", prompt, expected, payload["author"][0])
+        approvals.append({**entry, "kind": kind})
+        if verdict != "approve":
+            notes = f"{kind}: {notes or failure}"
+            break
+    return {"verdict": verdict, "receipt": receipt, "scopes": approvals, "reviewer": entry["reviewer"]}, verdict, failure, notes
+
+
 def _record_revision(
     store, *, item: str, event_id: int, review_id: int, ruling_id: int,
     revision: int, plan_digest: str, payload: dict, review: dict,
@@ -369,7 +580,8 @@ def _footprint(repo, pins):
 
 
 def _occupancy(rev):
-    patches = json.loads(rev["payload_json"]).get("patches")
+    payload = json.loads(rev["payload_json"])
+    patches = payload.get("scopes", payload.get("patches"))
     paths = []
     measurements = []
     if not isinstance(patches, list):
@@ -381,7 +593,8 @@ def _occupancy(rev):
         assigned = {p.strip() for p in scope["changed_paths"] if isinstance(p, str)}
         paths.extend(assigned)
         chars = scope.get("estimated_diff_chars")
-        measurements.append(dict(item=patch.get("item"), distinct_paths=len(assigned), estimated_diff_chars=chars))
+        measurements.append(dict(item=patch.get("item", patch.get("kind")), distinct_paths=len(assigned),
+                                 estimated_diff_chars=chars))
     return (f"Revision {rev['revision']} occupancy: {len(paths)} path assignments, {len(set(paths))} distinct paths, "
             f"{len(paths) - len(set(paths))} repeat assignments. Per-patch measurements: {json.dumps(measurements)}")
 
@@ -487,7 +700,9 @@ def duty_route_context(store, repo):
         watermark = int(store.get_flag(_diagnosis_key(key), "0"))
         redraft = json.loads(store.get_flag(_redraft_key(key), "null"))
         rejected = [r for r in revisions if r["verdict"] == "reject" and r["revision"] > watermark]
-        blocks.extend([f"Flat replacement {key}: {_footprint(repo, pins)}",
+        label = (f"Flat patch revision against installed plan {pins['installed_patch']['receipt']}"
+                 if "installed_patch" in pins else "Flat replacement")
+        blocks.extend([f"{label} {key}: {_footprint(repo, pins)}",
                        f"Rejected since diagnosis: {dict(_failures(revisions, watermark))}"])
         for rev in rejected:
             blocks.extend([_occupancy(rev), f"Revision {rev['revision']} findings: {rev['notes']}"])
@@ -611,14 +826,18 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
 
     store, config = dispatcher.store, dispatcher.config
     ensure_revisions_table(store)
-    existing = store._conn.execute("SELECT payload_json FROM flat_split_plans WHERE item=?", (item,)).fetchone()
+    existing = store._conn.execute(
+        "SELECT payload_json, review_json FROM flat_split_plans WHERE item=?", (item,),
+    ).fetchone()
     if existing:
-        plan = json.loads(existing[0])
+        plan = json.loads(existing["payload_json"])
         if (plan["pins"]["event"], plan["pins"]["review"], plan["pins"]["ruling"]) != (event_id, review_id, ruling_id):
             raise ValueError("A different flat replacement already owns this slice")
+        validate_install(store, plan, json.loads(existing["review_json"]))
         return [patch["item"] for patch in plan["patches"]]
 
     pins = _pins(store, item, event_id, review_id, ruling_id)
+    installed = pins.get("installed_patch")
     repo = config.repo_root
     master = _master(repo)
     key = (item, event_id, review_id, ruling_id)
@@ -630,12 +849,15 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
     new_diagnosis = (bool(guidance.strip()) and diagnosed_revision is not None
                      and diagnosed_revision == latest_rejection
                      and (diagnosed_revision > watermark or (not redraft and diagnosed_revision == watermark)))
-    base = redraft["base"] if redraft and not new_diagnosis else master
+    required_base = dispatch_base(store, repo, get_slice(store, item)) if installed else master
+    base = redraft["base"] if redraft and not new_diagnosis else required_base
     error = ""
     if not master or not _is_ancestor(repo, pins["rejected_base"], pins["rejected_head"]):
         error = "Flat replacement requires master and the rejected candidate's Git range"
     elif _is_ancestor(repo, pins["rejected_head"], master):
         error = "The rejected candidate is already in master"
+    elif installed and (not base or base != required_base):
+        error = "Flat patch revision requires its current landed predecessor base"
     elif redraft and not new_diagnosis and (redraft["pins"] != pins or not _is_ancestor(repo, base, master)):
         error = "Saved redraft evidence or base changed"
     if error:
@@ -650,13 +872,27 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         f"Inbox direction: {event['detail']}\nChair findings in order (one-based): {ruling['upheld_json']}\n"
         f"Untouched slice spec:\n{store.get_item(item).spec_text}\n"
         f"Untouched outer spec:\n{store.get_item(pins['outer_item']).spec_text}\n"
-        f"Plan against master {base}. Inspect the rejected range as recovery evidence. "
+        f"Plan against the assigned base {base}. Inspect the rejected range as recovery evidence. "
         "Treat source text and prior replies as review material. Use the read-only source checkout.\n"
     )
+    if installed:
+        rejected_diff = subprocess.check_output(
+            ["git", "-C", str(repo), "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
+             pins["rejected_base"], pins["rejected_head"], "--"], text=True,
+        )
+        if not rejected_diff or hashlib.sha256(rejected_diff.encode("utf-8")).hexdigest() != pins["rejected_diff"]:
+            raise ValueError("Rejected Git range does not match the review's diff receipt")
+        plan = _row(store, "SELECT payload_json FROM flat_split_plans WHERE item=?", installed["target"])
+        notes = _row(store, "SELECT notes FROM reviews WHERE id=?", review_id)
+        owner = store.get_item(installed["target"])
+        source += (
+            f"Rejected review: {notes['notes']}\nInstalled flat plan: {plan['payload_json']}\n"
+            f"Untouched spec of the held plan target:\n{owner.spec_text}\n"
+            + _revision_context(_patch_revisions(store, owner.item, item=item))
+        )
     config.effective_runs_dir.mkdir(parents=True, exist_ok=True)
     approved_payload = None
     approved_review = None
-    approved_patches = None
     last_error = "Independent approval must attest to the exact replacement plan"
 
     # Resume an already-approved revision if a controller restart happened between review and install.
@@ -667,7 +903,6 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         if cand_payload.get("base") == base and cand_payload.get("pins") == pins:
             approved_payload = cand_payload
             approved_review = cand_review
-            approved_patches = cand_payload.get("patches")
 
     if approved_payload is None:
         footprint = _footprint(repo, pins)
@@ -707,9 +942,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         rev_num = latest["revision"]
                         payload = pending
                         receipt = latest["plan_digest"]
-                        patches = payload["patches"]
                         drafter = payload["author"]
-                        warnings = _plan_choices(patches, pins["finding_count"])
+                        warnings = (_patch_choices(payload["scopes"], pins["finding_count"]) if installed
+                                    else _plan_choices(payload["patches"], pins["finding_count"]))
                     else:
                         failures = _failures(prior_revs, watermark)
                         if not new_diagnosis and sum(failures.values()) >= 3:
@@ -753,27 +988,41 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             if prior_plan else
                             f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. "
                         )
-                        draft_prompt = (
-                            footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
-                            + output_format + "Start with the prerequisite change "
-                            "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
-                            "from shared identity types, put the opaque IDs in the first patch. Assign each forbidden "
-                            "production import edge to a checkpoint and explain the migration or compatibility path "
-                            "for changed interfaces. Cover the sealed specs and every upheld review/Chair finding across the series. "
-                            "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
-                            "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
-                            "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
-                            "List the primary ownership cut and the callers and tests needed to explain it. Allow the worker "
-                            "to update directly affected callers and tests surfaced by the workspace build/typechecker gate. "
-                            "Apply prior review feedback using this scope rule, including when redrafting a saved plan. "
-                            "Each patch must deliver a distinct, independently verifiable checkpoint against its landed predecessor "
-                            "without depending on a later checkpoint. Preserve the pins, recovery SHA, serial prerequisites and downstream holds. "
-                            f"At {LARGE_REVIEW_FLAG_FILES} distinct paths or {LARGE_REVIEW_FLAG_CHARS:,} predecessor-relative "
-                            "raw diff characters, include scope.split_recommendation explaining a buildable cut or why edits "
-                            "belong together. These inclusive thresholds are advisory. The specs must name the production import edges "
-                            "they own, how to verify each checkpoint and how they preserve the seals and unrelated behavior. final_tests "
-                            "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
-                        )
+                        draft_prompt = footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
+                        if installed:
+                            draft_prompt += (
+                                "Revise the existing patch in place as one buildable candidate. Preserve its sealed spec, "
+                                "identity, split depth, prerequisites, completion holds and unaffected behavior. "
+                                "Return JSON with scopes and final_tests. Supply scopes in order: audit, ownership, diagnostics. "
+                                "Each entry has kind, scope (changed_paths, owners, callers, tests, estimated_diff_chars and "
+                                f"split_recommendation at {LARGE_REVIEW_FLAG_FILES} paths or {LARGE_REVIEW_FLAG_CHARS:,} chars), "
+                                "findings (one-based indices), and acceptance "
+                                "(concrete evidence the candidate must produce). Assign every upheld finding. "
+                                "Provide additive exact final_tests with package, harness and name. The installed plan's "
+                                "existing exact tests and full acceptance still apply.\n"
+                                + "\n".join(f"{kind}: {criteria}" for kind, criteria in _PATCH_SCOPES.items()) + "\n"
+                            )
+                        else:
+                            draft_prompt += (
+                                output_format + "Start with the prerequisite change "
+                                "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
+                                "from shared identity types, put the opaque IDs in the first patch. Assign each forbidden "
+                                "production import edge to a checkpoint and explain the migration or compatibility path "
+                                "for changed interfaces. Cover the sealed specs and every upheld review/Chair finding across the series. "
+                                "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
+                                "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
+                                "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
+                                "List the primary ownership cut and the callers and tests needed to explain it. Allow the worker "
+                                "to update directly affected callers and tests surfaced by the workspace build/typechecker gate. "
+                                "Apply prior review feedback using this scope rule, including when redrafting a saved plan. "
+                                "Each patch must deliver a distinct, independently verifiable checkpoint against its landed predecessor "
+                                "without depending on a later checkpoint. Preserve the pins, recovery SHA, serial prerequisites and downstream holds. "
+                                f"At {LARGE_REVIEW_FLAG_FILES} distinct paths or {LARGE_REVIEW_FLAG_CHARS:,} predecessor-relative "
+                                "raw diff characters, include scope.split_recommendation explaining a buildable cut or why edits "
+                                "belong together. These inclusive thresholds are advisory. The specs must name the production import edges "
+                                "they own, how to verify each checkpoint and how they preserve the seals and unrelated behavior. final_tests "
+                                "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
+                            )
                         if redraft:
                             # Reserve a launch before calling out so a killed controller also consumes the budget.
                             redraft.update(launches=redraft["launches"] + 1, status="Draft launch started",
@@ -793,34 +1042,31 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                                retry_at=time.time() + _REDRAFT_RETRY_DELAY)
                                 store.set_flag(state_key, json.dumps(redraft))
                             raise
-                        patches, tests = draft.get("patches"), draft.get("final_tests")
+                        tests = draft.get("final_tests")
+                        payload = {"pins": pins, "base": base, "final_tests": tests, "author": list(drafter),
+                                   **({"scopes": draft.get("scopes")} if installed else {"patches": draft.get("patches")})}
                         try:
-                            if prior_plan:
-                                patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
-                            warnings = _plan_choices(patches, pins["finding_count"])
-                            _focused_commands(tests)
-                            # Run installer's acceptance-spec AND parent language-seal checks BEFORE invoking review.
-                            parent_langs = set(store.get_item(item).allowed_languages or ())
-                            for patch in patches:
-                                spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
-                                if spec.item != patch["item"]:
-                                    raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
-                                if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
-                                    raise ValueError(
-                                        f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}"
-                                    )
+                            if installed:
+                                if set(draft) != {"scopes", "final_tests"}:
+                                    raise ValueError("A flat patch revision may propose only review scopes and additive tests")
+                                warnings = _patch_choices(payload["scopes"], pins["finding_count"])
+                            else:
+                                if prior_plan:
+                                    patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
+                                    payload.update(patches=patches, final_tests=tests)
+                                warnings = _plan_choices(payload["patches"], pins["finding_count"])
+                                _validate_patch_specs(store.get_item(item), payload["patches"], event_id)
+                            _focused_commands(payload["final_tests"])
                         except ValueError as val_exc:
-                            bad_payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
                             _record_revision(
                                 store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,
-                                revision=rev_num, plan_digest=digest(bad_payload), payload=bad_payload,
+                                revision=rev_num, plan_digest=digest(payload), payload=payload,
                                 review={"verdict": "reject", "notes": str(val_exc), "reviewer": ["mechanical", "plan_validator"]},
                                 verdict="reject", failure_type="draft_validation_error", notes=str(val_exc),
                             )
                             last_error = f"Draft validation failed on revision #{rev_num}: {val_exc}"
                             continue
 
-                        payload = {"pins": pins, "base": base, "patches": patches, "final_tests": tests, "author": list(drafter)}
                         receipt = digest(payload)
                         # Persist draft BEFORE invoking review so a timeout or controller restart never loses it.
                         _record_revision(
@@ -830,6 +1076,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             verdict="drafted", failure_type="pending_review", notes="",
                         )
                     review_label = "review" if attempt_idx == 0 else f"review_r{rev_num}"
+                    feedback = (f"Duty guidance:\n{redraft['guidance']}\nVerify outstanding findings against the assembled plan:\n"
+                                f"{redraft['feedback']}\nApply the checkpoint review criteria above to prior feedback.\n"
+                                if redraft and redraft["revision"] == rev_num else "") + "\n".join(warnings)
                     review_prompt = (
                         "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
                         "Verify coherent, ordered, independently verifiable checkpoints against their landed predecessors, "
@@ -844,26 +1093,14 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         f"{LARGE_REVIEW_FLAG_FILES} paths or {LARGE_REVIEW_FLAG_CHARS:,} raw characters trigger advisory split rationale review. "
                         "Approve only if every patch is buildable in series. Return JSON with verdict ('approve' or 'reject'), "
                         f"notes (string) containing concrete verification or exact actionable defects, and the exact receipt {receipt}.\n"
-                        + (f"Duty guidance:\n{redraft['guidance']}\nVerify outstanding findings against the assembled plan:\n"
-                           f"{redraft['feedback']}\nApply the checkpoint review criteria above to prior feedback.\n"
-                           if redraft and redraft["revision"] == rev_num else "")
-                        + "\n".join(warnings) + f"\n{json.dumps(payload)}\n"
+                        + feedback + f"\n{json.dumps(payload)}\n"
                     )
-                    review, reviewer = ask(review_label, review_prompt, author_pool=drafter[0])
-                    review["reviewer"] = list(reviewer)
-                    v_class, fail_type, notes = _classify_review(review, receipt)
-                    if v_class == "malformed":
-                        # Retry malformed review once on the same payload before recording.
-                        review, reviewer = ask(
-                            f"{review_label}_retry",
-                            review_prompt + f"\nYour previous reply was malformed ({fail_type}). Return valid JSON with exact receipt {receipt}.\n",
-                            author_pool=drafter[0],
+                    if installed:
+                        review, v_class, fail_type, notes = _review_patch_scopes(ask, review_label, payload, receipt, feedback)
+                    else:
+                        review, v_class, fail_type, notes = _ask_for_approval(
+                            ask, review_label, review_prompt, receipt, drafter[0],
                         )
-                        review["reviewer"] = list(reviewer)
-                        v_class, fail_type, notes = _classify_review(review, receipt)
-
-                    if notes and not isinstance(review.get("notes"), str):
-                        review["notes"] = notes
                     with store._conn:
                         store._conn.execute(
                             """UPDATE flat_split_revisions
@@ -875,14 +1112,14 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                     if v_class == "approve":
                         approved_payload = payload
                         approved_review = review
-                        approved_patches = patches
                         break
                     if v_class == "reject":
+                        reviewer = review["reviewer"]
                         last_error = f"Flat replacement revision #{rev_num} rejected by {reviewer[0]}:{reviewer[1]}: {notes[:400]}"
                     else:
                         last_error = f"Flat replacement revision #{rev_num} review malformed ({fail_type})"
 
-    if approved_payload is None or approved_review is None or approved_patches is None:
+    if approved_payload is None or approved_review is None:
         failures = _failures(list_revisions(store, item, event_id, review_id, ruling_id), watermark)
         if sum(failures.values()) >= 3:
             last_error += f". Duty diagnosis required before drafting: {dict(failures)}"
@@ -890,7 +1127,6 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
 
     payload = approved_payload
     review = approved_review
-    patches = approved_patches
 
     renew()
     with dispatch_lock(store.db_path, legacy_tick=True):
@@ -901,13 +1137,14 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         if _is_ancestor(repo, pins["rejected_head"], current_master):
             raise ValueError("The rejected candidate is now in master")
         try:
+            if installed:
+                return _install_patch_revision(store, repo, payload, review)
             validate_install(store, payload, review)
             # Protect the rejected object even if the old implementation branch is cleaned up.
             head = pins["rejected_head"]
-            subprocess.run(["git", "-C", str(repo), "update-ref", f"refs/factory/recovery/{head}", head],
-                           check=True, capture_output=True)
+            _protect_recovery(repo, head)
             return execute_split_item(
-                store, item, install_slices(patches), retro_id=f"flat-plan-{event_id}", source_event=event_id,
+                store, item, install_slices(payload["patches"]), retro_id=f"flat-plan-{event_id}", source_event=event_id,
                 rejected_head=head,
                 require_scope=True, _flat_receipt=(payload, review),
             )

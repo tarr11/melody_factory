@@ -1,6 +1,7 @@
 from contextlib import closing, redirect_stdout
 from dataclasses import replace
 import fcntl
+import hashlib
 import io
 import json
 import multiprocessing
@@ -23,8 +24,8 @@ from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
 from factory.flat_split import (
-    _diagnosis_key, _pins, _plan_choices, _record_revision, _redraft_key, duty_route_context,
-    list_revisions, route, validate_install,
+    _diagnosis_key, _install_patch_revision, _patch_choices, _pins, _plan_choices, _record_revision,
+    _redraft_key, completion_requirements, duty_route_context, install_slices, list_revisions, route, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.retrospective import execute_split_item, run_retrospective_for_run
@@ -666,6 +667,220 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(route(self.dispatcher, *key), [p["item"] for p in patches])
             self.assertEqual(len(drafts), 4)
             self.assertEqual(self.eligible(), [patches[0]["item"]])
+
+    def test_duty_revises_existing_flat_patch_without_replacing_the_plan(self):
+        children, base, rejected, *original_evidence = self.prepare_flat_replacement()
+        held, downstream = children[1:3]
+        first, second = "import-audit", "import-migration"
+        patches = [dict(self.proposed_slice(item, 2, 3000), findings=[i])
+                   for i, item in enumerate((first, second), 1)]
+        original_test = {"package": "compiler", "harness": "lib", "name": "refs::resolve"}
+
+        def approve_plan(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            reply = ({"patches": patches, "final_tests": [original_test]} if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Both checkpoints compile in order.",
+                      "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=approve_plan) as reviewer:
+            self.assertEqual(route(self.dispatcher, held, *original_evidence, quotas=self.quotas), [first, second])
+            reviewer.reset_mock()
+            self.assertEqual(route(self.dispatcher, held, *original_evidence), [first, second])
+            reviewer.assert_not_called()
+        before_plan = tuple(self.store._conn.execute("SELECT * FROM flat_split_plans WHERE item=?", (held,)).fetchone())
+        plan_receipt = json.loads(before_plan[-1])["receipt"]
+        before_siblings = [self.store.get_item(item) for item in (second, held, downstream, PARENT)]
+        before_count = len(self.store.list_items())
+        self.assertEqual(self.eligible(), [first])
+
+        failed = self.commit("audit.rs", "fn incomplete_audit() {}\n")
+        diff = subprocess.check_output(["git", "-C", str(self.repo), "diff", "--no-renames", base, failed], text=True)
+        diff_sha = hashlib.sha256(diff.encode()).hexdigest()
+        self.git("checkout", "--detach", base)
+        self.store.record_run_start(run_id="failed-patch", item=first, worktree_slug=first, round_number=2,
+                                    arm_key="standard:terra:high:codex", pid=125, pgid=125, base_sha=base)
+        self.store.finish_run_record("failed-patch", status="failed", exit_code=1, head_sha=failed)
+        self.store.update_item_state(first, status="paused_diagnosis", round_count=2, consecutive_failures=2,
+                                     branch_ref=f"factory/{first}", head_sha=failed)
+        seal = self.store.get_item(first).spec_sha256
+        review = self.store.record_review(
+            run_id="failed-patch", item=first, reviewer_pool="agy", reviewer_model="astra", spec_sha256=seal,
+            diff_sha256=diff_sha, verdict="reject", rejection_reason="bug", notes="Audit misses indirect imports.",
+            duration_sec=1, review_base_sha=base, review_head_sha=failed,
+        )
+        ruling = self.store.record_chair_ruling(
+            run_id="failed-patch", item=first, stage="diff_review", spec_sha256=seal,
+            chair_pool="codex", chair_model="sol", final_verdict="reject", rejection_reason="bug",
+            upheld=[{"finding": "Audit indirect imports."}, {"finding": "Keep finalization in its owner."}],
+            out_of_bounds=[], escalate_question=None, escalate_recommendation=None,
+            chair_summary="Both findings upheld.", duration_sec=1,
+        )
+        event = self.store.add_inbox_event(category="factory_plumbing", item=first,
+                                           summary="Revise the installed flat patch", detail="Verify all audit paths.")
+        promoted_resolution = "duty_self_repair_landed: fixture"
+        self.store.resolve_inbox_event(event, promoted_resolution)
+        key = first, event, review, ruling
+        pins = _pins(self.store, *key)
+        self.assertEqual(pins["installed_patch"]["receipt"], plan_receipt)
+        self.assertEqual(pins["rejected_diff"], diff_sha)
+        self.assertIn(f"Flat patch revision against installed plan {plan_receipt}", duty_route_context(self.store, self.repo)[0])
+        self.assertEqual(self.eligible(), [])
+
+        nested = [dict(self.proposed_slice(item, 2, 3000), findings=[index])
+                  for index, item in enumerate(("nested-audit", "nested-ownership"), 1)]
+        replacement = {"pins": pins, "base": base, "patches": nested, "final_tests": [original_test]}
+        receipt = {"verdict": "approve", "receipt": digest(replacement), "notes": "Exact plan reviewed."}
+
+        def assert_nested_install_refused():
+            before = list(self.store._conn.iterdump())
+            for install in (
+                lambda: validate_install(self.store, replacement, receipt),
+                lambda: execute_split_item(
+                    self.store, first, install_slices(nested), retro_id="nested-plan", source_event=event,
+                    rejected_head=failed, require_scope=True, _flat_receipt=(replacement, receipt),
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "installed flat patch cannot be replaced"):
+                    install()
+                self.assertEqual(list(self.store._conn.iterdump()), before)
+
+        with self.subTest("new nested plan"):
+            assert_nested_install_refused()
+        with self.subTest("stored nested receipt"):
+            # Model a receipt written by the rejected implementation.
+            with self.store._conn:
+                self.store._conn.execute(
+                    "INSERT INTO flat_split_plans VALUES (?,?,?,?)",
+                    (first, event, json.dumps(replacement), json.dumps(receipt)),
+                )
+            try:
+                assert_nested_install_refused()
+                before = list(self.store._conn.iterdump())
+                with self.assertRaisesRegex(ValueError, "installed flat patch cannot be replaced"):
+                    route(self.dispatcher, *key)
+                self.assertEqual(list(self.store._conn.iterdump()), before)
+            finally:
+                with self.store._conn:
+                    self.store._conn.execute("DELETE FROM flat_split_plans WHERE item=?", (first,))
+
+        scopes = [
+            {"kind": kind, "scope": patches[0]["scope"], "findings": findings, "acceptance": acceptance}
+            for kind, findings, acceptance in (
+                ("audit", [1], "Check every production import and its transitive edges."),
+                ("ownership", [2], "Verify finalization has one production owner."),
+                ("diagnostics", [], "Verify an illegal edge reports its originating import."),
+            )
+        ]
+        with self.assertRaisesRegex(ValueError, "requires ordered"):
+            _patch_choices(scopes[::-1], pins["finding_count"])
+        self.store._conn.execute("SAVEPOINT stale_plan")
+        try:
+            self.store._conn.execute("UPDATE flat_split_plans SET review_json=? WHERE item=?",
+                                     (json.dumps({"verdict": "approve", "receipt": diff_sha}), held))
+            with self.assertRaisesRegex(ValueError, "installed plan receipt"):
+                _pins(self.store, *key)
+        finally:
+            self.store._conn.execute("ROLLBACK TO stale_plan")
+            self.store._conn.execute("RELEASE stale_plan")
+        test = {"package": "compiler", "harness": "lib", "name": "audit::indirect_import"}
+        decision = {"action": "route_flat_replacement", "item": first, "event_id": event,
+                    "review_id": review, "ruling_id": ruling, "fix_scope": "Trace imports before moving ownership."}
+        calls = []
+        wrong_receipt = False
+        stale_evidence = False
+        receipts = {}
+
+        def invoke(**kwargs):
+            label = kwargs["suffix"]
+            calls.append(label)
+            prompt = kwargs["prompt_path"].read_text()
+            for pin in (plan_receipt, seal, failed, diff_sha):
+                self.assertIn(pin, prompt)
+            self.assertEqual(self.store.get_item(first).status, "paused_diagnosis")
+            if label == "_draft":
+                reply = {"scopes": scopes, "final_tests": [test]}
+            else:
+                receipt = re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]
+                receipts[label] = receipt
+                self.assertTrue(kwargs["require_success"])
+                self.assertEqual(kwargs["review_stage"], "design_review")
+                if stale_evidence and label == "_review_diagnostics":
+                    with self.store._conn:
+                        self.store._conn.execute("UPDATE inbox_events SET detail=? WHERE id=?", ("Changed direction", event))
+                reply = {"verdict": "approve", "notes": "Verified the scope against source.",
+                         "receipt": receipts["_review_audit"] if wrong_receipt and "ownership" in label else receipt}
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke) as reviewer:
+            wrong_receipt = True
+            with self.assertRaisesRegex(ValueError, "receipt_mismatch"):
+                route(self.dispatcher, *key, quotas=self.quotas, max_revisions=1)
+            self.assertEqual(calls, ["_draft", "_review_audit", "_review_ownership", "_review_ownership_retry"])
+            wrong_receipt, stale_evidence = False, True
+            with self.assertRaisesRegex(ValueError, "evidence or required base changed"):
+                route(self.dispatcher, *key, quotas=self.quotas, max_revisions=1)
+            self.assertEqual(self.eligible(), [])
+            self.assertEqual(self.store._conn.execute("SELECT resolution FROM inbox_events WHERE id=?", (event,)).fetchone()[0],
+                             promoted_resolution)
+            duty_context, _ = duty_route_context(self.store, self.repo)
+            for scope in scopes:
+                self.assertIn(f'"item": "{scope["kind"]}"', duty_context)
+            stale_evidence = False
+            calls.clear()
+            result = run_duty_audit(self.dispatcher, quotas=self.quotas, force=True,
+                                    audit_fn=lambda *_: json.dumps(decision))
+            self.assertEqual(result["action"], "route_flat_replacement")
+            self.assertEqual(calls, ["_draft", "_review_audit", "_review_ownership", "_review_diagnostics"])
+            self.assertEqual(len({receipts[label] for label in calls[1:]}), 3)
+            reviewer.reset_mock()
+            with self.assertRaisesRegex(ValueError, "already installed"):
+                route(self.dispatcher, *key, quotas=self.quotas)
+            reviewer.assert_not_called()
+
+        self.assertTrue(self.store._conn.execute("SELECT resolved FROM inbox_events WHERE id=?", (event,)).fetchone()[0])
+        installed = self.store._conn.execute(
+            "SELECT item, rejected_head, payload_json, review_json FROM flat_split_patch_revisions WHERE event_id=?",
+            (event,),
+        ).fetchone()
+        self.assertEqual((installed["item"], installed["rejected_head"]), (first, failed))
+        payload = json.loads(installed["payload_json"])
+        del payload["pins"]["installed_patch"]
+        before = list(self.store._conn.iterdump())
+        with self.assertRaisesRegex(ValueError, "requires installed patch evidence"):
+            _install_patch_revision(self.store, self.repo, payload, json.loads(installed["review_json"]))
+        self.assertEqual(list(self.store._conn.iterdump()), before)
+        self.assertEqual(tuple(self.store._conn.execute("SELECT * FROM flat_split_plans WHERE item=?", (held,)).fetchone()),
+                         before_plan)
+        self.assertEqual([self.store.get_item(item) for item in (second, held, downstream, PARENT)], before_siblings)
+        self.assertEqual(len(self.store.list_items()), before_count)
+        self.assertEqual(split_depth(self.store, first), 1)
+        self.assertIsNone(get_split(self.store, first))
+        self.assertEqual(self.store.get_item(first).spec_sha256, seal)
+        self.assertEqual(self.store.get_item(first).round_count, 2)
+        self.assertEqual(self.git("rev-parse", f"refs/factory/recovery/{failed}"), failed)
+        self.assertEqual(self.git("rev-parse", f"refs/factory/recovery/{rejected}"), rejected)
+        self.assertEqual(self.eligible(), [first])
+
+        run = self.dispatcher.dispatch_one(first, base_sha=base, quotas=self.quotas, launcher=lambda *_: (4100, 4100))
+        self.assertIn("Verify each scope in order on the same buildable candidate", run.worker_packet)
+        self.assertIn(scopes[0]["acceptance"], run.worker_packet)
+        self.assertIn(scopes[1]["acceptance"], run.worker_packet)
+        self.assertIn(scopes[2]["acceptance"], run.worker_packet)
+        self.assertEqual(self.eligible(), [])
+        fixed = self.commit("audit.rs", "fn complete_audit() {}\n")
+        self.store.finish_run_record(run.run_id, status="succeeded", exit_code=0, head_sha=fixed)
+        self.land(first, base, fixed)
+        self.assertEqual(self.eligible(), [second])
+        final = self.commit("compiler.rs", "use audit::complete_audit;\n")
+        self.land(second, fixed, final)
+        self.assertEqual(landed_chain(self.store, self.repo, held), ((first, fixed), (second, final)))
+        self.assertEqual(self.eligible(), [])
+        commands = completion_requirements(self.store, self.store.get_item(held))
+        self.assertEqual(commands[0], WORKSPACE_CHECK)
+        self.assertEqual([args[-1] for args in commands[1:]], [original_test["name"], test["name"]])
+        self.assertEqual(self.store.get_item(held).park_reason, COMPLETION_HOLD)
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
 
     def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
         children, base, rejected, event_id, review_id, ruling_id = self.prepare_flat_replacement()

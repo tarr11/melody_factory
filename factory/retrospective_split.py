@@ -84,6 +84,15 @@ CREATE TABLE IF NOT EXISTS flat_split_patches (
     position INTEGER NOT NULL,
     UNIQUE(target, position)
 );
+CREATE TABLE IF NOT EXISTS flat_split_patch_revisions (
+    event_id INTEGER PRIMARY KEY REFERENCES inbox_events(id),
+    item TEXT NOT NULL REFERENCES flat_split_patches(item),
+    rejected_head TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    review_json TEXT NOT NULL,
+    installed_at REAL NOT NULL,
+    UNIQUE(item, rejected_head)
+);
 -- Replacement patches are physical siblings of the held slice. Attribute them
 -- to its completion review and leave the original position and dependency edges intact.
 CREATE VIEW IF NOT EXISTS split_completion_slices AS
