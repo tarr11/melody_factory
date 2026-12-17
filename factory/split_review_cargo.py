@@ -22,6 +22,9 @@ MAX_EXACT_TESTS_PER_BATCH = 32
 _EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
 _STACK_CONFIG = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
+_SCORE_SUMMARY = re.compile(r"score-compile-summary \S.*")
+_TEST_START = re.compile(rf"test ([\w:]+) \.\.\.(?: ({_SCORE_SUMMARY.pattern}))?")
+_TEST_STATUS = re.compile(r"ok|FAILED|ignored(?:, .*)?")
 _WORKSPACE_CHECK_RE = re.compile(r"\bcargo\s+check\s+(?:--workspace\s+--tests|--tests\s+--workspace)\b")
 
 # The installed runner derives evidence_path from its own cache, caller and job.
@@ -177,8 +180,30 @@ def cargo_receipts(offload_dir: Path, repo: Path, head: str, *, fingerprint: str
 
 
 def _parse_results(stream) -> list[dict]:
-    return [{"name": m[1], "status": m[2]} for line in stream
-            if (m := _TEST_RESULT.fullmatch(line.rstrip()))]
+    results = {}
+    pending = None
+    saw_summary = False
+    for raw in stream:
+        line = raw.rstrip()
+        if start := _TEST_START.fullmatch(line):
+            # Overlapping starts make the next bare status ambiguous.
+            pending = start[1] if pending is None else ""
+            saw_summary = bool(start[2])
+            continue
+        if pending is not None and _SCORE_SUMMARY.fullmatch(line):
+            saw_summary = True
+            continue
+
+        name, pending = pending, None
+        if result := _TEST_RESULT.fullmatch(line):
+            name, status = result.groups()
+        elif name and saw_summary and _TEST_STATUS.fullmatch(line):
+            status = line.partition(",")[0]
+        else:
+            continue
+        # Multiple results for the same name in one receipt are ambiguous.
+        results[name] = None if name in results else status
+    return [{"name": name, "status": status} for name, status in results.items() if status is not None]
 
 
 def _named_results(root: Path, relative: Path) -> list[dict]:
@@ -276,12 +301,16 @@ def _exact_test_selection(args):
     if args[:1] != ("test",) or "--" not in args:
         return None
     separator = args.index("--")
-    if args[separator - 1:separator + 2] != _EXACT_TEST_ARGS:
+    if args[separator - 1:separator + 2] == _EXACT_TEST_ARGS:
+        target, names = args[1:separator - 1], args[separator + 2:]
+    elif (separator >= 3 and args[separator - 2:separator - 1] == _EXACT_TEST_ARGS[:1]
+          and args[separator:] == _EXACT_TEST_ARGS[1:]):
+        # Older receipts carry the singleton filter in Cargo's positional TESTNAME.
+        target, names = args[1:separator - 2], args[separator - 1:separator]
+    else:
         return None
-    names = args[separator + 2:]
     if not names or not all(isinstance(name, str) and re.fullmatch(r"[\w:]+", name) for name in names):
         return None
-    target = args[1:separator - 1]
     if target[:len(_STACK_CONFIG)] == _STACK_CONFIG:
         target = target[len(_STACK_CONFIG):]
     if target and (not all(isinstance(arg, str) for arg in target) or _test_target(("test", *target)) != target):
