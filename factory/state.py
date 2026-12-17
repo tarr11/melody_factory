@@ -37,10 +37,17 @@ from .spec import (
 
 _UNSET: Any = object()
 _LANDING_CAPACITY_NOTICE_PREFIX = "Configure Cargo log archiving for landing capacity incident #"
+_LANDING_SPACE_NOTICE_PREFIX = "Free checkout disk space for landing capacity incident #"
+_LANDING_CAPACITY_NOTICE_PREFIXES = (_LANDING_CAPACITY_NOTICE_PREFIX, _LANDING_SPACE_NOTICE_PREFIX)
 
 
 def is_landing_capacity_notice(event: dict[str, Any]) -> bool:
-    return event["item"] == "_fleet" and event["summary"].startswith(_LANDING_CAPACITY_NOTICE_PREFIX)
+    return event["item"] == "_fleet" and event["summary"].startswith(_LANDING_CAPACITY_NOTICE_PREFIXES)
+
+
+def _is_notice_for_incident(summary: str, incident_id: int) -> bool:
+    return any(summary == f"{prefix}{incident_id}" or summary.startswith(f"{prefix}{incident_id}:")
+               for prefix in _LANDING_CAPACITY_NOTICE_PREFIXES)
 
 
 @contextmanager
@@ -2283,19 +2290,7 @@ class FactoryStore:
                         push_notify=False, now=ts,
                     )
             elif landed_sha and gate_exit_code == 0:
-                resolution = f"Checkout disk floor met; landed {landed_sha}"
-                self._conn.execute(
-                    """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
-                       WHERE category = 'needs_you' AND item = '_fleet' AND resolved = 0 AND summary IN (
-                           SELECT ? || id FROM inbox_events WHERE category = 'landing_capacity' AND resolved = 0
-                       )""",
-                    (resolution, ts, _LANDING_CAPACITY_NOTICE_PREFIX),
-                )
-                self._conn.execute(
-                    """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
-                       WHERE category = 'landing_capacity' AND resolved = 0""",
-                    (resolution, ts),
-                )
+                self._resolve_landing_capacity_tx(f"Checkout disk floor met; landed {landed_sha}", ts)
             return int(cur.lastrowid or 0)
 
     def set_item_edges(
@@ -2692,7 +2687,7 @@ class FactoryStore:
             return False
         if is_landing_capacity_notice(event):
             incident = self.open_landing_capacity_incident()
-            return incident is not None and event["summary"] == f"{_LANDING_CAPACITY_NOTICE_PREFIX}{incident['id']}"
+            return incident is not None and _is_notice_for_incident(event["summary"], incident["id"])
         from .idle_health import decision_is_current as idle_decision_is_current
         idle_current = idle_decision_is_current(self, event["id"])
         if idle_current is not None:
@@ -3140,23 +3135,65 @@ class FactoryStore:
             "SELECT id, detail FROM inbox_events WHERE category = 'landing_capacity' AND resolved = 0"
         ).fetchone()
 
+    def _landing_capacity_notice(self, incident_id: int) -> sqlite3.Row | None:
+        """The incident's owner notification, including one the owner has already resolved."""
+        rows = self._conn.execute(
+            "SELECT id, summary, detail FROM inbox_events WHERE category = 'needs_you' AND item = '_fleet' ORDER BY id"
+        )
+        return next((row for row in rows if _is_notice_for_incident(row["summary"], incident_id)), None)
+
+    def record_landing_capacity_shortfall(
+        self, *, refusal: str, ask: str, request: str, now: float | None = None,
+    ) -> None:
+        """Persist one open capacity incident and one owner notification for a preflight shortfall."""
+        ts = time.time() if now is None else now
+        with self._conn:
+            if not self._conn.in_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            incident = self.open_landing_capacity_incident()
+            incident_id = incident["id"] if incident else self._add_inbox_event_tx(
+                category="landing_capacity", item="_fleet", summary="Landing paused for checkout disk capacity",
+                detail=refusal, push_notify=False, now=ts,
+            )
+            if self._landing_capacity_notice(incident_id) is None:
+                self._add_inbox_event_tx(
+                    category="needs_you", item="_fleet",
+                    summary=f"{_LANDING_SPACE_NOTICE_PREFIX}{incident_id}: {ask}",
+                    detail=request, push_notify=True, now=ts,
+                )
+
     def notify_landing_capacity_host(self, incident_id: int, *, detail: str, now: float) -> int | None:
         """Publish one owner notification per capacity incident, while that incident is open."""
-        summary = f"{_LANDING_CAPACITY_NOTICE_PREFIX}{incident_id}"
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             incident = self.open_landing_capacity_incident()
             if incident is None or incident["id"] != incident_id:
                 return None
-            existing = self._conn.execute(
-                "SELECT id FROM inbox_events WHERE category = 'needs_you' AND item = '_fleet' AND summary = ?",
-                (summary,),
-            ).fetchone()
-            if existing is not None:
-                return existing["id"]
-            return self._add_inbox_event_tx(
-                category="needs_you", item="_fleet", summary=summary, detail=detail, push_notify=True, now=now,
-            )
+            existing = self._landing_capacity_notice(incident_id)
+            if existing is None:
+                return self._add_inbox_event_tx(
+                    category="needs_you", item="_fleet", summary=f"{_LANDING_CAPACITY_NOTICE_PREFIX}{incident_id}",
+                    detail=detail, push_notify=True, now=now,
+                )
+            # Show the archive setup beside the preflight's space request without notifying twice.
+            if (existing["summary"].startswith(_LANDING_SPACE_NOTICE_PREFIX)
+                    and "cargo_log_archive_dir" not in existing["detail"]):
+                self._conn.execute("UPDATE inbox_events SET detail = ? WHERE id = ?",
+                                   (f"{existing['detail']}\n\n{detail}", existing["id"]))
+            return existing["id"]
+
+    def _resolve_landing_capacity_tx(self, resolution: str, ts: float) -> None:
+        self._conn.execute(
+            """UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+               WHERE resolved = 0 AND (category = 'landing_capacity' OR (
+                   category = 'needs_you' AND item = '_fleet' AND (summary LIKE ? OR summary LIKE ?)))""",
+            (resolution, ts, *(f"{prefix}%" for prefix in _LANDING_CAPACITY_NOTICE_PREFIXES)),
+        )
+
+    def resolve_landing_capacity(self, resolution: str, *, now: float | None = None) -> None:
+        """Close the capacity incident and its owner notification."""
+        with self._conn:
+            self._resolve_landing_capacity_tx(resolution, time.time() if now is None else now)
 
     def list_inbox_events(self, *, unresolved_only: bool = False) -> list[dict[str, Any]]:
         if unresolved_only:

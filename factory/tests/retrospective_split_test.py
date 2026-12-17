@@ -16,6 +16,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -812,6 +813,22 @@ class RetrospectiveSplitTests(unittest.TestCase):
                                quotas=self.quotas, now=now)
         self.assertEqual(audit["action"], "recover_multipart_review", audit)
         return audit["multipart_recovery"]
+
+    def test_terminal_multipart_recovery_waits_for_disk_capacity_without_spending_an_attempt(self):
+        _, _, source, _, _, _, worktree, _, _ = self.terminal_multipart_patch()
+        script = worktree / "dev/scripts/check-extended-quality.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("raise SystemExit(0)\n")
+        cfg = replace(self.cfg, cargo_offload_dir=self.cfg.worktrees_root / "cargo")
+        free_bytes = 16 * 1024**3
+        with patch("factory.worker.shutil.disk_usage", side_effect=lambda _: SimpleNamespace(free=free_bytes)):
+            self.assertIsNone(due_recovery(cfg, self.store, now=10_000))
+            self.assertNotEqual(should_run_duty_audit(cfg, self.store, now=10_000)[1], MULTIPART_REVIEW_RECOVERY)
+            self.assertFalse(self.store.get_flag("multipart_review_recovery:terminal-patch"))
+            self.assertIsNotNone(self.store.open_landing_capacity_incident())
+            free_bytes = 50 * 1024**3
+            self.assertEqual(due_recovery(cfg, self.store, now=10_001)[0], source)
+        self.assertIsNone(self.store.open_landing_capacity_incident())
 
     def test_terminal_multipart_recovery_refuses_stale_worktree(self):
         item, _, source, _, _, _, worktree, _, _ = self.terminal_multipart_patch()

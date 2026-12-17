@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -34,7 +35,7 @@ from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context
-from .reviewer import ReviewOutcome, review_completed_run, sealed_review_spec_identity
+from .reviewer import ReviewOutcome, review_completed_run, review_waits_for_capacity, sealed_review_spec_identity
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
@@ -1011,6 +1012,12 @@ def poll_and_advance_runs(
             est_cost_usd=w_usage.est_cost_usd, cost_reliable=w_usage.cost_reliable, now=now)
         claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
                             sealed_review_spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
+        if review_waits_for_capacity(cfg, store, wt_path, claim.review_stage):
+            # The pinned run keeps its candidate; no reviewer starts until the floor is met.
+            store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing",
+                             "waiting_for": "disk_capacity"})
+            continue
         if background_reviews and reviewer_fn is None:
             if len(reviewing) >= MAX_CONCURRENT_REVIEWS:
                 outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing"})
@@ -1487,7 +1494,26 @@ class LandingDiskRefusal(Exception):
         self.gate_exit_code = gate_exit_code
 
 
+def _report_capacity_shortfall(store: FactoryStore, path: Path, floor_gib: int, free_bytes: int) -> None:
+    """Route the measured deficit to the host operator; Factory must not free unrelated data itself."""
+    gib = 1024**3
+    need_gib = math.ceil((floor_gib * gib - free_bytes) / gib)
+    store.record_landing_capacity_shortfall(
+        refusal=(f"DISK GUARD: only {free_bytes // gib}GB free (floor {floor_gib}GB) "
+                 f"on the filesystem holding {path}."),
+        ask=f"add at least {need_gib} GiB",
+        request=(
+            f"The filesystem holding {path} has {free_bytes / gib:.1f} GiB free after authorized cleanup. "
+            f"Landing and extended quality review need {floor_gib} GiB.\n"
+            f"Provide at least {need_gib} GiB of additional free space by expanding storage, or have the owner of "
+            "unrelated data relocate it. Do not delete other repositories' files.\n"
+            "Pinned candidates and completed reviews are kept. Factory resumes automatically once the floor is met."
+        ),
+    )
+
+
 def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool:
+    """Check the checkout floor, reporting any shortfall that authorized cleanup cannot fix."""
     incident = store.open_landing_capacity_incident()
     checkout = config.worktrees_root / LANDING_WORKTREE
     floor_gib = 50
@@ -1506,10 +1532,8 @@ def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool
         except OSError:
             return True
         floor = floor_gib * 1024**3
-        if free_bytes >= floor:
-            return False
         root = config.cargo_offload_dir or Path.home() / ".cache/melody-cargo-offload"
-        if config.cargo_log_archive_dir is not None:
+        if free_bytes < floor and config.cargo_log_archive_dir is not None:
             try:
                 recover_space(root / "local-host/cache/jobs", path, config.cargo_log_archive_dir, floor)
                 free_bytes = shutil.disk_usage(path).free
@@ -1521,7 +1545,15 @@ def landing_capacity_blocked(config: FactoryConfig, store: FactoryStore) -> bool
                 free_bytes = shutil.disk_usage(path).free
             except (OSError, ValueError) as exc:
                 logging.getLogger(__name__).warning("Stale Cargo request prune unavailable: %s", exc)
-        return free_bytes < floor
+        if free_bytes < floor:
+            _report_capacity_shortfall(store, path, floor_gib, free_bytes)
+            return True
+        # A waiting landing closes the incident when it succeeds. With none waiting, close it now.
+        if incident is not None and not any(
+            row.status == "ready_to_land" and not row.hold_landing for row in store.list_items()
+        ):
+            store.resolve_landing_capacity("Checkout disk floor met")
+        return False
     return True
 
 

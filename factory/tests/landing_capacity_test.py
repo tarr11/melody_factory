@@ -1,5 +1,6 @@
 """Landing capacity recovery with a tempfile database and local Git remote."""
 
+from dataclasses import replace
 import fcntl
 import json
 import os
@@ -16,11 +17,16 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
+from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
 from factory.web import build_status_payload, render_moving_tab, render_needs_you_card
-from factory.worker import _reclaim_landing_checkout, build_real_merge_and_gate_fn, prepare_git_worktree
+from factory.worker import (
+    _reclaim_landing_checkout, build_real_merge_and_gate_fn, poll_and_advance_runs, prepare_git_worktree,
+)
+
+GIB = 1024**3
 
 
 def make_receipt(jobs: Path, name: str) -> Path:
@@ -47,12 +53,14 @@ def make_receipt(jobs: Path, name: str) -> Path:
 
 
 class LandingCapacityTests(unittest.TestCase):
-    def refused_batch(self):
+    def ready_batch(self):
+        """Two independently approved items waiting to land."""
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         repo, origin, base = _init_git_repo_with_origin(root)
-        config = FactoryConfig.default_for_root(root, repo_root=repo)
+        # Low-disk cleanup must never reach the host's real Cargo cache.
+        config = replace(FactoryConfig.default_for_root(root, repo_root=repo), cargo_offload_dir=root / "cargo")
         store = FactoryStore(config.state_db_path)
         self.addCleanup(store.close)
         dispatcher = Dispatcher(config, store)
@@ -83,6 +91,11 @@ class LandingCapacityTests(unittest.TestCase):
             store.update_item_state(item, status="ready_to_land", head_sha=head)
 
         before = {item: store.get_item(item) for item in items}
+        return root, repo, origin, config, store, quotas, items, before
+
+    def refused_batch(self):
+        root, repo, origin, config, store, quotas, items, before = self.ready_batch()
+        dispatcher = Dispatcher(config, store)
         gate_script = root / "gate.py"
         launches = root / "gate-launches"
         gate_script.write_text(
@@ -281,6 +294,119 @@ class LandingCapacityTests(unittest.TestCase):
                 self.assertTrue((job / name).is_file())
         self.assertEqual(bad_copy.read_bytes(), b"wrong evidence")
         self.assertTrue((expired / "result.json").is_file())
+
+    def test_preflight_without_gate_refusal_notifies_once_and_lands_after_recovery(self):
+        root, _, origin, config, store, quotas, items, before = self.ready_batch()
+        dispatcher = Dispatcher(config, store)
+        endpoint = "https://push.example.test/landing-capacity"
+        store.upsert_push_subscription(endpoint=endpoint, p256dh="key", auth="auth", max_subscriptions=1)
+        launches = root / "gate-launches"
+        gate = build_real_merge_and_gate_fn(config, store, gate_cmd=(
+            sys.executable, "-B", "-c", f"open({str(launches)!r}, 'a').write('gate\\n')"))
+        free_bytes = int(16.6 * GIB)
+        started = time.time()
+
+        with patch("factory.worker.shutil.disk_usage", side_effect=lambda _: SimpleNamespace(free=free_bytes)), \
+                patch("factory.dispatcher.launch_in_session") as launch, patch("factory.push.spawn_delivery"):
+            detached = dispatcher.tick(quotas=quotas, async_land=True, now=started).land_outcome
+            incident = store.open_landing_capacity_incident()["id"]
+            for minute in (1, 2):
+                synchronous = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + minute * 60)
+                self.assertEqual(synchronous.land_outcome.reason, "landing waits for disk capacity")
+            self.assertEqual(detached.reason, "landing waits for disk capacity")
+            launch.assert_not_called()
+            self.assertFalse(launches.exists())
+            self.assertEqual(store.list_landings(), [])
+
+            events = store.list_inbox_events()
+            self.assertEqual([e["category"] for e in events if e["category"] == "landing_capacity"],
+                             ["landing_capacity"])
+            notice, = [e for e in events if e["category"] == "needs_you"]
+            self.assertIn(f"#{incident}: add at least 34 GiB", notice["summary"])
+            self.assertIn("16.6 GiB free", notice["detail"])
+            self.assertIn("Do not delete other repositories' files", notice["detail"])
+            self.assertEqual([e["id"] for e in store.list_pending_decision_pushes(endpoint)], [notice["id"]])
+            self.assertIn("at least 34 GiB", render_needs_you_card(store))
+
+            # A later Duty diagnosis adds its host setup to the same notification.
+            archive_setup = "Set cargo_log_archive_dir to a directory on another filesystem."
+            for _ in range(2):
+                self.assertEqual(store.notify_landing_capacity_host(
+                    incident, detail=archive_setup, now=started + 180), notice["id"])
+            pending, = store.list_pending_decision_pushes(endpoint)
+            self.assertEqual(pending["detail"], f"{notice['detail']}\n\n{archive_setup}")
+            for item in items:
+                self.assertEqual(store.get_item(item), before[item])
+                self.assertIsNotNone(store.landing_review(before[item]))
+
+            free_bytes = 50 * GIB
+            outcome = dispatcher.tick(quotas=quotas, merge_and_gate_fn=gate, now=started + 240).land_outcome
+
+        self.assertTrue(outcome.landed)
+        self.assertCountEqual(outcome.items, items)
+        self.assertEqual(launches.read_text().splitlines(), ["gate"])
+        self.assertIsNone(store.open_landing_capacity_incident())
+        self.assertEqual(store.list_open_needs_you(), [])
+        self.assertTrue(all(e["resolved"] for e in store.list_inbox_events() if e["category"] == "needs_you"))
+        landed_head = subprocess.check_output(["git", "--git-dir", str(origin), "rev-parse", "master"], text=True).strip()
+        self.assertEqual(landed_head, outcome.candidate_sha)
+
+    def test_low_disk_holds_quality_review_without_relaunch_until_recovery(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, _, base = _init_git_repo_with_origin(root)
+        config = replace(FactoryConfig.default_for_root(root, repo_root=repo), cargo_offload_dir=root / "cargo")
+        store = FactoryStore(config.state_db_path)
+        self.addCleanup(store.close)
+        dispatcher = Dispatcher(config, store, is_pgid_alive=lambda _: False, read_proc_ticks=lambda _: None)
+        checkout = config.worktrees_root / "candidate"
+        prepare_git_worktree(repo_root=repo, worktree_path=checkout, branch_name="factory/candidate", base_sha=base)
+        script = checkout / "dev/scripts/check-extended-quality.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("raise SystemExit(0)\n")
+        git = ["git", "-C", str(checkout)]
+        subprocess.run([*git, "add", "."], check=True, capture_output=True)
+        subprocess.run([*git, "commit", "-m", "candidate"], check=True, capture_output=True)
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        store.upsert_item("candidate", "candidate", requires_spec=False)
+        store.record_run_start(run_id="run", item="candidate", worktree_slug="candidate", round_number=1,
+                               arm_key="test", pid=0, pgid=0, base_sha=base)
+        store.update_item_state("candidate", status="running")
+        rounds = store.get_item("candidate").round_count
+        run_dir = config.effective_runs_dir / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "exit.json").write_text('{"exit_code": 0}')
+        free_bytes = 16 * GIB
+
+        with patch("factory.worker.shutil.disk_usage", side_effect=lambda _: SimpleNamespace(free=free_bytes)), \
+                patch("factory.worker._launch_review", return_value=True) as launch:
+            for _ in range(3):
+                outcome, = poll_and_advance_runs(dispatcher, background_reviews=True)
+                self.assertEqual(outcome["waiting_for"], "disk_capacity")
+            launch.assert_not_called()
+            # A review already past the launch check reports the same incident and starts nothing.
+            with self.assertRaisesRegex(RuntimeError, "below the disk floor"):
+                review_completed_run(
+                    config=config, store=store, item=store.get_item("candidate"), run_id="run",
+                    worktree_path=checkout, base_sha=base, head_sha=head, worker_pool="codex",
+                    reviewer_fn=lambda *_: self.fail("Reviewer started below the disk floor"))
+            self.assertEqual(sorted(e["category"] for e in store.list_inbox_events()),
+                             ["landing_capacity", "needs_you"])
+            run = store.get_run("run")
+            self.assertEqual((run["status"], run["head_sha"]), ("running", head))
+            self.assertEqual(store.get_item("candidate").round_count, rounds)
+            self.assertIsNone(store.latest_review_for_item("candidate"))
+
+            free_bytes = 50 * GIB
+            outcome, = poll_and_advance_runs(dispatcher, background_reviews=True)
+
+        self.assertNotIn("waiting_for", outcome)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[1].head_sha, head)
+        # No landing is waiting to close the incident, so recovery closes it and the owner request.
+        self.assertIsNone(store.open_landing_capacity_incident())
+        self.assertEqual(store.list_open_needs_you(), [])
 
     def test_reclaim_preserves_checkout_with_ignored_content(self):
         with tempfile.TemporaryDirectory() as tmp:

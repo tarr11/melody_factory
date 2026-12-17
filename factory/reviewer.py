@@ -85,6 +85,7 @@ _CLI_AUTH_MESSAGE_RE = re.compile(_CLI_AUTH_MESSAGE, re.IGNORECASE)
 _CLI_AUTH_LINE_RE = re.compile(r"(?:(?:error|fatal|stream error):\s*)?" + _CLI_AUTH_MESSAGE, re.IGNORECASE)
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
+_EXTENDED_QUALITY_SCRIPT = "dev/scripts/check-extended-quality.py"
 _SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
 _UNATTESTED_FINDING = "[unattested part finding] "
 _PART_REFUSED = "[incomplete part review] "
@@ -1204,6 +1205,17 @@ def build_cold_review_prompt(
         clipped_diff=clipped_diff,
     )
 
+
+def review_waits_for_capacity(
+    config: FactoryConfig, store: FactoryStore, worktree_path: Path, review_stage: str,
+) -> bool:
+    """A diff review that runs the extended quality check needs the checkout disk floor."""
+    if review_stage != "diff_review" or not (worktree_path / _EXTENDED_QUALITY_SCRIPT).is_file():
+        return False
+    from .worker import landing_capacity_blocked
+    return landing_capacity_blocked(config, store)
+
+
 def review_completed_run(
     *,
     config: FactoryConfig,
@@ -1521,11 +1533,10 @@ def review_completed_run(
             duration_sec=t_cit1 - t0,
         )
 
-    ext_quality_script = worktree_path / "dev" / "scripts" / "check-extended-quality.py"
+    if review_waits_for_capacity(config, store, worktree_path, review_stage):
+        raise RuntimeError("Checkout filesystem is below the disk floor before extended quality check")
+    ext_quality_script = worktree_path / _EXTENDED_QUALITY_SCRIPT
     if review_stage == "diff_review" and ext_quality_script.is_file():
-        from .worker import landing_capacity_blocked
-        if landing_capacity_blocked(config, store):
-            raise RuntimeError("Checkout filesystem is below the 50 GiB floor before extended quality check")
         t_eq0 = time.time()
         try:
             eq_proc = subprocess.run(

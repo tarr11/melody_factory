@@ -161,12 +161,16 @@ def due_recovery(config, store, *, now):
             if not _due(store, state, now):
                 continue
             source = _review(store, state["source_review_id"]) if state else latest
-            _, _, _, generation = _candidate(store, source, state)
+            _, run, _, generation = _candidate(store, source, state)
         except ValueError:
             continue
         if state.get("status") == "review_closed" and store.recovery_stop(item):
             continue
         if state or any(_PART_PREFIX.match(part["notes"]) for part in _historical_rows(store, source)):
+            # Starting a review below the disk floor would spend one of its bounded attempts.
+            if state.get("status") not in {"reviewed", "review_closed"} and reviewer.review_waits_for_capacity(
+                    config, store, config.worktrees_root / run["worktree_slug"], "diff_review"):
+                continue
             return source["id"], generation
     return None
 
