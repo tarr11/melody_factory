@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -32,7 +33,10 @@ from factory.flat_split import (
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.pool_slots import pool_counts, reserve_slot
-from factory.retrospective import execute_split_item, run_retrospective_for_run
+from factory.patch_recovery import (
+    covering_revision, reconcile_patch_recoveries, restore_superseded_recoveries,
+)
+from factory.retrospective import execute_split_item, needs_retrospective, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
 )
@@ -47,6 +51,7 @@ from factory.split_review_cargo import (
     MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks,
 )
 from factory.split_review_handoff import drain_in_progress
+from factory.self_repair import reconcile_self_repair_recoveries, record_pending_recovery
 from factory.state import FactoryStore
 
 
@@ -473,6 +478,328 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual([row for row in self.store.list_items() if row.item != item],
                          [row for row in before if row.item != item])
         self.assertEqual(self.store.get_run("terminal-patch"), failed)
+
+    def authorized_checkpoint(self):
+        """Authorize the Steward checkpoint for a round-cap-parked patch, as in the live incident."""
+        item, _, _, _, _, _, _, parts, historical = self.terminal_multipart_patch()
+        warning = "Proxy decision 89 requires explicit Chair adjudication of the unresolved warning."
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["review_stage"] == "review_chair":
+                reports = [f"Part 3 at {parts[2][0]}: {warning}",
+                           *(f"Part {i} at {parts[i - 1][0]}: {text}" for i, text in enumerate(historical, 1))]
+                reply = {"upheld": [{"finding": f"[R{i}] {text}", "directive": "Correct " + text}
+                                    for i, text in enumerate(reports, 1)]}
+                return (*kwargs["selected"][:2], "high", json.dumps(reply))
+            part = re.search(r"Raw patch part (\d+),", prompt)
+            reply = {"verdict": "approve", "notes": "Read all changes."}
+            if part:
+                reply["reviewed_part"] = re.search(r'"reviewed_part":\s*"([a-f0-9]{64})"', prompt)[1]
+            if part and int(part[1]) == 3:
+                reply.update(verdict="reject", rejection_reason="bug", notes=warning)
+            return (*kwargs["selected"][:2], "high", json.dumps(reply))
+
+        def steward(**kwargs):
+            receipt = re.search(r"Include receipt ([a-f0-9]{64})", kwargs["prompt_path"].read_text())[1]
+            return (*kwargs["selected"][:2], "high", json.dumps(dict(
+                action="route_flat_patch", receipt=receipt, evidence="The review isolates the remaining defects.",
+                fix_scope="Repair the audit and diagnostics defects.")))
+
+        with (patch("factory.reviewer._invoke_one_cli_reviewer", side_effect=reviewer),
+              patch("factory.steward._invoke_one_cli_reviewer", side_effect=steward)):
+            self.run_terminal_multipart_audit(10_000)
+            result = self.run_terminal_multipart_audit(10_001)
+        self.assertEqual(result["status"], "authorized")
+        return item, *(result[key] for key in ("event_id", "review_id", "ruling_id")), warning
+
+    def install_revision(self, item, event, review, ruling):
+        def revision(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["suffix"] == "_draft":
+                scope = self.proposed_slice(item, 2, 3000)["scope"]
+                reply = {"scopes": [{"kind": kind, "scope": scope, "findings": found, "acceptance": f"Verify {kind}."}
+                                    for kind, found in (("audit", [1, 3]), ("ownership", [2]), ("diagnostics", []))],
+                         "final_tests": [{"package": "compiler", "harness": "lib", "name": "audit::retains_tokens"}]}
+            else:
+                reply = {"verdict": "approve", "notes": "Verified scope against the pinned patch.",
+                         "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]}
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=revision):
+            self.assertEqual(route(self.dispatcher, item, event, review, ruling, quotas=self.quotas), [item])
+        installed = self.store.get_item(item)
+        self.assertEqual((installed.status, installed.round_count, installed.max_rounds), ("queued", 4, 5))
+
+    def installed_checkpoint_revision(self):
+        item, event, review, ruling, warning = evidence = self.authorized_checkpoint()
+        self.install_revision(item, event, review, ruling)
+        return evidence
+
+    def late_retrospective(self):
+        """Reproduce the pause the round-four retrospective wrote after installation, before this repair."""
+        with patch("factory.patch_recovery.covering_revision", return_value=None):
+            run_retrospective_for_run(
+                self.cfg, self.store, self.store.get_run("terminal-patch"),
+                invoke=lambda *_args, **_kwargs: (self.split_response([]), "codex", "terra"),
+            )
+
+    def dispatch_batch(self):
+        real = self.dispatcher.dispatch_one
+        self.packets = getattr(self, "packets", [])
+
+        def launch(item, **kwargs):
+            run = real(item, launcher=lambda *_: (4100, 4100), **kwargs)
+            self.packets.append(run.worker_packet)
+            return run
+
+        with patch.object(self.dispatcher, "dispatch_one", side_effect=launch):
+            return self.dispatcher._dispatch_eligible_batch(
+                quotas=self.quotas, host_overloaded=False, explicit_base_sha=self.master,
+                cached_default_base=[], now=None,
+            )
+
+    def recovery_state(self):
+        return [self.store._conn.execute(f"SELECT * FROM {table} ORDER BY 1, 2").fetchall()
+                for table in ("work_items", "runs", "inbox_events", "retrospectives", "flat_split_patch_revisions",
+                              "self_repair_recoveries")]
+
+    def snapshot(self):
+        copy = sqlite3.connect(":memory:")
+        self.store._conn.backup(copy)
+        self.addCleanup(copy.close)
+        return copy
+
+    def test_installed_revision_is_its_failures_recovery_disposition_and_dispatches_once(self):
+        item, event, review, ruling, warning = self.installed_checkpoint_revision()
+        failed = self.store.get_run("terminal-patch")
+        payload = json.loads(self.store._conn.execute(
+            "SELECT payload_json FROM flat_split_patch_revisions WHERE event_id=?", (event,)).fetchone()[0])
+        others = [row for row in self.store.list_items() if row.item != item]
+        # The recovery covers the exact failure, so no retrospective can contradict it.
+        self.assertEqual(needs_retrospective(self.store, item)["run_id"], "terminal-patch")
+        self.assertIsNone(needs_retrospective(self.store, item, repo=self.repo))
+        with patch("factory.retrospective._default_invoke_facilitator", side_effect=AssertionError("stale diagnosis")):
+            self.assertEqual(len(self.dispatch_batch()), 1)
+        dispatched = self.store.get_item(item)
+        self.assertEqual((dispatched.status, dispatched.round_count, dispatched.max_rounds), ("running", 5, 5))
+        started = self.store.list_runs_for_item(item, limit=1)[0]
+        self.assertEqual((started["round_number"], started["base_sha"]), (5, payload["base"]))
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM retrospectives").fetchone()[0], 0)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM flat_split_patch_revisions").fetchone()[0], 1)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM retrospective_splits").fetchone()[0], 2)
+        self.assertEqual([row for row in self.store.list_items() if row.item != item], others)
+        self.assertEqual(self.store.get_run("terminal-patch"), failed)
+        # The worker keeps all three ordered scopes and every upheld finding, including the Proxy warning.
+        packet = self.packets[-1]
+        self.assertEqual([packet.index(f'"kind": "{kind}"') for kind in ("audit", "ownership", "diagnostics")],
+                         sorted(packet.index(f'"kind": "{kind}"') for kind in ("audit", "ownership", "diagnostics")))
+        self.assertIn("Verify each scope in order on the same buildable candidate", packet)
+        self.assertIn(warning, packet)
+        self.assertEqual((payload["pins"]["review"], payload["pins"]["ruling"]), (review, ruling))
+        self.assertEqual(len(payload["pins"]["upheld"]), 3)
+        # Later ticks add nothing, and a later failure still gets its own retrospective.
+        before = self.recovery_state()
+        self.assertEqual(self.dispatch_batch(), [])
+        self.assertEqual(restore_superseded_recoveries(self.store, self.repo), [])
+        self.assertEqual(self.recovery_state(), before)
+        self.store.finish_run_record(started["run_id"], status="failed", exit_code=1, head_sha="a" * 40,
+                                     failure_class="review_reject:bug")
+        self.assertEqual(needs_retrospective(self.store, item, repo=self.repo)["run_id"], started["run_id"])
+
+    def test_late_retrospective_cannot_overwrite_an_installed_revision(self):
+        item, event, review, ruling, _ = self.authorized_checkpoint()
+        run = self.store.get_run("terminal-patch")
+        slices = [dict(self.proposed_slice(name, 2, 3000), depends_on=[]) for name in ("nested-a", "nested-b")]
+        authorized = self.snapshot()
+        for disposition in ("spec_conflict", "item_fix", "split_item", "factory_or_harness_fix"):
+            for arrival in ("before", "during"):
+                with self.subTest(disposition=disposition, revision=arrival):
+                    response = json.loads(self.split_response(slices if disposition == "split_item" else []))
+                    response.update(disposition=disposition, pattern_key=f"late_{disposition}")
+
+                    def facilitate(*_args, **_kwargs):
+                        if arrival == "during":
+                            self.install_revision(item, event, review, ruling)
+                        return json.dumps(response), "codex", "terra"
+
+                    if arrival == "before":
+                        self.install_revision(item, event, review, ruling)
+                    installed = self.store.get_item(item)
+                    events = self.store.list_inbox_events()
+                    with patch("factory.self_repair.execute_factory_self_repair",
+                               side_effect=AssertionError("diagnosis of a recovered failure")):
+                        result = run_retrospective_for_run(
+                            self.cfg, self.store, run, invoke=facilitate, enable_self_repair=True, max_split_depth=2,
+                        )
+                    after = self.store.get_item(item)
+                    self.assertEqual(result["status"], "concluded")
+                    self.assertNotIn("created_slices", result)
+                    self.assertEqual((after.status, after.round_count, after.max_rounds), ("queued", 4, 5))
+                    self.assertTrue(after.diagnosis_note.startswith("Reviewed flat patch revision "))
+                    if arrival == "before":
+                        self.assertEqual(after, installed)
+                    self.assertEqual([e for e in self.store.list_inbox_events() if e["category"] == "needs_you"
+                                      and e["item"] == item and e["summary"].startswith("Retro")],
+                                     [e for e in events if e["category"] == "needs_you"
+                                      and e["item"] == item and e["summary"].startswith("Retro")])
+                    self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM retrospective_splits").fetchone()[0], 2)
+                    self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM flat_split_patch_revisions").fetchone()[0], 1)
+                    self.assertIsNone(needs_retrospective(self.store, item, repo=self.repo))
+                    authorized.backup(self.store._conn)
+
+    def test_paused_revision_is_restored_once_after_validating_every_pin(self):
+        item, event, review, ruling, _ = self.installed_checkpoint_revision()
+        payload = json.loads(self.store._conn.execute(
+            "SELECT payload_json FROM flat_split_patch_revisions WHERE event_id=?", (event,)).fetchone()[0])
+        installed = self.store.get_item(item)
+        self.late_retrospective()
+        paused = self.store.get_item(item)
+        pause, = [row for row in self.store.list_inbox_events(unresolved_only=True)
+                  if row["category"] == "needs_you" and row["item"] == item
+                  and row["summary"].startswith("Retrospective stopped retries")]
+        self.assertEqual((paused.status, paused.max_rounds, paused.round_count), ("paused_diagnosis", 5, 4))
+        self.assertEqual(self.eligible(), [])
+        before_revisions = self.store._conn.execute("SELECT * FROM flat_split_patch_revisions").fetchall()
+        before_other = [row for row in self.store.list_items() if row.item != item]
+        self.assertEqual(self.dispatch_batch(), [self.store.list_runs_for_item(item, limit=1)[0]["run_id"]])
+        run = self.store.list_runs_for_item(item, limit=1)[0]
+        self.assertEqual((run["round_number"], run["base_sha"]), (5, payload["base"]))
+        self.assertEqual(self.store.get_item(item).max_rounds, 5)
+        resolved = self.store._conn.execute("SELECT * FROM inbox_events WHERE id=?", (pause["id"],)).fetchone()
+        self.assertEqual(resolved["resolved"], 1)
+        for evidence in (f"inbox #{event}", payload["pins"]["rejected_head"], f"review #{review}",
+                         f"ruling #{ruling}", payload["base"], digest(payload)):
+            self.assertIn(evidence, resolved["resolution"])
+        self.assertEqual(self.store._conn.execute("SELECT * FROM flat_split_patch_revisions").fetchall(), before_revisions)
+        self.assertEqual([row for row in self.store.list_items() if row.item != item], before_other)
+        self.assertEqual(self.store.get_run("terminal-patch")["status"], "failed")
+        self.assertIn(installed.diagnosis_note, self.store.get_item(item).diagnosis_note)
+        # Repeated ticks and a second stale pause cannot restore it again.
+        self.assertEqual(self.dispatch_batch(), [])
+        self.store.finish_run_record(run["run_id"], status="stopped", exit_code=-15)
+        self.store.update_item_state(item, status="paused_diagnosis", diagnosis_note=paused.diagnosis_note)
+        self.store.add_inbox_event(category="needs_you", item=item, summary=pause["summary"], detail=pause["detail"])
+        self.assertEqual(restore_superseded_recoveries(self.store, self.repo), [])
+        self.assertEqual(self.store.get_item(item).status, "paused_diagnosis")
+
+    def test_restore_refuses_stale_pins_intervening_holds_and_exhausted_attempts(self):
+        item, event, review, ruling, _ = self.installed_checkpoint_revision()
+        owner = self.store._conn.execute("SELECT target FROM flat_split_patches WHERE item=?", (item,)).fetchone()[0]
+        seal = self.store.get_item(item).spec_sha256
+        installed_state = self.snapshot()
+        # Only the exact failure is covered, not an earlier failure of the same candidate.
+        self.assertIsNotNone(covering_revision(self.store, self.repo, self.store.get_run("terminal-patch")))
+        self.assertIsNone(covering_revision(self.store, self.repo, self.store.get_run("previous-patch")))
+        master = self.git("rev-parse", "refs/remotes/origin/master")
+        unrelated = self.git("commit-tree", f"{master}^{{tree}}", "-m", "unrelated history")
+
+        def sql(statement, *args):
+            def apply():
+                with self.store._conn:
+                    self.store._conn.execute(statement, args)
+            return apply
+
+        def newer_review():
+            self.store.record_review(
+                run_id="terminal-patch", item=item, reviewer_pool="agy", reviewer_model="astra", spec_sha256=seal,
+                diff_sha256="e" * 64, verdict="reject", rejection_reason="bug", notes="Newer review.", duration_sec=1)
+
+        def newer_ruling():
+            self.store.record_chair_ruling(
+                run_id="terminal-patch", item=item, stage="diff_review", spec_sha256=seal, chair_pool="codex",
+                chair_model="sol", final_verdict="reject", rejection_reason="bug", upheld=[{"finding": "Newer."}],
+                out_of_bounds=[], escalate_question=None, escalate_recommendation=None, chair_summary="Newer.",
+                duration_sec=1)
+
+        def newer_run():
+            self.store.record_run_start(run_id="newer", item=item, worktree_slug=item, round_number=5,
+                                        arm_key="standard:terra:high:codex", pid=126, pgid=126, base_sha=master)
+            self.store.finish_run_record("newer", status="stopped", exit_code=-15)
+            self.store.update_item_state(item, status="paused_diagnosis")
+
+        def new_question():
+            self.store.add_inbox_event(category="needs_you", item=item, summary="Doug asks", detail="Hold.")
+
+        def master_moves():
+            self.git("update-ref", "refs/remotes/origin/master", unrelated)
+
+        lock = ("INSERT INTO worktree_locks VALUES (?,?,?,?,?,?,?)", item, item, "w", 1, 1, 1, 1.0)
+        # Each entry: mutation, whether it also invalidates the revision's coverage of the failed run.
+        cases = {
+            "newer review": (newer_review, True),
+            "newer ruling": (newer_ruling, True),
+            "rewritten diff receipt": (sql("UPDATE reviews SET diff_sha256=? WHERE id=?", "f" * 64, review), True),
+            "rewritten decision": (sql("UPDATE inbox_events SET detail='Changed' WHERE id=?", event), True),
+            "resealed slice": (sql("UPDATE work_items SET spec_sha256=? WHERE item=?", "1" * 64, item), True),
+            "changed outer spec": (sql("UPDATE work_items SET spec_sha256=? WHERE item=?", "2" * 64, PARENT), True),
+            "moved predecessor": (master_moves, True),
+            "released plan hold": (sql("UPDATE work_items SET status='queued' WHERE item=?", owner), False),
+            "completed plan": (sql("UPDATE retrospective_splits SET completion_review_json='{}' WHERE parent=?", owner), False),
+            "released outer hold": (sql("UPDATE work_items SET park_reason='moved on' WHERE item=?", PARENT), False),
+            "other diagnosis": (sql("UPDATE work_items SET diagnosis_note='[Duty Officer] hold' WHERE item=?", item), False),
+            "new question": (new_question, False),
+            "answered pause": (sql("UPDATE inbox_events SET resolved=1, resolution='doug' WHERE item=? AND summary LIKE 'Retro%'", item), False),
+            "item lock": (sql(*lock), False),
+            "worktree lock": (sql("INSERT INTO worktree_locks VALUES (?,?,?,?,?,?,?)", "terminal-audit", "other", "w", 1, 1, 1, 1.0), False),
+            "newer run": (newer_run, False),
+            "used attempt": (sql("UPDATE work_items SET max_rounds=4 WHERE item=?", item), False),
+            "different authorized attempt": (sql("UPDATE work_items SET max_rounds=6 WHERE item=?", item), False),
+            "later failure count": (sql("UPDATE work_items SET consecutive_failures=1 WHERE item=?", item), False),
+        }
+        for name, (mutate, breaks_coverage) in cases.items():
+            with self.subTest(name, stage="coverage"):
+                mutate()
+                covered = needs_retrospective(self.store, item, repo=self.repo)
+                self.assertEqual(covered is not None, breaks_coverage, name)
+                installed_state.backup(self.store._conn)
+                self.git("update-ref", "refs/remotes/origin/master", master)
+        self.late_retrospective()
+        paused_state = self.snapshot()
+        for name, (mutate, _) in cases.items():
+            with self.subTest(name, stage="restore"):
+                mutate()
+                before = list(self.store._conn.iterdump())
+                self.assertEqual(restore_superseded_recoveries(self.store, self.repo), [], name)
+                self.assertEqual(list(self.store._conn.iterdump()), before, name)
+                paused_state.backup(self.store._conn)
+                self.git("update-ref", "refs/remotes/origin/master", master)
+        self.assertEqual(restore_superseded_recoveries(self.store, self.repo), [item])
+
+    def test_self_repair_recovery_of_an_installed_patch_requires_its_own_run_at_the_reviewed_base(self):
+        item, event, *_ = self.installed_checkpoint_revision()
+        base = json.loads(self.store._conn.execute(
+            "SELECT payload_json FROM flat_split_patch_revisions WHERE event_id=?", (event,)).fetchone()[0])["base"]
+        self.late_retrospective()
+        duty = self.store.add_inbox_event(category="factory_plumbing", item="_fleet", summary="Factory bug",
+                                          detail="Stale retrospective paused the installed patch.")
+        record_pending_recovery(self.store, repair_id="repair", event_id=duty, item=item,
+                                baseline_status="paused_diagnosis", commit_sha="c" * 40, requires_flat_patches=True,
+                                now=time.time())
+
+        def pending():
+            return self.store._conn.execute("SELECT status FROM self_repair_recoveries").fetchone()[0]
+
+        # The generic tracker waits for child patches that an installed patch never has.
+        self.assertEqual(reconcile_self_repair_recoveries(self.store), [])
+        reconcile_patch_recoveries(self.store, self.repo)
+        self.assertEqual(pending(), "awaiting_recovery")
+        waiting = self.snapshot()
+        self.store.record_run_start(run_id="wrong-base", item=item, worktree_slug="wrong", round_number=5,
+                                    arm_key="standard:terra:high:codex", pid=127, pgid=127, base_sha=self.master)
+        reconcile_patch_recoveries(self.store, self.repo)
+        self.assertEqual(pending(), "awaiting_recovery")
+        waiting.backup(self.store._conn)
+        real = self.dispatcher.dispatch_one
+        with patch.object(self.dispatcher, "dispatch_one",
+                          side_effect=lambda name, **kwargs: real(name, launcher=lambda *_: (4100, 4100), **kwargs)):
+            summary = self.dispatcher.tick(base_sha=self.master, quotas=self.quotas, host_overloaded=False)
+        self.assertEqual(len(summary.dispatched), 1)
+        self.assertEqual(pending(), "recovered")
+        resolved = self.store._conn.execute("SELECT resolved, resolution FROM inbox_events WHERE id=?", (duty,)).fetchone()
+        self.assertEqual(tuple(resolved), (1, "duty_self_repair_recovered:" + "c" * 12))
+        self.assertEqual(reconcile_self_repair_recoveries(self.store), [])
+        self.assertEqual(self.store.get_run(summary.dispatched[0])["base_sha"], base)
 
     def run_terminal_multipart_audit(self, now):
         # This is the trigger and forced entry point used by the detached Duty process.

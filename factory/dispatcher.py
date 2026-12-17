@@ -766,6 +766,8 @@ class Dispatcher:
         now: float | None,
     ) -> list[str]:
         reconcile_persisted_repairs(self.store, now)
+        from .patch_recovery import restore_superseded_recoveries
+        restore_superseded_recoveries(self.store, self.config.repo_root, now=now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -791,7 +793,7 @@ class Dispatcher:
             if row.item in active_items or row.item.lower().replace(".", "-") in review_worktrees:
                 continue
             if self.config.reviewer_commands:
-                pending_retro_run = needs_retrospective(self.store, row.item)
+                pending_retro_run = needs_retrospective(self.store, row.item, repo=self.config.repo_root)
                 if pending_retro_run is not None:
                     try:
                         retro = run_retrospective_for_run(
@@ -1250,6 +1252,8 @@ class Dispatcher:
         from .split_review import schedule_split_review
         schedule_split_review(self, config_path=config_path, now=now)
 
+        from .patch_recovery import reconcile_patch_recoveries
+        reconcile_patch_recoveries(self.store, self.config.repo_root, now=now)
         from .self_repair import reconcile_self_repair_recoveries
         for rec_out in reconcile_self_repair_recoveries(self.store, now=now):
             if rec_out.get("status") == "recovery_failed":

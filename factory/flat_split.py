@@ -212,11 +212,8 @@ def _scope_receipt(receipt, kind):
     return digest({"revision": receipt, "scope": kind})
 
 
-def _install_patch_revision(store, repo, payload, review):
-    pins = payload["pins"]
-    if not pins.get("installed_patch"):
-        raise ValueError("Flat patch revision requires installed patch evidence")
-    item, event = pins["item"], pins["event"]
+def _approved_receipt(payload, review):
+    """Require each ordered scope's independent approval of this exact revision."""
     receipt = digest(payload)
     approvals = review.get("scopes")
     if (review.get("verdict") != "approve" or review.get("receipt") != receipt
@@ -227,17 +224,29 @@ def _install_patch_revision(store, repo, payload, review):
                    or not all(isinstance(value, str) and value.strip() for value in entry["reviewer"])
                    for kind, entry in zip(_PATCH_SCOPES, approvals))):
         raise ValueError("Each ordered patch scope requires independent approval of its exact receipt")
+    return receipt
+
+
+def _approval_recorded(store, pins, receipt, payload_json, review_json):
+    return bool(store._conn.execute(
+        "SELECT 1 FROM flat_split_revisions WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? "
+        "AND plan_digest=? AND verdict='approve' AND payload_json=? AND review_json=?",
+        (pins["item"], pins["event"], pins["review"], pins["ruling"], receipt, payload_json, review_json),
+    ).fetchone())
+
+
+def _install_patch_revision(store, repo, payload, review):
+    pins = payload["pins"]
+    if not pins.get("installed_patch"):
+        raise ValueError("Flat patch revision requires installed patch evidence")
+    item, event = pins["item"], pins["event"]
+    receipt = _approved_receipt(payload, review)
     _patch_choices(payload.get("scopes"), pins["finding_count"])
     _focused_commands(payload.get("final_tests"))
     ts = time.time()
     payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
     with store.review_application():
-        approved = store._conn.execute(
-            "SELECT 1 FROM flat_split_revisions WHERE item=? AND event_id=? AND review_id=? AND ruling_id=? "
-            "AND plan_digest=? AND verdict='approve' AND payload_json=? AND review_json=?",
-            (item, event, pins["review"], pins["ruling"], receipt, payload_json, review_json),
-        ).fetchone()
-        if not approved:
+        if not _approval_recorded(store, pins, receipt, payload_json, review_json):
             raise ValueError("Flat patch revision approval is missing from the reviewed revision history")
         if (pins != _pins(store, item, event, pins["review"], pins["ruling"])
                 or (pins.get("checkpoint") and payload["base"] != pins["rejected_base"])

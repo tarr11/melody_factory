@@ -89,8 +89,26 @@ _SHALLOW_EXCUSE_RE = re.compile(
 )
 
 
-def needs_retrospective(store: FactoryStore, item_id: str) -> dict[str, Any] | None:
-    """Return the latest real failed run for `item_id` lacking a concluded retrospective, or None."""
+def retrospective_note(
+    retro_id: str, root_cause_class: str, pattern_key: str, disposition: str, disposition_note: str,
+) -> str:
+    return f"[Retrospective {retro_id} · {root_cause_class}/{pattern_key} -> {disposition}] {disposition_note}"
+
+
+def is_pause_summary(summary: str, disposition: str, pattern_key: str) -> bool:
+    """Match the owner alerts published by the three retrospective pause paths."""
+    return (
+        summary == f"Retrospective stopped retries ({disposition}): {pattern_key}"
+        or summary.startswith(f"Retrospective auto-split refused ({pattern_key}): ")
+        or (summary.startswith("Factory self-repair did not land (") and summary.endswith(f"): {pattern_key}"))
+    )
+
+
+def needs_retrospective(store: FactoryStore, item_id: str, *, repo: Path | None = None) -> dict[str, Any] | None:
+    """Return the latest real failed run for `item_id` lacking a recovery disposition, or None.
+
+    A concluded retrospective is one. With `repo`, so is an approved patch revision covering that exact run.
+    """
     row = store._conn.execute(
         "SELECT * FROM runs WHERE item=? AND status='failed' AND ended_at IS NOT NULL "
         "ORDER BY started_at DESC LIMIT 1",
@@ -117,6 +135,11 @@ def needs_retrospective(store: FactoryStore, item_id: str) -> dict[str, Any] | N
     ).fetchone()
     if done is not None:
         return None
+    if repo is not None:
+        from .patch_recovery import covering_revision
+
+        if covering_revision(store, repo, run):
+            return None
     return run
 
 
@@ -611,12 +634,39 @@ def run_retrospective_for_run(
         upsert_synthesized_guidance(store, parsed["guidance_synthesis"], retro_id=retro_id, now=ts)
 
     # Apply mechanical disposition
+    from .patch_recovery import covering_revision
+
+    def recovered() -> bool:
+        return covering_revision(store, config.repo_root, run) is not None
+
     disp = parsed["disposition"]
-    note = f"[Retrospective {retro_id} · {parsed['root_cause_class']}/{parsed['pattern_key']} -> {disp}] {parsed['disposition_note']}"
-    if disp == "item_fix":
-        merged_note = f"{row.diagnosis_note}\n{note}".strip() if row.diagnosis_note else note
-        store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000])
-    elif disp == "split_item" and parsed.get("split_slices"):
+    note = retrospective_note(
+        retro_id, parsed["root_cause_class"], parsed["pattern_key"], disp, parsed["disposition_note"],
+    )
+    splitting = disp == "split_item" and bool(parsed.get("split_slices"))
+    repairing = disp == "factory_or_harness_fix" and (enable_self_repair or self_repair_fn is not None)
+    # An approved revision of this exact failure is its recovery disposition; a late diagnosis stays advisory.
+    with store.review_application():
+        superseded = recovered()
+        if superseded:
+            store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
+        elif disp == "item_fix":
+            merged_note = f"{row.diagnosis_note}\n{note}".strip() if row.diagnosis_note else note
+            store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000])
+        elif not splitting and not repairing:
+            store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note[:4000])
+            store.add_inbox_event(
+                category="needs_you",
+                item=item_id,
+                summary=f"Retrospective stopped retries ({disp}): {parsed['pattern_key']}",
+                detail="\n".join([
+                    f"Root cause ({parsed['root_cause_class']}): {parsed['disposition_note']}",
+                    "5 Whys:",
+                    *[f"{i}. {w}" for i, w in enumerate(parsed["whys"], 1)],
+                ]),
+                push_notify=True,
+            )
+    if splitting and not superseded:
         try:
             created = execute_split_item(
                 store, item_id, parsed["split_slices"], retro_id=retro_id, expected_parent=row,
@@ -641,7 +691,7 @@ def run_retrospective_for_run(
                     summary=f"Retrospective auto-split refused ({parsed['pattern_key']}): {exc}",
                     detail=note, push_notify=True, now=ts,
                 )
-    elif disp == "factory_or_harness_fix" and (enable_self_repair or self_repair_fn is not None):
+    elif repairing and not superseded:
         from .self_repair import execute_factory_self_repair
         sr_caller = self_repair_fn if self_repair_fn is not None else execute_factory_self_repair
         retro_row = dict(store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone())
@@ -652,48 +702,40 @@ def run_retrospective_for_run(
 
             with store.review_application():
                 diverted = reconcile_repair_tx(store, item_id, now=ts)
-                if not diverted:
+                # A revision installed while the repair ran keeps its own queue state.
+                kept = not diverted and recovered()
+                if not diverted and not kept:
                     store.update_item_state(
                         item_id,
                         status="queued",
                         consecutive_failures=0,
                         diagnosis_note=f"[Self-repaired Factory {str(sr.get('commit_sha') or '')[:10]} via {retro_id}] {parsed['disposition_note']}"[:4000],
                     )
+                outcome = "held for split review" if diverted else "kept revision for" if kept else "resumed"
                 store.add_inbox_event(
                     category="audit",
                     item=item_id,
-                    summary=f"Factory self-repaired ({str(sr.get('commit_sha') or '')[:10]}) for {parsed['pattern_key']}; {'held for split review' if diverted else 'resumed'} {item_id}",
+                    summary=f"Factory self-repaired ({str(sr.get('commit_sha') or '')[:10]}) for {parsed['pattern_key']}; {outcome} {item_id}",
                     detail=f"Reviewed by {sr.get('reviewer_pool')}:{sr.get('reviewer_model')}; test.py passed.",
                     push_notify=False,
                 )
             out = dict(retro_row)
             out["self_repair"] = sr
             return out
-        store.update_item_state(
-            item_id,
-            status="paused_diagnosis",
-            diagnosis_note=f"{note} (self-repair {sr.get('status')}: {sr.get('error')})"[:4000],
-        )
-        store.add_inbox_event(
-            category="needs_you",
-            item=item_id,
-            summary=f"Factory self-repair did not land ({sr.get('status')}): {parsed['pattern_key']}",
-            detail=f"{sr.get('error')}\n\n{note}",
-            push_notify=True,
-        )
-    else:
-        store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note[:4000])
-        store.add_inbox_event(
-            category="needs_you",
-            item=item_id,
-            summary=f"Retrospective stopped retries ({disp}): {parsed['pattern_key']}",
-            detail="\n".join([
-                f"Root cause ({parsed['root_cause_class']}): {parsed['disposition_note']}",
-                "5 Whys:",
-                *[f"{i}. {w}" for i, w in enumerate(parsed["whys"], 1)],
-            ]),
-            push_notify=True,
-        )
+        with store.review_application():
+            if not recovered():
+                store.update_item_state(
+                    item_id,
+                    status="paused_diagnosis",
+                    diagnosis_note=f"{note} (self-repair {sr.get('status')}: {sr.get('error')})"[:4000],
+                )
+                store.add_inbox_event(
+                    category="needs_you",
+                    item=item_id,
+                    summary=f"Factory self-repair did not land ({sr.get('status')}): {parsed['pattern_key']}",
+                    detail=f"{sr.get('error')}\n\n{note}",
+                    push_notify=True,
+                )
 
     rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()
     return dict(rec)
