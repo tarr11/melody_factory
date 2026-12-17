@@ -21,6 +21,7 @@ from typing import Any, Callable
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
 from .flat_split import abandoned_route, duty_route_context, route_in_flight
+from .multipart_recovery import due_recovery, recover_multipart_review
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
 from .state import FactoryStore, dispatch_lock
@@ -47,6 +48,7 @@ STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
 IN_FLIGHT_GUARD_SEC: float = 1020.0          # 17 minutes overlap guard (> 900s CLI timeout)
 FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
+MULTIPART_REVIEW_RECOVERY = "terminal_multipart_review"
 SELF_REPAIR_WAKEUP = "factory_self_repair_promoted"
 
 
@@ -124,6 +126,9 @@ def should_run_duty_audit(
         if (last_audit.get("self_repair") or {}).get("status") == "landed":
             return True, last_audit.get("trigger") or SELF_REPAIR_WAKEUP
         return True, SELF_REPAIR_WAKEUP
+
+    if due_recovery(config, store, now=ts):
+        return True, MULTIPART_REVIEW_RECOVERY
 
     since_last = float("inf")
     if last_raw:
@@ -440,10 +445,14 @@ def run_duty_audit(
     if not due:
         return None
 
-    recovery = None
+    recovery = multipart = None
     if trigger_reason == FLAT_REPLACEMENT_RECOVERY:
         recovery = abandoned_route(store, now=ts)
         if recovery is None:
+            return None
+    elif trigger_reason == MULTIPART_REVIEW_RECOVERY:
+        multipart = due_recovery(cfg, store, now=ts)
+        if multipart is None:
             return None
 
     store.set_flag("last_duty_audit_started_at", str(ts))
@@ -453,7 +462,7 @@ def run_duty_audit(
     for run in store.list_active_runs():
         runs_before.setdefault(run["item"], set()).add(run["run_id"])
     reviewed_revisions = {}
-    if recovery is None:
+    if recovery is None and multipart is None:
         context, reviewed_revisions = duty_route_context(store, cfg.repo_root)
         prompt = build_duty_prompt(cfg, trigger_reason=trigger_reason) + "\n" + context
     t0 = time.time()
@@ -479,7 +488,15 @@ def run_duty_audit(
                 store.set_flag("duty_activity", "")
 
     try:
-        if recovery is not None:
+        if multipart is not None:
+            result = recover_multipart_review(dispatcher, *multipart, quotas=quotas, now=ts)
+            payload = {
+                "at": ts, "trigger": trigger_reason, "action": "recover_multipart_review",
+                "multipart_recovery": result,
+            }
+            finish(payload)
+            return payload
+        elif recovery is not None:
             (item, event_id, review_id, ruling_id), guidance, diagnosed_revision = recovery
             reviewed_revisions[(item, event_id, review_id, ruling_id)] = diagnosed_revision
             decision = DutyDecision(

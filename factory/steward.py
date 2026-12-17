@@ -35,6 +35,8 @@ _FORBIDDEN_SHELL_RE = re.compile(r"\b(?:killall|pkill|pgrep|rm\s+-rf)\b")
 VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
     {"wait_for_prerequisites", "reject_gap", "request_gap_spec", "rerun", "promote_to_build", "stop_and_requeue", "group_coupled_items", "park", "flag_factory_bug", "escalate"}
 )
+FLAT_PATCH_CHECKPOINT = "flat_patch_checkpoint"
+PROGRESS_CHECKPOINT_SECONDS = 900
 
 
 @dataclass(frozen=True)
@@ -666,6 +668,7 @@ def parse_steward_json(
     steward_pool: str = "injected-steward",
     steward_model: str = "steward",
     steward_effort: str = "high",
+    checkpoint_receipt: str | None = None,
 ) -> StewardDecision:
     text = raw_text.strip()
     decoder = json.JSONDecoder(strict=False)
@@ -686,7 +689,11 @@ def parse_steward_json(
     # mention commands like `pgrep` or `pkill` when explaining why a repo script hung.
 
     action = str(parsed.get("action") or "").strip()
-    if action not in VALID_STEWARD_ACTIONS:
+    if checkpoint_receipt:
+        if (incident.kind != FLAT_PATCH_CHECKPOINT or action not in {"route_flat_patch", "park", "flag_factory_bug"}
+                or parsed.get("receipt") != checkpoint_receipt):
+            raise ValueError("Flat patch checkpoint decision must match its exact candidate receipt")
+    elif action not in VALID_STEWARD_ACTIONS:
         raise ValueError(f"invalid Steward action {action!r}; expected {sorted(VALID_STEWARD_ACTIONS)}")
     gap_actions = {"wait_for_prerequisites", "reject_gap", "request_gap_spec"}
     if incident.kind == "score_gap" and action not in gap_actions:
@@ -703,6 +710,8 @@ def parse_steward_json(
 
     diagnosis = str(parsed.get("diagnosis") or incident.summary).strip()
     fix_scope = str(parsed.get("fix_scope") or "").strip()
+    if action == "route_flat_patch" and (not evidence or not fix_scope):
+        raise ValueError("Flat patch checkpoint requires progress evidence and a concrete repair scope")
     atomic_group = str(parsed["atomic_group"]).strip() if parsed.get("atomic_group") else None
     coupled = tuple(str(x).strip() for x in (parsed.get("coupled_items") or []) if str(x).strip())
     deps = tuple(str(x).strip() for x in (parsed.get("depends_on") or []) if str(x).strip())
@@ -732,6 +741,57 @@ def parse_steward_json(
     )
 
 
+def assess_flat_patch_checkpoint(dispatcher, row, run, worktree, *, review, ruling, receipt,
+                                 quotas=None):
+    """Use Steward diagnosis authority for one reviewed flat patch revision."""
+    cfg, store = dispatcher.config, dispatcher.store
+    incident = StewardIncident(
+        kind=FLAT_PATCH_CHECKPOINT, item=row.item, run_id=run["run_id"],
+        summary=(f"Fresh review #{review['id']} and Chair ruling #{ruling['id']} on {run['head_sha']} "
+                 f"(base {run['base_sha']}, full diff {review['diff_sha256']}). "
+                 f"Upheld findings and directives: {ruling['upheld_json']}"),
+        severity_round=max(2, row.round_count),
+    )
+    prompt = build_steward_prompt(config=cfg, store=store, incident=incident, row=row, worktree_path=worktree)
+    prompt += (
+        "\nFor flat_patch_checkpoint, return only a JSON object with action (route_flat_patch, park, or "
+        "flag_factory_bug), diagnosis, evidence, fix_scope, and receipt. "
+        "Assess convergence using the fresh review and ruling identified in the incident. "
+        "Cite concrete progress or a changed approach in evidence, and specify a bounded way to address "
+        "every upheld finding in fix_scope. Authorize route_flat_patch only if one attempt via the existing "
+        "independently reviewed flat patch revision is warranted. No direct rerun or cap reset is available. "
+        f"Include receipt {receipt} verbatim in the JSON receipt field.\n"
+    )
+    started = time.monotonic()
+    from .pool_slots import NoPoolSlot
+
+    avoid = {run["pool"]} if run["pool"] else set()
+    selected = select_steward_arm(cfg, router=dispatcher.router, quotas=quotas,
+                                  round_number=incident.severity_round, exclude_pools=avoid)
+    if selected is None:
+        raise NoPoolSlot("no Steward available for the flat patch checkpoint")
+    run_dir = cfg.effective_runs_dir / run["run_id"]
+    path = run_dir / f"flat_patch_checkpoint_{review['id']}.md"
+    path.write_text(prompt, encoding="utf-8")
+    git_common = subprocess.check_output(
+        ["git", "-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True,
+    ).strip()
+    pool, model, effort, raw = _invoke_one_cli_reviewer(
+        selected=selected, run_dir=run_dir, prompt_path=path, worktree_path=worktree,
+        git_common=git_common, run_id=run["run_id"], item_id=row.item, config=cfg, store=store,
+        router=dispatcher.router, quotas=quotas, review_stage="diagnosis", avoid_pools=(avoid,),
+        suffix=f"_flat_patch_checkpoint_{review['id']}", require_success=True,
+        deadline=started + PROGRESS_CHECKPOINT_SECONDS,
+    )
+    if time.monotonic() - started >= PROGRESS_CHECKPOINT_SECONDS:
+        raise subprocess.TimeoutExpired("Steward checkpoint", PROGRESS_CHECKPOINT_SECONDS)
+    unwrapped, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
+    return parse_steward_json(
+        unwrapped, incident=incident, steward_pool=pool, steward_model=model, steward_effort=effort,
+        checkpoint_receipt=receipt,
+    ), usage
+
+
 def run_steward_sweep(
     dispatcher: Any,
     *,
@@ -749,7 +809,7 @@ def run_steward_sweep(
     for pending in store.list_items():
         if (pending.status == "paused_diagnosis" and not pending.on_milestone
                 and pending.round_count >= pending.max_rounds
-                and checkpoint_now - pending.updated_at >= 900):
+                and checkpoint_now - pending.updated_at >= PROGRESS_CHECKPOINT_SECONDS):
             store.expire_progress_checkpoint(pending, now=checkpoint_now)
 
     if steward_fn is None and not cfg.reviewer_commands:

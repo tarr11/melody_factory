@@ -26,7 +26,7 @@ from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouche
 from .split_review_cargo import (
     MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, exact_test_batches, missing_cargo_checks, required_cargo_checks,
 )
-from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks
+from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks, round_cap_park
 from .usage import unwrap_cli_output_and_usage
 
 
@@ -63,19 +63,16 @@ def _installed_patch_pins(store, target, outer, installed):
         raise ValueError("Flat patch revision requires its current installed plan receipt, order and held seals")
     from .reviewed_handoffs import admission_allowed
     if (target.pipeline_stage != "build" or target.atomic_group or get_split(store, target.item)
-            or (not target.on_milestone and target.round_count >= target.max_rounds)
             or not admission_allowed(store, target.item, landing=False)
             or store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (target.item,)).fetchone()
             or store._conn.execute("SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')",
                                    (target.item,)).fetchone()):
-        raise ValueError("Flat patch revision requires an idle, admissible patch with a build round available")
+        raise ValueError("Flat patch revision requires an idle, admissible patch")
     return {"target": owner.item, "position": index, "receipt": approval["receipt"],
             "target_spec": owner.spec_sha256, "approval": digest(approval), "paused_at": target.updated_at}
 
 
-def _pins(store, item, event_id, review_id, ruling_id):
-    if store._conn.execute("SELECT 1 FROM flat_split_patch_revisions WHERE event_id=?", (event_id,)).fetchone():
-        raise ValueError("This flat patch revision is already installed")
+def _paused_slice(store, item):
     target = store.get_item(item)
     slot = _row(store, "SELECT * FROM retrospective_slices WHERE item=?", item)
     outer = store.get_item(slot["parent"])
@@ -89,7 +86,13 @@ def _pins(store, item, event_id, review_id, ruling_id):
         raise ValueError("Flat replacement requires a paused slice and current parent and slice seals")
     for row in (target, outer):
         verify_untouched_spec(row.spec_sha256, row.spec_text)
+    return target, outer, slot
 
+
+def _pins(store, item, event_id, review_id, ruling_id):
+    if store._conn.execute("SELECT 1 FROM flat_split_patch_revisions WHERE event_id=?", (event_id,)).fetchone():
+        raise ValueError("This flat patch revision is already installed")
+    target, outer, slot = _paused_slice(store, item)
     event = _row(store, "SELECT * FROM inbox_events WHERE id=?", event_id)
     review = _row(store, "SELECT * FROM reviews WHERE id=?", review_id)
     run = store.get_run(review["run_id"])
@@ -127,6 +130,8 @@ def _pins(store, item, event_id, review_id, ruling_id):
         "WHERE f.item=?", (item,),
     ).fetchone()
     if installed:
+        from .multipart_recovery import checkpoint_authorization
+
         if store._conn.execute(
             "SELECT 1 FROM flat_split_patch_revisions WHERE item=? AND rejected_head=?", (item, head),
         ).fetchone():
@@ -138,6 +143,11 @@ def _pins(store, item, event_id, review_id, ruling_id):
         pins["installed_patch"] = _installed_patch_pins(store, target, outer, installed)
         pins["rejected_diff"] = review["diff_sha256"]
         pins["upheld"] = findings
+        checkpoint = checkpoint_authorization(store, target, run, event, review, ruling, pins["installed_patch"])
+        if not target.on_milestone and target.round_count >= target.max_rounds:
+            if checkpoint is None or not round_cap_park(target) or target.round_count != target.max_rounds:
+                raise ValueError("Flat patch revision requires a build round or a current Steward checkpoint")
+            pins["checkpoint"] = checkpoint
     return pins
 
 
@@ -230,6 +240,7 @@ def _install_patch_revision(store, repo, payload, review):
         if not approved:
             raise ValueError("Flat patch revision approval is missing from the reviewed revision history")
         if (pins != _pins(store, item, event, pins["review"], pins["ruling"])
+                or (pins.get("checkpoint") and payload["base"] != pins["rejected_base"])
                 or payload["base"] != dispatch_base(store, repo, get_slice(store, item))):
             raise ValueError("Flat patch revision evidence or required base changed during review")
         _protect_recovery(repo, pins["rejected_head"])
@@ -237,6 +248,9 @@ def _install_patch_revision(store, repo, payload, review):
             "INSERT INTO flat_split_patch_revisions VALUES (?,?,?,?,?,?)",
             (event, item, pins["rejected_head"], payload_json, review_json, ts),
         )
+        if pins.get("checkpoint"):
+            # Consume the Steward's one-attempt decision with the approved revision.
+            store._conn.execute("UPDATE work_items SET max_rounds=round_count+1 WHERE item=?", (item,))
         store.update_item_state(item, status="queued", consecutive_failures=0, last_failure_sig=None,
                                 diagnosis_note=f"Reviewed flat patch revision {receipt} for inbox #{event}",
                                 park_reason=None, branch_ref=None, head_sha=None, review_verdict=None,
@@ -706,6 +720,8 @@ def duty_route_context(store, repo):
             pins = _pins(store, *key)
         except ValueError:
             continue
+        if pins.get("checkpoint") and dispatch_base(store, repo, get_slice(store, item)) != pins["rejected_base"]:
+            continue
         revisions = _read_revisions(store, *key) if has_revisions else []
         watermark = int(store.get_flag(_diagnosis_key(key), "0"))
         redraft = json.loads(store.get_flag(_redraft_key(key), "null"))
@@ -866,6 +882,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         error = "Flat replacement requires master and the rejected candidate's Git range"
     elif _is_ancestor(repo, pins["rejected_head"], master):
         error = "The rejected candidate is already in master"
+    elif pins.get("checkpoint") and required_base != pins["rejected_base"]:
+        error = "The checkpoint no longer matches the installed patch's predecessor"
     elif installed and (not base or base != required_base):
         error = "Flat patch revision requires its current landed predecessor base"
     elif redraft and not new_diagnosis and (redraft["pins"] != pins or not _is_ancestor(repo, base, master)):

@@ -553,6 +553,7 @@ def _invoke_one_cli_reviewer(
     require_success: bool = False,
     retry_on_timeout: bool = False,
     _timeout_error: subprocess.TimeoutExpired | None = None,
+    deadline: float | None = None,
 ) -> tuple[str, str, str, str]:
     # The self-repair caller identifies its independent review by this suffix.
     retry_on_timeout = retry_on_timeout or suffix == "_self_repair_review"
@@ -562,6 +563,8 @@ def _invoke_one_cli_reviewer(
     tried = set(_tried or ())
     busy = set(exclude_pools)
     while True:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(run_id, 900)
         if selected is None:
             selected = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
@@ -603,11 +606,14 @@ def _invoke_one_cli_reviewer(
             task_instruction = "Read the task prompt at {prompt_path} and follow its instructions. Return ONLY the JSON object matching the schema specified in that file."
             argv = [(task_instruction if part == legacy_instruction else part).format(**substitutions)
                     for part in argv_template]
+            timeout = 900 if deadline is None else min(900, deadline - time.monotonic())
+            if timeout <= 0:
+                raise subprocess.TimeoutExpired(argv, 900)
             try:
                 with (prompt_path.open("rb") if should_pipe_prompt_on_stdin(argv_template)
                       else nullcontext(subprocess.DEVNULL)) as stdin:
                     proc = subprocess.run(argv, cwd=str(run_dir), stdin=stdin,
-                                          capture_output=True, timeout=900, check=False)
+                                          capture_output=True, timeout=timeout, check=False)
             except subprocess.TimeoutExpired as exc:
                 if not retry_on_timeout:
                     raise
@@ -678,7 +684,7 @@ def _invoke_one_cli_reviewer(
                 review_stage=review_stage, level=level, avoid_pools=avoid_pools,
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success, retry_on_timeout=retry_on_timeout,
-                _timeout_error=timeout_error,
+                _timeout_error=timeout_error, deadline=deadline,
             )
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
@@ -1079,6 +1085,9 @@ def review_completed_run(
     now: float | None = None,
     record_final_review: Callable[..., None] | None = None,
     record_final_chair: Callable[..., None] | None = None,
+    recovery_identity: str | None = None,
+    deadline: float | None = None,
+    prior_findings: tuple[tuple[str, str, str, str], ...] = (),
 ) -> ReviewOutcome:
     """Run mechanical diff checks + cold adversarial diff review and persist to SQLite."""
     if store.db_path.resolve() != config.state_db_path.resolve():
@@ -1087,6 +1096,10 @@ def review_completed_run(
             f"({config.state_db_path}). Run reviews exclusively via Dispatcher.tick()."
         )
     run = store.get_run(run_id)
+    if recovery_identity is not None and (
+        not run or run["status"] != "failed" or not record_final_review or not record_final_chair
+    ):
+        raise ValueError("Terminal review recovery requires a failed run and deferred publication")
     if reviewer_fn is None and config.reviewer_commands and run is None:
         raise RuntimeError(
             f"Factory bypass blocked: run_id {run_id!r} is not a Dispatcher-recorded run in {store.db_path}. "
@@ -1154,7 +1167,8 @@ def review_completed_run(
     )
     changed_paths = tuple(p.strip() for p in names_proc.stdout.splitlines() if p.strip())
     diff_proc = subprocess.run(
-        ["git", "-C", str(worktree_path), "diff", "--no-renames", base_sha, head_sha],
+        ["git", "-C", str(worktree_path), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+         "--no-color", base_sha, head_sha, "--"],
         capture_output=True,
         text=True,
         check=True,
@@ -1450,6 +1464,7 @@ def review_completed_run(
         mem_idx = config.shared_memory_dir / "MEMORY.md"
         if mem_idx.is_file():
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
+    recovering = recovery_identity is not None
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
     proxy_decs = store.list_proxy_decisions(item=item.item)
     all_items = store.list_items()
@@ -1522,7 +1537,7 @@ def review_completed_run(
     from .retrospective_split import get_slice, slice_scope_context
     slice_context = slice_scope_context(store, item.item)
     split_slice = get_slice(store, item.item) is not None
-    needs_part_review = split_slice or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
+    needs_part_review = recovering or split_slice or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
     large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
     prompt = build_cold_review_prompt(
         unified_diff=review_diff, require_split_rationale=large_review, **prompt_args,
@@ -1540,6 +1555,8 @@ def review_completed_run(
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
     coverage_stage = f"{review_stage}_coverage"
     identity = (run_id, item.item, review_stage, sealed_review_spec_identity(item), base_sha, head_sha, diff_sha256)
+    if recovering:
+        identity += (f"recovery:{recovery_identity}",)
     saved: dict[str, list[_ReviewEntry]] = {}
     for row in store._conn.execute(
         """SELECT * FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
@@ -1654,6 +1671,7 @@ def review_completed_run(
                 # Partial verdict output cannot make a failed process authoritative.
                 require_success=True,
                 retry_on_timeout=retry_on_timeout,
+                deadline=deadline,
             )
             dur_s = max(0.01, time.time() - t_arm0)
             unwrapped_i, usage_i = unwrap_cli_output_and_usage(
@@ -1895,7 +1913,7 @@ def review_completed_run(
     part_blocker: _ReviewEntry | None = None
     unattested_parts: list[int] = []
     if needs_part_review:
-        part_diff = unified_diff if split_slice else rename_compacted
+        part_diff = unified_diff if recovering or split_slice else rename_compacted
         parts = [
             (index, offset, location, body, _coverage_receipt(identity, f"part:{index}:{offset}", body))
             for index, (offset, location, body) in enumerate(
@@ -1911,7 +1929,8 @@ def review_completed_run(
         pending = [
             part for part in parts
             if not saved.get(part[4]) or (
-                retry_unattested and all(e[5].startswith(_UNATTESTED_FINDING) for e in saved[part[4]])
+                (recovering or retry_unattested)
+                and all(e[5].startswith(_UNATTESTED_FINDING) for e in saved[part[4]])
             )
         ]
         part_reviewer = None
@@ -1987,7 +2006,9 @@ def review_completed_run(
 
         def _collect_part(receipt: str, entry: _ReviewEntry) -> None:
             nonlocal part_blocker
-            if entry[5].startswith(f"[{REVIEW_RECEIPT_MISSING}] "):
+            if entry[5].startswith(f"[{REVIEW_RECEIPT_MISSING}] ") or (
+                recovering and entry[5].startswith(_PART_REFUSED)
+            ):
                 part_blocker = part_blocker or entry
             else:
                 _save_coverage(receipt, entry)
@@ -2029,17 +2050,28 @@ def review_completed_run(
 
         if not part_blocker and any(receipt not in saved for *_, receipt in parts):
             raise RuntimeError("missing independent patch coverage")
+        if recovering and (part_blocker or unattested_parts):
+            raise RuntimeError("terminal recovery requires fresh independent receipts for every raw patch part")
 
     rej_entries = [entry for entry in eval_entries if entry[3] == "reject"]
     if needs_part_review and rej_entries:
         verdict, reason = "reject", rej_entries[0][4]
         notes = " || ".join(entry[5] for entry in rej_entries)
     chair_record = None
-    # Layer 4: Review Chair (Scope & Altitude Arbiter) — runs ONLY when >= 1 cold reviewer rejected
-    should_run_chair = verdict == "reject" and (chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands)))
+    # Layer 4: Review Chair (Scope & Altitude Arbiter)
+    should_run_chair = (verdict == "reject" or prior_findings) and (
+        chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands))
+    )
+    if recovering and (verdict == "reject" or prior_findings) and not should_run_chair:
+        raise NoPoolSlot("no Chair available to adjudicate recovery findings")
     if should_run_chair:
         chair_t0 = time.time()
         rej_tuples = [(e[0], e[1], e[4], e[5]) for e in rej_entries]
+        if recovering:
+            rej_tuples = list(dict.fromkeys([*rej_tuples, *prior_findings]))
+            report_ids = {f"[R{i}]" for i in range(1, len(rej_tuples) + 1)}
+            rej_tuples = [(pool, model, reason, f"[R{i}] {notes}")
+                          for i, (pool, model, reason, notes) in enumerate(rej_tuples, 1)]
 
         chair_prompt = build_chair_prompt(
             item=item,
@@ -2058,6 +2090,14 @@ def review_completed_run(
             downstream_slices=downstream_slices,
             proxy_decisions=proxy_decs,
         ) + slice_context
+        if recovering:
+            chair_prompt += (
+                "\nAdjudicate every substantive finding, including historical reports from this exact Git range. "
+                "Verify each claim against the pinned source. Include its [R<number>] report ID in the "
+                "finding field of each upheld or out_of_bounds entry (or in the escalation question). "
+                "If several reports describe one finding, cite each report ID in that ruling. "
+                "Keep each distinct defect and directive explicit.\n"
+            )
         chair_decision: ChairDecision | None = None
         chair_usage = UsageMetrics()
         if chair_fn is not None:
@@ -2118,6 +2158,12 @@ def review_completed_run(
                     )
 
         if chair_decision is not None:
+            if recovering:
+                classified = [r.finding for r in (*chair_decision.upheld, *chair_decision.out_of_bounds)]
+                if chair_decision.escalation:
+                    classified.append(chair_decision.escalation.question_for_doug)
+                if set(re.findall(r"\[R\d+\]", "\n".join(classified))) != report_ids:
+                    raise ValueError("Chair must adjudicate every recovery finding report")
             chair_t1 = time.time()
             store.record_phase_span(
                 run_id=run_id,

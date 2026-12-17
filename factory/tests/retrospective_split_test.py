@@ -22,7 +22,9 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
-from factory.duty_officer import FLAT_REPLACEMENT_RECOVERY, run_duty_audit, should_run_duty_audit
+from factory.duty_officer import (
+    FLAT_REPLACEMENT_RECOVERY, MULTIPART_REVIEW_RECOVERY, SELF_REPAIR_WAKEUP, run_duty_audit, should_run_duty_audit,
+)
 from factory.flat_split import (
     _diagnosis_key, _focused_commands, _install_patch_revision, _normalize_draft_acceptance, _patch_choices,
     _pins, _plan_choices, _record_revision, _redraft_key, completion_requirements, duty_route_context,
@@ -34,7 +36,7 @@ from factory.retrospective import execute_split_item, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
 )
-from factory.reviewer import review_completed_run
+from factory.reviewer import _review_parts, review_completed_run
 from factory.reviewed_handoffs import digest
 from factory.spec import validate_acceptance_spec
 from factory.split_review import (
@@ -287,6 +289,255 @@ class RetrospectiveSplitTests(unittest.TestCase):
             detail=f"Replace {blocked} with independently reviewed patches, opaque IDs first.",
         )
         return children, base, rejected, event_id, review_id, ruling_id
+
+    def terminal_multipart_patch(self):
+        children, base, _, *evidence = self.prepare_flat_replacement()
+        self.cfg = replace(self.cfg, pools={pool: PoolConfig(pool, max_slots=1) for pool in self.quotas})
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        patch_item, successor = "terminal-audit", "terminal-migration"
+        patches = [dict(self.proposed_slice(item, 2, 3000), findings=[i])
+                   for i, item in enumerate((patch_item, successor), 1)]
+        test = {"package": "compiler", "harness": "lib", "name": "audit::retains_tokens"}
+
+        def plan(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            reply = ({"patches": patches, "final_tests": [test]} if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Verified patch boundaries.",
+                      "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=plan):
+            self.assertEqual(route(self.dispatcher, children[1], *evidence, quotas=self.quotas), [patch_item, successor])
+        head = self.commit("audit.rs", "".join(f"fn audit_{i}() {{}}\n" for i in range(120)))
+        worktree = self.cfg.worktrees_root / patch_item
+        self.git("worktree", "add", "--detach", str(worktree), head)
+        self.git("checkout", "--detach", base)
+        diff = subprocess.check_output(["git", "-C", str(worktree), "diff", "--no-renames", base, head, "--"], text=True)
+        parts = list(_review_parts(diff, 350))
+        self.assertGreater(len(parts), 3)
+        self.enterContext(patch("factory.reviewer.REVIEW_PART_CHARS", 350))
+        row = self.store.get_item(patch_item)
+        for run_id, round_number in (("previous-patch", 3), ("terminal-patch", 4)):
+            self.store.record_run_start(
+                run_id=run_id, item=patch_item, worktree_slug=patch_item, round_number=round_number,
+                arm_key="standard:terra:high:codex", pool="codex", pid=125, pgid=125, base_sha=base,
+            )
+            self.store.finish_run_record(run_id, status="failed", exit_code=1,
+                head_sha=head, failure_class="review_reject:bug")
+        old_ruling = self.store.record_chair_ruling(
+            run_id="previous-patch", item=patch_item, stage="diff_review", spec_sha256=row.spec_sha256,
+            chair_pool="codex", chair_model="sol", final_verdict="reject", rejection_reason="bug",
+            upheld=[{"finding": "Previous candidate only.", "directive": "Discard when superseded."}],
+            out_of_bounds=[], escalate_question=None, escalate_recommendation=None,
+            chair_summary="Different candidate.", duration_sec=1,
+        )
+        report = dict(run_id="terminal-patch", item=patch_item, reviewer_pool="agy", reviewer_model="astra",
+                      spec_sha256=row.spec_sha256, verdict="reject", rejection_reason="bug", duration_sec=1)
+        findings = ("Cfg exclusion consumes following production tokens.", "Precise capture hides imports.")
+        for index, finding in enumerate(findings, 1):
+            offset, _, body = parts[index - 1]
+            receipt = hashlib.sha256(f"{base}:{head}:{offset}:".encode() + body.encode()).hexdigest()
+            self.store.record_review(**report, diff_sha256=receipt,
+                notes=f"Part {index} at {offset}: {finding}", update_item_verdict=False)
+        offset, _, body = parts[2]
+        incomplete = "[gate rewrote reviewer approve -> reject] Incomplete independent review of part 3: Sampled only."
+        self.store.record_review(
+            **(report | {"rejection_reason": "unverified_claim"}),
+            diff_sha256=hashlib.sha256(f"{base}:{head}:{offset}:".encode() + body.encode()).hexdigest(),
+            notes=f"Part 3 at {offset}: {incomplete}", update_item_verdict=False,
+        )
+        legacy = self.store.record_review(**report, diff_sha256=hashlib.sha256(diff.encode()).hexdigest(),
+            notes=incomplete, review_base_sha=base, review_head_sha=head)
+        self.store.update_item_state(patch_item, status="parked", round_count=4, consecutive_failures=4,
+                                     park_reason="reached 4-round cap (progress assessment timed out)")
+        cap_event = self.store.add_inbox_event(category="needs_you", item=patch_item, summary="Round cap reached",
+                                              detail="Prior opportunity to assess progress timed out.")
+        return patch_item, successor, legacy, old_ruling, cap_event, head, worktree, parts, findings
+
+    def test_terminal_multipart_recovery_resumes_timeout_and_authorizes_only_reviewed_flat_revision(self):
+        item, _, source, old_ruling, cap_event, _, _, parts, historical = self.terminal_multipart_patch()
+        before = self.store.list_items()
+        paused = self.store.get_item(item)
+        failed = self.store.get_run("terminal-patch")
+        calls = []
+        timeout = True
+        chair_omits_finding = True
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["review_stage"] == "review_chair":
+                return (*kwargs["selected"][:2], "high", chair(prompt))
+            part = re.search(r"Raw patch part (\d+),", prompt)
+            index = int(part[1]) if part else 0
+            calls.append(index)
+            if index == 2 and timeout:
+                raise subprocess.TimeoutExpired("fixture reviewer", 900)
+            reply = {"verdict": "approve", "notes": "Read all changes."}
+            if part:
+                reply["reviewed_part"] = re.search(r'"reviewed_part":\s*"([a-f0-9]{64})"', prompt)[1]
+            if index == 3:
+                reply.update(verdict="reject", rejection_reason="bug", notes="Glob exports hide dependencies.")
+            return (*kwargs["selected"][:2], "high", json.dumps(reply))
+
+        def chair(prompt):
+            self.assertNotIn("Previous candidate only.", prompt)
+            self.assertNotIn("Sampled only.", prompt)
+            reports = [f"Part 3 at {parts[2][0]}: Glob exports hide dependencies.",
+                       *(f"Part {i} at {parts[i - 1][0]}: {finding}" for i, finding in enumerate(historical, 1))]
+            for report in reports:
+                self.assertIn(report, prompt)
+            return json.dumps({"upheld": [{"finding": f"[R{i}] {report}", "directive": "Correct " + report}
+                                          for i, report in enumerate(reports, 1) if i != 3 or not chair_omits_finding]})
+
+        def steward(**kwargs):
+            self.assertEqual(kwargs["run_id"], "terminal-patch")
+            self.assertEqual(kwargs["avoid_pools"], ({"codex"},))
+            prompt = kwargs["prompt_path"].read_text()
+            for finding in historical:
+                self.assertIn(finding, prompt)
+            receipt = re.search(r"Include receipt ([a-f0-9]{64})", prompt)[1]
+            return (*kwargs["selected"][:2], "high", json.dumps(dict(action="route_flat_patch", receipt=receipt,
+                evidence="The complete review isolates the remaining audit defects.", fix_scope="Repair the audit and test each exclusion.")))
+
+        self.enterContext(patch("factory.reviewer._invoke_one_cli_reviewer", side_effect=reviewer))
+        checkpoint = self.enterContext(patch("factory.steward._invoke_one_cli_reviewer", side_effect=steward))
+        lock_path = self.cfg.effective_runs_dir / "terminal-patch" / "review.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=9_999)[1], MULTIPART_REVIEW_RECOVERY)
+        self.assertEqual(self.run_terminal_multipart_audit(10_000)["status"], "review_incomplete")
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=10_059)[1], MULTIPART_REVIEW_RECOVERY)
+        self.assertEqual(self.store.latest_review_for_item(item)["id"], source)
+        self.assertEqual(self.store.list_chair_rulings(run_id="terminal-patch"), [])
+        timeout = False
+        self.assertIn("every recovery finding", self.run_terminal_multipart_audit(10_060)["detail"])
+        self.assertEqual(self.store.latest_review_for_item(item)["id"], source)
+        chair_omits_finding = False
+        evidence = self.run_terminal_multipart_audit(10_120)
+        self.assertEqual(evidence["status"], "reviewed")
+        checkpoint.assert_not_called()
+        # A matching ruling alone cannot authorize a decision event or release the cap.
+        withheld = self.store.add_inbox_event(category="audit", item=item, summary="Flat patch revision", detail="")
+        with self.assertRaisesRegex(ValueError, "fresh matching Steward"):
+            _pins(self.store, item, withheld, evidence["review_id"], evidence["ruling_id"])
+        result = self.run_terminal_multipart_audit(10_121)
+        self.assertEqual(result["status"], "authorized")
+        checkpoint.assert_called_once()
+        self.assertEqual(calls, [0, 1, 2, *range(2, len(parts) + 1)])
+        self.assertEqual(self.store.list_items(), before)
+        self.assertEqual(self.store.get_run("terminal-patch"), failed)
+        self.assertNotEqual(result["ruling_id"], old_ruling)
+        self.assertEqual(len(self.store.list_chair_rulings(run_id="terminal-patch")), 1)
+        self.assertEqual(len(self.store.list_steward_actions(item=item)), 1)
+        self.assertEqual(self.eligible(), [])
+
+        event, review, ruling = (result[key] for key in ("event_id", "review_id", "ruling_id"))
+        unrelated = self.store.add_inbox_event(category="audit", item=item, summary="Flat patch revision",
+                                               detail="This is a different decision.")
+        for bad_event, bad_ruling in ((cap_event, ruling), (unrelated, ruling), (event, old_ruling)):
+            with self.assertRaises(ValueError):
+                _pins(self.store, item, bad_event, review, bad_ruling)
+        pins = _pins(self.store, item, event, review, ruling)
+        self.assertEqual(pins["finding_count"], 3)
+        self.assertIn("checkpoint", pins)
+        self.assertIn(str((item, event, review, ruling)), duty_route_context(self.store, self.repo)[0])
+
+        def revision(**kwargs):
+            self.assertEqual(self.store.get_item(item), paused)
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["suffix"] == "_draft":
+                scopes = [{"kind": kind, "scope": self.proposed_slice(item, 2, 3000)["scope"],
+                           "findings": [i], "acceptance": "Verify production tokens remain visible."}
+                          for i, kind in enumerate(("audit", "ownership", "diagnostics"), 1)]
+                reply = {"scopes": scopes, "final_tests": [
+                    {"package": "compiler", "harness": "lib", "name": "audit::retains_tokens"},
+                ]}
+            else:
+                reply = {"verdict": "approve", "notes": "Verified scope against the pinned patch.",
+                         "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]}
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        def duty(trigger, prompt):
+            self.assertEqual(trigger, SELF_REPAIR_WAKEUP)
+            self.assertIn(str((item, event, review, ruling)), prompt)
+            return json.dumps(dict(action="route_flat_replacement", item=item, event_id=event,
+                                   review_id=review, ruling_id=ruling, fix_scope="Repair the three upheld defects."))
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=revision):
+            routed = run_duty_audit(self.dispatcher, quotas=self.quotas, audit_fn=duty, now=10_122)
+        self.assertEqual(routed["action"], "route_flat_replacement", routed)
+        after = self.store.get_item(item)
+        self.assertEqual((after.status, after.round_count, after.max_rounds), ("queued", 4, 5))
+        self.assertEqual((after.spec_sha256, after.cap_lifted), (paused.spec_sha256, paused.cap_lifted))
+        self.assertEqual([row for row in self.store.list_items() if row.item != item],
+                         [row for row in before if row.item != item])
+        self.assertEqual(self.store.get_run("terminal-patch"), failed)
+
+    def run_terminal_multipart_audit(self, now):
+        # This is the trigger and forced entry point used by the detached Duty process.
+        due, trigger = should_run_duty_audit(self.cfg, self.store, now=now)
+        self.assertEqual((due, trigger), (True, MULTIPART_REVIEW_RECOVERY))
+        audit = run_duty_audit(self.dispatcher, force=True, trigger_reason_override=trigger,
+                               quotas=self.quotas, now=now)
+        self.assertEqual(audit["action"], "recover_multipart_review", audit)
+        return audit["multipart_recovery"]
+
+    def test_terminal_multipart_recovery_refuses_stale_worktree(self):
+        item, _, source, _, _, _, worktree, _, _ = self.terminal_multipart_patch()
+        before = self.store.get_item(item)
+        (worktree / "untracked").write_text("changed")
+        with patch("factory.reviewer._invoke_one_cli_reviewer") as invoke:
+            result = self.run_terminal_multipart_audit(10_000)
+            invoke.assert_not_called()
+        self.assertEqual(result["status"], "stale")
+        self.assertIn("worktree no longer matches", result["detail"])
+        self.assertEqual(self.store.get_item(item), before)
+        self.assertEqual(self.store.latest_review_for_item(item)["id"], source)
+        self.assertEqual(self.store.list_chair_rulings(run_id="terminal-patch"), [])
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=12_000)[1], MULTIPART_REVIEW_RECOVERY)
+
+    def test_terminal_multipart_recovery_excludes_active_diagnosis_and_adjudicated_candidates(self):
+        item, _, _, old_ruling, _, _, _, _, _ = self.terminal_multipart_patch()
+        parked = self.store.get_item(item)
+        self.store.update_item_state(item, status="paused_diagnosis")
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=10_000)[1], MULTIPART_REVIEW_RECOVERY)
+        self.store.update_item_state(item, status=parked.status, park_reason=parked.park_reason)
+        self.assertEqual(should_run_duty_audit(self.cfg, self.store, now=10_001)[1], MULTIPART_REVIEW_RECOVERY)
+        with self.store._conn:
+            self.store._conn.execute("UPDATE chair_rulings SET run_id='terminal-patch' WHERE id=?", (old_ruling,))
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=10_002)[1], MULTIPART_REVIEW_RECOVERY)
+
+    def test_terminal_multipart_recovery_does_not_retry_exhausted_checkpoint(self):
+        item, _, _, _, _, _, _, _, _ = self.terminal_multipart_patch()
+        before = self.store.get_item(item)
+        events = self.store.list_inbox_events()
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            if kwargs["review_stage"] == "review_chair":
+                reply = {"upheld": [
+                    {"finding": "[R1] Cfg exclusion consumes following production tokens.", "directive": "Bound exclusion."},
+                    {"finding": "[R2] Precise capture hides imports.", "directive": "Retain imports."},
+                ]}
+            else:
+                receipt = re.search(r'"reviewed_part":\s*"([a-f0-9]{64})"', prompt)
+                reply = dict(verdict="approve", notes="Read all changes.", reviewed_part=receipt[1] if receipt else "")
+            return (*kwargs["selected"][:2], "high", json.dumps(reply))
+
+        with patch("factory.reviewer._invoke_one_cli_reviewer", side_effect=reviewer):
+            evidence = self.run_terminal_multipart_audit(10_000)
+        self.assertEqual(evidence["status"], "reviewed")
+        with patch("factory.steward._invoke_one_cli_reviewer",
+                   side_effect=subprocess.TimeoutExpired("fixture Steward", 900)) as steward:
+            result = self.run_terminal_multipart_audit(10_001)
+            self.assertEqual(result["status"], "checkpoint_exhausted")
+            self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=12_000)[1], MULTIPART_REVIEW_RECOVERY)
+            steward.assert_called_once()
+        self.assertEqual(self.store.list_inbox_events(), events)
+        self.assertEqual(self.store.get_item(item), before)
+        self.assertEqual(self.store.latest_review_for_item(item)["id"], result["review_id"])
+        self.assertEqual(self.eligible(), [])
 
     def test_flat_review_timeout_reuses_pinned_plan_and_discards_partial_approval(self):
         children, base, _, event, review, ruling = self.prepare_flat_replacement()
