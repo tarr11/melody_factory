@@ -11,6 +11,8 @@ from typing import Any
 from .bandit import DEFAULT_MODEL_CARDS, ModelCardSpec
 
 _CODEX_TOKENS_RE = re.compile(r"tokens\s+used\s*\n\s*([0-9][0-9,]*)", re.IGNORECASE)
+_CODEX_SESSION_ID_RE = re.compile(r"^[ \t]*session id:[ \t]*([a-z0-9_-]+)[ \t]*\r?$", re.IGNORECASE | re.MULTILINE)
+CODEX_LOG_HEADER_CHARS = 4_096
 
 
 @dataclass(frozen=True)
@@ -20,10 +22,16 @@ class UsageMetrics:
     cache_write_tokens: int = 0
     output_tokens: int = 0
     est_cost_usd: float = 0.0
+    cost_reliable: bool = False
 
     @property
     def total_tokens(self) -> int:
         return self.uncached_input_tokens + self.cached_tokens + self.cache_write_tokens + self.output_tokens
+
+    def learning_cost_usd(self, pool: str) -> float | None:
+        if self.est_cost_usd > 0.0 and (pool != "codex" or self.cost_reliable):
+            return self.est_cost_usd
+        return None
 
 
 def find_model_card(
@@ -76,47 +84,43 @@ def price_tokens_usd(
 def parse_codex_session_tokens_since(
     session_dir: Path | None,
     *,
-    started_at: float,
+    started_at: float | None = None,
+    session_id: str | None = None,
 ) -> tuple[int, int, int] | None:
-    """Read newest Codex rollout `.jsonl` modified since `started_at` for exact token breakdown."""
-    if session_dir is None:
+    """Read the exact rollout's latest token totals. Keep started_at for existing callers."""
+    if session_dir is None or not session_id or not re.fullmatch(r"[a-zA-Z0-9_-]+", session_id):
         return None
-    sessions_root = session_dir / "sessions"
-    if not sessions_root.exists():
-        return None
-    candidates: list[tuple[float, Path]] = []
-    for p in sessions_root.rglob("*.jsonl"):
+    for path in (session_dir / "sessions").rglob(f"*{session_id}*.jsonl"):
         try:
-            mt = p.stat().st_mtime
-        except OSError:
+            with path.open(encoding="utf-8", errors="replace") as rollout:
+                meta = json.loads(rollout.readline())
+                payload = meta.get("payload") if isinstance(meta, dict) else None
+                if not (isinstance(payload, dict) and meta.get("type") == "session_meta"
+                        and payload.get("id") == session_id):
+                    continue
+                latest = None
+                for line in rollout:
+                    if '"total_token_usage"' not in line:
+                        continue
+                    try:
+                        event = json.loads(line)
+                        payload = event.get("payload") if isinstance(event, dict) else None
+                        info = (payload.get("info") or payload) if isinstance(payload, dict) else None
+                        total = info.get("total_token_usage") if isinstance(info, dict) else None
+                        if not isinstance(total, dict):
+                            continue
+                        raw_in = int(total.get("input_tokens") or 0)
+                        cached = int(total.get("cached_input_tokens") or 0)
+                        out_tok = int(total.get("output_tokens") or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    uncached = max(0, raw_in - cached)
+                    if min(raw_in, cached, out_tok) >= 0 and uncached + cached + out_tok > 0:
+                        latest = (uncached, cached, out_tok)
+                if latest is not None:
+                    return latest
+        except (OSError, json.JSONDecodeError):
             continue
-        if mt >= started_at - 2.0:
-            candidates.append((mt, p))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda t: t[0], reverse=True)
-    for _mt, path in candidates[:3]:
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        for ln in reversed(lines):
-            if "token_count" not in ln and "total_token_usage" not in ln:
-                continue
-            try:
-                obj = json.loads(ln)
-            except json.JSONDecodeError:
-                continue
-            payload = obj.get("payload") if isinstance(obj, dict) else None
-            info = (payload.get("info") if isinstance(payload, dict) else None) or payload or {}
-            tot = info.get("total_token_usage") if isinstance(info, dict) else None
-            if isinstance(tot, dict):
-                raw_in = int(tot.get("input_tokens") or 0)
-                cached = int(tot.get("cached_input_tokens") or 0)
-                uncached = max(0, raw_in - cached)
-                out_tok = int(tot.get("output_tokens") or 0)
-                if uncached + cached + out_tok > 0:
-                    return (uncached, cached, out_tok)
     return None
 
 
@@ -129,6 +133,7 @@ def unwrap_cli_output_and_usage(
     cards: tuple[ModelCardSpec, ...] | list[ModelCardSpec] = DEFAULT_MODEL_CARDS,
     codex_session_dir: Path | None = None,
     started_at: float | None = None,
+    codex_session_id: str | None = None,
 ) -> tuple[str, UsageMetrics]:
     """Unwrap `--output-format json` envelopes (if present) and extract exact token/cost metrics."""
     stripped = raw_text.strip()
@@ -300,15 +305,23 @@ def unwrap_cli_output_and_usage(
             unwrapped = pi_msgs[-1]
 
     # 3. Codex rollout session `.jsonl` (exact input/cached/output breakdown)
-    if uncached_in + cached_in + out_tok == 0 and pool == "codex" and started_at is not None:
-        sess_toks = parse_codex_session_tokens_since(codex_session_dir, started_at=started_at)
+    if uncached_in + cached_in + cache_write + out_tok == 0 and pool == "codex":
+        if codex_session_id is None:
+            header = log_text[:CODEX_LOG_HEADER_CHARS]
+            if len(log_text) > CODEX_LOG_HEADER_CHARS:
+                header = header.rpartition("\n")[0]
+            banner = _CODEX_SESSION_ID_RE.search(header)
+            if banner:
+                codex_session_id = banner[1]
+        sess_toks = parse_codex_session_tokens_since(
+            codex_session_dir, started_at=started_at, session_id=codex_session_id,
+        )
         if sess_toks is not None:
             uncached_in, cached_in, out_tok = sess_toks
 
     # 4. Fallback: `tokens used\n43,986` printed by `codex exec` in worker.log / stderr
     if uncached_in + cached_in + out_tok == 0:
-        combined = f"{log_text}\n{raw_text}"
-        matches = _CODEX_TOKENS_RE.findall(combined)
+        matches = _CODEX_TOKENS_RE.findall(f"{log_text}\n{raw_text}")
         if matches:
             total_tok = int(matches[-1].replace(",", ""))
             # Typical agentic mix when only aggregate total is printed: 20% uncached in, 65% cached in, 15% out
@@ -332,4 +345,5 @@ def unwrap_cli_output_and_usage(
         cache_write_tokens=cache_write,
         output_tokens=out_tok,
         est_cost_usd=cost_usd,
+        cost_reliable=cost_usd > 0.0,
     )

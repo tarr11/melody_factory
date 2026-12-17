@@ -227,6 +227,7 @@ def adjudicate_escalation_via_proxy(
         wt_path = config.worktrees_root / slug
         exec_cwd = wt_path if wt_path.is_dir() else config.repo_root
         git_common = str(config.repo_root / ".git")
+        codex_log: list[str] = []
         p_pool, p_model, p_eff, raw_out = _invoke_one_cli_reviewer(
             review_stage="product_proxy",
             selected=sel,
@@ -242,9 +243,11 @@ def adjudicate_escalation_via_proxy(
             router=router,
             quotas=quotas,
             now=now,
+            codex_log=codex_log,
         )
         unwrapped, usage = unwrap_cli_output_and_usage(
             raw_out,
+            log_text="".join(codex_log),
             pool=p_pool,
             model=p_model,
             cards=config.model_cards,
@@ -303,6 +306,7 @@ def adjudicate_escalation_via_proxy(
             cached_tokens=usage.cached_tokens,
             output_tokens=usage.output_tokens,
             est_cost_usd=usage.est_cost_usd,
+            cost_reliable=usage.cost_reliable,
             detail=f"proxy:{status_str}",
             now=now,
         )
@@ -312,7 +316,7 @@ def adjudicate_escalation_via_proxy(
                 learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=True,
                 wall_minutes=max(0.1, dur / 60.0),
-                cost_usd=usage.est_cost_usd if usage.est_cost_usd > 0 else None,
+                cost_usd=usage.learning_cost_usd(decision.proxy_pool),
             )
     return replace(decision, record_id=record_id)
 

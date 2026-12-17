@@ -1378,6 +1378,7 @@ class Dispatcher:
         cache_write_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        cost_reliable: bool = False,
         score_loc_delta: int = 0,
         rust_loc_delta: int = 0,
         changed_files_count: int | None = None,
@@ -1394,6 +1395,8 @@ class Dispatcher:
         item_id = str(run["item"])
         slug = str(run["worktree_slug"])
         arm_key = str(run["arm_key"])
+        pool = run.get("pool") or arm_key.rsplit(":", 1)[-1]
+        cost_usd = est_cost_usd if est_cost_usd > 0.0 and (pool != "codex" or cost_reliable) else None
         row = self.store.get_item(item_id)
         if row is None:
             raise KeyError(f"unknown item {item_id!r}")
@@ -1413,6 +1416,7 @@ class Dispatcher:
                 cache_write_tokens=cache_write_tokens,
                 output_tokens=output_tokens,
                 est_cost_usd=est_cost_usd,
+                cost_reliable=cost_reliable,
                 now=ts,
             )
             return row.status
@@ -1437,6 +1441,7 @@ class Dispatcher:
                 cache_write_tokens=cache_write_tokens,
                 output_tokens=output_tokens,
                 est_cost_usd=est_cost_usd,
+                cost_reliable=cost_reliable,
                 now=ts,
             )
             post = self.router.record_outcome(
@@ -1446,7 +1451,7 @@ class Dispatcher:
                 zero_penalty=True,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,
-                cost_usd=est_cost_usd if est_cost_usd > 0 else None,
+                cost_usd=cost_usd,
             )
             self.store.save_bandit_posterior(post, now=ts)
             self.store.record_metric(
@@ -1503,6 +1508,7 @@ class Dispatcher:
                 cache_write_tokens=cache_write_tokens,
                 output_tokens=output_tokens,
                 est_cost_usd=est_cost_usd,
+                cost_reliable=cost_reliable,
                 now=ts,
             )
             restored_round = max(1, row.round_count - 1)
@@ -1533,6 +1539,7 @@ class Dispatcher:
                     cached_tokens=cached_tokens,
                     output_tokens=output_tokens,
                     est_cost_usd=est_cost_usd,
+                    cost_reliable=cost_reliable,
                     now=ts,
                 )
                 is_docs_only_deliverable = tuple(row.allowed_languages) == ("docs",) and bool(branch_ref and head_sha)
@@ -1552,7 +1559,7 @@ class Dispatcher:
                     zero_penalty=False,
                     quota_delta_pct=quota_delta_pct,
                     wall_minutes=wall_minutes,
-                    cost_usd=est_cost_usd if est_cost_usd > 0 else None,
+                    cost_usd=cost_usd,
                 )
                 self.store.save_bandit_posterior(post, now=ts)
                 if is_docs_only_deliverable:
@@ -1587,6 +1594,7 @@ class Dispatcher:
                 cache_write_tokens=cache_write_tokens,
                 output_tokens=output_tokens,
                 est_cost_usd=est_cost_usd,
+                cost_reliable=cost_reliable,
                 now=ts,
             )
             self.store.update_item_state(
@@ -1607,7 +1615,7 @@ class Dispatcher:
                 zero_penalty=False,
                 quota_delta_pct=quota_delta_pct,
                 wall_minutes=wall_minutes,
-                cost_usd=est_cost_usd if est_cost_usd > 0 else None,
+                cost_usd=cost_usd,
             )
             self.store.save_bandit_posterior(post, now=ts)
             return "ready_to_land"
@@ -1627,6 +1635,7 @@ class Dispatcher:
             cached_tokens=cached_tokens,
             output_tokens=output_tokens,
             est_cost_usd=est_cost_usd,
+            cost_reliable=cost_reliable,
             now=ts,
         )
         host_signal_abort = exit_code in (137, -15)
@@ -1637,7 +1646,7 @@ class Dispatcher:
             zero_penalty=host_signal_abort,
             quota_delta_pct=quota_delta_pct,
             wall_minutes=wall_minutes,
-            cost_usd=est_cost_usd if est_cost_usd > 0 else None,
+            cost_usd=cost_usd,
         )
         self.store.save_bandit_posterior(post, now=ts)
         # If a Best-of-2 sibling racer is still running for this item, keep the item in 'running' until it finishes.

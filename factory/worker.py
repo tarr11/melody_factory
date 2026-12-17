@@ -36,7 +36,7 @@ from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger
 from .reviewer import ReviewOutcome, review_completed_run, sealed_review_spec_identity
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
-from .usage import UsageMetrics, unwrap_cli_output_and_usage
+from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
 
 if TYPE_CHECKING:
@@ -882,7 +882,9 @@ def poll_and_advance_runs(
         model_id = str(run.get("model") or "")
         run_dir_p = cfg.effective_runs_dir / run_id
         w_res_txt = (run_dir_p / "worker_result.txt").read_text(encoding="utf-8", errors="replace") if (run_dir_p / "worker_result.txt").is_file() else ""
-        w_log_txt = (run_dir_p / "worker.log").read_text(encoding="utf-8", errors="replace")[-16_000:] if (run_dir_p / "worker.log").is_file() else ""
+        worker_log = run_dir_p / "worker.log"
+        log_text = worker_log.read_text(encoding="utf-8", errors="replace") if worker_log.is_file() else ""
+        w_log_txt = log_text[-16_000:]
         codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
         if run.get("head_sha"):
             w_usage = UsageMetrics(
@@ -891,12 +893,18 @@ def poll_and_advance_runs(
                 cache_write_tokens=int(run.get("cache_write_tokens") or 0),
                 output_tokens=int(run.get("output_tokens") or 0),
                 est_cost_usd=float(run.get("est_cost_usd") or 0.0),
+                cost_reliable=bool(run.get("cost_reliable")),
             )
             quota_delta = float(run.get("quota_delta_pct") or 0.0)
         else:
+            usage_log = w_log_txt
+            if pool_id == "codex":
+                usage_log = log_text
+                if len(log_text) > CODEX_LOG_HEADER_CHARS + 16_000:
+                    usage_log = log_text[:CODEX_LOG_HEADER_CHARS] + "\n" + w_log_txt
             _unw, w_usage = unwrap_cli_output_and_usage(
                 w_res_txt if w_res_txt.strip() else w_log_txt,
-                log_text=w_log_txt,
+                log_text=usage_log,
                 pool=pool_id,
                 model=model_id,
                 cards=cfg.model_cards,
@@ -930,6 +938,7 @@ def poll_and_advance_runs(
                 cache_write_tokens=w_usage.cache_write_tokens,
                 output_tokens=w_usage.output_tokens,
                 est_cost_usd=w_usage.est_cost_usd,
+                cost_reliable=w_usage.cost_reliable,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
                 now=now,
@@ -982,6 +991,7 @@ def poll_and_advance_runs(
                 cache_write_tokens=w_usage.cache_write_tokens,
                 output_tokens=w_usage.output_tokens,
                 est_cost_usd=w_usage.est_cost_usd,
+                cost_reliable=w_usage.cost_reliable,
                 score_loc_delta=score_loc,
                 rust_loc_delta=rust_loc,
                 now=now,
@@ -994,7 +1004,7 @@ def poll_and_advance_runs(
         store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
             input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,
             cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
-            est_cost_usd=w_usage.est_cost_usd, now=now)
+            est_cost_usd=w_usage.est_cost_usd, cost_reliable=w_usage.cost_reliable, now=now)
         claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
                             sealed_review_spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
         if background_reviews and reviewer_fn is None:
@@ -1137,6 +1147,7 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             cache_write_tokens=int(run.get("cache_write_tokens") or 0),
             output_tokens=int(run.get("output_tokens") or 0),
             est_cost_usd=float(run.get("est_cost_usd") or 0.0),
+            cost_reliable=bool(run.get("cost_reliable")),
         )
         quota_delta = float(run.get("quota_delta_pct") or 0.0)
 
@@ -1207,6 +1218,7 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
                 cache_write_tokens=w_usage.cache_write_tokens,
                 output_tokens=w_usage.output_tokens,
                 est_cost_usd=w_usage.est_cost_usd,
+                cost_reliable=w_usage.cost_reliable,
                 now=now,
             )
             store.release_worktree_lock(slug, run_id=run_id)
@@ -1249,6 +1261,7 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
                 cache_write_tokens=w_usage.cache_write_tokens,
                 output_tokens=w_usage.output_tokens,
                 est_cost_usd=w_usage.est_cost_usd,
+                cost_reliable=w_usage.cost_reliable,
                 score_loc_delta=claim.score_loc,
                 rust_loc_delta=claim.rust_loc,
                 changed_files_count=files_cnt,
@@ -1297,6 +1310,7 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             cache_write_tokens=w_usage.cache_write_tokens,
             output_tokens=w_usage.output_tokens,
             est_cost_usd=w_usage.est_cost_usd,
+            cost_reliable=w_usage.cost_reliable,
             score_loc_delta=claim.score_loc,
             rust_loc_delta=claim.rust_loc,
             changed_files_count=files_cnt,

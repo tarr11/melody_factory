@@ -554,6 +554,7 @@ def _invoke_one_cli_reviewer(
     retry_on_timeout: bool = False,
     _timeout_error: subprocess.TimeoutExpired | None = None,
     deadline: float | None = None,
+    codex_log: list[str] | None = None,
 ) -> tuple[str, str, str, str]:
     # The self-repair caller identifies its independent review by this suffix.
     retry_on_timeout = retry_on_timeout or suffix == "_self_repair_review"
@@ -685,6 +686,7 @@ def _invoke_one_cli_reviewer(
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success, retry_on_timeout=retry_on_timeout,
                 _timeout_error=timeout_error, deadline=deadline,
+                codex_log=codex_log,
             )
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) hit model quota limit (429 usage_limit_reached)"
@@ -696,6 +698,9 @@ def _invoke_one_cli_reviewer(
         raise RuntimeError(
             f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) failed rc={proc.returncode}: {stderr_tail}"
         )
+    if reviewer_pool == "codex" and codex_log is not None:
+        # Use the finished attempt's stderr even when a retry changes its file tag.
+        codex_log.append(stderr_text)
     return reviewer_pool, reviewer_model, reviewer_effort, raw_reply
 
 
@@ -1026,6 +1031,8 @@ def _chair_feedback(
                     cache_write_tokens=seen.cache_write_tokens + more.cache_write_tokens,
                     output_tokens=seen.output_tokens + more.output_tokens,
                     est_cost_usd=round(seen.est_cost_usd + more.est_cost_usd, 6),
+                    cost_reliable=(seen.cost_reliable or seen.est_cost_usd <= 0.0)
+                    and (more.cost_reliable or more.est_cost_usd <= 0.0),
                 )
                 entry = (*total[:6], usage, total[7] + entry[7])
             arms[entry[:3]] = entry
@@ -1612,6 +1619,7 @@ def review_completed_run(
         usage = UsageMetrics(
             uncached_input_tokens=row["input_tokens"], cached_tokens=row["cached_tokens"],
             output_tokens=row["output_tokens"], est_cost_usd=row["est_cost_usd"],
+            cost_reliable=bool(row["cost_reliable"]),
         )
         saved.setdefault(row["diff_sha256"], []).append((
             row["reviewer_pool"], row["reviewer_model"], row["reviewer_effort"], row["verdict"],
@@ -1627,6 +1635,7 @@ def review_completed_run(
             verdict=verdict, rejection_reason=reason, notes=notes, duration_sec=duration,
             input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
             output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
+            cost_reliable=usage.cost_reliable,
             update_item_verdict=False, now=now,
         )
         saved.setdefault(receipt, []).append(entry)
@@ -1694,6 +1703,7 @@ def review_completed_run(
     ) -> tuple[str, str, str, str, UsageMetrics, float]:
         t_arm0 = time.time()
         in_worker_thread = get_ident() != owner_thread
+        codex_log: list[str] = []
         try:
             p_i, m_i, eff_i, raw_i = _invoke_one_cli_reviewer(
                 selected=sel,
@@ -1718,10 +1728,12 @@ def review_completed_run(
                 require_success=True,
                 retry_on_timeout=retry_on_timeout,
                 deadline=deadline,
+                codex_log=codex_log,
             )
             dur_s = max(0.01, time.time() - t_arm0)
             unwrapped_i, usage_i = unwrap_cli_output_and_usage(
                 raw_i,
+                log_text="".join(codex_log),
                 pool=p_i,
                 model=m_i,
                 cards=config.model_cards,
@@ -1853,17 +1865,19 @@ def review_completed_run(
                 cached_tokens=u_i.cached_tokens,
                 output_tokens=u_i.output_tokens,
                 est_cost_usd=u_i.est_cost_usd,
+                cost_reliable=u_i.cost_reliable,
                 update_item_verdict=False,
                 now=now,
             )
-            if router is not None and u_i.est_cost_usd > 0.0:
+            cost_usd = u_i.learning_cost_usd(r_pool)
+            if router is not None and cost_usd is not None:
                 router.record_outcome(
                     f"{review_stage}:{r_model}:{r_eff}:{r_pool}",
                     learning_eligible=store.run_in_active_learning_period(run_id),
                     clean_land=True,
                     zero_penalty=True,
                     wall_minutes=max(0.1, dur_i / 60.0),
-                    cost_usd=u_i.est_cost_usd,
+                    cost_usd=cost_usd,
                 )
 
         if review_errors:
@@ -1925,14 +1939,15 @@ def review_completed_run(
             _record_role_error(review_stage, selected, dur_single, exc)
             raise
         eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, dur_single))
-        if router is not None and rev_usage.est_cost_usd > 0.0:
+        cost_usd = rev_usage.learning_cost_usd(reviewer_pool)
+        if router is not None and cost_usd is not None:
             router.record_outcome(
                 f"{review_stage}:{reviewer_model}:{reviewer_effort}:{reviewer_pool}",
                 learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=True,
                 zero_penalty=True,
                 wall_minutes=max(0.1, dur_single / 60.0),
-                cost_usd=rev_usage.est_cost_usd,
+                cost_usd=cost_usd,
             )
 
     needs_part_review |= any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
@@ -2028,6 +2043,7 @@ def review_completed_run(
             state = _part_receipt_state(reply, receipt)
             if part_verdict == "approve" and state == "missing" and not _SPOT_CHECK_RE.search(part_notes):
                 # The CLI reviewers are stateless, so re-run this part once with the same selection.
+                original_arm = pool, model, effort
                 pool, model, effort, reply, again, again_duration = _ask_part(
                     part_prompt + "\nYour previous reply for this part omitted or garbled `reviewed_part`. "
                     "Review the part again and respond with ONLY the JSON object, including that key.",
@@ -2038,6 +2054,9 @@ def review_completed_run(
                     cached_tokens=usage.cached_tokens + again.cached_tokens,
                     output_tokens=usage.output_tokens + again.output_tokens,
                     est_cost_usd=round(usage.est_cost_usd + again.est_cost_usd, 6),
+                    cost_reliable=(usage.est_cost_usd <= 0.0
+                                   or (usage.cost_reliable and original_arm == (pool, model, effort)))
+                    and (again.cost_reliable or again.est_cost_usd <= 0.0),
                 )
                 duration += again_duration
                 part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
@@ -2199,14 +2218,15 @@ def review_completed_run(
                 except ValueError as exc:
                     _record_role_error("review_chair", chair_sel, dur_chair, exc)
                     raise
-                if router is not None and chair_usage.est_cost_usd > 0.0:
+                cost_usd = chair_usage.learning_cost_usd(c_pool)
+                if router is not None and cost_usd is not None:
                     router.record_outcome(
                         f"review_chair:{c_model}:{c_eff}:{c_pool}",
                         learning_eligible=store.run_in_active_learning_period(run_id),
                         clean_land=True,
                         zero_penalty=True,
                         wall_minutes=max(0.1, dur_chair / 60.0),
-                        cost_usd=chair_usage.est_cost_usd,
+                        cost_usd=cost_usd,
                     )
 
         if chair_decision is not None:
@@ -2249,6 +2269,7 @@ def review_completed_run(
                 cached_tokens=chair_usage.cached_tokens,
                 output_tokens=chair_usage.output_tokens,
                 est_cost_usd=chair_usage.est_cost_usd,
+                cost_reliable=chair_usage.cost_reliable,
                 now=now,
             )
             # Closed-loop feedback onto Cold Reviewers from Chair ruling (see _chair_feedback).
@@ -2269,6 +2290,7 @@ def review_completed_run(
                     cached_tokens=ru_i.cached_tokens,
                     output_tokens=ru_i.output_tokens,
                     est_cost_usd=ru_i.est_cost_usd,
+                    cost_reliable=ru_i.cost_reliable,
                     detail="chair_upheld" if reviewer_upheld else "chair_overruled_out_of_bounds",
                     now=now,
                 )
@@ -2278,7 +2300,7 @@ def review_completed_run(
                         learning_eligible=store.run_in_active_learning_period(run_id),
                         clean_land=reviewer_upheld,
                         wall_minutes=max(0.1, rdur_i / 60.0),
-                        cost_usd=ru_i.est_cost_usd if ru_i.est_cost_usd > 0 else None,
+                        cost_usd=ru_i.learning_cost_usd(rp_i),
                     )
 
             if chair_decision.final_verdict == "approve":
@@ -2344,6 +2366,7 @@ def review_completed_run(
         cached_tokens=rev_usage.cached_tokens,
         output_tokens=rev_usage.output_tokens,
         est_cost_usd=rev_usage.est_cost_usd,
+        cost_reliable=rev_usage.cost_reliable,
         update_item_verdict=plumbing_failure is None,
         now=now,
     )

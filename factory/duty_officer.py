@@ -562,6 +562,7 @@ def _run_owned_audit(
             p_path = d_dir / "duty_prompt.md"
             p_path.write_text(prompt, encoding="utf-8")
             git_common = str(cfg.repo_root / ".git")
+            codex_log: list[str] = []
             d_pool, d_model, d_eff, raw_out = _invoke_one_cli_reviewer(
                 review_stage="diagnosis",
                 selected=sel,
@@ -577,10 +578,12 @@ def _run_owned_audit(
                 router=router,
                 quotas=quotas,
                 now=ts,
+                codex_log=codex_log,
             )
             codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
             unwrapped, usage = unwrap_cli_output_and_usage(
                 raw_out,
+                log_text="".join(codex_log),
                 pool=d_pool,
                 model=d_model,
                 cards=cfg.model_cards,
@@ -881,6 +884,7 @@ def _run_owned_audit(
         cached_tokens=usage.cached_tokens,
         output_tokens=usage.output_tokens,
         est_cost_usd=usage.est_cost_usd,
+        cost_reliable=usage.cost_reliable,
         now=ts,
     )
 

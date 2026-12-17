@@ -678,6 +678,12 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("chair_rulings", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("chair_rulings", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("chair_rulings", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    # Legacy Codex costs have no invocation provenance.
+    ("runs", "cost_reliable", "INTEGER NOT NULL DEFAULT 0"),
+    ("reviews", "cost_reliable", "INTEGER NOT NULL DEFAULT 0"),
+    ("chair_rulings", "cost_reliable", "INTEGER NOT NULL DEFAULT 0"),
+    ("role_arm_outcomes", "cost_reliable", "INTEGER NOT NULL DEFAULT 0"),
+    ("steward_actions", "cost_reliable", "INTEGER NOT NULL DEFAULT 0"),
     ("bandit_posteriors", "ewma_cost_usd", "REAL NOT NULL DEFAULT 0.25"),
     # The moment an approved spec last differed from the one approved before it (see _SPEC_CHANGE_TRIGGERS).
     ("work_items", "spec_changed_at", "REAL"),
@@ -1795,7 +1801,8 @@ class FactoryStore:
     def record_review_handoff(
         self, run_id: str, *, head_sha: str, quota_delta_pct: float,
         input_tokens: int, cached_tokens: int, cache_write_tokens: int,
-        output_tokens: int, est_cost_usd: float, now: float | None = None,
+        output_tokens: int, est_cost_usd: float, cost_reliable: bool = False,
+        now: float | None = None,
     ) -> None:
         """Pin the completed candidate and worker accounting once, before review."""
         ts = time.time() if now is None else now
@@ -1803,10 +1810,11 @@ class FactoryStore:
             self._conn.execute(
                 """UPDATE runs SET head_sha=?, quota_delta_pct=?, input_tokens=?,
                    cached_tokens=?, cache_write_tokens=?, output_tokens=?, est_cost_usd=?,
+                   cost_reliable=?,
                    current_phase='adversarial_review', last_heartbeat_at=?
                    WHERE run_id=? AND status='running' AND head_sha IS NULL""",
                 (head_sha, quota_delta_pct, input_tokens, cached_tokens, cache_write_tokens,
-                 output_tokens, est_cost_usd, ts, run_id),
+                 output_tokens, est_cost_usd, cost_reliable, ts, run_id),
             )
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -1852,6 +1860,7 @@ class FactoryStore:
         cache_write_tokens: int | None = None,
         output_tokens: int | None = None,
         est_cost_usd: float | None = None,
+        cost_reliable: bool = False,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -1872,6 +1881,7 @@ class FactoryStore:
                     cache_write_tokens = COALESCE(?, cache_write_tokens),
                     output_tokens = COALESCE(?, output_tokens),
                     est_cost_usd = COALESCE(?, est_cost_usd),
+                    cost_reliable = COALESCE(?, cost_reliable),
                     current_phase = 'done',
                     last_heartbeat_at = ?,
                     ended_at = ?
@@ -1891,6 +1901,7 @@ class FactoryStore:
                     cache_write_tokens,
                     output_tokens,
                     est_cost_usd,
+                    cost_reliable if est_cost_usd is not None else None,
                     ts,
                     ts,
                     run_id,
@@ -1963,6 +1974,7 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        cost_reliable: bool = False,
         update_item_verdict: bool = True,
         now: float | None = None,
     ) -> int:
@@ -1984,8 +1996,8 @@ class FactoryStore:
                     run_id, item, stage, reviewer_pool, reviewer_model, reviewer_effort,
                     spec_sha256, diff_sha256, verdict, rejection_reason, notes,
                     duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at,
-                    review_base_sha, review_head_sha
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    review_base_sha, review_head_sha, cost_reliable
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2007,6 +2019,7 @@ class FactoryStore:
                     ts,
                     review_base_sha,
                     review_head_sha,
+                    cost_reliable,
                 ),
             )
             if update_item_verdict:
@@ -2083,6 +2096,7 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        cost_reliable: bool = False,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
@@ -2093,8 +2107,8 @@ class FactoryStore:
                     run_id, item, stage, spec_sha256, chair_pool, chair_model, chair_effort,
                     final_verdict, rejection_reason, upheld_json, out_of_bounds_json,
                     escalate_question, escalate_recommendation, chair_summary, duration_sec,
-                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at, cost_reliable
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2117,6 +2131,7 @@ class FactoryStore:
                     int(output_tokens),
                     float(est_cost_usd),
                     ts,
+                    cost_reliable,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -2137,6 +2152,7 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        cost_reliable: bool = False,
         detail: str = "",
         now: float | None = None,
     ) -> int:
@@ -2148,8 +2164,8 @@ class FactoryStore:
                     run_id, item, melody_class, pool, model, effort,
                     succeeded, duration_sec, quota_delta_pct,
                     input_tokens, cached_tokens, output_tokens, est_cost_usd,
-                    detail, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    detail, created_at, cost_reliable
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2167,6 +2183,7 @@ class FactoryStore:
                     max(0.0, float(est_cost_usd)),
                     detail,
                     ts,
+                    cost_reliable,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -2325,6 +2342,7 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        cost_reliable: bool = False,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
@@ -2334,8 +2352,8 @@ class FactoryStore:
                 INSERT INTO steward_actions (
                     item, run_id, incident_kind, steward_pool, steward_model, steward_effort,
                     action, diagnosis, fix_scope, duration_sec,
-                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at, cost_reliable
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item,
@@ -2353,6 +2371,7 @@ class FactoryStore:
                     int(output_tokens),
                     max(0.0, float(est_cost_usd)),
                     ts,
+                    cost_reliable,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -3626,12 +3645,21 @@ class FactoryStore:
         Later outcomes can still grade a decision within its original period.
         """
         period = self.learning_period(period_id)
-        ctes = ["learning_bounds AS (SELECT ? AS lo, ? AS hi)",
-                "learning_runs AS (SELECT * FROM runs WHERE started_at >= (SELECT lo FROM learning_bounds) "
-                "AND started_at < (SELECT hi FROM learning_bounds))"]
-        for table in ('reviews', 'role_arm_outcomes', 'chair_rulings', 'steward_actions'):
+        ctes = [
+            "learning_bounds AS (SELECT ? AS lo, ? AS hi)",
+            """learning_runs AS (
+                SELECT *, CASE WHEN est_cost_usd > 0 AND (pool != 'codex' OR cost_reliable = 1)
+                               THEN est_cost_usd END AS learning_cost_usd
+                FROM runs WHERE started_at >= (SELECT lo FROM learning_bounds)
+                  AND started_at < (SELECT hi FROM learning_bounds)
+            )""",
+        ]
+        for table, pool_column in (("reviews", "reviewer_pool"), ("role_arm_outcomes", "pool"),
+                                   ("chair_rulings", "chair_pool"), ("steward_actions", "steward_pool")):
             ctes.append(f"""learning_{table} AS (
-                SELECT v.* FROM {table} v LEFT JOIN runs r ON r.run_id = v.run_id
+                SELECT v.*, CASE WHEN v.est_cost_usd > 0 AND (v.{pool_column} != 'codex' OR v.cost_reliable = 1)
+                                 THEN v.est_cost_usd END AS learning_cost_usd
+                FROM {table} v LEFT JOIN runs r ON r.run_id = v.run_id
                 WHERE COALESCE(r.started_at, v.created_at) >= (SELECT lo FROM learning_bounds)
                   AND COALESCE(r.started_at, v.created_at) < (SELECT hi FROM learning_bounds)
             )""")
@@ -3715,8 +3743,7 @@ class FactoryStore:
                 SUM(CASE WHEN r.quota_delta_pct IS NOT NULL AND r.quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
                 SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN (r.ended_at - r.started_at) / 60.0 ELSE 0.0 END) AS wall_sum,
                 SUM(CASE WHEN r.ended_at IS NOT NULL AND r.ended_at > r.started_at THEN 1 ELSE 0 END) AS wall_cnt,
-                SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN r.est_cost_usd ELSE 0.0 END) AS cost_sum,
-                SUM(CASE WHEN r.est_cost_usd IS NOT NULL AND r.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+                SUM(r.learning_cost_usd) AS cost_sum, COUNT(r.learning_cost_usd) AS cost_cnt
             FROM learning_runs r
             LEFT JOIN work_items w ON w.item = r.item
             WHERE (
@@ -3798,8 +3825,7 @@ class FactoryStore:
                 0 AS quota_cnt,
                 SUM(CASE WHEN rv.duration_sec > 0 THEN rv.duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
                 SUM(CASE WHEN rv.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
-                SUM(CASE WHEN rv.est_cost_usd > 0 THEN rv.est_cost_usd ELSE 0.0 END) AS cost_sum,
-                SUM(CASE WHEN rv.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+                SUM(rv.learning_cost_usd) AS cost_sum, COUNT(rv.learning_cost_usd) AS cost_cnt
             FROM learning_reviews rv
             LEFT JOIN runs rn ON rn.run_id = rv.run_id
             LEFT JOIN work_items w ON w.item = rv.item
@@ -3822,8 +3848,7 @@ class FactoryStore:
                 SUM(CASE WHEN quota_delta_pct > 0 THEN 1 ELSE 0 END) AS quota_cnt,
                 SUM(CASE WHEN duration_sec > 0 THEN duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
                 SUM(CASE WHEN duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
-                SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0.0 END) AS cost_sum,
-                SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+                SUM(learning_cost_usd) AS cost_sum, COUNT(learning_cost_usd) AS cost_cnt
             FROM learning_role_arm_outcomes
             WHERE pool NOT IN ('mechanical', 'injected', 'injected-chair')
               AND melody_class != 'diagnosis'
@@ -3859,8 +3884,7 @@ class FactoryStore:
                     AND COALESCE(result_exit, -1) NOT IN (42, 137, -15, -2) THEN 1 ELSE 0 END) AS failures,
                 0.0 AS quota_sum, 0 AS quota_cnt,
                 SUM(duration_sec / 60.0) AS wall_sum, COUNT(*) AS wall_cnt,
-                SUM(CASE WHEN est_cost_usd > 0 THEN est_cost_usd ELSE 0 END) AS cost_sum,
-                SUM(CASE WHEN est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+                SUM(learning_cost_usd) AS cost_sum, COUNT(learning_cost_usd) AS cost_cnt
             FROM graded GROUP BY steward_pool, steward_model, steward_effort
             """, bounds
         ).fetchall()
@@ -3899,8 +3923,7 @@ class FactoryStore:
                 0 AS quota_cnt,
                 SUM(CASE WHEN cr.duration_sec > 0 THEN cr.duration_sec / 60.0 ELSE 0.0 END) AS wall_sum,
                 SUM(CASE WHEN cr.duration_sec > 0 THEN 1 ELSE 0 END) AS wall_cnt,
-                SUM(CASE WHEN cr.est_cost_usd > 0 THEN cr.est_cost_usd ELSE 0.0 END) AS cost_sum,
-                SUM(CASE WHEN cr.est_cost_usd > 0 THEN 1 ELSE 0 END) AS cost_cnt
+                SUM(cr.learning_cost_usd) AS cost_sum, COUNT(cr.learning_cost_usd) AS cost_cnt
             FROM learning_chair_rulings cr
             LEFT JOIN runs rn ON rn.run_id = cr.run_id
             LEFT JOIN work_items w ON w.item = cr.item

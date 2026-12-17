@@ -29,7 +29,8 @@ class LearningPeriodTests(unittest.TestCase):
         self.store.record_run_start(run_id=name, item="task", worktree_slug="task", round_number=1,
             arm_key="compiler_k3_core:astra:xhigh:codex", model="astra", effort="xhigh", pool="codex",
             pid=1, pgid=1, now=at)
-        self.store.finish_run_record(name, status="succeeded", exit_code=0, est_cost_usd=cost, now=at+10)
+        self.store.finish_run_record(name, status="succeeded", exit_code=0,
+                                     est_cost_usd=cost, cost_reliable=True, now=at+10)
 
     def test_empty_period_resets_scores_costs_and_exposure_without_cache_fallback(self):
         self.run_record("old", 10, 99)

@@ -54,7 +54,7 @@ class DiagnosisTests(unittest.TestCase):
                 def action(at, model="astra", kind="rerun"):
                     store.record_steward_action(item="fix", run_id="broken", incident_kind="paused_diagnosis",
                         steward_pool="codex", steward_model=model, steward_effort="high", action=kind,
-                        diagnosis="Repair", duration_sec=2, est_cost_usd=0.2, now=at)
+                        diagnosis="Repair", duration_sec=2, est_cost_usd=0.2, cost_reliable=True, now=at)
                 def run(name, at, status=None, code=0):
                     store.record_run_start(run_id=name, item="fix", worktree_slug="fix", round_number=2,
                         arm_key="compiler_k3_core:astra:high:codex", model="astra", effort="high", pool="codex",

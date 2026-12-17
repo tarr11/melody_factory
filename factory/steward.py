@@ -781,16 +781,22 @@ def assess_flat_patch_checkpoint(dispatcher, row, run, worktree, *, review, ruli
     git_common = subprocess.check_output(
         ["git", "-C", str(worktree), "rev-parse", "--path-format=absolute", "--git-common-dir"], text=True,
     ).strip()
+    codex_log: list[str] = []
     pool, model, effort, raw = _invoke_one_cli_reviewer(
         selected=selected, run_dir=run_dir, prompt_path=path, worktree_path=worktree,
         git_common=git_common, run_id=run["run_id"], item_id=row.item, config=cfg, store=store,
         router=dispatcher.router, quotas=quotas, review_stage="diagnosis", avoid_pools=(avoid,),
         suffix=f"_flat_patch_checkpoint_{review['id']}", require_success=True,
         deadline=started + PROGRESS_CHECKPOINT_SECONDS,
+        codex_log=codex_log,
     )
     if time.monotonic() - started >= PROGRESS_CHECKPOINT_SECONDS:
         raise subprocess.TimeoutExpired("Steward checkpoint", PROGRESS_CHECKPOINT_SECONDS)
-    unwrapped, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
+    codex_sdir = cfg.pools["codex"].session_dir if "codex" in cfg.pools else None
+    unwrapped, usage = unwrap_cli_output_and_usage(
+        raw, log_text="".join(codex_log), pool=pool, model=model,
+        cards=cfg.model_cards, codex_session_dir=codex_sdir,
+    )
     return parse_steward_json(
         unwrapped, incident=incident, steward_pool=pool, steward_model=model, steward_effort=effort,
         checkpoint_receipt=receipt,
@@ -928,6 +934,7 @@ def run_steward_sweep(
                     if gc.returncode == 0 and gc.stdout.strip():
                         git_common = gc.stdout.strip()
                 exec_cwd = wt_path if wt_path.is_dir() else cfg.repo_root
+                codex_log: list[str] = []
                 s_pool, s_model, s_eff, raw_out = _invoke_one_cli_reviewer(
                     review_stage="diagnosis", avoid_pools=(wedged_pool or set(),),
                     selected=sel,
@@ -943,9 +950,11 @@ def run_steward_sweep(
                     router=router,
                     quotas=quotas,
                     now=now,
+                    codex_log=codex_log,
                 )
                 unwrapped, usage = unwrap_cli_output_and_usage(
                     raw_out,
+                    log_text="".join(codex_log),
                     pool=s_pool,
                     model=s_model,
                     cards=cfg.model_cards,
@@ -1033,7 +1042,7 @@ def run_steward_sweep(
                     action="rerun", diagnosis=decision.evidence, fix_scope=decision.fix_scope,
                     duration_sec=dur, input_tokens=usage.uncached_input_tokens,
                     cached_tokens=usage.cached_tokens, output_tokens=usage.output_tokens,
-                    est_cost_usd=usage.est_cost_usd, now=now)
+                    est_cost_usd=usage.est_cost_usd, cost_reliable=usage.cost_reliable, now=now)
                 applied.append({"item": row.item, "run_id": inc.run_id, "incident": inc.kind,
                                 "action": "rerun", "diagnosis": decision.evidence})
                 continue
@@ -1262,6 +1271,7 @@ def run_steward_sweep(
             cached_tokens=usage.cached_tokens,
             output_tokens=usage.output_tokens,
             est_cost_usd=usage.est_cost_usd,
+            cost_reliable=usage.cost_reliable,
             now=now,
         )
         # Reward is derived from the next run, not from returning an action.
