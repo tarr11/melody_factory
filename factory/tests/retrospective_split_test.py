@@ -33,6 +33,7 @@ from factory.flat_split import (
     validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
+from factory.multipart_recovery import due_recovery, recover_multipart_review
 from factory.pool_slots import pool_counts, reserve_slot
 from factory.patch_recovery import (
     covering_revision, reconcile_patch_recoveries, restore_superseded_recoveries,
@@ -866,6 +867,173 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(self.store.get_item(item), before)
         self.assertEqual(self.store.latest_review_for_item(item)["id"], result["review_id"])
         self.assertEqual(self.eligible(), [])
+
+    def approving_reviewers(self, parts, historical, *, ruling="approve"):
+        """Every raw part is read and attested; the Chair rules on the historical findings per `ruling`."""
+        calls = []
+
+        def reviewer(**kwargs):
+            calls.append(kwargs["review_stage"])
+            if kwargs["review_stage"] == "review_chair":
+                reports = [f"[R{i}] Part {i} at {parts[i - 1][0]}: {text}" for i, text in enumerate(historical, 1)]
+                if ruling == "approve":
+                    reply = {"out_of_bounds": [dict(topic=f"later-{i}", finding=text, why_out_of_bounds="Later spec.")
+                                               for i, text in enumerate(reports, 1)]}
+                elif ruling == "escalate":
+                    reply = {"escalate": dict(question_for_doug=" ".join(reports), recommendation="Ask the owner.")}
+                else:
+                    reply = {"upheld": [dict(finding=text, directive="Correct " + text) for text in reports]}
+                return (*kwargs["selected"][:2], "high", json.dumps(reply))
+            receipt = re.search(r'"reviewed_part":\s*"([a-f0-9]{64})"', kwargs["prompt_path"].read_text())
+            reply = dict(verdict="approve", notes="Read all changes.", reviewed_part=receipt[1] if receipt else "")
+            return (*kwargs["selected"][:2], "high", json.dumps(reply))
+
+        self.enterContext(patch("factory.reviewer._invoke_one_cli_reviewer", side_effect=reviewer))
+        return calls
+
+    def assert_queued_for_landing(self, item, head, result):
+        row = self.store.get_item(item)
+        self.assertEqual(result["status"], "promoted", result)
+        self.assertEqual((row.status, row.review_verdict, row.review_reason, row.park_reason, row.diagnosis_note),
+                         ("ready_to_land", "approve", "none", None, None))
+        self.assertEqual((row.consecutive_failures, row.round_count, row.head_sha, row.branch_ref),
+                         (0, 4, head, f"refs/heads/factory/{item}"))
+        run = self.store.get_run("terminal-patch")
+        self.assertEqual((run["status"], run["exit_code"], run["failure_class"], run["head_sha"]),
+                         ("succeeded", 0, None, head))
+        self.assertEqual(self.store.landing_review(row)["id"], result["review_id"])
+        state = json.loads(self.store.get_flag("multipart_review_recovery:terminal-patch"))
+        self.assertEqual((state["status"], state["review_id"], state["ruling_id"]),
+                         ("promoted", result["review_id"], result["ruling_id"]))
+
+    def test_independently_approved_multipart_recovery_is_queued_for_the_normal_landing_gate(self):
+        item, _, source, old_ruling, _, head, worktree, parts, historical = self.terminal_multipart_patch()
+        # The live worker checks its candidate out on its Factory branch.
+        subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "-B", f"factory/{item}"], check=True)
+        calls = self.approving_reviewers(parts, historical)
+        before_run, before_items = self.store.get_run("terminal-patch"), self.store.list_items()
+        due = due_recovery(self.cfg, self.store, now=10_000)
+        self.assertEqual(due[0], source)
+
+        result = self.run_terminal_multipart_audit(10_000)
+        self.assert_queued_for_landing(item, head, result)
+        self.assertIn("review_chair", calls)
+        ruling, = self.store.list_chair_rulings(run_id="terminal-patch")
+        self.assertEqual((ruling["id"], ruling["final_verdict"]), (result["ruling_id"], "approve"))
+        self.assertNotEqual(ruling["id"], old_ruling)
+        run = self.store.get_run("terminal-patch")
+        self.assertEqual({k: v for k, v in run.items() if k not in {"status", "exit_code", "failure_class"}},
+                         {k: v for k, v in before_run.items() if k not in {"status", "exit_code", "failure_class"}})
+        self.assertEqual([row for row in self.store.list_items() if row.item != item],
+                         [row for row in before_items if row.item != item])
+        # A promoted recovery is never selected, claimed or promoted again.
+        asked = len(calls)
+        self.assertIsNone(due_recovery(self.cfg, self.store, now=20_000))
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=20_000)[1], MULTIPART_REVIEW_RECOVERY)
+        self.assertEqual(recover_multipart_review(self.dispatcher, *due, now=20_000), {"status": "not_due"})
+        self.assertEqual(len(calls), asked)
+        self.assert_queued_for_landing(item, head, result)
+
+        # The ordinary landing gate then takes the exact approved patch.
+        gated = []
+
+        def gate(rows):
+            gated.extend((row.item, self.store.landing_review(row)["id"]) for row in rows)
+            return 0, "f" * 40, ["audit.rs"], 0, 0
+
+        outcome = self.dispatcher.land_ready_batch(merge_and_gate_fn=gate)
+        self.assertEqual((outcome.landed, gated), (True, [(item, result["review_id"])]))
+        self.assertEqual(self.store.get_item(item).status, "landed")
+
+    def test_closed_approval_is_promoted_later_without_asking_any_reviewer_again(self):
+        item, _, _, _, _, head, _, parts, historical = self.terminal_multipart_patch()
+        calls = self.approving_reviewers(parts, historical)
+        parked, failed = self.store.get_item(item), self.store.get_run("terminal-patch")
+        # No local Factory branch holds the approved head, so the approval is recorded but not promoted.
+        closed = self.run_terminal_multipart_audit(10_000)
+        self.assertEqual(closed["status"], "review_closed")
+        self.assertIn("No local branch", closed["detail"])
+        self.assertEqual((self.store.get_item(item), self.store.get_run("terminal-patch")), (parked, failed))
+        self.assertIsNone(self.store.landing_review(replace(parked, head_sha=head)))
+        asked = len(calls)
+        self.assertGreater(asked, 0)
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=10_001)[1], MULTIPART_REVIEW_RECOVERY)
+
+        # Closed approvals recorded before promotion existed look exactly like this one.
+        self.git("branch", f"factory/{item}", head)
+        result = self.run_terminal_multipart_audit(10_060)
+        self.assert_queued_for_landing(item, head, result)
+        self.assertEqual((result["review_id"], result["ruling_id"]),
+                         (closed["review_id"], closed["ruling_id"]))
+        self.assertEqual(len(calls), asked)
+        self.assertIsNone(due_recovery(self.cfg, self.store, now=20_000))
+
+    def test_approved_recovery_waits_for_stop_branch_worktree_and_landing_evidence(self):
+        item, _, _, _, _, head, worktree, parts, historical = self.terminal_multipart_patch()
+        calls = self.approving_reviewers(parts, historical)
+        base = self.store.get_run("terminal-patch")["base_sha"]
+        self.git("branch", f"factory/{item}", head)
+        parked, failed = self.store.get_item(item), self.store.get_run("terminal-patch")
+        self.store.record_proxy_decision(
+            item=item, run_id=None, source_role="factory_steward", question="Keep repairing?",
+            decision_made="Do not authorize further incremental repair under the current plan until an approved "
+                          "amendment or replacement lands.",
+            why="Repeated failure", undo_how="Override at review", now=time.time())
+
+        def refused(now, detail):
+            result = self.run_terminal_multipart_audit(now)
+            self.assertEqual(result["status"], "review_closed", result)
+            self.assertIn(detail, result["detail"])
+            self.assertEqual((self.store.get_item(item), self.store.get_run("terminal-patch")), (parked, failed))
+            self.assertIsNone(self.store.landing_review(replace(parked, head_sha=head)))
+            return json.loads(self.store.get_flag("multipart_review_recovery:terminal-patch"))
+
+        # An active owner stop is never overridden, and waiting on it is not a failed attempt.
+        self.assertNotIn("promotion_attempts", refused(10_000, "forbids further incremental repair"))
+        self.assertIsNone(due_recovery(self.cfg, self.store, now=10_100))
+        asked = len(calls)
+        with self.store._conn:
+            self.store._conn.execute("UPDATE proxy_decisions SET status='deferred'")
+
+        (worktree / "untracked").write_text("changed")
+        self.assertEqual(refused(10_100, "worktree no longer matches")["promotion_attempts"], 1)
+        (worktree / "untracked").unlink()
+        self.git("branch", "-f", f"factory/{item}", base)
+        self.assertEqual(refused(10_160, "No local branch")["promotion_attempts"], 2)
+        self.git("branch", "-f", f"factory/{item}", head)
+        # An approval that the landing gate would not select is rolled back whole.
+        with self.store._conn:
+            self.store._conn.execute(
+                "INSERT INTO reviews(run_id,item,stage,reviewer_pool,reviewer_model,spec_sha256,diff_sha256,verdict,"
+                "rejection_reason,notes,duration_sec,created_at,review_base_sha,review_head_sha) "
+                "VALUES('terminal-patch',?,'diff_review_coverage','agy','astra',?,?,'approve','none','Later',1,?,?,?)",
+                (item, parked.spec_sha256, "c" * 64, time.time(), base, head))
+        self.assertEqual(refused(10_220, "landing gate would not select")["promotion_attempts"], 3)
+        # Retries are bounded, and nothing was reviewed again.
+        self.assertIsNone(due_recovery(self.cfg, self.store, now=30_000))
+        self.assertNotEqual(should_run_duty_audit(self.cfg, self.store, now=30_000)[1], MULTIPART_REVIEW_RECOVERY)
+        self.assertEqual(len(calls), asked)
+
+    def assert_rejection_is_never_promoted(self, ruling, status):
+        item, _, _, _, _, head, worktree, parts, historical = self.terminal_multipart_patch()
+        subprocess.run(["git", "-C", str(worktree), "checkout", "-q", "-B", f"factory/{item}"], check=True)
+        self.approving_reviewers(parts, historical, ruling=ruling)
+        parked, failed = self.store.get_item(item), self.store.get_run("terminal-patch")
+        result = self.run_terminal_multipart_audit(10_000)
+        self.assertEqual(result["status"], status)
+        self.assertEqual((self.store.get_item(item), self.store.get_run("terminal-patch")), (parked, failed))
+        self.assertEqual(self.store.latest_review_for_item(item)["verdict"], "reject")
+        self.assertIsNone(self.store.landing_review(replace(parked, head_sha=head)))
+        self.assertEqual(self.eligible(), [])
+        return item
+
+    def test_upheld_chair_rejection_still_goes_to_the_checkpoint_not_landing(self):
+        self.assert_rejection_is_never_promoted("uphold", "reviewed")
+        self.assertIsNotNone(due_recovery(self.cfg, self.store, now=20_000))
+
+    def test_escalated_recovery_is_closed_without_promotion(self):
+        self.assert_rejection_is_never_promoted("escalate", "review_closed")
+        self.assertIsNone(due_recovery(self.cfg, self.store, now=20_000))
 
     def test_flat_review_timeout_reuses_pinned_plan_and_discards_partial_approval(self):
         children, base, _, event, review, ruling = self.prepare_flat_replacement()

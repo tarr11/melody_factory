@@ -990,6 +990,16 @@ def _part_receipt_state(reply: str, receipt: str) -> str:
     return "missing"
 
 
+def _part_unread(notes: str) -> bool:
+    """True when a refused part faults the review (no receipt, or admitted sampling), not the candidate.
+
+    An explicitly empty receipt without a sampling admission stays a candidate rejection.
+    """
+    return notes.startswith(f"[{REVIEW_RECEIPT_MISSING}]") or (
+        notes.startswith(_PART_REFUSED) and bool(_SPOT_CHECK_RE.search(notes))
+    )
+
+
 def _chair_feedback(
     decision: ChairDecision, reports: list[_ReviewEntry | None], *, multipart: bool,
 ) -> list[_ReviewEntry]:
@@ -2045,9 +2055,8 @@ def review_completed_run(
 
         def _collect_part(receipt: str, entry: _ReviewEntry) -> None:
             nonlocal part_blocker
-            if entry[5].startswith(f"[{REVIEW_RECEIPT_MISSING}] ") or (
-                recovering and entry[5].startswith(_PART_REFUSED)
-            ):
+            # An unread part is not saved as coverage, so a retry asks for it again.
+            if _part_unread(entry[5]) or (recovering and entry[5].startswith(_PART_REFUSED)):
                 part_blocker = part_blocker or entry
             else:
                 _save_coverage(receipt, entry)
@@ -2292,8 +2301,11 @@ def review_completed_run(
     plumbing_failure: str | None = None
     if verdict == "approve" and part_blocker:
         _, _, _, verdict, reason, notes, _, _ = part_blocker
-        if notes.startswith(f"[{REVIEW_RECEIPT_MISSING}]"):
+        if _part_unread(notes):
             plumbing_failure = REVIEW_RECEIPT_MISSING
+            if not notes.startswith(f"[{plumbing_failure}]"):
+                # The worker's retry bound and the latest-finding filter both key on this prefix.
+                notes = f"[{plumbing_failure}] {notes}"
         chair_record = None
     elif verdict == "approve" and unattested_parts:
         plumbing_failure = REVIEW_RECEIPT_MISSING

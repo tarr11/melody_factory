@@ -200,6 +200,92 @@ class MultipartReviewResumeTest(unittest.TestCase):
                     self.assertEqual(ruling["final_verdict"], "approve")
                     self.assertEqual({i: count for i, count in calls.items() if count != 1}, {1: 2})
 
+    def test_part_that_admits_sampling_is_review_plumbing_not_a_candidate_failure(self):
+        for receipt in ("matching", "empty"):
+            with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, base, head, _ = _long_candidate(root)
+                cfg = FactoryConfig.default_for_root(root / "state", repo_root=repo)
+
+                def reviewer(prompt, *_):
+                    part = re.search(r"Raw patch part (\d+),", prompt)
+                    if not part:
+                        return json.dumps(dict(verdict="approve", notes="Overview is sound"))
+                    reply = dict(verdict="approve", notes="Read every line", reviewed_part=RECEIPT_RE.search(prompt)[1])
+                    if part[1] == "1":
+                        reply.update(verdict="reject", rejection_reason="bug", notes="Minor style nit")
+                    if part[1] == "2":
+                        reply.update(notes="Spot-checked the rest", reviewed_part=reply["reviewed_part"] if receipt == "matching" else "")
+                    return json.dumps(reply)
+
+                def chair(*_):
+                    return json.dumps(dict(out_of_bounds=[dict(topic="style", finding="Minor style nit",
+                                                               why_out_of_bounds="Later spec")]))
+
+                with closing(FactoryStore(cfg.state_db_path)) as store, patch("factory.reviewer.MAX_REVIEW_DIFF_CHARS", 800):
+                    store.upsert_item("s1", "First", requires_spec=False)
+                    outcome = review_completed_run(
+                        config=cfg, store=store, run_id="run", item=store.get_item("s1"), base_sha=base, head_sha=head,
+                        worktree_path=repo, worker_pool="codex", reviewer_fn=reviewer, chair_fn=chair,
+                    )
+                    self.assertFalse(outcome.approved)
+                    self.assertEqual(outcome.plumbing_failure, "review_receipt_missing")
+                    self.assertTrue(outcome.notes.startswith("[review_receipt_missing] [incomplete part review] Part 2 at "))
+                    # The Chair's approval of the other finding is discarded with the refused review.
+                    self.assertEqual(store.list_chair_rulings(run_id="run"), [])
+                    self.assertIsNone(store.get_item("s1").review_verdict)
+                    self.assertIsNone(store.latest_review_for_item("s1"))
+                    self.assertIsNone(store.landing_review(replace(store.get_item("s1"), head_sha=head)))
+
+    def test_sampled_part_keeps_its_round_and_is_asked_again_within_the_retry_bound(self):
+        for recovers in (True, False):
+            with self.subTest(recovers=recovers), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, base, head, _ = _long_candidate(root)
+                cfg = replace(FactoryConfig.default_for_root(root / "state", repo_root=repo), worktrees_root=root)
+                sampled = True
+                calls = Counter()
+
+                def reviewer(prompt, *_):
+                    part = re.search(r"Raw patch part (\d+),", prompt)
+                    if not part:
+                        return json.dumps(dict(verdict="approve", notes="Overview is sound"))
+                    calls[int(part[1])] += 1
+                    notes = "Only spot-checked this part" if sampled and part[1] == "2" else "Read every line"
+                    return json.dumps(dict(verdict="approve", notes=notes, reviewed_part=RECEIPT_RE.search(prompt)[1]))
+
+                with closing(FactoryStore(cfg.state_db_path)) as store, patch("factory.reviewer.MAX_REVIEW_DIFF_CHARS", 800):
+                    store.upsert_item("s1", "First", requires_spec=False, hold_landing=True)
+                    dispatcher = Dispatcher(cfg, store, read_proc_ticks=lambda _: None)
+                    _start_run(store, cfg, base)
+                    self.assertEqual(poll_and_advance_runs(dispatcher, reviewer_fn=reviewer)[0]["state"], "reviewing")
+                    run, item = store.get_run("run"), store.get_item("s1")
+                    self.assertEqual((run["status"], run["head_sha"], item.round_count, item.review_verdict),
+                                     ("running", head, 4, None))
+                    self.assertIsNone(store.latest_review_for_item("s1"))
+                    self.assertIsNone(store.landing_review(replace(item, head_sha=head)))
+                    # The unread part is not saved as coverage, so the retry reads it.
+                    self.assertEqual(store._conn.execute(
+                        "SELECT COUNT(*) FROM reviews WHERE stage='diff_review_coverage' AND notes LIKE '%Incomplete%'"
+                    ).fetchone()[0], 0)
+                    self.assertEqual((calls[1], calls[2]), (1, 1))
+
+                    sampled = not recovers
+                    outcome = poll_and_advance_runs(dispatcher, reviewer_fn=reviewer)[0]
+                    run, item = store.get_run("run"), store.get_item("s1")
+                    self.assertEqual(item.round_count, 4)
+                    self.assertEqual(store._conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 1)
+                    if recovers:
+                        self.assertEqual((outcome["review_verdict"], run["status"], item.status),
+                                         ("approve", "succeeded", "ready_to_land"))
+                        self.assertEqual((calls[1], calls[2]), (1, 2))
+                        self.assertEqual(store.landing_review(item)["review_head_sha"], head)
+                    else:
+                        # Two receipt-free reviews pause the pinned candidate instead of looping.
+                        self.assertEqual((outcome["state"], run["status"], run["failure_class"]),
+                                         ("paused_diagnosis", "reviewer_error", "review_receipt_missing"))
+                        self.assertIsNone(store.landing_review(replace(item, head_sha=head)))
+
     def test_changed_candidate_cannot_reuse_an_unchanged_part_or_its_receipt(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

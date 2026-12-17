@@ -115,9 +115,20 @@ def _historical_rows(store, source):
     )
 
 
-def _due(state, now):
-    return not state or state["status"] == "reviewed" or (
-        state["status"] == "reviewing" and state["attempts"] < _ATTEMPT_LIMIT and state["retry_at"] <= now
+def _approved(review, ruling):
+    return review["verdict"] == "approve" and (not ruling or ruling["final_verdict"] == "approve")
+
+
+def _due(store, state, now):
+    if not state or state["status"] == "reviewed":
+        return True
+    if state["status"] == "reviewing":
+        return state["attempts"] < _ATTEMPT_LIMIT and state["retry_at"] <= now
+    # A closed approval still has to reach landing. A refused promotion retries a bounded number of times.
+    return (
+        state["status"] == "review_closed" and state.get("promotion_attempts", 0) < _ATTEMPT_LIMIT
+        and state["retry_at"] <= now
+        and _approved(*_review_and_ruling(store, state["review_id"], state["ruling_id"]))
     )
 
 
@@ -134,12 +145,16 @@ def due_recovery(config, store, *, now):
             continue
         run_id = latest["run_id"]
         state = json.loads(store.get_flag(_key(run_id), "{}"))
-        if not _due(state, now) or file_claim_held(config.effective_runs_dir / run_id / "review.lock"):
+        if file_claim_held(config.effective_runs_dir / run_id / "review.lock"):
             continue
         try:
+            if not _due(store, state, now):
+                continue
             source = _review(store, state["source_review_id"]) if state else latest
             _, _, _, generation = _candidate(store, source, state)
         except ValueError:
+            continue
+        if state.get("status") == "review_closed" and store.recovery_stop(item):
             continue
         if state or any(_PART_PREFIX.match(part["notes"]) for part in _historical_rows(store, source)):
             return source["id"], generation
@@ -256,7 +271,7 @@ def recover_multipart_review(dispatcher, review_id, generation, *, quotas=None, 
             return {"status": "in_progress"}
         with dispatch_lock(cfg.state_db_path, legacy_tick=True), store.review_application():
             state = json.loads(store.get_flag(key, "{}"))
-            if not _due(state, now) or store.get_flag("sleep_mode").strip().lower() in {"draining", "sleeping"}:
+            if not _due(store, state, now) or store.get_flag("sleep_mode").strip().lower() in {"draining", "sleeping"}:
                 return {"status": "not_due"}
             # Recheck under the same locks that guard publication and the normal review.
             try:
@@ -265,6 +280,13 @@ def recover_multipart_review(dispatcher, review_id, generation, *, quotas=None, 
             except ValueError as error:
                 return {"status": "stale", "detail": str(error)}
 
+            if state.get("status") == "review_closed":
+                # Already adjudicated: publish the recorded approval without asking any reviewer again.
+                state.update(promotion_attempts=state.get("promotion_attempts", 0) + 1,
+                             retry_at=now + _RETRY_SECONDS)
+                store.set_flag(key, json.dumps(state))
+                return _promote_approved_recovery(dispatcher, source, state, state["review_id"],
+                                                  state["ruling_id"], published=time.time())
             if state.get("status") == "reviewed":
                 state["status"] = "assessing"
             else:
@@ -329,7 +351,65 @@ def _resume_review(dispatcher, source, state, quotas):
         state.update(review_id=review_id, ruling_id=ruling_id, status=status,
                      reviewed=digest(_review_and_ruling(store, review_id, ruling_id)))
         store.set_flag(key, json.dumps(state))
+        if outcome.approved:
+            return _promote_approved_recovery(dispatcher, source, state, review_id, ruling_id, published=published)
     return {"status": status, "review_id": review_id, "ruling_id": ruling_id}
+
+
+def _candidate_branch(worktree, run):
+    """Return the local branch holding the approved head: the attached one, else the run's Factory branch."""
+    attached = subprocess.run(["git", "-C", str(worktree), "symbolic-ref", "-q", "HEAD"],
+                              capture_output=True, text=True, timeout=30)
+    ref = attached.stdout.strip() if attached.returncode == 0 else f"refs/heads/factory/{run['worktree_slug']}"
+    tip = subprocess.run(["git", "-C", str(worktree), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                         capture_output=True, text=True, timeout=30)
+    if tip.stdout.strip() != run["head_sha"]:
+        raise ValueError("No local branch holds the approved multipart candidate")
+    return ref
+
+
+def _promote_approved_recovery(dispatcher, source, state, review_id, ruling_id, *, published):
+    """Queue an independently approved candidate for the normal landing gate.
+
+    The caller holds dispatch_lock and store.review_application(). A refusal leaves
+    the parked item, its failed run and the closed recovery unchanged.
+    """
+    store = dispatcher.store
+    result = {"status": state["status"], "review_id": review_id, "ruling_id": ruling_id}
+    try:
+        row, run, worktree, _, _, _ = _snapshot(dispatcher, source, state)
+        branch_ref = _candidate_branch(worktree, run)
+        review, ruling = _review_and_ruling(store, review_id, ruling_id)
+    except _RECOVERY_ERRORS as error:
+        return result | {"detail": str(error)}
+    stop = store.recovery_stop(row.item)
+    if stop:
+        return result | {"detail": stop.reason}
+    expected = (run["run_id"], row.item, "diff_review", row.spec_sha256,
+                run["base_sha"], run["head_sha"], source["diff_sha256"])
+    actual = tuple(review[key] for key in (
+        "run_id", "item", "stage", "spec_sha256", "review_base_sha", "review_head_sha", "diff_sha256"))
+    if actual != expected or review["reviewer_pool"] == "mechanical" or not _approved(review, ruling):
+        return result | {"detail": "Recorded review does not approve the exact parked candidate"}
+
+    store._conn.execute("SAVEPOINT promote_recovery")
+    store.update_item_state(
+        row.item, status="ready_to_land", consecutive_failures=0, park_reason=None, diagnosis_note=None,
+        branch_ref=branch_ref, head_sha=run["head_sha"], review_verdict="approve", review_reason="none",
+        now=published,
+    )
+    # finish_run_record cannot clear failure_class. The run keeps its recorded usage and cost.
+    store._conn.execute("UPDATE runs SET status='succeeded', exit_code=0, failure_class=NULL WHERE run_id=?",
+                        (run["run_id"],))
+    landing = store.landing_review(store.get_item(row.item))
+    if not landing or landing["id"] != review_id:
+        store._conn.execute("ROLLBACK TO promote_recovery")
+        store._conn.execute("RELEASE promote_recovery")
+        return result | {"detail": "The landing gate would not select the approved review"}
+    store._conn.execute("RELEASE promote_recovery")
+    state["status"] = "promoted"
+    store.set_flag(_key(run["run_id"]), json.dumps(state))
+    return result | {"status": "promoted"}
 
 
 def _review_and_ruling(store, review_id, ruling_id):
