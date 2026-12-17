@@ -19,7 +19,7 @@ from .reviewer import (
 )
 from .retrospective_split import (
     MIN_FLAT_REPLACEMENT_PATCHES,
-    COMPLETION_HOLD, _assess_slice_scope, _is_ancestor, _master, dispatch_base, execute_split_item,
+    COMPLETION_HOLD, _DISPOSITION_ONLY, _assess_slice_scope, _is_ancestor, _master, dispatch_base, execute_split_item,
     get_slice, get_split,
 )
 from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouched_spec
@@ -57,7 +57,8 @@ def _installed_patch_pins(store, target, outer, installed):
             or approval.get("receipt") != digest(plan) or not _normalize_review_notes(approval.get("notes"))
             or [tuple(row) for row in recorded] != list(zip(order, range(len(order))))
             or not 0 <= index < len(parts) or order[index] != target.item
-            or compute_spec_sha256(parts[index]["spec_text"]) != target.spec_sha256
+            or compute_spec_sha256(_active_spec_text(
+                _patch_revisions(store, owner.item), target.item, parts[index]["spec_text"])) != target.spec_sha256
             or target.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *predecessor]))
             or owner.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *order]))):
         raise ValueError("Flat patch revision requires its current installed plan receipt, order and held seals")
@@ -199,13 +200,49 @@ def _normalize_draft_acceptance(scopes):
                 part["acceptance"] = "\n".join(evidence)
 
 
-def _patch_choices(scopes, finding_count):
-    if (not isinstance(scopes, list) or any(
-            not isinstance(part, dict) or set(part) != {"kind", "scope", "findings", "acceptance"}
-            or not isinstance(part["acceptance"], str) or not part["acceptance"].strip() for part in scopes)
-            or [part["kind"] for part in scopes] != list(_PATCH_SCOPES)):
+_AMENDMENT_KEYS = ("retires", "retired_tests", "patch_specs")
+
+
+def _check_amendment(payload, body="scopes"):
+    """Amendment fields exist only on a patch revision that names what it retires."""
+    amendment = body == "scopes" and "retires" in payload
+    allowed = {"pins", "base", "final_tests", "author", body, *(_AMENDMENT_KEYS if amendment else ())}
+    if unexpected := sorted(set(payload) - allowed):
+        raise ValueError(f"Unexpected flat replacement fields {unexpected}; only a patch revision that retires may amend")
+    if not amendment:
+        return False
+    retires, tests, specs = (payload.get(key, []) for key in _AMENDMENT_KEYS)
+    if (not isinstance(retires, list) or not retires
+            or any(not isinstance(term, str) or term != term.strip() or len(term) < 4 for term in retires)):
+        raise ValueError("retires must list the exact retired tools or requirements")
+    if tests != []:
+        _focused_commands(tests)
+    if (not isinstance(specs, list) or any(
+            not isinstance(spec, dict) or set(spec) != {"item", "spec_text"}
+            or not all(isinstance(value, str) and value.strip() for value in spec.values()) for spec in specs)
+            or len({spec["item"] for spec in specs}) != len(specs)):
+        raise ValueError("patch_specs needs one complete spec_text per distinct patch item")
+    return True
+
+
+def _scope_kinds(scopes, amendment):
+    kinds = [part.get("kind") for part in scopes if isinstance(part, dict)] if isinstance(scopes, list) else []
+    expected = [kind for kind in _PATCH_SCOPES if not amendment or kind in kinds]
+    return kinds if kinds and len(kinds) == len(scopes) and kinds == expected else []
+
+
+def _patch_choices(scopes, finding_count, amendment=False):
+    if (not _scope_kinds(scopes, amendment) or any(
+            set(part) != {"kind", "scope", "findings", "acceptance"}
+            or not isinstance(part["acceptance"], str) or not part["acceptance"].strip() for part in scopes)):
         raise ValueError("A flat patch revision requires ordered audit, ownership and diagnostics scopes with acceptance evidence")
     return _scope_choices(((part["kind"], part) for part in scopes), finding_count, allow_empty=True)
+
+
+def _check_revision_tests(payload):
+    # An amendment may only retire, so its additions can be empty.
+    if "retires" not in payload or payload.get("final_tests") != []:
+        _focused_commands(payload.get("final_tests"))
 
 
 def _scope_receipt(receipt, kind):
@@ -214,15 +251,16 @@ def _scope_receipt(receipt, kind):
 
 def _approved_receipt(payload, review):
     """Require each ordered scope's independent approval of this exact revision."""
+    kinds = _scope_kinds(payload.get("scopes"), _check_amendment(payload))
     receipt = digest(payload)
     approvals = review.get("scopes")
-    if (review.get("verdict") != "approve" or review.get("receipt") != receipt
-            or not isinstance(approvals, list) or len(approvals) != len(_PATCH_SCOPES)
+    if (not kinds or review.get("verdict") != "approve" or review.get("receipt") != receipt
+            or not isinstance(approvals, list) or len(approvals) != len(kinds)
             or any(not isinstance(entry, dict) or entry.get("kind") != kind
                    or _classify_review(entry, _scope_receipt(receipt, kind))[0] != "approve"
                    or not isinstance(entry.get("reviewer"), list) or len(entry["reviewer"]) != 2
                    or not all(isinstance(value, str) and value.strip() for value in entry["reviewer"])
-                   for kind, entry in zip(_PATCH_SCOPES, approvals))):
+                   for kind, entry in zip(kinds, approvals))):
         raise ValueError("Each ordered patch scope requires independent approval of its exact receipt")
     return receipt
 
@@ -241,8 +279,9 @@ def _install_patch_revision(store, repo, payload, review):
         raise ValueError("Flat patch revision requires installed patch evidence")
     item, event = pins["item"], pins["event"]
     receipt = _approved_receipt(payload, review)
-    _patch_choices(payload.get("scopes"), pins["finding_count"])
-    _focused_commands(payload.get("final_tests"))
+    amendment = _check_amendment(payload)
+    _patch_choices(payload.get("scopes"), pins["finding_count"], amendment)
+    _check_revision_tests(payload)
     ts = time.time()
     payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
     with store.review_application():
@@ -252,11 +291,23 @@ def _install_patch_revision(store, repo, payload, review):
                 or (pins.get("checkpoint") and payload["base"] != pins["rejected_base"])
                 or payload["base"] != dispatch_base(store, repo, get_slice(store, item))):
             raise ValueError("Flat patch revision evidence or required base changed during review")
+        reseals = _amended_specs(store, payload) if amendment else []
         _protect_recovery(repo, pins["rejected_head"])
         store._conn.execute(
             "INSERT INTO flat_split_patch_revisions VALUES (?,?,?,?,?,?)",
             (event, item, pins["rejected_head"], payload_json, review_json, ts),
         )
+        # Only a validated amendment reseals, and only installed child patches. Parent seals never change.
+        for spec in reseals:
+            for sql, args in (
+                ("UPDATE work_items SET spec_text=?, spec_sha256=?, allowed_languages=?, updated_at=? WHERE item=?",
+                 (spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages), ts, spec.item)),
+                ("UPDATE retrospective_slices SET spec_sha=? WHERE item=?", (spec.spec_sha256, spec.item)),
+            ):
+                done = store._conn.execute(sql + " AND item IN (SELECT item FROM flat_split_patches WHERE target=?)",
+                                           (*args, pins["installed_patch"]["target"]))
+                if done.rowcount != 1:
+                    raise ValueError(f"Amendment may reseal only installed child patches, not {spec.item!r}")
         if pins.get("checkpoint"):
             # Consume the Steward's one-attempt decision with the approved revision.
             store._conn.execute("UPDATE work_items SET max_rounds=round_count+1 WHERE item=?", (item,))
@@ -273,11 +324,132 @@ def _protect_recovery(repo, head):
                    check=True, capture_output=True)
 
 
-def _patch_revisions(store, target, *, item=None):
+def _patch_revisions(store, target):
     return [json.loads(row[0]) for row in store._conn.execute(
         "SELECT r.payload_json FROM flat_split_patch_revisions r JOIN flat_split_patches f ON r.item=f.item "
-        "WHERE f.target=? AND (? IS NULL OR r.item=?) ORDER BY r.installed_at, r.event_id", (target, item, item),
+        "WHERE f.target=? ORDER BY r.installed_at, r.event_id", (target,),
     )]
+
+
+def _test_key(test):
+    return test["package"], test["harness"], test["name"]
+
+
+def _active_tests(plan, history):
+    """Apply each revision's retirements, then its additions, so a later re-added test returns."""
+    tests = {_test_key(test): test for test in plan["final_tests"]}
+    for revision in history:
+        for test in revision.get("retired_tests", ()):
+            tests.pop(_test_key(test), None)
+        tests.update((_test_key(test), test) for test in revision["final_tests"])
+    return list(tests.values())
+
+
+def _active_spec_text(history, item, spec_text):
+    for revision in history:
+        spec_text = next((spec["spec_text"] for spec in revision.get("patch_specs", ()) if spec["item"] == item),
+                         spec_text)
+    return spec_text
+
+
+def installed_spec_sha(payload):
+    """The patch seal an installed revision leaves in place."""
+    pins = payload["pins"]
+    spec_text = _active_spec_text([payload], pins["item"], None)
+    return pins["slice_spec"] if spec_text is None else compute_spec_sha256(spec_text)
+
+
+def _retired_pattern(retires, test_names):
+    terms = [re.escape(term) for term in sorted(retires, key=len, reverse=True)]
+    terms += [rf"(?<!\w){re.escape(name)}(?!\w)" for name in sorted(test_names, key=len, reverse=True)]
+    return re.compile("|".join(terms)) if terms else None
+
+
+def _retired_since(plan, history, start=0):
+    """Match what amendments from `start` onward retired. A test that is active again is not hidden."""
+    later = history[start:]
+    active = {test["name"] for test in _active_tests(plan, history)}
+    return _retired_pattern(
+        {term for revision in later for term in revision.get("retires", ())},
+        {test["name"] for revision in later for test in revision.get("retired_tests", ())} - active,
+    )
+
+
+def _scrub(value, retired):
+    """Drop retired entries from derived plan content. Never apply this to a sealed parent spec."""
+    if retired is None:
+        return value
+    if isinstance(value, str):
+        return retired.sub("[retired]", value)
+    if isinstance(value, list):
+        return [_scrub(entry, retired) for entry in value
+                if not (isinstance(entry, str) and retired.search(entry))]
+    if isinstance(value, dict):
+        return {key: _scrub(entry, retired) for key, entry in value.items()}
+    return value
+
+
+def _mentions(value, retired):
+    if isinstance(value, str):
+        return bool(retired.search(value))
+    if isinstance(value, dict):
+        value = list(value.values())
+    return isinstance(value, list) and any(_mentions(entry, retired) for entry in value)
+
+
+def _installed_plan(store, target):
+    return json.loads(_row(store, "SELECT payload_json FROM flat_split_plans WHERE item=?", target)["payload_json"])
+
+
+def _installed_plan_summary(store, target, payload_json):
+    history = _patch_revisions(store, target)
+    if not any("retires" in revision for revision in history):
+        return payload_json
+    plan = json.loads(payload_json)
+    retired = _retired_since(plan, history)
+    patches = [_scrub(dict(part, spec_text=_active_spec_text(history, part["item"], part["spec_text"])), retired)
+               for part in plan["patches"]]
+    return json.dumps(dict(plan, patches=patches, final_tests=_active_tests(plan, history)), sort_keys=True)
+
+
+def _amended_specs(store, payload):
+    """Check an amendment against current seals and return the open patch specs it reseals."""
+    pins = payload["pins"]
+    target = pins["installed_patch"]["target"]
+    plan, history = _installed_plan(store, target), _patch_revisions(store, target)
+    current = {_test_key(test) for test in _active_tests(plan, history)}
+    retired_tests = {_test_key(test) for test in payload.get("retired_tests", ())}
+    if not retired_tests <= current or retired_tests & {_test_key(test) for test in payload["final_tests"]}:
+        raise ValueError("An amendment retires only currently active exact tests and cannot also add them")
+    active = _active_tests(plan, [*history, payload])
+    if not active:
+        raise ValueError("An amendment must leave at least one exact test")
+    held, outer = store.get_item(target), store.get_item(pins["outer_item"])
+    children = [row[0] for row in store._conn.execute(
+        "SELECT item FROM flat_split_patches WHERE target=? ORDER BY position", (target,))]
+    names = {key[2] for key in retired_tests}
+    protected = _retired_pattern(payload["retires"], names)
+    if any(protected.search(text) for text in (held.spec_text, outer.spec_text, *children)):
+        raise ValueError("An amendment cannot retire anything named by a sealed parent spec or patch identity")
+    retired = _retired_pattern(payload["retires"], names - {test["name"] for test in active})
+    if _mentions([payload["scopes"], active], retired):
+        raise ValueError("Amendment scopes and remaining tests must not name what the amendment retires")
+    specs = payload.get("patch_specs", [])
+    replacements = {spec["item"]: spec["spec_text"] for spec in specs}
+    if not set(replacements) <= set(children):
+        raise ValueError("patch_specs may amend only installed child patches of this plan")
+    for item in children:
+        row = store.get_item(item)
+        if item in replacements and (
+                row.status not in {"queued", "paused_diagnosis", "paused_escalated", "parked"}
+                or row.pipeline_stage != "build" or row.atomic_group or _DISPOSITION_ONLY.search(replacements[item])
+                or store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (item,)).fetchone()
+                or store._conn.execute("SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')",
+                                       (item,)).fetchone()):
+            raise ValueError(f"Patch {item!r} must be open and idle, and its replacement spec must deliver a change")
+        if row.status not in {"landed", "cancelled"} and retired.search(replacements.get(item, row.spec_text)):
+            raise ValueError(f"The amendment must replace the open spec of {item!r}, which names a retired mechanism")
+    return _validate_patch_specs(held, specs, pins["event"])
 
 
 def _focused_commands(tests):
@@ -306,12 +478,15 @@ def install_slices(patches):
 
 def _validate_patch_specs(parent, patches, event_id):
     parent_langs = set(parent.allowed_languages or ())
+    specs = []
     for patch in patches:
         spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"flat-plan:{event_id}")
         if spec.item != patch["item"]:
             raise ValueError(f"Patch spec item {spec.item!r} does not match patch.item {patch['item']!r}")
         if parent_langs and not set(spec.allowed_languages).issubset(parent_langs):
             raise ValueError(f"Patch {patch['item']!r} languages {spec.allowed_languages} exceed parent seal {sorted(parent_langs)}")
+        specs.append(spec)
+    return specs
 
 
 def validate_install(store, payload, review):
@@ -319,6 +494,7 @@ def validate_install(store, payload, review):
     item = pins["item"]
     if store._conn.execute("SELECT 1 FROM flat_split_patches WHERE item=?", (item,)).fetchone():
         raise ValueError("An installed flat patch cannot be replaced; use a reviewed patch revision")
+    _check_amendment(payload, "patches")
     if (review.get("verdict") != "approve" or review.get("receipt") != digest(payload)
             or not isinstance(review.get("notes"), str) or not review["notes"].strip()):
         raise ValueError("Independent approval must attest to the exact replacement plan")
@@ -363,11 +539,11 @@ def patch_context(store, item):
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])
     findings = json.loads(ruling["upheld_json"])
     outer = store.get_item(pins["outer_item"])
-    revisions = _patch_revisions(store, pins["item"], item=item)
+    retired = _retired_since(plan, _patch_revisions(store, pins["item"]))
     return (
         f"\nReviewed flat replacement for {pins['item']}, inbox #{pins['event']}, ruling #{pins['ruling']}. "
         f"Rejected commit {pins['rejected_head']} is recovery evidence. Build from the assigned base.\n"
-        f"Approved patch scope: {json.dumps(part['scope'])}\n"
+        f"Approved patch scope: {json.dumps(_scrub(part['scope'], retired))}\n"
         "The planned path list represents the primary ownership cut. The worker may update directly affected "
         "callers and tests surfaced by the workspace build/typechecker gate to keep this checkpoint compiling "
         "and green within the sealed specs. Independent cold code review verifies the actual compiled diff's "
@@ -376,34 +552,47 @@ def patch_context(store, item):
         f"Batch exact tests for this patch by package and harness, up to {MAX_EXACT_TESTS_PER_BATCH} names per job. "
         "Use the bounded Cargo offload wrapper with `test -p PACKAGE --lib --no-fail-fast -- --exact NAME1 NAME2` "
         "or replace `--lib` with `--test HARNESS`. Each requested name must show an explicit passing result.\n"
-        f"Assigned upheld findings: {json.dumps([findings[index - 1] for index in part['findings']])}\n"
+        f"Assigned upheld findings: {json.dumps(_scrub([findings[i - 1] for i in part['findings']], retired))}\n"
         f"Outer sealed spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
-        + _revision_context(revisions)
+        + _revision_context(store, pins["item"], item)
     )
 
 
-def _revision_context(revisions):
+def _revision_context(store, target, item=None):
+    history = _patch_revisions(store, target)
+    plan = _installed_plan(store, target)
+    amendments = [(index, rev["pins"]["item"]) for index, rev in enumerate(history) if "retires" in rev]
     blocks = []
-    for revision in revisions:
+    for index, revision in enumerate(history):
         pins = revision["pins"]
-        blocks.append(
+        if item is not None and pins["item"] != item:
+            continue
+        retired = _retired_since(plan, history, index)
+        block = (
             f"Reviewed patch revision {digest(revision)} for {pins['item']}, inbox #{pins['event']}. "
             f"Recover valid work from refs/factory/recovery/{pins['rejected_head']} against the assigned base.\n"
-            f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(pins['upheld'])}\n"
-            f"Ordered audit, ownership and diagnostics scopes: {json.dumps(revision['scopes'])}\n"
-            f"Additional exact tests: {json.dumps(revision['final_tests'])}\n"
+            f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(_scrub(pins['upheld'], retired))}\n"
         )
-    if blocks:
+        if any(later > index and amended == pins["item"] for later, amended in amendments):
+            block += "A later reviewed amendment supersedes this revision's verification scopes.\n"
+        else:
+            label = "amendment" if "retires" in revision else "audit, ownership and diagnostics"
+            block += f"Ordered {label} scopes: {json.dumps(_scrub(revision['scopes'], retired))}\n"
+        if not amendments:
+            block += f"Additional exact tests: {json.dumps(revision['final_tests'])}\n"
+        blocks.append(block)
+    revised = bool(blocks)
+    if amendments:
+        blocks.append("Exact tests carried by this plan after reviewed retirements, required on the final "
+                      f"candidate: {json.dumps(_active_tests(plan, history))}\n")
+    if revised:
         blocks.append("Verify each scope in order on the same buildable candidate. Verify the full diff, "
                       "all applicable sealed acceptance criteria and every upheld finding.\n")
     return "\n".join(blocks)
 
 
 def _completion_tests(store, item, plan):
-    tests = [*plan["final_tests"]]
-    for revision in _patch_revisions(store, item):
-        tests.extend(revision["final_tests"])
-    return _focused_commands(tests)
+    return _focused_commands(_active_tests(plan, _patch_revisions(store, item)))
 
 
 def completion_requirements(store, target):
@@ -429,15 +618,18 @@ def completion_context(store, item):
     pins = plan["pins"]
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])
     outer = store.get_item(pins["outer_item"])
+    findings = ruling["upheld_json"]
+    if retired := _retired_since(plan, _patch_revisions(store, item)):
+        findings = json.dumps(_scrub(json.loads(findings), retired))
     return (
         f"\nReviewed flat replacement plan {digest(plan)} for inbox #{pins['event']}. "
-        f"Original upheld findings from ruling #{pins['ruling']}: {ruling['upheld_json']}\n"
+        f"Original upheld findings from ruling #{pins['ruling']}: {findings}\n"
         f"Outer acceptance spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
         "Audit production imports and dependency edges in the pinned candidate. Trace each forbidden import "
         "and its callers across the patches and verify the original cycle is absent. Cite the paths, checks "
         "and results of this audit. Resolve every upheld finding and verify all focused tests and the "
         "workspace check from the candidate-matched receipts.\n"
-        + _revision_context(_patch_revisions(store, item))
+        + _revision_context(store, item)
     )
 
 
@@ -541,14 +733,25 @@ def _ask_for_approval(ask, label, prompt, receipt, author_pool):
 
 def _review_patch_scopes(ask, label, payload, receipt, feedback):
     approvals = []
-    for kind, criteria in _PATCH_SCOPES.items():
+    amendment = "retires" in payload
+    for kind in _scope_kinds(payload["scopes"], amendment):
+        criteria = _PATCH_SCOPES[kind]
         expected = _scope_receipt(receipt, kind)
+        fit, tests = "all three scopes", "the additive exact tests"
+        if amendment:
+            fit, tests = "the listed scopes", "the added, retained and retired exact tests"
+            criteria += (
+                " This amendment retires derived verification. Approve only if nothing retired belongs to a sealed "
+                "parent acceptance; the listed scopes, patch_specs and remaining tests still verify every sealed "
+                "criterion, upheld finding and unretired requirement of the installed plan and earlier revisions; "
+                "and each replacement spec changes only what the retirement requires."
+            )
         prompt = (
             f"Independently verify the {kind} scope of this exact patch revision. {criteria} "
             "Inspect the sealed specs, installed plan and rejected Git range. Verify the cited paths, callers, tests "
-            "and findings against source. Check that all three scopes fit one buildable patch at its existing "
+            f"and findings against source. Check that {fit} fit one buildable patch at its existing "
             "position, preserve the original acceptance, and require no changes from a later patch. Verify the "
-            "recovery commit, serial prerequisites, downstream holds and the additive exact tests. "
+            f"recovery commit, serial prerequisites, downstream holds and {tests}. "
             "Return JSON with verdict ('approve' or 'reject'), concrete verification or actionable defects in notes, "
             f"and the exact receipt {expected}.\n{feedback}\n{json.dumps(payload)}\n"
         )
@@ -923,9 +1126,10 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         notes = _row(store, "SELECT notes FROM reviews WHERE id=?", review_id)
         owner = store.get_item(installed["target"])
         source += (
-            f"Rejected review: {notes['notes']}\nInstalled flat plan: {plan['payload_json']}\n"
+            f"Rejected review: {notes['notes']}\n"
+            f"Installed flat plan: {_installed_plan_summary(store, owner.item, plan['payload_json'])}\n"
             f"Untouched spec of the held plan target:\n{owner.spec_text}\n"
-            + _revision_context(_patch_revisions(store, owner.item, item=item))
+            + _revision_context(store, owner.item, item)
         )
     config.effective_runs_dir.mkdir(parents=True, exist_ok=True)
     approved_payload = None
@@ -980,8 +1184,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         payload = pending
                         receipt = latest["plan_digest"]
                         drafter = payload["author"]
-                        warnings = (_patch_choices(payload["scopes"], pins["finding_count"]) if installed
-                                    else _plan_choices(payload["patches"], pins["finding_count"]))
+                        warnings = (_patch_choices(payload["scopes"], pins["finding_count"], "retires" in payload)
+                                    if installed else _plan_choices(payload["patches"], pins["finding_count"]))
                     else:
                         failures = _failures(prior_revs, watermark)
                         if not new_diagnosis and sum(failures.values()) >= 3:
@@ -1038,6 +1242,13 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 "Assign every upheld finding. "
                                 "Provide additive exact final_tests with package, harness and name. The installed plan's "
                                 "existing exact tests and full acceptance still apply.\n"
+                                "Only if a derived verification mechanism itself failed and no sealed parent spec "
+                                "requires it, propose an amendment: add retires (exact strings naming the retired tools "
+                                "or requirements), retired_tests (package, harness and name of each dropped test) and "
+                                "patch_specs (item and complete replacement spec_text for every unlanded patch that names "
+                                "them). An amendment may keep an ordered subset of the three scopes and add no tests. Its "
+                                "scopes, specs and remaining tests must not name what it retires. Otherwise omit all "
+                                "three fields.\n"
                                 + "\n".join(f"{kind}: {criteria}" for kind, criteria in _PATCH_SCOPES.items()) + "\n"
                             )
                         else:
@@ -1085,17 +1296,22 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                    **({"scopes": draft.get("scopes")} if installed else {"patches": draft.get("patches")})}
                         try:
                             if installed:
-                                if set(draft) != {"scopes", "final_tests"}:
+                                amended = _AMENDMENT_KEYS if "retires" in draft else ()
+                                if not {"scopes", "final_tests"} <= set(draft) <= {"scopes", "final_tests", *amended}:
                                     raise ValueError("A flat patch revision may propose only review scopes and additive tests")
+                                payload.update({key: draft[key] for key in amended if key in draft})
+                                amendment = _check_amendment(payload)
                                 _normalize_draft_acceptance(payload["scopes"])
-                                warnings = _patch_choices(payload["scopes"], pins["finding_count"])
+                                warnings = _patch_choices(payload["scopes"], pins["finding_count"], amendment)
                             else:
                                 if prior_plan:
                                     patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
                                     payload.update(patches=patches, final_tests=tests)
                                 warnings = _plan_choices(payload["patches"], pins["finding_count"])
                                 _validate_patch_specs(store.get_item(item), payload["patches"], event_id)
-                            _focused_commands(payload["final_tests"])
+                            _check_revision_tests(payload)
+                            if "retires" in payload:
+                                _amended_specs(store, payload)
                         except ValueError as val_exc:
                             _record_revision(
                                 store, item=item, event_id=event_id, review_id=review_id, ruling_id=ruling_id,

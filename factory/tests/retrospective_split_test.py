@@ -27,9 +27,10 @@ from factory.duty_officer import (
     FLAT_REPLACEMENT_RECOVERY, MULTIPART_REVIEW_RECOVERY, SELF_REPAIR_WAKEUP, run_duty_audit, should_run_duty_audit,
 )
 from factory.flat_split import (
-    _diagnosis_key, _focused_commands, _install_patch_revision, _normalize_draft_acceptance, _patch_choices,
-    _pins, _plan_choices, _record_revision, _redraft_key, completion_requirements, duty_route_context,
-    install_slices, list_revisions, route, validate_install,
+    _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision, _normalize_draft_acceptance,
+    _patch_choices, _pins, _plan_choices, _record_revision, _redraft_key, _scope_receipt, completion_context,
+    completion_requirements, duty_route_context, install_slices, list_revisions, patch_context, route,
+    validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.pool_slots import pool_counts, reserve_slot
@@ -42,7 +43,7 @@ from factory.retrospective_split import (
 )
 from factory.reviewer import _review_parts, review_completed_run
 from factory.reviewed_handoffs import digest
-from factory.spec import validate_acceptance_spec
+from factory.spec import compute_spec_sha256, validate_acceptance_spec
 from factory.split_review import (
     STAGE, _claim_path, _factory_revision, _has_new_cargo_evidence, _review, run_claimed_split_review, schedule_split_review,
     split_review_in_flight,
@@ -1544,6 +1545,242 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(_has_new_cargo_evidence(self.store, self.cfg, parent, final, rejection))
         self.assertEqual(self.store.get_item(held).park_reason, COMPLETION_HOLD)
         self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+
+    def reject_patch(self, item, base, tag, findings, run_id=None):
+        """Fail the patch's candidate and file the Chair decision that routes its next revision."""
+        failed = self.commit(f"{tag}.rs", f"fn {tag}() {{}}\n")
+        diff = subprocess.check_output(["git", "-C", str(self.repo), "diff", "--no-renames", base, failed], text=True)
+        self.git("checkout", "--detach", base)
+        if run_id is None:
+            run_id = f"failed-{tag}"
+            self.store.record_run_start(run_id=run_id, item=item, worktree_slug=item, round_number=2,
+                                        arm_key="standard:terra:high:codex", pid=125, pgid=125, base_sha=base)
+        self.store.finish_run_record(run_id, status="failed", exit_code=1, head_sha=failed)
+        self.store.release_worktree_lock(item, run_id=run_id)
+        self.store.update_item_state(item, status="paused_diagnosis", round_count=2, consecutive_failures=2,
+                                     branch_ref=f"factory/{item}", head_sha=failed)
+        seal = self.store.get_item(item).spec_sha256
+        review = self.store.record_review(
+            run_id=run_id, item=item, reviewer_pool="agy", reviewer_model="astra", spec_sha256=seal,
+            diff_sha256=hashlib.sha256(diff.encode()).hexdigest(), verdict="reject", rejection_reason="bug",
+            notes=findings[0], duration_sec=1, review_base_sha=base, review_head_sha=failed,
+        )
+        ruling = self.store.record_chair_ruling(
+            run_id=run_id, item=item, stage="diff_review", spec_sha256=seal, chair_pool="codex", chair_model="sol",
+            final_verdict="reject", rejection_reason="bug", upheld=[{"finding": text} for text in findings],
+            out_of_bounds=[], escalate_question=None, escalate_recommendation=None,
+            chair_summary="Upheld.", duration_sec=1,
+        )
+        event = self.store.add_inbox_event(category="factory_plumbing", item=item,
+                                           summary="Revise the installed flat patch", detail="Verify the patch.")
+        return item, event, review, ruling
+
+    def test_reviewed_amendment_retires_a_derived_mechanism_and_keeps_the_sealed_acceptance(self):
+        children, base, rejected, *original_evidence = self.prepare_flat_replacement()
+        held, downstream = children[1:3]
+        first, second = "import-audit", "import-migration"
+        tool, derived, retained = "derived_checker.py", "checker::accepts_imports", "audit::indirect_import"
+        retired_strings = (tool, derived)
+
+        def exact(name, harness="lib"):
+            return {"package": "compiler", "harness": harness, "name": name}
+
+        def spec(item, acceptance):
+            return (f"item: {item}\nallowed_languages: rust\nOutcome: Audit production imports\n"
+                    f"Non-goals: Change behavior\nSketch: Move the import audit\nAcceptance: {acceptance}")
+
+        def scopes(kinds, acceptance, tests):
+            scope = dict(self.proposed_slice(first, 2, 3000)["scope"], tests=tests)
+            return [{"kind": kind, "scope": scope, "findings": [1, 2] if index == 0 else [],
+                     "acceptance": f"{acceptance} ({kind})"} for index, kind in enumerate(kinds)]
+
+        patches = [dict(self.proposed_slice(name, 2, 3000), findings=[index], spec_text=spec(name, acceptance))
+                   for index, (name, acceptance) in enumerate(
+                       ((first, f"Run {tool} and the {derived} test."), (second, f"Rerun {tool} after the move.")), 1)]
+        patches[0]["scope"]["tests"] = [f"python {tool}", "cargo test audit"]
+        prompts, drafts = [], []
+
+        def invoke(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            prompts.append((kwargs["suffix"], prompt))
+            if kwargs["suffix"].startswith("_draft"):
+                reply = drafts.pop(0)
+            else:
+                reply = {"verdict": "approve", "notes": "Verified against source.",
+                         "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]}
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        all_scopes = ("audit", "ownership", "diagnostics")
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+            drafts.append({"patches": patches, "final_tests": [exact(derived)]})
+            self.assertEqual(route(self.dispatcher, held, *original_evidence, quotas=self.quotas), [first, second])
+            sealed_outer, sealed_held = self.store.get_item(PARENT), self.store.get_item(held)
+            plan_row = tuple(self.store._conn.execute("SELECT * FROM flat_split_plans WHERE item=?", (held,)).fetchone())
+            orders = [(row.item, row.depends_on, row.status, row.hold_landing)
+                      for row in map(self.store.get_item, (second, held, downstream, PARENT))]
+            self.assertIn(tool, self.store.get_item(first).spec_text)
+
+            # A normal revision adds a prior exact test and cites the derived tool in its evidence.
+            key1 = self.reject_patch(first, base, "first", [f"{tool} misses indirect imports.",
+                                                            "Keep finalization in its owner."])
+            drafts.append({"scopes": scopes(all_scopes, f"Run {tool} over every import", [f"python {tool}"]),
+                           "final_tests": [exact(retained)]})
+            self.assertEqual(route(self.dispatcher, *key1, quotas=self.quotas), [first])
+            self.assertEqual(_focused_commands([exact(derived), exact(retained)]),
+                             completion_requirements(self.store, self.store.get_item(held))[1:])
+            history = [tuple(row) for row in self.store._conn.execute(
+                "SELECT * FROM flat_split_patch_revisions ORDER BY event_id")]
+            first_revisions = list_revisions(self.store, *key1)
+
+            # The reviewed amendment retires the failed derived mechanism. Drafts that leave it in the active
+            # sibling spec or restate it in the replacement scopes are refused before review.
+            key2 = self.reject_patch(first, base, "second", [f"{tool} rejects valid re-exports, and {derived} is wrong.",
+                                                             "Finalization has no single owner."])
+            amendment = {
+                "scopes": scopes(("audit", "diagnostics"), "Trace each production import", ["cargo test audit"]),
+                "final_tests": [], "retires": [tool], "retired_tests": [exact(derived)],
+                "patch_specs": [{"item": first, "spec_text": spec(first, "Trace every production import.")}],
+            }
+            restated = dict(amendment, scopes=scopes(("audit",), f"Still run {tool}", ["cargo test audit"]),
+                            patch_specs=[*amendment["patch_specs"],
+                                         {"item": second, "spec_text": spec(second, "Verify the migration.")}])
+            drafts.extend([amendment, restated, dict(amendment, scopes=scopes(("audit", "diagnostics"), "Trace imports",
+                           ["cargo test audit"]), patch_specs=restated["patch_specs"])])
+            self.assertEqual(route(self.dispatcher, *key2, quotas=self.quotas, max_revisions=3), [first])
+        self.assertEqual([(r["verdict"], r["failure_type"]) for r in list_revisions(self.store, *key2)],
+                         [("reject", "draft_validation_error"), ("reject", "draft_validation_error"), ("approve", "")])
+        self.assertRegex(list_revisions(self.store, *key2)[0]["notes"], "second.*import-migration|import-migration.*names")
+        self.assertRegex(list_revisions(self.store, *key2)[1]["notes"], "must not name")
+        self.assertEqual([suffix for suffix, _ in prompts if suffix.startswith("_review_r3")],
+                         ["_review_r3_audit", "_review_r3_diagnostics"])
+
+        def assert_retired_omitted(label, text):
+            for text_retired in retired_strings:
+                self.assertNotIn(text_retired, text, label)
+            self.assertIn(retained, text, label)
+
+        # Active contexts drop the retired mechanism but keep the retained test from the earlier revision.
+        for label, text in (("first", patch_context(self.store, first)), ("second", patch_context(self.store, second)),
+                            ("completion", completion_context(self.store, held))):
+            assert_retired_omitted(label, text)
+        self.assertEqual(completion_requirements(self.store, self.store.get_item(held)),
+                         (WORKSPACE_CHECK, *_focused_commands([exact(retained)])))
+        for item in (first, second):
+            row = self.store.get_item(item)
+            self.assertNotIn(tool, row.spec_text)
+            self.assertEqual(row.spec_sha256, compute_spec_sha256(row.spec_text))
+            self.assertEqual(self.store._conn.execute("SELECT spec_sha FROM retrospective_slices WHERE item=?",
+                                                       (item,)).fetchone()[0], row.spec_sha256)
+        self.assertEqual(self.store.get_item(first).status, "queued")
+        # Original evidence, earlier revisions and all seals, order and holds survive untouched.
+        self.assertEqual(tuple(self.store._conn.execute("SELECT * FROM flat_split_plans WHERE item=?", (held,)).fetchone()),
+                         plan_row)
+        self.assertEqual([tuple(row) for row in self.store._conn.execute(
+            "SELECT * FROM flat_split_patch_revisions ORDER BY event_id")][:len(history)], history)
+        self.assertEqual(list_revisions(self.store, *key1), first_revisions)
+        self.assertEqual([(row.item, row.depends_on, row.status, row.hold_landing)
+                          for row in map(self.store.get_item, (second, held, downstream, PARENT))], orders)
+        self.assertEqual((self.store.get_item(PARENT), self.store.get_item(held)), (sealed_outer, sealed_held))
+        self.assertEqual(self.store.get_item(PARENT).spec_sha256, self.spec.spec_sha256)
+        self.assertEqual(self.store.get_item(first).depends_on, (children[0],))
+        self.assertEqual(self.store.get_item(second).depends_on, (children[0], first))
+        self.assertEqual(sealed_held.depends_on, (children[0], first, second))
+        self.assertEqual(self.git("rev-parse", f"refs/factory/recovery/{rejected}"), rejected)
+        self.assertEqual(self.eligible(), [first])
+        # The installed amendment answers its own failure, so no late diagnosis can overwrite it.
+        self.assertIsNone(needs_retrospective(self.store, first, repo=self.repo))
+
+        run = self.dispatcher.dispatch_one(first, base_sha=base, quotas=self.quotas, launcher=lambda *_: (4100, 4100))
+        assert_retired_omitted("worker", run.worker_packet)
+        self.assertIn("Trace every production import.", run.worker_packet)
+        key3 = self.reject_patch(first, base, "third", ["Diagnostics lose the originating import.",
+                                                        "Finalization still lacks one owner."], run_id=run.run_id)
+
+        # A later revision sees only the active plan: retired names are scrubbed everywhere in its prompts.
+        prompts.clear()
+        smuggled = {"scopes": scopes(all_scopes, "Trace imports", ["cargo test audit"]),
+                    "final_tests": [exact("audit::report")],
+                    "patch_specs": [{"item": held, "spec_text": spec(held, "Replace the sealed target.")}]}
+        drafts.extend([smuggled, {key: smuggled[key] for key in ("scopes", "final_tests")}])
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+            self.assertEqual(route(self.dispatcher, *key3, quotas=self.quotas, max_revisions=2), [first])
+        self.assertEqual([r["failure_type"] for r in list_revisions(self.store, *key3)],
+                         ["draft_validation_error", ""])
+        self.assertIn("may propose only review scopes", list_revisions(self.store, *key3)[0]["notes"])
+        self.assertEqual(len(prompts), 5)
+        for label, text in prompts:
+            assert_retired_omitted(label, text)
+        installed_plan = json.loads(next(line for line in prompts[0][1].splitlines()
+                                         if line.startswith("Installed flat plan: ")).removeprefix("Installed flat plan: "))
+        self.assertEqual([test["name"] for test in installed_plan["final_tests"]], [retained])
+        self.assertEqual([compute_spec_sha256(part["spec_text"]) for part in installed_plan["patches"]],
+                         [self.store.get_item(item).spec_sha256 for item in (first, second)])
+        for text in (patch_context(self.store, first), completion_context(self.store, held)):
+            assert_retired_omitted("later revision", text)
+        self.assertEqual(completion_requirements(self.store, self.store.get_item(held))[1:],
+                         _focused_commands([exact(retained), exact("audit::report")]))
+        self.assertEqual(self.store.get_item(held), sealed_held)
+        self.assertEqual(self.store.get_item(PARENT), sealed_outer)
+        self.assertEqual(self.store.get_item(first).status, "queued")
+
+        # Retirements apply in order, so a test added again later is never hidden.
+        plan = {"final_tests": [exact(derived)]}
+        revisions = [{"final_tests": [exact(retained)]},
+                     {"final_tests": [], "retired_tests": [exact(derived)], "retires": [tool]}]
+        self.assertEqual([test["name"] for test in _active_tests(plan, revisions)], [retained])
+        self.assertEqual([test["name"] for test in _active_tests(plan, [*revisions, {"final_tests": [exact(derived)]}])],
+                         [retained, derived])
+
+        # Amendment-only fields never reach the sealed parent, a sealed test or a patch outside this plan.
+        key4 = self.reject_patch(first, base, "fourth", ["Report the import chain.", "Keep one finalization owner."])
+        pins = _pins(self.store, *key4)
+        before_sealed = (self.store.get_item(PARENT), self.store.get_item(held))
+        outer_spec = spec(PARENT, "Replace the sealed parent.")
+        revision = [10]
+
+        def refused(extra, pattern, *, all_kinds=True, tests=None, reseal=None):
+            payload = {"pins": pins, "base": base, "final_tests": [exact("audit::chain")] if tests is None else tests,
+                       "author": ["planner", "high"],
+                       "scopes": scopes(all_scopes if all_kinds else ("audit",), "Trace imports", ["cargo test audit"]),
+                       **extra}
+            receipt = digest(payload)
+            review = {"verdict": "approve", "receipt": receipt, "reviewer": ["agy", "astra"], "scopes": [
+                {"kind": part["kind"], "verdict": "approve", "receipt": _scope_receipt(receipt, part["kind"]),
+                 "notes": "Verified.", "reviewer": ["agy", "astra"]} for part in payload["scopes"]]}
+            revision[0] += 1
+            _record_revision(self.store, item=first, event_id=key4[1], review_id=key4[2], ruling_id=key4[3],
+                             revision=revision[0], plan_digest=receipt, payload=payload, review=review,
+                             verdict="approve", failure_type="", notes="Verified.")
+            dump = list(self.store._conn.iterdump())
+            mock = {"return_value": reseal} if reseal else {"wraps": _amended_specs}
+            with (self.subTest(extra=sorted(extra)), self.assertRaisesRegex(ValueError, pattern),
+                  patch("factory.flat_split._amended_specs", **mock)):
+                _install_patch_revision(self.store, self.repo, payload, review)
+            self.assertEqual(list(self.store._conn.iterdump()), dump)
+            self.assertEqual((self.store.get_item(PARENT), self.store.get_item(held)), before_sealed)
+
+        unexpected = "Unexpected flat replacement fields"
+        refused({"patch_specs": [{"item": PARENT, "spec_text": outer_spec}]}, unexpected)
+        refused({"retired_tests": [exact(retained)]}, unexpected)
+        refused({"retires": ["legacy_probe.py"], "retired_tests": [exact(retained)],
+                 "patch_specs": [{"item": PARENT, "spec_text": outer_spec}]}, "only installed child patches",
+                all_kinds=False)
+        refused({"retires": ["legacy_probe.py"], "patch_specs": [{"item": held, "spec_text": spec(held, "Hold.")}]},
+                "only installed child patches", all_kinds=False)
+        refused({"retires": ["reverse dependencies"]}, "sealed parent spec", all_kinds=False)
+        # The reseal loop holds even if validation were bypassed: the sealed parent is never rewritten.
+        refused({"retires": ["legacy_probe.py"]}, "not 'compiler-layer-extraction'", all_kinds=False,
+                reseal=[validate_acceptance_spec(outer_spec)])
+        refused({"retires": ["legacy_probe.py"], "retired_tests": [exact(retained), exact("audit::report")]},
+                "at least one exact test", all_kinds=False, tests=[])
+        refused({"retires": ["legacy_probe.py"], "retired_tests": [exact(derived)]}, "currently active exact tests",
+                all_kinds=False)
+        smuggled_plan = {"pins": {"item": held}, "base": base, "patches": patches, "final_tests": [exact(retained)],
+                         "retired_tests": [exact(retained)]}
+        before = list(self.store._conn.iterdump())
+        with self.assertRaisesRegex(ValueError, unexpected):
+            validate_install(self.store, smuggled_plan, {"verdict": "approve", "receipt": digest(smuggled_plan)})
+        self.assertEqual(list(self.store._conn.iterdump()), before)
 
     def test_duty_routes_reviewed_flat_plan_and_holds_successors_until_audited(self):
         children, base, rejected, event_id, review_id, ruling_id = self.prepare_flat_replacement()

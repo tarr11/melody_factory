@@ -4,7 +4,8 @@ import json
 import time
 
 from .flat_split import (
-    _approval_recorded, _approved_receipt, _installed_patch_pins, _paused_slice, _row, seals_current,
+    _approval_recorded, _approved_receipt, _installed_patch_pins, _paused_slice, _row, installed_spec_sha,
+    seals_current,
 )
 from .retrospective import is_pause_summary, retrospective_note
 from .retrospective_split import dispatch_base, get_slice
@@ -45,7 +46,7 @@ def covering_revision(store, repo, run):
         latest = store.latest_review_for_item(item)
         rulings = store.list_chair_rulings(run_id=run["run_id"], limit=1)
         installed = _installed(store, item)
-        sealed = ((item, pins["slice_spec"]), (pins["outer_item"], pins["outer_spec"]),
+        sealed = ((item, installed_spec_sha(payload)), (pins["outer_item"], pins["outer_spec"]),
                   (plan["target"], plan["target_spec"]))
         for name, spec_sha in sealed:
             current = store.get_item(name)
