@@ -661,6 +661,7 @@ class Dispatcher:
                 branch_name=branch_name,
                 base_sha=base_sha,
                 prior_review=self.store.latest_review_for_item(item_id),
+                proxy_decisions=self.store.effective_proxy_decisions(row.item),
                 repair_directives=current_repair_directives(self.store, row),
                 settled_out_of_bounds=self.store.settled_out_of_bounds_topics(
                     item_id,

@@ -1528,7 +1528,7 @@ def review_completed_run(
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     recovering = recovery_identity is not None
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
-    proxy_decs = store.list_proxy_decisions(item=item.item)
+    proxy_decs = store.effective_proxy_decisions(item.item)
     all_items = store.list_items()
     atomic_sibs = (
         [s for s in all_items if s.atomic_group == item.atomic_group and s.item != item.item]

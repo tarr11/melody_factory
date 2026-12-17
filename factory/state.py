@@ -12,9 +12,11 @@ Owns every live and historical fact of the factory:
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import fcntl
+from itertools import islice
 import json
 from pathlib import Path
 import re
@@ -246,6 +248,7 @@ CREATE TABLE IF NOT EXISTS reviews (
 CREATE TABLE IF NOT EXISTS proxy_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     item TEXT NOT NULL,
+    target_items_json TEXT,
     run_id TEXT,
     source_role TEXT NOT NULL,
     question TEXT NOT NULL,
@@ -689,6 +692,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "spec_changed_at", "REAL"),
     ("work_items", "approved_spec_sha256", "TEXT"),
     ("proxy_decisions", "overridden_at", "REAL"),
+    ("proxy_decisions", "target_items_json", "TEXT"),
 )
 
 # Every writer that seals or reseals a spec (attach_spec, approve_spec, reviewed handoffs, gap recovery and
@@ -892,9 +896,8 @@ class FactoryStore:
     def recovery_stop(self, item: str) -> RecoveryStop | None:
         """Return the active stop forbidding another attempt on `item`'s unchanged failed approach, or None.
 
-        Two sources stop an item. An owner/Proxy decision (item-scoped, on the item's installed flat plan, or a
-        fleet decision naming either) that forbids further incremental repair or retry until an approved
-        amendment or replacement lands; and its newest Retrospective when that disposition is `split_item`.
+        A stop comes from an applicable owner/Proxy decision forbidding repair until an approved change,
+        or from the item's newest Retrospective with a `split_item` disposition.
         A stop at time `since` clears only for work recorded strictly after `since`: a changed approved spec
         (`spec_changed_at`), a reviewed flat patch revision, or an installed replacement. A decision also ends
         once its status is no longer active (deferred, superseded) or the owner's override lifts it.
@@ -902,25 +905,15 @@ class FactoryStore:
         """
         if self._conn.execute("SELECT 1 FROM work_items WHERE item=?", (item,)).fetchone() is None:
             return None
-        plan = self._conn.execute("SELECT target FROM flat_split_patches WHERE item=?", (item,)).fetchone()
-        plan_target = str(plan["target"]) if plan else None
-        for decision in self._conn.execute(
-            "SELECT * FROM proxy_decisions WHERE status IN ('proxy_decided','overridden_by_doug') "
-            "AND item IN (?,?,'_fleet') ORDER BY id",
-            (item, plan_target or item),
-        ).fetchall():
+        # Enforce every applicable prohibition, including rulings older than the prompt history limit.
+        for decision, matched_scopes in reversed(list(self._applicable_proxy_decisions(item))):
             overridden = decision["status"] == "overridden_by_doug"
             if not prohibits_recovery(decision["doug_override"] if overridden else decision["decision_made"]):
                 continue
-            plan_wide = bool(plan_target) and (decision["item"] == plan_target or (
-                decision["item"] == "_fleet" and _mentions_item(
-                    f"{decision['question']} {decision['decision_made']} {decision['doug_override'] or ''}",
-                    plan_target)))
-            if decision["item"] == "_fleet" and not plan_wide and not _mentions_item(
-                    f"{decision['question']} {decision['decision_made']} {decision['doug_override'] or ''}", item):
-                continue
             since = float((decision["overridden_at"] if overridden else None) or decision["created_at"])
-            if self._recovery_cleared_after(item, since, plan_target if plan_wide else None):
+            if self._recovery_cleared_after(item, since, None) or (
+                matched_scopes and all(self._recovery_cleared_after(scope, since, scope) for scope in matched_scopes)
+            ):
                 continue
             who = "Owner override of Proxy" if overridden else "Proxy"
             return RecoveryStop(
@@ -2409,17 +2402,19 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
+        target_items: Iterable[str] = (),
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
+        targets = sorted({target for target in target_items if target and target != "_fleet"})
         with self._conn:
             cur = self._conn.execute(
                 """
                 INSERT INTO proxy_decisions (
                     item, run_id, source_role, question, decision_made, why, undo_how,
                     reserved_reason, status, proxy_pool, proxy_model, proxy_effort,
-                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at, target_items_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     item,
@@ -2440,6 +2435,7 @@ class FactoryStore:
                     int(output_tokens),
                     max(0.0, float(est_cost_usd)),
                     ts,
+                    json.dumps(targets) if targets else None,
                 ),
             )
             return int(cur.lastrowid or 0)
@@ -2456,6 +2452,43 @@ class FactoryStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def _applicable_proxy_decisions(
+        self, item: str, *, include_inactive: bool = False,
+    ) -> Iterator[tuple[dict[str, Any], set[str]]]:
+        """Yield each ruling with the ancestor scopes it matches."""
+        # Flat patches are physical siblings of their targets. Follow both links and deduplicate shared ancestors.
+        scopes = {r[0] for r in self._conn.execute(
+            """WITH RECURSIVE scopes(name) AS (
+                VALUES (?)
+                UNION SELECT s.parent FROM retrospective_slices s JOIN scopes ON s.item=scopes.name
+                UNION SELECT f.target FROM flat_split_patches f JOIN scopes ON f.item=scopes.name
+            ) SELECT name FROM scopes""", (item,),
+        )}
+        placeholders = ",".join("?" for _ in scopes)
+        status_filter = "" if include_inactive else "AND status IN ('proxy_decided','overridden_by_doug')"
+        rows = self._conn.execute(
+            f"""SELECT * FROM proxy_decisions
+                WHERE (item IN ({placeholders}, '_fleet') OR target_items_json IS NOT NULL)
+                {status_filter} ORDER BY id DESC""", tuple(scopes),
+        )
+        for row in rows:
+            targets = json.loads(row["target_items_json"] or "[]")
+            matched = scopes.intersection(targets or ())
+            if row["item"] in scopes:
+                matched.add(row["item"])
+            if row["item"] == "_fleet" and not targets:
+                text = f"{row['question']} {row['decision_made']} {row['doug_override'] or ''}"
+                matched.update(scope for scope in scopes if _mentions_item(text, scope))
+            if matched:
+                yield dict(row), matched - {item}
+
+    def effective_proxy_decisions(
+        self, item: str, *, include_inactive: bool = False, limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return the newest applicable owner/Proxy rulings, limited after scope and status filtering."""
+        decisions = (row for row, _ in self._applicable_proxy_decisions(item, include_inactive=include_inactive))
+        return list(islice(decisions, limit) if limit >= 0 else decisions)
 
     def override_proxy_decision(
         self,

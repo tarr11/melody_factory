@@ -630,7 +630,7 @@ def build_steward_prompt(
         f"- {rv['run_id']} ({rv['reviewer_pool']}:{rv['reviewer_model']} -> {rv['verdict']}:{rv['rejection_reason']}): {str(rv.get('notes') or '')}"
         for rv in reviews
     )
-    from .chair import current_repair_directives
+    from .chair import current_repair_directives, format_proxy_decisions_context
     chair_summary = current_repair_directives(store, row) + "\n" + "\n".join(
         f"- {cr['run_id']} -> {cr['final_verdict']}: {cr.get('chair_summary', '')}"
         for cr in chairs
@@ -644,7 +644,7 @@ def build_steward_prompt(
             f"disk_free_gib={hs.get('disk_free_gib')} sources={hs.get('config_sources')}"
         )
 
-    return render_prompt(
+    prompt = render_prompt(
         "steward",
         incident_kind=incident.kind,
         incident_summary=incident.summary,
@@ -664,6 +664,8 @@ def build_steward_prompt(
         wlog_tail=wlog_tail or "(empty)",
         fleet_telemetry="\n".join(fleet_lines) if fleet_lines else "(no host samples)",
     )
+    proxy_context = format_proxy_decisions_context(store.effective_proxy_decisions(row.item))
+    return f"{prompt}\n{proxy_context}" if proxy_context else prompt
 
 
 def parse_steward_json(

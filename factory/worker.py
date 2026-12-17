@@ -33,7 +33,7 @@ from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
 from .prompts import render_prompt
-from .chair import format_out_of_bounds_ledger
+from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context
 from .reviewer import ReviewOutcome, review_completed_run, sealed_review_spec_identity
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
@@ -394,6 +394,7 @@ def write_worker_brief(
     branch_name: str,
     base_sha: str = "origin/master",
     prior_review: dict[str, Any] | None = None,
+    proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     repair_directives: str = "",
     synthesized_guidance: str = "",
@@ -413,6 +414,9 @@ def write_worker_brief(
     framed_rejection = None if repair_directives else filter_and_frame_prior_rejection(row, prior_review)
     if framed_rejection:
         extra_sections.append(framed_rejection)
+    proxy_context = format_proxy_decisions_context(proxy_decisions)
+    if proxy_context:
+        extra_sections.append(proxy_context)
     if settled_out_of_bounds:
         extra_sections.append(format_out_of_bounds_ledger(settled_out_of_bounds))
     if synthesized_guidance:

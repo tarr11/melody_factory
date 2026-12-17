@@ -24,7 +24,7 @@ from .flat_split import abandoned_route, duty_route_context, route_in_flight
 from .multipart_recovery import due_recovery, recover_multipart_review
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
-from .state import FactoryStore, dispatch_lock
+from .state import FactoryStore, _mentions_item, dispatch_lock
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
@@ -342,11 +342,22 @@ def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=
 
 def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *, now=None):
     store = dispatcher.store
-    if not decision.item:
+    continuing = proxy.action == "decide_and_continue"
+
+    def publish(targets: list[str]) -> None:
         if proxy.record_id is not None:
-            with store._conn:
-                store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
-                    ("proxy_decided" if proxy.action == "decide_and_continue" else "parked_for_doug", proxy.record_id))
+            store._conn.execute(
+                "UPDATE proxy_decisions SET status=?, target_items_json=? WHERE id=? AND status='deferred'",
+                ("proxy_decided" if continuing else "parked_for_doug",
+                 json.dumps(targets) if targets else None, proxy.record_id),
+            )
+
+    if not decision.item or decision.item == "_fleet":
+        text = " ".join((decision.question_for_doug, decision.diagnosis, decision.evidence, proxy.decision_made))
+        with store._immediate_tx():
+            targets = sorted(row.item for row in store.list_items() if row.item and row.item != "_fleet"
+                             and _mentions_item(text, row.item))
+            publish(targets)
         return True, f"Fleet Proxy decision: {proxy.decision_made}"
     try:
         with dispatch_lock(dispatcher.config.state_db_path, legacy_tick=True, blocking=False):
@@ -357,7 +368,6 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
                     or target.status not in {"queued", "paused_diagnosis", "parked_for_doug"}
                     or active):
                 return False, f"Deferred escalation of {decision.item}: item or active runs changed or remain active"
-            continuing = proxy.action == "decide_and_continue"
             with store._conn:
                 store._conn.execute("BEGIN IMMEDIATE")
                 if store.get_item(decision.item) != target:
@@ -370,9 +380,7 @@ def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_be
                      None if continuing else proxy.decision_made,
                      f"[Duty Officer -> Proxy]: {proxy.decision_made}",
                      time.time() if now is None else now, decision.item))
-                if proxy.record_id is not None:
-                    store._conn.execute("UPDATE proxy_decisions SET status=? WHERE id=? AND status='deferred'",
-                        ("proxy_decided" if continuing else "parked_for_doug", proxy.record_id))
+                publish([decision.item])
             return True, f"Proxy {'continued' if continuing else 'parked'} {decision.item}: {proxy.decision_made}"
     except BlockingIOError:
         return False, "Deferred escalation: dispatcher tick is busy"
