@@ -39,7 +39,7 @@ from .metrics import (
     touches_process_surface,
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
-from .pool_slots import NoPoolSlot, pool_counts, reserve_slot, saturated_pools
+from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_slot, saturated_pools
 from .quota import collect_live_quotas
 from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, slice_scope_context
 from .spec import render_role_packet, validate_acceptance_spec
@@ -258,6 +258,7 @@ class Dispatcher:
             row.task_class, quotas, level=row.routing_level,
             allowed_pools=self.config.runner_pools(review=False) if self.config.worker_commands else None,
             saturated_pools=saturated if saturated is not None else saturated_pools(self.config),
+            auth_failed_pools=auth_excluded_pools(self.config),
             avoid_arm_keys=avoid_arms, blockers=blockers,
         )
 
@@ -618,7 +619,7 @@ class Dispatcher:
                 recent_item_runs
                 and (
                     str(recent_item_runs[0].get("status") or "")
-                    in {"stopped", "score_gap", "quota_exhausted"}
+                    in {"stopped", "score_gap", "quota_exhausted", "auth_failed"}
                     or (
                         row.pipeline_stage == "build"
                         and str(recent_item_runs[0].get("status") or "") == "reviewer_error"
@@ -894,7 +895,8 @@ class Dispatcher:
         if not healthy_pools:
             return []
 
-        saturated = saturated_pools(self.config)
+        # A second racer must not be planned on a pool that cannot sign in.
+        saturated = saturated_pools(self.config) | auth_excluded_pools(self.config)
         dispatched: list[str] = []
         for item_id, item_runs in runs_by_item.items():
             if len(item_runs) != 1:
@@ -913,7 +915,7 @@ class Dispatcher:
             already_raced_round = any(
                 str(r_hist.get("worktree_slug") or "") == race_slug
                 and int(r_hist.get("round_number") or 0) == primary_round
-                and str(r_hist.get("status") or "") != "quota_exhausted"
+                and str(r_hist.get("status") or "") not in {"quota_exhausted", "auth_failed"}
                 for r_hist in self.store.list_runs_for_item(item_id, limit=10)
             )
             if already_raced_round:

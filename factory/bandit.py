@@ -748,6 +748,7 @@ class BanditRouter:
         avoid_pools: tuple[set[str], ...] = (),
         tried: set[str] | frozenset[str] = frozenset(),
         saturated_pools: set[str] | frozenset[str] = frozenset(),
+        auth_failed_pools: set[str] | frozenset[str] = frozenset(),
         blockers: set[str] | None = None,
         round_number: int = 1,
         optimize_wall_time: bool = False,
@@ -770,7 +771,9 @@ class BanditRouter:
                 reason = None
                 if arm.pool in exclude_pools or (allowed_pools is not None and arm.pool not in allowed_pools):
                     continue
-                if arm.pool in saturated_pools:
+                if arm.pool in auth_failed_pools:
+                    reason = f"{arm.pool} CLI needs sign-in"
+                elif arm.pool in saturated_pools:
                     reason = f"{arm.pool} has no open slots"
                 elif model_key in self._cooled_models or model_key in tried:
                     reason = f"{model_key} is cooling down"

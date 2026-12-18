@@ -33,9 +33,12 @@ from typing import TYPE_CHECKING, Any, Callable
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
+from .pool_slots import exclude_for_auth, resolve_sign_in_notice
 from .prompts import render_prompt
 from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context
-from .reviewer import ReviewOutcome, review_completed_run, review_waits_for_capacity, sealed_review_spec_identity
+from .reviewer import (
+    ReviewOutcome, _cli_auth_failure, review_completed_run, review_waits_for_capacity, sealed_review_spec_identity,
+)
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
@@ -643,6 +646,23 @@ def _is_run_still_alive(dispatcher: Any, run: dict[str, Any], *, exit_file: Path
     return bool(dispatcher._is_pgid_alive(pgid))
 
 
+def _requeue_uncharged_run(
+    store: FactoryStore, run: dict[str, Any], *, status: str, failure_class: str,
+    exit_code: int, head_sha: str | None, quota_delta: float, now: float | None,
+) -> str:
+    """End a run its pool could not serve: refund the round and record no failure or bandit outcome."""
+    run_id, item_id = str(run["run_id"]), str(run["item"])
+    cur_row = store.get_item(item_id)
+    store.release_worktree_lock(str(run["worktree_slug"]), run_id=run_id)
+    store.finish_run_record(run_id, status=status, exit_code=exit_code, head_sha=head_sha,
+        quota_delta_pct=quota_delta, failure_class=failure_class, now=now)
+    if any(str(r.get("item")) == item_id and str(r.get("run_id")) != run_id for r in store.list_active_runs()):
+        return "running"
+    if cur_row is not None:
+        store.update_item_state(item_id, status="queued", round_count=max(0, cur_row.round_count - 1), now=now)
+    return "queued"
+
+
 def _retire_superseded_review(store: FactoryStore, run: dict[str, Any], *, now: float | None) -> str | None:
     current = store.get_run(str(run["run_id"]))
     if current is None or current["status"] != "running":
@@ -930,6 +950,19 @@ def poll_and_advance_runs(
             else (0, 0)
         )
 
+        # A CLI that could not sign in did none of the item's work. A zero exit counts only without a commit.
+        sign_in_error = None
+        if not run.get("head_sha") and pool_id and exit_code != 42 and (exit_code != 0 or head_sha == base_sha):
+            sign_in_error = _cli_auth_failure((w_res_txt, w_log_txt), w_log_txt, exit_code)
+        if sign_in_error is not None:
+            exclude_for_auth(cfg, pool_id, sign_in_error)
+            state = _requeue_uncharged_run(store, run, status="auth_failed", failure_class="worker_auth",
+                exit_code=exit_code, head_sha=head_sha, quota_delta=quota_delta, now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state, "auth_failed": True})
+            continue
+        if not run.get("head_sha") and pool_id and exit_code == 0:
+            resolve_sign_in_notice(cfg, pool_id, started_at=started_at)
+
         if exit_code == 42:
             new_state = dispatcher.complete_run(
                 run_id,
@@ -961,29 +994,10 @@ def poll_and_advance_runs(
                     store.record_model_cooldown(pool_id, model_id, cooldown_s, now=now)
                     if dispatcher.router is not None:
                         dispatcher.router.mark_model_cooled_down(pool_id, model_id)
-                cur_row = store.get_item(item_id)
-                store.release_worktree_lock(slug, run_id=run_id)
-                store.finish_run_record(
-                    run_id,
-                    status="quota_exhausted",
-                    exit_code=exit_code,
-                    head_sha=head_sha,
-                    quota_delta_pct=quota_delta,
-                    failure_class="worker_quota_429",
-                    now=now,
-                )
-                other_active = any(
-                    str(r.get("item")) == item_id and str(r.get("run_id")) != run_id
-                    for r in store.list_active_runs()
-                )
-                if cur_row is not None and not other_active:
-                    store.update_item_state(
-                        item_id,
-                        status="queued",
-                        round_count=max(0, cur_row.round_count - 1),
-                        now=now,
-                    )
-                outcomes.append({"run_id": run_id, "item": item_id, "state": "running" if other_active else "queued", "quota_429": True})
+                state = _requeue_uncharged_run(store, run, status="quota_exhausted",
+                    failure_class="worker_quota_429", exit_code=exit_code, head_sha=head_sha,
+                    quota_delta=quota_delta, now=now)
+                outcomes.append({"run_id": run_id, "item": item_id, "state": state, "quota_429": True})
                 continue
             new_state = dispatcher.complete_run(
                 run_id,

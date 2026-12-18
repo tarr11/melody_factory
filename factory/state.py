@@ -26,6 +26,7 @@ from typing import Any
 
 from .bandit import STRONGEST, ArmPosterior, ArmSpec, normalize_melody_class
 from .metrics import RunMetricRecord
+from .pool_slots import SIGN_IN_NOTICE_PREFIX
 from .spec import (
     work_level,
     AcceptanceSpec,
@@ -2714,7 +2715,8 @@ class FactoryStore:
             return completion_current
         if event.get("category") == "budget_trip" and str(event.get("item")) == "master":
             return self.get_flag("master_deferred_failed") == "1"
-        if str(event.get("item")) == "_fleet" and str(event.get("summary") or "").startswith("Duty Officer "):
+        if str(event.get("item")) == "_fleet" and str(event.get("summary") or "").startswith(
+                ("Duty Officer ", SIGN_IN_NOTICE_PREFIX)):
             return True
         row = self.get_item(str(event["item"]))
         if row is None or row.status in {"landed", "cancelled", "abandoned", "running", "reviewing"}:

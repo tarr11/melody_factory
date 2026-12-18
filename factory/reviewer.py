@@ -43,6 +43,7 @@ from .pool_slots import (
     NoPoolSlot,
     auth_excluded_pools,
     exclude_for_auth,
+    resolve_sign_in_notice,
     pool_counts,
     reserve_slot,
     saturated_pools,
@@ -550,29 +551,32 @@ def select_dual_red_team_reviewers(
     return chosen
 
 
-def _is_cli_auth_report(text: str) -> bool:
-    """True for a CLI's own JSON error object naming a credential failure, never for a model reply."""
+def _cli_auth_report(text: str) -> str | None:
+    """The message of a CLI's own JSON error object naming a credential failure, never of a model reply."""
     try:
         report = json.loads(text)
     except ValueError:
-        return False
+        return None
     if not isinstance(report, dict) or "verdict" in report:
-        return False
+        return None
+    denied = False
     if report.get("is_error") is True:  # `--output-format json` result envelope
-        if report.get("api_error_status") in (401, "401"):
-            return True
+        denied = report.get("api_error_status") in (401, "401")
         message = report.get("result") or report.get("error")
     elif report.get("type") in ("error", "turn.failed"):  # API error body or `--json` event
         message = report.get("error") or report.get("message")
     else:
-        return False
+        return None
     if isinstance(message, dict):
         message = ": ".join(str(message[key]) for key in ("type", "message") if message.get(key))
-    return bool(_CLI_AUTH_MESSAGE_RE.match(str(message or "").strip()))
+    message = str(message or "").strip()
+    if denied:
+        return message or "HTTP 401"
+    return message if _CLI_AUTH_MESSAGE_RE.match(message) else None
 
 
-def _cli_auth_failed(replies: tuple[str, ...], stderr: str, returncode: int) -> bool:
-    """Did the CLI itself report a login failure? Text quoted inside a reply never counts."""
+def _cli_auth_failure(replies: tuple[str, ...], stderr: str, returncode: int) -> str | None:
+    """The CLI's own report of a login failure, or None. Text quoted inside a reply never counts."""
     failed = returncode != 0
     for reply in replies:
         text = reply.strip()
@@ -584,16 +588,30 @@ def _cli_auth_failed(replies: tuple[str, ...], stderr: str, returncode: int) -> 
             lines = text.splitlines()
             head = "\n".join(lines[:-1])
             # Status lines or an event stream may precede the CLI's final report.
-            if (failed or not ("{" in head or "```" in head)) and _is_cli_auth_report(lines[-1]):
-                return True
-            # Plain diagnostics count only from a failed process that sent no JSON.
-            if failed and "{" not in text and any(map(_CLI_AUTH_LINE_RE.match, lines[-5:])):
-                return True
+            if failed or not ("{" in head or "```" in head):
+                message = _cli_auth_report(lines[-1])
+                if message is not None:
+                    return message
+            # Plain diagnostics count only from a failed process that sent no JSON or quoted block.
+            if failed and "{" not in text and "```" not in text:
+                for line in reversed(lines[-5:]):
+                    if _CLI_AUTH_LINE_RE.match(line):
+                        return line
         else:
-            if _is_cli_auth_report(text):
-                return True
+            message = _cli_auth_report(text)
+            if message is not None:
+                return message
     # Some CLIs echo the prompt and tool output to stderr: read only its closing lines.
-    return failed and any(map(_CLI_AUTH_LINE_RE.match, stderr.rstrip().splitlines()[-5:]))
+    if failed:
+        for line in reversed(stderr.rstrip().splitlines()[-5:]):
+            if _CLI_AUTH_LINE_RE.match(line):
+                return line
+    return None
+
+
+def _cli_auth_failed(replies: tuple[str, ...], stderr: str, returncode: int) -> bool:
+    """Did the CLI itself report a login failure?"""
+    return _cli_auth_failure(replies, stderr, returncode) is not None
 
 
 def _invoke_one_cli_reviewer(
@@ -680,6 +698,7 @@ def _invoke_one_cli_reviewer(
             timeout = 900 if deadline is None else min(900, deadline - time.monotonic())
             if timeout <= 0:
                 raise subprocess.TimeoutExpired(argv, 900)
+            call_started = time.time()
             try:
                 with (prompt_path.open("rb") if should_pipe_prompt_on_stdin(argv_template)
                       else nullcontext(subprocess.DEVNULL)) as stdin:
@@ -724,12 +743,13 @@ def _invoke_one_cli_reviewer(
         except Exception:
             valid_json_reply = False
     combined_probe = f"{raw_reply}\n{stderr_text}"
-    auth_failed = _cli_auth_failed((stdout_text, raw_reply), stderr_text, proc.returncode)
+    auth_message = _cli_auth_failure((stdout_text, raw_reply), stderr_text, proc.returncode)
+    auth_failed = auth_message is not None
     cooldown_s = None if auth_failed or valid_json_reply else parse_429_cooldown_seconds(combined_probe, now=now)
     if auth_failed or cooldown_s is not None:
         if auth_failed:
             # The login is shared by every model in the pool.
-            exclude_for_auth(config, reviewer_pool)
+            exclude_for_auth(config, reviewer_pool, auth_message)
             exclude_pools = exclude_pools | {reviewer_pool}
             failure = "authentication failed"
         else:
@@ -769,6 +789,8 @@ def _invoke_one_cli_reviewer(
                 codex_log=codex_log,
             )
         raise RuntimeError(f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) {failure}")
+    if valid_json_reply:
+        resolve_sign_in_notice(config, reviewer_pool, started_at=call_started)
     if require_success and proc.returncode != 0:
         raise RuntimeError(f"recovery role process failed with exit {proc.returncode}")
     if proc.returncode != 0:

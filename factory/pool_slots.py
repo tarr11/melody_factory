@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager, ExitStack
 import fcntl
 from pathlib import Path
+import shlex
 import sqlite3
 import time
 
@@ -13,6 +14,13 @@ from .config import FactoryConfig
 
 AUTH_EXCLUSION_SEC = 300.0
 _AUTH_FLAG = "reviewer_auth_exclusion:"
+SIGN_IN_NOTICE_PREFIX = "CLI sign-in needed for pool "
+# The CLI's config directory variable, then the commands that replace an expired login.
+_SIGN_IN = {
+    "codex": ("CODEX_HOME", ("codex logout", "codex login")),
+    "claude": ("CLAUDE_CONFIG_DIR", ("claude auth logout", "claude auth login")),
+}
+_OPEN_NOTICE = "category = 'needs_you' AND item = '_fleet' AND resolved = 0 AND instr(summary, ?) = 1"
 
 
 class NoPoolSlot(RuntimeError):
@@ -55,19 +63,70 @@ def saturated_pools(config: FactoryConfig, counts: dict[str, int] | None = None)
     return {p for p, pool in config.pools.items() if counts.get(p, 0) >= pool.max_slots}
 
 
-def exclude_for_auth(config: FactoryConfig | None, pool: str) -> None:
-    """Rest a pool whose CLI login failed. Only time clears this: quota samples say nothing about credentials."""
+def _sign_in_command(config: FactoryConfig, pool: str) -> str:
+    if pool not in _SIGN_IN:
+        return f"the {pool} CLI's login command"
+    variable, commands = _SIGN_IN[pool]
+    session_dir = config.pools[pool].session_dir if pool in config.pools else None
+    prefix = f"{variable}={shlex.quote(str(session_dir))} " if session_dir else ""
+    return "; ".join(prefix + command for command in commands)
+
+
+def exclude_for_auth(config: FactoryConfig | None, pool: str, message: str = "") -> None:
+    """Rest a pool whose CLI login failed, and ask the owner once per open notice to sign in.
+
+    Only time clears the rest: quota samples say nothing about credentials.
+    """
     if config is None or not config.state_db_path.is_file():
         return
     now = time.time()
+    message = " ".join(message.split())[:500] or "login failed"
+    command = _sign_in_command(config, pool)
+    prefix = f"{SIGN_IN_NOTICE_PREFIX}{pool}:"
+    detail = (
+        f"The {pool} CLI reported a login failure, and Factory cannot sign in for you.\n\n"
+        f"Pool: {pool}\nCLI message: {message}\nSign in on the Factory host: {command}\n\n"
+        "Factory rests this pool after each failure and routes work elsewhere. "
+        "This notice closes when a later call on the pool succeeds."
+    )
+    if pool in _SIGN_IN:
+        detail += (
+            "\n\nFollow-up that needs a human change: factory/self_repair.py is protected, "
+            "and its repair worker can still pick this pool without checking the login."
+        )
     uri = config.state_db_path.resolve().as_uri() + "?mode=rw"
     # Review part threads cannot use the owner's store connection, so publish on our own.
     with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")  # One notice, however many threads and processes fail together.
         conn.execute(
             """INSERT INTO factory_flags (key, value, updated_at) VALUES (?, ?, ?)
                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
             (_AUTH_FLAG + pool, str(now + AUTH_EXCLUSION_SEC), now),
         )
+        if conn.execute(f"SELECT 1 FROM inbox_events WHERE {_OPEN_NOTICE}", (prefix,)).fetchone() is None:
+            conn.execute(
+                """INSERT INTO inbox_events (category, item, summary, detail, push_notify, resolved, created_at)
+                   VALUES ('needs_you', '_fleet', ?, ?, 1, 0, ?)""",
+                (f"{prefix} run `{command}` on the Factory host. CLI said: {message}", detail, now),
+            )
+
+
+def resolve_sign_in_notice(config: FactoryConfig | None, pool: str, *, started_at: float) -> None:
+    """A call on `pool` succeeded: close its notice, unless a login failure was seen after the call began."""
+    if config is None or not config.state_db_path.is_file():
+        return
+    prefix = f"{SIGN_IN_NOTICE_PREFIX}{pool}:"
+    uri = config.state_db_path.resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=30.0)) as conn:
+        if conn.execute(f"SELECT 1 FROM inbox_events WHERE {_OPEN_NOTICE}", (prefix,)).fetchone() is None:
+            return  # The usual case takes no write lock.
+        with conn:
+            conn.execute(
+                f"""UPDATE inbox_events SET resolved = 1, resolution = ?, resolved_at = ?
+                    WHERE {_OPEN_NOTICE}
+                      AND NOT EXISTS (SELECT 1 FROM factory_flags WHERE key = ? AND updated_at > ?)""",
+                (f"A later call on {pool} succeeded", time.time(), prefix, _AUTH_FLAG + pool, started_at),
+            )
 
 
 def auth_excluded_pools(config: FactoryConfig | None) -> set[str]:
