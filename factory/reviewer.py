@@ -56,6 +56,7 @@ from .spec import (
     validate_acceptance_spec,
 )
 from .state import (
+    PARTIAL_COVERAGE,
     REVIEW_RECEIPT_MISSING,
     VALID_REJECTION_REASONS,
     VALID_REVIEW_VERDICTS,
@@ -2063,6 +2064,7 @@ def review_completed_run(
 
     part_blocker: _ReviewEntry | None = None
     unattested_parts: list[int] = []
+    coverage_line = ""
     if needs_part_review:
         part_diff = unified_diff if recovering else rename_compacted
         parts = [
@@ -2166,12 +2168,16 @@ def review_completed_run(
             nonlocal part_blocker
             # An unread part is not saved as coverage, so a retry asks for it again.
             if _part_unread(entry[5]) or (recovering and entry[5].startswith(_PART_REFUSED)):
-                part_blocker = part_blocker or entry
+                # An unread part outranks a refused one, so approval still reports the missing receipt.
+                if not (part_blocker and _part_unread(part_blocker[5])):
+                    part_blocker = entry
             else:
                 _save_coverage(receipt, entry)
                 if entry[5].startswith(_PART_REFUSED):
-                    part_blocker = entry
+                    part_blocker = part_blocker or entry
 
+        # A blocked part never ends the pass: another reviewer's rejection would discard the
+        # blocker and reach the worker with the later parts never read.
         for start in range(0, len(pending), batch_size):
             batch = pending[start : start + batch_size]
             if len(batch) == 1:
@@ -2190,11 +2196,12 @@ def review_completed_run(
                             _collect_part(futures[future], entry)
                 if failures:
                     raise failures[0]
-            if part_blocker:
-                break
 
-        for index, _, _, _, receipt in parts:
+        unread: list[str] = []
+        for index, offset, _, _, receipt in parts:
             entries = saved.get(receipt, [])
+            if all(e[5].startswith((_PART_REFUSED, _UNATTESTED_FINDING)) for e in entries):
+                unread.append(f"part {index} at offset {offset}")
             if entries and all(e[5].startswith(_UNATTESTED_FINDING) for e in entries):
                 unattested_parts.append(index)
             seen_findings = set()
@@ -2204,6 +2211,11 @@ def review_completed_run(
                 elif entry[3] == "reject" and entry[5] not in seen_findings:
                     eval_entries.append(entry)
                     seen_findings.add(entry[5])
+        if unread:
+            coverage_line = (
+                f"{PARTIAL_COVERAGE} {len(parts) - len(unread)} of {len(parts)} raw patch parts read; "
+                f"unread: {', '.join(unread)}."
+            )
 
         if not part_blocker and any(receipt not in saved for *_, receipt in parts):
             raise RuntimeError("missing independent patch coverage")
@@ -2251,6 +2263,8 @@ def review_completed_run(
             downstream_slices=downstream_slices,
             proxy_decisions=proxy_decs,
         ) + slice_context
+        if coverage_line:
+            chair_prompt += f"\n{coverage_line}\n"
         if recovering:
             chair_prompt += (
                 "\nAdjudicate every substantive finding, including historical reports from this exact Git range. "
@@ -2429,6 +2443,9 @@ def review_completed_run(
     elif verdict == "approve" and needs_part_review:
         coverage = "covered" if chair_record else "approved"
         notes = f"{notes} | Independent reviewers {coverage} all {len(parts)} raw patch parts."
+
+    if coverage_line and verdict == "reject" and plumbing_failure is None:
+        notes = f"{coverage_line}\n{notes}"
 
     if verdict == "approve" or needs_part_review:
         current_head = subprocess.check_output(["git", "-C", str(worktree_path), "rev-parse", "HEAD"], text=True)

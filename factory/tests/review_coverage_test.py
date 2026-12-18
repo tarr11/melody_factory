@@ -344,20 +344,22 @@ class ReviewCoverageTests(unittest.TestCase):
     def test_empty_receipt_rejects_the_candidate_without_reask(self):
         for empty in ('', None):
             with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
-                outcome, store, calls, _ = self._review_long(Path(tmp), lambda *_: empty)
+                outcome, store, calls, raw = self._review_long(Path(tmp), lambda *_: empty)
                 self.assertFalse(outcome.approved)
                 self.assertEqual(outcome.rejection_reason, 'unverified_claim')
                 self.assertIsNone(outcome.plumbing_failure)
-                self.assertEqual(len(calls), 2)
+                parts = dict(calls)
+                self.assertEqual((len(calls), ''.join(parts.values())), (len(parts), raw))
                 self.assertEqual(store.get_item('s1').review_reason, 'unverified_claim')
 
     def test_receipt_missing_after_reask_is_not_charged_to_the_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
-            outcome, store, calls, _ = self._review_long(Path(tmp), lambda *_: OMIT)
+            outcome, store, calls, raw = self._review_long(Path(tmp), lambda *_: OMIT)
             self.assertFalse(outcome.approved)
             self.assertEqual(outcome.rejection_reason, 'unverified_claim')
             self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
-            self.assertEqual(len(calls), 3)
+            parts = dict(calls)
+            self.assertEqual((len(calls), ''.join(parts.values())), (len(parts) + 1, raw))
             self.assertIsNone(store.get_item('s1').review_verdict)
             self.assertIsNone(store.latest_review_for_item('s1'))
 

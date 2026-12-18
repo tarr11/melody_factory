@@ -65,6 +65,18 @@ def dispatch_lock(db_path: Path, *, legacy_tick: bool = False, blocking: bool = 
 VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
 # Review-plumbing failure class; also tags (as "[...]") the review rows it produced.
 REVIEW_RECEIPT_MISSING = "review_receipt_missing"
+# A rejection reached without reading every patch part leads its notes with one line saying so.
+PARTIAL_COVERAGE = "[partial part coverage]"
+
+
+def split_partial_coverage(notes: str) -> tuple[str, str]:
+    """Return `(coverage line or "", findings)` from a review's notes."""
+    if not notes.startswith(PARTIAL_COVERAGE):
+        return "", notes
+    line, _, findings = notes.partition("\n")
+    return line, findings
+
+
 VALID_REJECTION_REASONS: frozenset[str] = frozenset(
     {"none", "workaround", "overengineering", "stub_or_mock", "language_violation", "unverified_claim", "bug"}
 )

@@ -25,7 +25,7 @@ from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig
 from .prompts import render_prompt, review_diff_context
 from .spec import DESIGN_MAX_NON_EMPTY_LINES
-from .state import VALID_REJECTION_REASONS, FactoryStore, WorkItemRow
+from .state import VALID_REJECTION_REASONS, FactoryStore, WorkItemRow, split_partial_coverage
 
 
 @dataclass(frozen=True)
@@ -87,8 +87,11 @@ def current_repair_directives(store: FactoryStore, item: WorkItemRow) -> str:
         "run_id": review["run_id"], "stage": stage,
         "spec_sha256": spec_identity, "upheld": ruling["upheld"],
     }
+    # These directives replace the rejection notes in the worker brief; keep their coverage line.
+    coverage = split_partial_coverage(str(review["notes"] or ""))[0]
     return (
         "## Binding Repair Directives from the Review Chair\n"
+        + (f"{coverage}\n" if coverage else "") +
         "These findings and directives are copied verbatim from the applicable ruling. "
         "Under the Sealed Spec and recorded Owner rulings, repair these findings. "
         "Diagnosis and fix_scope are implementation advice; they cannot replace, reverse "

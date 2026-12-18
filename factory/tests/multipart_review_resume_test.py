@@ -15,15 +15,17 @@ import time
 import unittest
 from unittest.mock import patch
 
+from factory.chair import current_repair_directives
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.flat_split import _pins
 from factory.retrospective_split import COMPLETION_HOLD, execute_split_item
+from factory.multipart_recovery import _prior_findings
 from factory.reviewer import _review_parts, review_completed_run
 from factory.spec import validate_acceptance_spec
-from factory.state import FactoryStore
+from factory.state import PARTIAL_COVERAGE, FactoryStore
 from factory.tests.review_coverage_test import RECEIPT_RE, _long_candidate
-from factory.worker import poll_and_advance_runs
+from factory.worker import filter_and_frame_prior_rejection, poll_and_advance_runs
 
 
 def _start_run(store, cfg, base, run_id="run"):
@@ -200,6 +202,79 @@ class MultipartReviewResumeTest(unittest.TestCase):
                     self.assertEqual(ruling["final_verdict"], "approve")
                     self.assertEqual({i: count for i, count in calls.items() if count != 1}, {1: 2})
 
+    def test_unread_part_never_hides_later_parts_from_a_rejection(self):
+        for case in ("reject", "approve", "approve_beside_refused_part"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo, base, head, diff = _long_candidate(root)
+                commands = {name: (f"mock-{name}", "{prompt_path}", "{result_path}") for name in ("part", "chair")}
+                routes = {name: (name, name, name, "high", command) for name, command in commands.items()}
+                cfg = FactoryConfig(
+                    root / "state.sqlite3", root, root / "gaps", repo_root=repo, runs_dir=root / "runs",
+                    pools={name: PoolConfig(name, max_slots=2) for name in commands}, reviewer_commands=commands,
+                )
+                asked, chair_prompts = [], []
+                real_run = subprocess.run
+
+                def launch(argv, **kwargs):
+                    if not argv[0].startswith("mock-"):
+                        return real_run(argv, **kwargs)
+                    prompt = Path(argv[1]).read_text()
+                    part = re.search(r"Raw patch part (\d+), character offset (\d+)", prompt)
+                    reply = dict(verdict="approve", notes="Read every line")
+                    if argv[0] == "mock-chair":
+                        chair_prompts.append(prompt)
+                        reply = dict(upheld=[dict(finding="Synthetic defect", directive="Correct it")])
+                    elif part:
+                        index = int(part[1])
+                        asked.append((index, int(part[2])))
+                        reply["reviewed_part"] = RECEIPT_RE.search(prompt)[1]
+                        if index == 1:
+                            reply["notes"] = "Spot-checked the rest"
+                        if index == 3 and case == "reject":
+                            reply.update(verdict="reject", rejection_reason="bug", notes="Synthetic defect")
+                        if index == 3 and case == "approve_beside_refused_part":
+                            reply["reviewed_part"] = ""
+                    return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(reply).encode(), stderr=b"")
+
+                with closing(FactoryStore(cfg.state_db_path)) as store, \
+                        patch("factory.reviewer.MAX_REVIEW_DIFF_CHARS", 800), \
+                        patch("factory.reviewer.select_cross_vendor_reviewer", return_value=routes["part"]), \
+                        patch("factory.reviewer.select_chair_reviewer", return_value=routes["chair"]), \
+                        patch("factory.reviewer.subprocess.run", side_effect=launch):
+                    store.upsert_item("s1", "First", requires_spec=False)
+                    _start_run(store, cfg, base)
+                    outcome = review_completed_run(
+                        config=cfg, store=store, run_id="run", item=store.get_item("s1"), base_sha=base,
+                        head_sha=head, worktree_path=repo, worker_pool="codex",
+                    )
+                    offsets = [offset for offset, _, _ in _review_parts(diff, 800)]
+                    self.assertEqual(len(offsets), 4)
+                    self.assertEqual(sorted(asked), list(enumerate(offsets, 1)))
+                    self.assertEqual(store._conn.execute(
+                        "SELECT COUNT(*) FROM reviews WHERE stage='diff_review_coverage' AND notes LIKE '%Part 1 at%'"
+                    ).fetchone()[0], 0)
+                    if case != "reject":
+                        self.assertEqual(outcome.plumbing_failure, "review_receipt_missing")
+                        self.assertTrue(outcome.notes.startswith(
+                            "[review_receipt_missing] [incomplete part review] Part 1 at 0:"), outcome.notes)
+                        self.assertEqual(chair_prompts, [])
+                        self.assertIsNone(store.latest_review_for_item("s1"))
+                        continue
+                    line = f"{PARTIAL_COVERAGE} 3 of 4 raw patch parts read; unread: part 1 at offset 0."
+                    self.assertEqual((outcome.verdict, outcome.plumbing_failure), ("reject", None))
+                    self.assertTrue(outcome.notes.startswith(f"{line}\n[Chair Upheld"), outcome.notes)
+                    chair_prompt, = chair_prompts
+                    self.assertIn(line, chair_prompt)
+                    # The next worker sees the line with or without binding Chair directives.
+                    item, review = store.get_item("s1"), store.latest_review_for_item("s1")
+                    self.assertIn(line, current_repair_directives(store, item))
+                    self.assertIn(line, filter_and_frame_prior_rejection(item, review))
+                    # Recovery carries findings forward, not the old coverage statement.
+                    carried = _prior_findings(store, review, repo, diff)
+                    self.assertTrue(carried)
+                    self.assertNotIn(PARTIAL_COVERAGE, json.dumps(carried))
+
     def test_part_that_admits_sampling_is_review_plumbing_not_a_candidate_failure(self):
         for receipt in ("matching", "empty"):
             with self.subTest(receipt=receipt), tempfile.TemporaryDirectory() as tmp:
@@ -327,7 +402,7 @@ class MultipartReviewResumeTest(unittest.TestCase):
                 _start_run(store, cfg, base, run_id="fresh")
                 mode = "stale"
                 self.assertEqual(poll()["state"], "reviewing")
-                self.assertEqual([index for index, _ in receipts[2:]], [1, 1])
+                self.assertEqual([index for index, _ in receipts[2:]], [1, 1, 2, 2, 3, 3, 4, 4])
                 self.assertNotEqual(receipts[2][1], old_receipt)
                 self.assertIsNone(store.get_item("s1").review_verdict)
                 self.assertIsNone(store.landing_review(store.get_item("s1")))

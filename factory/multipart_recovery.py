@@ -14,7 +14,7 @@ from .flat_split import _installed_patch_pins, _paused_slice
 from .retrospective_split import dispatch_base, get_slice
 from .reviewed_handoffs import digest
 from .spec import validate_acceptance_spec
-from .state import REVIEW_RECEIPT_MISSING, dispatch_lock, round_cap_park
+from .state import REVIEW_RECEIPT_MISSING, dispatch_lock, round_cap_park, split_partial_coverage
 from .steward import FLAT_PATCH_CHECKPOINT, assess_flat_patch_checkpoint
 from .worker import file_claim_held
 
@@ -247,10 +247,11 @@ def _prior_findings(store, source, worktree, diff):
     if not multipart:
         raise ValueError("Source review has no verifiable multipart evidence")
     # The terminal review can repeat the covered parts, but may add other findings.
-    if source["notes"] not in seen:
+    findings = split_partial_coverage(source["notes"])[1]
+    if findings not in seen:
         reports.extend(
             (source["reviewer_pool"], source["reviewer_model"], source["rejection_reason"], note)
-            for note in source["notes"].split(" || ") if note not in seen and not _incomplete(note)
+            for note in findings.split(" || ") if note not in seen and not _incomplete(note)
         )
     return tuple(reports)
 
