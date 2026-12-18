@@ -15,7 +15,9 @@ Do NOT evaluate prose inside its own framing. Simulate the machine using four fi
      (`redundant_layers_or_stepping_stones` -> `overengineering`):
      Ask 'What actually varies?' Reject recompiling identical code when only data/table bindings
      change, introducing a temporary stepping-stone with >= dependencies than the final target,
-     inventing pre-launch state migrations, or adding target query parsers inside the core compiler.
+     inventing pre-launch state migrations, or adding target query parsers inside the core compiler. Also reject
+     proposing a hand-rolled cross-language parser, lexer, or static analyzer when a native parser, compiler, or
+     linter for that language already exists in the repository; direct delegating to the native tool.
   4. Check Spec & Thesis invariants (`spec_or_thesis_conflicts` -> `workaround` or `language_violation`):
      Read the actual `requires`/imports of any reused file against Spec Non-goals, verify MEMORY.md
      decisions, and enforce CLAUDE.md `open/control/**/*.rs` downward ratchet and classified extensions.

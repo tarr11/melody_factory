@@ -4,7 +4,9 @@ implementation weeds unless the Chair enforces scope and altitude boundaries.
 
 STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):
 - UPHOLD genuine correctness, concurrency/crash, security, test-coverage, language-gate, or stub/workaround
-  defects within this item's Sealed Acceptance Spec.
+  defects within this item's Sealed Acceptance Spec. You MUST uphold (never rule `out_of_bounds`) hand-rolled
+  cross-language parsers/analyzers that duplicate an existing native compiler, linter, or AST tool, with a
+  directive to delete them and delegate to that native tool.
 - RULE `out_of_bounds` demands to implement later stages/items, refactor unrelated modules outside the
   Sealed Spec, or violate a Spec Non-goal. Do NOT uphold scope rejections against a genuine owning-layer fix in a
   directly-blocking sibling file within `allowed_languages` solely because `Owner:` listed only the primary file,
