@@ -21,7 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
-from factory.reviewer import review_completed_run, scan_diff_for_production_stubs
+from factory.reviewer import is_test_or_doc_path, review_completed_run, scan_diff_for_production_stubs
 from factory.spec import SpecValidationError, classify_repo_path_languages, validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.web import create_web_server, validate_bind_host
@@ -205,6 +205,88 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
             '+CMD = ["/bin/' + 'true"]\n'
         )
         self.assertEqual(scan_diff_for_production_stubs(test_diff), [])
+
+    def test_hyphenated_dev_script_tests_are_exempt_only_when_anchored_and_production_stays_blocking(self) -> None:
+        # Literal stub tokens are assembled so this file never carries a bare runner stub itself.
+        stub_bin = "/bin/" + "false"
+        fixture_lines = (
+            ("production todo!() macro", "+    let src = 'fn parse() { todo!() }'\n"),
+            ("production unimplemented!() macro", "+    let src = 'fn parse() { unimplemented!() }'\n"),
+            ("stub /bin/true or /bin/false runner command", f'+    runner.return_value = ["{stub_bin}"]\n'),
+            ("production raise NotImplementedError", "+    raise NotImplementedError\n"),
+        )
+
+        def diff_for(path: str, added: str) -> str:
+            return f"diff --git a/{path} b/{path}\n+++ b/{path}\n@@ -0,0 +1,1 @@\n{added}"
+
+        # 1. Direct dev/scripts/<stem>-test.py children are test files; every fixture line is exempt.
+        for path in (
+            "dev/scripts/replace-python-rust-parser-test.py",
+            "dev/scripts/a-test.py",
+            "dev/scripts/check-extended-quality-gate-test.py",
+        ):
+            self.assertTrue(is_test_or_doc_path(path), path)
+            for label, added in fixture_lines:
+                with self.subTest(path=path, fixture=label):
+                    self.assertEqual(scan_diff_for_production_stubs(diff_for(path, added)), [])
+
+        # 2. Production controls and near-miss paths stay blocking for every stub pattern.
+        blocking_paths = (
+            "dev/scripts/check-extended-quality.py",
+            "dev/scripts/check-extended-quality-test-helper.py",
+            "dev/scripts/-test.py",
+            "dev/scripts/foo-tests.py",
+            "dev/scripts/foo-test.py.bak",
+            "dev/scripts/foo-test.pyc",
+            "dev/scripts/foo-test.sh",
+            "dev/scripts/nested/foo-test.py",
+            "dev/foo-test.py",
+            "scripts/foo-test.py",
+            "other/dev/scripts/foo-test.py",
+            "open/foo/src/lib.rs",
+        )
+        for path in blocking_paths:
+            self.assertFalse(is_test_or_doc_path(path), path)
+            for label, added in fixture_lines:
+                with self.subTest(path=path, fixture=label):
+                    hits = scan_diff_for_production_stubs(diff_for(path, added))
+                    self.assertEqual(len(hits), 1, hits)
+                    self.assertIn(label, hits[0])
+                    self.assertTrue(hits[0].startswith(f"{path}: "), hits[0])
+
+        # 3. Existing classification is unchanged.
+        for path in ("factory/tests/foo_test.py", "dev/scripts/tests/x.py", "open/foo/src/tests.rs", "docs/a.md"):
+            self.assertTrue(is_test_or_doc_path(path), path)
+
+        # 4. A test file never suppresses production findings that follow (or precede) it in the same diff.
+        mixed_diff = "".join(
+            [
+                diff_for("dev/scripts/first-test.py", fixture_lines[0][1] + fixture_lines[1][1] + fixture_lines[2][1]),
+                diff_for("dev/scripts/check-extended-quality.py", fixture_lines[3][1]),
+                diff_for("dev/scripts/check-extended-quality-test-helper.py", fixture_lines[2][1]),
+                diff_for("dev/scripts/second-test.py", fixture_lines[0][1]),
+                diff_for("open/foo/src/lib.rs", "+    todo!()\n"),
+                diff_for("dev/scripts/third-test.py", fixture_lines[1][1]),
+            ]
+        )
+        hits = scan_diff_for_production_stubs(mixed_diff)
+        self.assertEqual(len(hits), 3, hits)
+        self.assertTrue(hits[0].startswith("dev/scripts/check-extended-quality.py: production raise NotImplementedError"))
+        self.assertTrue(hits[1].startswith("dev/scripts/check-extended-quality-test-helper.py: stub /bin/true"))
+        self.assertTrue(hits[2].startswith("open/foo/src/lib.rs: production todo!() macro"))
+
+        # 5. Rust #[cfg(test)] state does not leak through a hyphenated test script into a later production file.
+        cfg_test_then_script = "".join(
+            [
+                "diff --git a/open/foo/src/lib.rs b/open/foo/src/lib.rs\n+++ b/open/foo/src/lib.rs\n"
+                "@@ -1,0 +1,2 @@ mod tests {\n+    todo!()\n",
+                diff_for("dev/scripts/leak-test.py", fixture_lines[0][1]),
+                diff_for("open/bar/src/lib.rs", "+    todo!()\n"),
+            ]
+        )
+        hits = scan_diff_for_production_stubs(cfg_test_then_script)
+        self.assertEqual(len(hits), 1, hits)
+        self.assertTrue(hits[0].startswith("open/bar/src/lib.rs: production todo!() macro"))
 
     def test_end_to_end_web_approval_real_git_worker_cold_review_and_batch_land(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

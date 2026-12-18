@@ -139,11 +139,26 @@ class ReviewOutcome:
         return self.verdict == "approve"
 
 
+_HYPHENATED_TEST_SCRIPT_SUFFIX = "-test.py"
+
+
+def _is_hyphenated_dev_script_test(p: PurePosixPath) -> bool:
+    """True only for a direct child of dev/scripts/ named `<stem>-test.py` (the repository's script-test convention)."""
+    return (
+        len(p.parts) == 3
+        and p.parts[:2] == ("dev", "scripts")
+        and p.name.endswith(_HYPHENATED_TEST_SCRIPT_SUFFIX)
+        and len(p.name) > len(_HYPHENATED_TEST_SCRIPT_SUFFIX)
+    )
+
+
 def is_test_or_doc_path(path: str) -> bool:
     p = PurePosixPath(path)
     if path.endswith((".md", ".mdx", ".rst", ".txt", ".json", ".toml", ".tsv")):
         return True
     if any(seg in {"tests", "benches", "fixtures"} for seg in p.parts):
+        return True
+    if _is_hyphenated_dev_script_test(p):
         return True
     return p.name.endswith(("_test.py", "_tests.py", "_test.rs", "_tests.rs", "tests.rs"))
 
