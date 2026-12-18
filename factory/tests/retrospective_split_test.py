@@ -28,10 +28,10 @@ from factory.duty_officer import (
     FLAT_REPLACEMENT_RECOVERY, MULTIPART_REVIEW_RECOVERY, SELF_REPAIR_WAKEUP, run_duty_audit, should_run_duty_audit,
 )
 from factory.flat_split import (
-    _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision, _normalize_draft_acceptance,
-    _patch_choices, _pins, _plan_choices, _record_revision, _redraft_key, _scope_receipt, completion_context,
-    completion_requirements, duty_route_context, install_slices, list_revisions, patch_context, route,
-    validate_install,
+    _active_flat_patch_rows, _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision,
+    _installed_patch_pins, _normalize_draft_acceptance, _patch_choices, _pins, _plan_choices, _record_revision,
+    _redraft_key, _scope_receipt, completion_context, completion_requirements, duty_route_context, install_slices,
+    list_revisions, patch_context, route, seals_current, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.multipart_recovery import due_recovery, recover_multipart_review
@@ -41,7 +41,8 @@ from factory.patch_recovery import (
 )
 from factory.retrospective import execute_split_item, needs_retrospective, run_retrospective_for_run
 from factory.retrospective_split import (
-    COMPLETION_HOLD, COMPLETION_REPAIR, complete_split, get_split, landed_chain, split_depth,
+    COMPLETION_HOLD, COMPLETION_REPAIR, admission_allowed, complete_split, dispatch_base, get_slice, get_split,
+    landed_chain, split_depth,
 )
 from factory.reviewer import _review_parts, review_completed_run
 from factory.reviewed_handoffs import digest
@@ -1813,6 +1814,125 @@ class RetrospectiveSplitTests(unittest.TestCase):
         event = self.store.add_inbox_event(category="factory_plumbing", item=item,
                                            summary="Revise the installed flat patch", detail="Verify the patch.")
         return item, event, review, ruling
+
+    def test_schema_migration_rebuilds_stale_completion_views(self):
+        children = recover_event_570(self.store)
+        self.store._conn.executescript(
+            "DROP VIEW split_completion_slices; DROP VIEW active_retrospective_slices;"
+            "DROP TABLE flat_split_patch_replacements;"
+            "CREATE VIEW active_retrospective_slices AS SELECT s.* FROM retrospective_slices s "
+            "WHERE NOT EXISTS (SELECT 1 FROM split_repair_diversions d WHERE d.item=s.item);"
+            "CREATE VIEW split_completion_slices AS SELECT s.item, coalesce(f.target, s.parent) AS parent, "
+            "coalesce(f.position, s.position) AS position, s.spec_sha, s.depends_on_json "
+            "FROM active_retrospective_slices s LEFT JOIN flat_split_patches f ON s.item=f.item;")
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.addCleanup(self.store.close)
+        self.store._conn.execute("PRAGMA foreign_keys=OFF")
+        self.store._conn.execute("INSERT INTO flat_split_patch_replacements VALUES (?, 1)", (children[0],))
+        self.assertEqual([row[0] for row in self.store._conn.execute(
+            "SELECT item FROM split_completion_slices WHERE parent=? ORDER BY position", (PARENT,))], children[1:])
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM retrospective_slices").fetchone()[0], 5)
+
+    def test_reviewed_sibling_replacement_keeps_depth_order_successors_and_completion(self):
+        children, base, _, *evidence = self.prepare_flat_replacement()
+        held = children[1]
+        names = ["p1-audit", "p2-ownership", "p3-callers", "p4-cleanup"]
+        siblings = ["p2a-types", "p2b-owners", "p2c-callers"]
+        exact = lambda name: {"package": "compiler", "harness": "lib", "name": name}
+        patches = [dict(self.proposed_slice(name, 2, 3000), findings=[1 + i % 2]) for i, name in enumerate(names)]
+
+        def invoke(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            reply = ({"patches": patches, "final_tests": [exact("refs::resolve")]} if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Verified.", "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=invoke):
+            self.assertEqual(route(self.dispatcher, held, *evidence, quotas=self.quotas), names)
+        first = self.commit("p1.rs", "fn p1() {}\n")
+        self.land(names[0], base, first)
+        key = self.reject_patch(names[1], first, "p2", ["Split owners.", "Split callers.", "Keep diagnostics."])
+        pins = _pins(self.store, *key)
+        replacements = [dict(self.proposed_slice(name, 2, 3000), findings=[i]) for i, name in enumerate(siblings, 1)]
+        good = {"pins": pins, "base": first, "author": ["planner", "high"], "replacement_patches": replacements,
+                "final_tests": [exact("audit::sibling_split")],
+                "patch_specs": [{"item": names[2], "spec_text": patches[2]["spec_text"].replace("Tests pass", "Guard callers.")}]}
+        revision = [10]
+
+        def refuse(pattern, review=None, **changes):
+            payload = {**good, **changes}
+            receipt = digest(payload)
+            review = {"verdict": "approve", "receipt": receipt, "notes": "Verified.", "reviewer": ["agy", "astra"],
+                      **(review or {})}
+            revision[0] += 1
+            _record_revision(self.store, item=payload["pins"]["item"], event_id=pins["event"], review_id=pins["review"],
+                             ruling_id=pins["ruling"], revision=revision[0], plan_digest=receipt, payload=payload,
+                             review=review, verdict="approve", failure_type="", notes="Verified.")
+            dump = list(self.store._conn.iterdump())
+            with self.subTest(pattern=pattern), self.assertRaisesRegex(ValueError, pattern):
+                _install_patch_revision(self.store, self.repo, payload, review)
+            self.assertEqual(list(self.store._conn.iterdump()), dump)
+
+        uncovered = [dict(replacements[2], findings=[1]), *replacements[:2]]
+        spec = lambda item: {"item": item, "spec_text": patches[2]["spec_text"].replace(names[2], item)}
+        refuse("independent approval", review={"receipt": "0" * 64})
+        refuse("cover every upheld finding", replacement_patches=uncovered)
+        refuse("paused slice", pins=dict(pins, item=names[0]))
+        refuse("Unexpected flat replacement fields", retires=["legacy tool"])
+        refuse("open, idle", patch_specs=[spec(names[0])])
+        refuse("open, idle", patch_specs=[spec(held)])
+        self.store._conn.execute("UPDATE work_items SET status='running' WHERE item=?", (names[2],))
+        refuse("unlanded idle")
+        self.store._conn.execute("UPDATE work_items SET status='queued' WHERE item=?", (names[2],))
+
+        outer, owner = self.store.get_item(PARENT), self.store.get_item(held)
+        review = {"verdict": "approve", "receipt": digest(good), "notes": "Verified.", "reviewer": ["agy", "astra"]}
+        _record_revision(self.store, item=names[1], event_id=pins["event"], review_id=pins["review"],
+                         ruling_id=pins["ruling"], revision=1, plan_digest=digest(good), payload=good, review=review,
+                         verdict="approve", failure_type="", notes="Verified.")
+        self.assertEqual(_install_patch_revision(self.store, self.repo, good, review), siblings)
+        active = [*names[:1], *siblings, *names[2:]]
+        self.assertEqual([tuple(row) for row in _active_flat_patch_rows(self.store, held)], list(zip(active, range(6))))
+        self.assertEqual(self.store.get_item(names[1]).status, "cancelled")
+        held_now = self.store.get_item(held)
+        self.assertEqual((held_now.status, held_now.park_reason, held_now.spec_sha256),
+                         (owner.status, owner.park_reason, owner.spec_sha256))
+        self.assertEqual(self.store.get_item(PARENT), outer)
+        self.assertEqual([row[0] for row in self.store._conn.execute(
+            "SELECT item FROM split_completion_slices WHERE parent=? ORDER BY position", (held,))], active)
+        self.assertEqual({split_depth(self.store, name) for name in active}, {1})
+        self.assertFalse(admission_allowed(self.store, names[1]))
+        self.assertTrue(all(admission_allowed(self.store, name) for name in active))
+        gate = children[0]
+        self.assertEqual([self.store.get_item(name).depends_on for name in active[1:]],
+                         [(gate, names[0]), (gate, siblings[0]), (gate, siblings[1]), (gate, siblings[2]), (gate, names[2])])
+        self.assertEqual(self.store.get_item(held).depends_on, (gate, *active))
+        self.assertEqual(self.store.get_item(names[2]).spec_sha256, compute_spec_sha256(good["patch_specs"][0]["spec_text"]))
+        self.assertEqual(dispatch_base(self.store, self.repo, get_slice(self.store, siblings[0])), first)
+        self.assertTrue(seals_current(self.store, held))
+        self.assertEqual(self.eligible(), [siblings[0]])
+        for name in (*siblings, names[2]):
+            context = patch_context(self.store, name)
+            self.assertEqual(f"refs/factory/recovery/{pins['rejected_head']}" in context, name in siblings)
+        self.assertIn("Keep diagnostics.", patch_context(self.store, siblings[2]))
+        self.assertIn("Guard callers.", self.store.get_item(names[2]).spec_text)
+        for name in (siblings[0], names[2]):
+            row = self.store._conn.execute(
+                "SELECT f.position, f.target, p.* FROM flat_split_patches f JOIN flat_split_plans p ON p.item=f.target "
+                "WHERE f.item=?", (name,)).fetchone()
+            self.assertEqual(_installed_patch_pins(self.store, self.store.get_item(name), outer, row)["target"], held)
+        refuse("already installed")
+        prior = first
+        for name in active[1:]:
+            head = self.commit(f"{name}.rs", f"fn {name.replace('-', '_')}() {{}}\n")
+            self.land(name, prior, head)
+            prior = head
+        chain = landed_chain(self.store, self.repo, held)
+        self.assertEqual([name for name, _ in chain], active)
+        context = completion_context(self.store, held)
+        self.assertIn(f"refs/factory/recovery/{pins['rejected_head']}", context)
+        self.assertEqual(completion_requirements(self.store, self.store.get_item(held))[1], (
+            "test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact", "refs::resolve", "audit::sibling_split"))
 
     def test_reviewed_amendment_retires_a_derived_mechanism_and_keeps_the_sealed_acceptance(self):
         children, base, rejected, *original_evidence = self.prepare_flat_replacement()

@@ -895,13 +895,22 @@ class FactoryStore:
         self._conn.row_factory = sqlite3.Row
         from .development_plans import SCHEMA as DEVELOPMENT_PLAN_SCHEMA
         from .retrospective import SCHEMA as RETROSPECTIVE_SCHEMA
-        from .retrospective_split import SCHEMA as RETROSPECTIVE_SPLIT_SCHEMA
+        from .retrospective_split import SCHEMA as RETROSPECTIVE_SPLIT_SCHEMA, VIEWS as RETROSPECTIVE_SPLIT_VIEWS
         from .self_repair import SELF_REPAIR_SCHEMA
         from .sleep_mode import SLEEP_SCHEMA
         self._conn.executescript(
             SCHEMA_SQL + DEVELOPMENT_PLAN_SCHEMA + RETROSPECTIVE_SCHEMA + RETROSPECTIVE_SPLIT_SCHEMA
             + SELF_REPAIR_SCHEMA + SLEEP_SCHEMA
         )
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='active_retrospective_slices' "
+            "AND sql NOT LIKE '%flat_split_patch_replacements%'"
+        ).fetchone():
+            # A database from before sibling replacement still has views that keep a replaced patch in the chain.
+            self._conn.executescript(
+                "BEGIN IMMEDIATE; DROP VIEW IF EXISTS split_completion_slices; "
+                "DROP VIEW IF EXISTS active_retrospective_slices;" + RETROSPECTIVE_SPLIT_VIEWS + "COMMIT;"
+            )
         self._migrate_columns()
         self._conn.commit()
 

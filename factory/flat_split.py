@@ -19,8 +19,8 @@ from .reviewer import (
 )
 from .retrospective_split import (
     MIN_FLAT_REPLACEMENT_PATCHES,
-    COMPLETION_HOLD, _DISPOSITION_ONLY, _assess_slice_scope, _is_ancestor, _master, dispatch_base, execute_split_item,
-    get_slice, get_split,
+    COMPLETION_HOLD, _DISPOSITION_ONLY, _assess_slice_scope, _is_ancestor, _master, _next_slice_position,
+    admission_allowed as split_admission_allowed, dispatch_base, execute_split_item, get_slice, get_split, insert_slice,
 )
 from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouched_spec
 from .split_review_cargo import (
@@ -42,13 +42,11 @@ def _installed_patch_pins(store, target, outer, installed):
     held = get_split(store, installed["target"])
     plan, approval = (json.loads(installed[key]) for key in ("payload_json", "review_json"))
     pins = plan["pins"]
-    parts = plan["patches"]
+    parts = _active_patches(plan, _patch_revisions(store, installed["target"]))
     index = installed["position"]
     order = [part["item"] for part in parts]
     predecessor = order[index - 1:index] if index > 0 else []
-    recorded = store._conn.execute(
-        "SELECT item, position FROM flat_split_patches WHERE target=? ORDER BY position", (installed["target"],),
-    ).fetchall()
+    recorded = _active_flat_patch_rows(store, installed["target"])
     if (not owner or not held or held["completion_review_json"] or owner.status != "paused_escalated"
             or owner.park_reason != COMPLETION_HOLD or held["spec_sha"] != pins["slice_spec"]
             or (pins["item"], pins["outer_item"], pins["event"]) != (owner.item, outer.item, installed["source_event"])
@@ -57,8 +55,8 @@ def _installed_patch_pins(store, target, outer, installed):
             or approval.get("receipt") != digest(plan) or not _normalize_review_notes(approval.get("notes"))
             or [tuple(row) for row in recorded] != list(zip(order, range(len(order))))
             or not 0 <= index < len(parts) or order[index] != target.item
-            or compute_spec_sha256(_active_spec_text(
-                _patch_revisions(store, owner.item), target.item, parts[index]["spec_text"])) != target.spec_sha256
+            or compute_spec_sha256(parts[index]["spec_text"]) != target.spec_sha256
+            or store._conn.execute("SELECT 1 FROM flat_split_patch_replacements WHERE item=?", (target.item,)).fetchone()
             or target.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *predecessor]))
             or owner.depends_on != tuple(dict.fromkeys([*pins["prerequisites"], *order]))):
         raise ValueError("Flat patch revision requires its current installed plan receipt, order and held seals")
@@ -71,6 +69,13 @@ def _installed_patch_pins(store, target, outer, installed):
         raise ValueError("Flat patch revision requires an idle, admissible patch")
     return {"target": owner.item, "position": index, "receipt": approval["receipt"],
             "target_spec": owner.spec_sha256, "approval": digest(approval), "paused_at": target.updated_at}
+
+
+def _active_flat_patch_rows(store, target):
+    return store._conn.execute(
+        "SELECT item, position FROM flat_split_patches WHERE target=? "
+        "AND item NOT IN (SELECT item FROM flat_split_patch_replacements) ORDER BY position", (target,),
+    ).fetchall()
 
 
 def _paused_slice(store, item):
@@ -217,12 +222,36 @@ def _check_amendment(payload, body="scopes"):
         raise ValueError("retires must list the exact retired tools or requirements")
     if tests != []:
         _focused_commands(tests)
+    _check_patch_specs(specs)
+    return True
+
+
+def _check_patch_specs(specs):
     if (not isinstance(specs, list) or any(
             not isinstance(spec, dict) or set(spec) != {"item", "spec_text"}
             or not all(isinstance(value, str) and value.strip() for value in spec.values()) for spec in specs)
             or len({spec["item"] for spec in specs}) != len(specs)):
         raise ValueError("patch_specs needs one complete spec_text per distinct patch item")
-    return True
+
+
+_SIBLING_KEYS = {"pins", "base", "author", "replacement_patches", "final_tests", "patch_specs"}
+_PAUSED = {"paused_diagnosis", "paused_escalated", "parked"}
+_OPEN = _PAUSED | {"queued"}
+
+
+def _approved_sibling_replacement(payload, review):
+    """Require one independent approval of this exact same-depth replacement. It may add guardrails, never retire."""
+    if unexpected := sorted(set(payload) - _SIBLING_KEYS):
+        raise ValueError(f"Unexpected flat replacement fields {unexpected}; a sibling replacement may only add patch_specs")
+    if payload.get("final_tests") != []:
+        _focused_commands(payload.get("final_tests"))
+    _check_patch_specs(payload.get("patch_specs", []))
+    receipt, reviewer = digest(payload), review.get("reviewer")
+    if (review.get("verdict") != "approve" or review.get("receipt") != receipt
+            or not _normalize_review_notes(review.get("notes")) or not isinstance(reviewer, list)
+            or len(reviewer) != 2 or not all(isinstance(value, str) and value.strip() for value in reviewer)):
+        raise ValueError("A sibling replacement requires independent approval of its exact receipt")
+    return receipt
 
 
 def _scope_kinds(scopes, amendment):
@@ -277,6 +306,8 @@ def _install_patch_revision(store, repo, payload, review):
     pins = payload["pins"]
     if not pins.get("installed_patch"):
         raise ValueError("Flat patch revision requires installed patch evidence")
+    if "replacement_patches" in payload:
+        return install_sibling_replacement(store, repo, payload, review)
     item, event = pins["item"], pins["event"]
     receipt = _approved_receipt(payload, review)
     amendment = _check_amendment(payload)
@@ -297,17 +328,7 @@ def _install_patch_revision(store, repo, payload, review):
             "INSERT INTO flat_split_patch_revisions VALUES (?,?,?,?,?,?)",
             (event, item, pins["rejected_head"], payload_json, review_json, ts),
         )
-        # Only a validated amendment reseals, and only installed child patches. Parent seals never change.
-        for spec in reseals:
-            for sql, args in (
-                ("UPDATE work_items SET spec_text=?, spec_sha256=?, allowed_languages=?, updated_at=? WHERE item=?",
-                 (spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages), ts, spec.item)),
-                ("UPDATE retrospective_slices SET spec_sha=? WHERE item=?", (spec.spec_sha256, spec.item)),
-            ):
-                done = store._conn.execute(sql + " AND item IN (SELECT item FROM flat_split_patches WHERE target=?)",
-                                           (*args, pins["installed_patch"]["target"]))
-                if done.rowcount != 1:
-                    raise ValueError(f"Amendment may reseal only installed child patches, not {spec.item!r}")
+        _reseal(store, reseals, pins["installed_patch"]["target"], ts)
         if pins.get("checkpoint"):
             # Consume the Steward's one-attempt decision with the approved revision.
             store._conn.execute("UPDATE work_items SET max_rounds=round_count+1 WHERE item=?", (item,))
@@ -317,6 +338,110 @@ def _install_patch_revision(store, repo, payload, review):
                                 review_reason=None, now=ts)
         store.resolve_inbox_event(event, f"Reviewed flat patch revision scheduled: {item}", now=ts)
     return [item]
+
+
+def _reseal(store, specs, target, ts):
+    """Only a validated amendment reseals, and only installed child patches. Parent seals never change."""
+    for spec in specs:
+        for sql, args in (
+            ("UPDATE work_items SET spec_text=?, spec_sha256=?, allowed_languages=?, updated_at=? WHERE item=?",
+             (spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages), ts, spec.item)),
+            ("UPDATE retrospective_slices SET spec_sha=? WHERE item=?", (spec.spec_sha256, spec.item)),
+        ):
+            done = store._conn.execute(sql + " AND item IN (SELECT item FROM flat_split_patches WHERE target=?)",
+                                       (*args, target))
+            if done.rowcount != 1:
+                raise ValueError(f"Amendment may reseal only installed child patches, not {spec.item!r}")
+
+
+def _idle(store, row, statuses):
+    return bool(row and row.status in statuses and row.pipeline_stage == "build" and not row.atomic_group
+                and not store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (row.item,)).fetchone()
+                and not store._conn.execute("SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')",
+                                            (row.item,)).fetchone())
+
+
+def _sibling_specs(store, owner, outer, split, payload):
+    """Seal each replacement exactly as admission will, and check any guardrails on other open idle patches."""
+    pins, slugs = payload["pins"], {row.item.lower().replace(".", "-") for row in store.list_items()}
+    new = []
+    for patch in payload["replacement_patches"]:
+        slug = patch["item"].lower().replace(".", "-")
+        spec = validate_acceptance_spec(patch["spec_text"], approved_by=f"retro-split:{split['retro_id']}")
+        if (slug in slugs or spec.item != patch["item"] or _DISPOSITION_ONLY.search(patch["spec_text"])
+                or any(not set(spec.allowed_languages) <= set(row.allowed_languages) for row in (owner, outer))):
+            raise ValueError(f"Replacement patch {patch['item']!r} reuses an item slug, changes identity, "
+                             "is disposition-only or exceeds the sealed languages")
+        slugs.add(slug)
+        new.append(spec)
+    others = {row[0] for row in _active_flat_patch_rows(store, owner.item)} - {pins["item"]}
+    specs = payload.get("patch_specs", [])
+    if any(spec["item"] not in others or not _idle(store, store.get_item(spec["item"]), _OPEN)
+           or _DISPOSITION_ONLY.search(spec["spec_text"]) for spec in specs):
+        raise ValueError("patch_specs may amend only other open, idle, installed patches that deliver a change")
+    return new, _validate_patch_specs(owner, specs, pins["event"])
+
+
+def install_sibling_replacement(store, repo, payload, review):
+    """Replace one unlanded installed patch with reviewed same-depth siblings. The caller holds the dispatch lock."""
+    pins = payload["pins"]
+    item, event = pins["item"], pins["event"]
+    receipt = _approved_sibling_replacement(payload, review)
+    patches = payload["replacement_patches"]
+    ids = [patch["item"] for patch in patches]
+    _plan_choices(patches, pins["finding_count"])
+    ts = time.time()
+    payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
+    with store.review_application():
+        if not _approval_recorded(store, pins, receipt, payload_json, review_json):
+            raise ValueError("Sibling replacement approval is missing from the reviewed revision history")
+        if (pins != _pins(store, item, event, pins["review"], pins["ruling"])
+                or payload["base"] != dispatch_base(store, repo, get_slice(store, item))
+                or store._conn.execute("SELECT 1 FROM flat_split_patch_replacements WHERE item=?", (item,)).fetchone()):
+            raise ValueError("Sibling replacement evidence or required base changed during review")
+        owner, outer, target = (store.get_item(name) for name in (pins["installed_patch"]["target"],
+                                                                  pins["outer_item"], item))
+        idx = pins["installed_patch"]["position"]
+        order = [row[0] for row in _active_flat_patch_rows(store, owner.item)]
+        tail = order[idx + 1:]
+        successor = store.get_item(tail[0]) if tail else None
+        if (order[idx:idx + 1] != [item] or not seals_current(store, owner.item) or not _idle(store, target, _PAUSED)
+                or successor and not _idle(store, successor, {"queued"})):
+            raise ValueError("A sibling replacement needs an unlanded idle patch and an unlanded idle successor")
+        new, guards = _sibling_specs(store, owner, outer, get_split(store, owner.item), payload)
+        prerequisites = _installed_plan(store, owner.item)["pins"]["prerequisites"]
+        _protect_recovery(repo, pins["rejected_head"])
+        db = store._conn.execute
+        db("INSERT INTO flat_split_patch_revisions VALUES (?,?,?,?,?,?)",
+            (event, item, pins["rejected_head"], payload_json, review_json, ts))
+        db("INSERT INTO flat_split_patch_replacements VALUES (?,?)", (item, event))
+        store.update_item_state(
+            item, status="cancelled", park_reason=None, now=ts,
+            diagnosis_note=f"Replaced at same split depth by {', '.join(ids)} via reviewed revision {receipt} "
+                           f"for inbox #{event}")
+        # Park the replaced slot below zero and the tail above the plan so UNIQUE(target, position) never trips.
+        low = db("SELECT min(position) FROM flat_split_patches WHERE target=?", (owner.item,)).fetchone()[0]
+        db("UPDATE flat_split_patches SET position=? WHERE item=?", (min(0, low) - 1, item))
+        db("UPDATE flat_split_patches SET position=position+10000 WHERE target=? AND position>?", (owner.item, idx))
+        first = _next_slice_position(store, outer.item)
+        for j, (patch, spec) in enumerate(zip(patches, new)):
+            deps = pins["prerequisites"] if j == 0 else list(dict.fromkeys([*prerequisites, ids[j - 1]]))
+            insert_slice(store, owner, outer.item, first + j, dict(patch, task_class="standard"), spec,
+                         json.dumps(deps), max(1.0, round(target.estimated_hours / len(ids), 1)), ts)
+            db("INSERT INTO flat_split_patches VALUES (?,?,?)", (spec.item, owner.item, idx + j))
+        for n, name in enumerate(tail):
+            db("UPDATE flat_split_patches SET position=? WHERE item=?", (idx + len(ids) + n, name))
+        if successor:
+            deps = json.dumps(list(dict.fromkeys(ids[-1] if dep == item else dep for dep in successor.depends_on)))
+            db("UPDATE work_items SET depends_on_json=?, updated_at=? WHERE item=?", (deps, ts, successor.item))
+            db("UPDATE retrospective_slices SET depends_on_json=? WHERE item=?", (deps, successor.item))
+        _reseal(store, guards, owner.item, ts)
+        db("UPDATE work_items SET depends_on_json=?, updated_at=? WHERE item=?",
+            (json.dumps(list(dict.fromkeys([*prerequisites, *order[:idx], *ids, *tail]))), ts, owner.item))
+        store.resolve_inbox_event(event, f"Reviewed same-depth sibling replacement scheduled: {', '.join(ids)}", now=ts)
+        if split_admission_allowed(store, item) or not split_admission_allowed(store, ids[0]):
+            raise ValueError("The sibling replacement must leave its first sibling admissible and the replaced patch closed")
+    return ids
 
 
 def _protect_recovery(repo, head):
@@ -341,8 +466,21 @@ def _active_tests(plan, history):
     for revision in history:
         for test in revision.get("retired_tests", ()):
             tests.pop(_test_key(test), None)
-        tests.update((_test_key(test), test) for test in revision["final_tests"])
+        tests.update((_test_key(test), test) for test in revision.get("final_tests", ()))
     return list(tests.values())
+
+
+def _active_patches(plan, history):
+    """The installed patches after each reviewed sibling replacement and spec amendment, in order."""
+    patches = list(plan["patches"])
+    for revision in history:
+        if replacements := revision.get("replacement_patches"):
+            at = [part["item"] for part in patches].index(revision["pins"]["item"])
+            patches[at:at + 1] = replacements
+        for spec in revision.get("patch_specs", ()):
+            patches = [dict(part, spec_text=spec["spec_text"]) if part["item"] == spec["item"] else part
+                       for part in patches]
+    return patches
 
 
 def _active_spec_text(history, item, spec_text):
@@ -403,12 +541,11 @@ def _installed_plan(store, target):
 
 def _installed_plan_summary(store, target, payload_json):
     history = _patch_revisions(store, target)
-    if not any("retires" in revision for revision in history):
+    if not any("retires" in revision or "replacement_patches" in revision for revision in history):
         return payload_json
     plan = json.loads(payload_json)
     retired = _retired_since(plan, history)
-    patches = [_scrub(dict(part, spec_text=_active_spec_text(history, part["item"], part["spec_text"])), retired)
-               for part in plan["patches"]]
+    patches = [_scrub(part, retired) for part in _active_patches(plan, history)]
     return json.dumps(dict(plan, patches=patches, final_tests=_active_tests(plan, history)), sort_keys=True)
 
 
@@ -425,8 +562,7 @@ def _amended_specs(store, payload):
     if not active:
         raise ValueError("An amendment must leave at least one exact test")
     held, outer = store.get_item(target), store.get_item(pins["outer_item"])
-    children = [row[0] for row in store._conn.execute(
-        "SELECT item FROM flat_split_patches WHERE target=? ORDER BY position", (target,))]
+    children = [row[0] for row in _active_flat_patch_rows(store, target)]
     names = {key[2] for key in retired_tests}
     protected = _retired_pattern(payload["retires"], names)
     if any(protected.search(text) for text in (held.spec_text, outer.spec_text, *children)):
@@ -440,12 +576,7 @@ def _amended_specs(store, payload):
         raise ValueError("patch_specs may amend only installed child patches of this plan")
     for item in children:
         row = store.get_item(item)
-        if item in replacements and (
-                row.status not in {"queued", "paused_diagnosis", "paused_escalated", "parked"}
-                or row.pipeline_stage != "build" or row.atomic_group or _DISPOSITION_ONLY.search(replacements[item])
-                or store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (item,)).fetchone()
-                or store._conn.execute("SELECT 1 FROM runs WHERE item=? AND status IN ('running','reviewing')",
-                                       (item,)).fetchone()):
+        if item in replacements and (not _idle(store, row, _OPEN) or _DISPOSITION_ONLY.search(replacements[item])):
             raise ValueError(f"Patch {item!r} must be open and idle, and its replacement spec must deliver a change")
         if row.status not in {"landed", "cancelled"} and retired.search(replacements.get(item, row.spec_text)):
             raise ValueError(f"The amendment must replace the open spec of {item!r}, which names a retired mechanism")
@@ -534,15 +665,20 @@ def patch_context(store, item):
     if not row:
         return ""
     plan = json.loads(row[0])
-    part = next(patch for patch in plan["patches"] if patch["item"] == item)
     pins = plan["pins"]
-    ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])
-    findings = json.loads(ruling["upheld_json"])
+    history = _patch_revisions(store, pins["item"])
+    part = next(patch for patch in _active_patches(plan, history) if patch["item"] == item)
+    # A sibling's finding indices refer to the replacing revision's Chair ruling, not the plan's.
+    made = next((rev for rev in history if any(p["item"] == item for p in rev.get("replacement_patches", ()))), None)
+    source = made["pins"] if made else pins
+    findings = source["upheld"] if made else json.loads(
+        _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])["upheld_json"])
     outer = store.get_item(pins["outer_item"])
-    retired = _retired_since(plan, _patch_revisions(store, pins["item"]))
+    retired = _retired_since(plan, history)
     return (
-        f"\nReviewed flat replacement for {pins['item']}, inbox #{pins['event']}, ruling #{pins['ruling']}. "
-        f"Rejected commit {pins['rejected_head']} is recovery evidence. Build from the assigned base.\n"
+        f"\nReviewed flat replacement for {pins['item']}, inbox #{source['event']}, ruling #{source['ruling']}. "
+        f"Rejected commit {source['rejected_head']} is recovery evidence"
+        + (f" (refs/factory/recovery/{source['rejected_head']})" if made else "") + ". Build from the assigned base.\n"
         f"Approved patch scope: {json.dumps(_scrub(part['scope'], retired))}\n"
         "The planned path list represents the primary ownership cut. The worker may update directly affected "
         "callers and tests surfaced by the workspace build/typechecker gate to keep this checkpoint compiling "
@@ -554,6 +690,8 @@ def patch_context(store, item):
         "or replace `--lib` with `--test HARNESS`. Each requested name must show an explicit passing result.\n"
         f"Assigned upheld findings: {json.dumps(_scrub([findings[i - 1] for i in part['findings']], retired))}\n"
         f"Outer sealed spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
+        + (f"Exact tests required on the final candidate: {json.dumps(_scrub(_active_tests(plan, history), retired))}\n"
+           if made else "")
         + _revision_context(store, pins["item"], item)
     )
 
@@ -562,10 +700,10 @@ def _revision_context(store, target, item=None):
     history = _patch_revisions(store, target)
     plan = _installed_plan(store, target)
     amendments = [(index, rev["pins"]["item"]) for index, rev in enumerate(history) if "retires" in rev]
-    blocks = []
+    blocks, revised = [], False
     for index, revision in enumerate(history):
         pins = revision["pins"]
-        if item is not None and pins["item"] != item:
+        if item is not None and item not in {pins["item"], *(p["item"] for p in revision.get("replacement_patches", ()))}:
             continue
         retired = _retired_since(plan, history, index)
         block = (
@@ -573,7 +711,10 @@ def _revision_context(store, target, item=None):
             f"Recover valid work from refs/factory/recovery/{pins['rejected_head']} against the assigned base.\n"
             f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(_scrub(pins['upheld'], retired))}\n"
         )
-        if any(later > index and amended == pins["item"] for later, amended in amendments):
+        if "replacement_patches" in revision:
+            summary = [{key: part[key] for key in ("item", "scope", "findings")} for part in revision["replacement_patches"]]
+            block += f"Replaced at the same split depth by ordered siblings: {json.dumps(_scrub(summary, retired))}\n"
+        elif any(later > index and amended == pins["item"] for later, amended in amendments):
             block += "A later reviewed amendment supersedes this revision's verification scopes.\n"
         else:
             label = "amendment" if "retires" in revision else "audit, ownership and diagnostics"
@@ -581,7 +722,7 @@ def _revision_context(store, target, item=None):
         if not amendments:
             block += f"Additional exact tests: {json.dumps(revision['final_tests'])}\n"
         blocks.append(block)
-    revised = bool(blocks)
+        revised |= "scopes" in revision
     if amendments:
         blocks.append("Exact tests carried by this plan after reviewed retirements, required on the final "
                       f"candidate: {json.dumps(_active_tests(plan, history))}\n")
@@ -817,7 +958,7 @@ def _footprint(repo, pins):
 
 def _occupancy(rev):
     payload = json.loads(rev["payload_json"])
-    patches = payload.get("scopes", payload.get("patches"))
+    patches = payload.get("scopes", payload.get("replacement_patches", payload.get("patches")))
     paths = []
     measurements = []
     if not isinstance(patches, list):

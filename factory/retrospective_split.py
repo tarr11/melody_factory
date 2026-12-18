@@ -19,6 +19,20 @@ if TYPE_CHECKING:
     from .config import FactoryConfig
 
 
+# Views survive CREATE ... IF NOT EXISTS, so the store rebuilds them when this text changes.
+VIEWS = """
+CREATE VIEW IF NOT EXISTS active_retrospective_slices AS
+SELECT s.* FROM retrospective_slices s
+WHERE NOT EXISTS (SELECT 1 FROM split_repair_diversions d WHERE d.item=s.item)
+  AND NOT EXISTS (SELECT 1 FROM flat_split_patch_replacements r WHERE r.item=s.item);
+-- Replacement patches are physical siblings of the held slice. Attribute them
+-- to its completion review and leave the original position and dependency edges intact.
+CREATE VIEW IF NOT EXISTS split_completion_slices AS
+SELECT s.item, coalesce(f.target, s.parent) AS parent,
+       coalesce(f.position, s.position) AS position, s.spec_sha, s.depends_on_json
+FROM active_retrospective_slices s LEFT JOIN flat_split_patches f ON s.item=f.item;
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS retrospective_splits (
     parent TEXT PRIMARY KEY REFERENCES work_items(item),
@@ -69,9 +83,6 @@ ON f.review_id=(SELECT max(review_id) FROM split_repair_followups WHERE item=p.i
 CREATE TABLE IF NOT EXISTS split_repair_diversions (
     item TEXT PRIMARY KEY REFERENCES split_completion_repairs(item)
 );
-CREATE VIEW IF NOT EXISTS active_retrospective_slices AS
-SELECT s.* FROM retrospective_slices s
-WHERE NOT EXISTS (SELECT 1 FROM split_repair_diversions d WHERE d.item=s.item);
 CREATE TABLE IF NOT EXISTS flat_split_plans (
     item TEXT PRIMARY KEY REFERENCES retrospective_slices(item),
     source_event INTEGER NOT NULL UNIQUE REFERENCES inbox_events(id),
@@ -93,13 +104,12 @@ CREATE TABLE IF NOT EXISTS flat_split_patch_revisions (
     installed_at REAL NOT NULL,
     UNIQUE(item, rejected_head)
 );
--- Replacement patches are physical siblings of the held slice. Attribute them
--- to its completion review and leave the original position and dependency edges intact.
-CREATE VIEW IF NOT EXISTS split_completion_slices AS
-SELECT s.item, coalesce(f.target, s.parent) AS parent,
-       coalesce(f.position, s.position) AS position, s.spec_sha, s.depends_on_json
-FROM active_retrospective_slices s LEFT JOIN flat_split_patches f ON s.item=f.item;
-"""
+-- A patch replaced by same-depth siblings keeps its row as evidence and leaves the completion chain.
+CREATE TABLE IF NOT EXISTS flat_split_patch_replacements (
+    item TEXT PRIMARY KEY REFERENCES flat_split_patches(item),
+    event_id INTEGER NOT NULL REFERENCES flat_split_patch_revisions(event_id)
+);
+""" + VIEWS
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
 COMPLETION_REPAIR = "Repair required by split completion review at"
@@ -320,6 +330,30 @@ def _next_slice_position(store, parent):
     ).fetchone()[0]
 
 
+def insert_slice(store, parent, physical_parent, position, sl, spec, deps_json, hours, ts):
+    """Install one validated child with the tier, group and landing policy of the slice it divides."""
+    # As in attach_spec, preserve deliberate task classes and classify the generic default.
+    task_class = sl["task_class"]
+    if task_class in {"standard", "single_module_rust"} or "melody_class:" in spec.raw_text:
+        task_class = classify_melody_task(
+            spec_text=spec.raw_text, allowed_languages=spec.allowed_languages, title=sl["title"],
+        )
+    store._conn.execute(
+        """INSERT INTO work_items(
+               item,title,tier,task_class,on_milestone,estimated_hours,max_rounds,group_id,group_title,
+               spec_text,spec_sha256,allowed_languages,spec_approved_by,spec_approved_at,depends_on_json,
+               requires_landed_dependencies,hold_landing,created_at,updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""",
+        (spec.item, sl["title"], parent.tier, task_class, parent.on_milestone, hours, parent.max_rounds,
+         parent.group_id, parent.group_title, spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages),
+         spec.approved_by, ts, deps_json, parent.hold_landing, ts, ts),
+    )
+    store._conn.execute(
+        "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
+        (spec.item, physical_parent, position, spec.spec_sha256, deps_json),
+    )
+
+
 MIN_FLAT_REPLACEMENT_PATCHES = 2
 
 
@@ -441,27 +475,8 @@ def execute_split_item(
                 (parent_item_id, source_event, json.dumps(payload, sort_keys=True), json.dumps(review, sort_keys=True)),
             )
         for position, (sl, spec, deps_json) in enumerate(validated):
-            # As in attach_spec, preserve deliberate task classes and classify the generic default.
-            task_class = sl["task_class"]
-            if task_class in {"standard", "single_module_rust"} or "melody_class:" in spec.raw_text:
-                task_class = classify_melody_task(
-                    spec_text=spec.raw_text, allowed_languages=spec.allowed_languages, title=sl["title"],
-                )
-            store._conn.execute(
-                """INSERT INTO work_items(
-                       item,title,tier,task_class,on_milestone,estimated_hours,max_rounds,group_id,group_title,
-                       spec_text,spec_sha256,allowed_languages,spec_approved_by,spec_approved_at,depends_on_json,
-                       requires_landed_dependencies,hold_landing,created_at,updated_at
-                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?)""",
-                (spec.item, sl["title"], parent.tier, task_class, parent.on_milestone,
-                 max(1.0, round(parent.estimated_hours / len(slices), 1)), parent.max_rounds, parent.group_id,
-                 parent.group_title, spec.raw_text, spec.spec_sha256, ",".join(spec.allowed_languages),
-                 spec.approved_by, ts, deps_json, parent.hold_landing, ts, ts),
-            )
-            store._conn.execute(
-                "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
-                (spec.item, physical_parent, first_position + position, spec.spec_sha256, deps_json),
-            )
+            insert_slice(store, parent, physical_parent, first_position + position, sl, spec, deps_json,
+                         max(1.0, round(parent.estimated_hours / len(slices), 1)), ts)
             if flat_pins:
                 store._conn.execute("INSERT INTO flat_split_patches VALUES (?,?,?)",
                                     (spec.item, parent_item_id, position))
@@ -495,7 +510,8 @@ def execute_split_item(
 
 def admission_allowed(store: FactoryStore, item: str) -> bool:
     # The rejected parent can only be closed via the completion path.
-    if get_split(store, item):
+    if get_split(store, item) or store._conn.execute(
+            "SELECT 1 FROM flat_split_patch_replacements WHERE item=?", (item,)).fetchone():
         return False
     slice_pin = get_slice(store, item)
     if not slice_pin:
