@@ -88,10 +88,23 @@ _CLI_AUTH_LINE_RE = re.compile(r"(?:(?:error|fatal|stream error):\s*)?" + _CLI_A
 LARGE_REVIEW_FLAG_CHARS: int = 200_000
 LARGE_REVIEW_FLAG_FILES: int = 25
 _EXTENDED_QUALITY_SCRIPT = "dev/scripts/check-extended-quality.py"
+_EXTENDED_QUALITY_CAPTURE_CHARS = 2000
 _SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
 _UNATTESTED_FINDING = "[unattested part finding] "
 _PART_REFUSED = "[incomplete part review] "
 _ReviewEntry = tuple[str, str, str, str, str, str, UsageMetrics, float]
+
+
+def _extended_quality_exec_failure(exc: BaseException) -> str:
+    """Describe an extended-quality script that could not run to completion, including any captured output."""
+    lines = [f"extended-quality gate did not complete ({type(exc).__name__}): {exc}"]
+    captured = getattr(exc, "stderr", None) or getattr(exc, "stdout", None) or b""
+    if isinstance(captured, bytes):
+        captured = captured.decode("utf-8", errors="replace")
+    captured = str(captured).strip()[:_EXTENDED_QUALITY_CAPTURE_CHARS]
+    if captured:
+        lines.append(captured)
+    return "\n".join(lines)
 
 
 def sealed_review_spec_identity(item: WorkItemRow) -> str:
@@ -1582,8 +1595,9 @@ def review_completed_run(
             eq_rc = eq_proc.returncode
             eq_out = (eq_proc.stderr or eq_proc.stdout or "").strip()
         except (OSError, subprocess.SubprocessError) as exc:
-            eq_rc = 0
-            eq_out = f"skipped:{exc}"
+            # A gate that could not run has not passed: refuse before cold review.
+            eq_rc = 1
+            eq_out = _extended_quality_exec_failure(exc)
         t_eq1 = time.time()
         store.record_phase_span(
             run_id=run_id,
