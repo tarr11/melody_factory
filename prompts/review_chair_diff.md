@@ -35,7 +35,15 @@ Classify EVERY distinct finding raised by the reviewers below into `upheld`, `ou
   before approving, or uphold a finding requiring full review / splitting the oversized diff.
 - Use `escalate` ONLY if a finding exposes an undecided product/scope tradeoff that genuinely requires the human product owner.
 
-Respond with ONLY a single JSON object matching this exact schema:
+With concrete evidence, withdraw a prior derived interpretation and its dependent regressions using
+`supersedes`: `[] | [{"ruling_id": 123, "finding_index": 0 | null, "reason": "...", "replacement_contract": "..."}]`.
+Cite a ruling ID from this prompt and a 0-based finding index, or use a null index to withdraw all its
+upheld findings. Name the withdrawn obligation in the reason. Preserve explicit owner-approved acceptance
+and independent verification. Use `escalate` for unapproved product policy. A withdrawal alone completes
+targeted reconsideration. In a candidate review, classify every current finding. Omit `supersedes` or use
+`null` or `[]` when unused.
+
+Respond with ONLY a single JSON object using these fields and optional `supersedes`:
 {"upheld": [{"finding": "...", "directive": "...", "criterion": "...", "advice": "..."}], "out_of_bounds": [{"topic": "...", "finding": "...", "why_out_of_bounds": "..."}], "escalate": null | {"question_for_doug": "...", "recommendation": "..."}, "rejection_reason": "none" | "bug" | "overengineering" | "workaround" | "language_violation" | "unverified_claim", "summary": "<1-2 sentence Chair ruling summary>"}
 
 Item: {{item_id}} (stage={{review_stage}})

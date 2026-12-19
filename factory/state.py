@@ -361,6 +361,7 @@ CREATE TABLE IF NOT EXISTS chair_rulings (
     rejection_reason TEXT NOT NULL,
     upheld_json TEXT NOT NULL,
     out_of_bounds_json TEXT NOT NULL,
+    supersedes_json TEXT NOT NULL DEFAULT '[]',
     escalate_question TEXT,
     escalate_recommendation TEXT,
     chair_summary TEXT NOT NULL,
@@ -697,6 +698,7 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("reviews", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("reviews", "est_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
     ("chair_rulings", "chair_effort", "TEXT NOT NULL DEFAULT 'high'"),
+    ("chair_rulings", "supersedes_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("chair_rulings", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("chair_rulings", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("chair_rulings", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -788,6 +790,13 @@ class RecoveryStop:
 
     def __str__(self) -> str:
         return self.reason
+
+
+_ITEM_ANCESTOR_SCOPES = """WITH RECURSIVE scopes(name) AS (
+    VALUES (?)
+    UNION SELECT s.parent FROM retrospective_slices s JOIN scopes ON s.item=scopes.name
+    UNION SELECT f.target FROM flat_split_patches f JOIN scopes ON f.item=scopes.name
+) """
 
 
 @dataclass(frozen=True)
@@ -2084,15 +2093,16 @@ class FactoryStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def latest_review_for_item(self, item: str) -> dict[str, Any] | None:
+    def latest_review_for_item(self, item: str, *, run_id: str | None = None) -> dict[str, Any] | None:
         """Return candidate findings whose run completed review."""
         row = self._conn.execute(
             """SELECT v.* FROM reviews v LEFT JOIN runs r ON r.run_id = v.run_id
-               WHERE v.item = ? AND v.notes NOT LIKE ? AND v.stage NOT GLOB '*_coverage'
+               WHERE v.item = ? AND (? IS NULL OR v.run_id = ?)
+                 AND v.notes NOT LIKE ? AND v.stage NOT GLOB '*_coverage'
                  AND (r.status IS NULL OR (r.status NOT IN ('stopped', 'reviewer_error')
                       AND (r.status != 'running' OR r.head_sha IS NULL)))
                ORDER BY v.id DESC LIMIT 1""",
-            (item, f"[{REVIEW_RECEIPT_MISSING}]%"),
+            (item, run_id, run_id, f"[{REVIEW_RECEIPT_MISSING}]%"),
         ).fetchone()
         return dict(row) if row else None
 
@@ -2114,6 +2124,7 @@ class FactoryStore:
         escalate_recommendation: str | None,
         chair_summary: str,
         duration_sec: float,
+        supersedes: list[dict[str, Any]] | None = None,
         input_tokens: int = 0,
         cached_tokens: int = 0,
         output_tokens: int = 0,
@@ -2127,10 +2138,10 @@ class FactoryStore:
                 """
                 INSERT INTO chair_rulings (
                     run_id, item, stage, spec_sha256, chair_pool, chair_model, chair_effort,
-                    final_verdict, rejection_reason, upheld_json, out_of_bounds_json,
+                    final_verdict, rejection_reason, upheld_json, out_of_bounds_json, supersedes_json,
                     escalate_question, escalate_recommendation, chair_summary, duration_sec,
                     input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at, cost_reliable
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -2144,6 +2155,7 @@ class FactoryStore:
                     rejection_reason,
                     json.dumps(upheld),
                     json.dumps(out_of_bounds),
+                    json.dumps(supersedes or []),
                     escalate_question,
                     escalate_recommendation,
                     chair_summary,
@@ -2215,9 +2227,15 @@ class FactoryStore:
         *,
         item: str | None = None,
         run_id: str | None = None,
+        ruling_id: int | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
-        if run_id is not None:
+        if ruling_id is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM chair_rulings WHERE id = ? AND (? IS NULL OR item = ?)",
+                (ruling_id, item, item),
+            ).fetchall()
+        elif run_id is not None:
             rows = self._conn.execute(
                 "SELECT * FROM chair_rulings WHERE run_id = ? ORDER BY id DESC LIMIT ?",
                 (run_id, limit),
@@ -2237,8 +2255,43 @@ class FactoryStore:
             d = dict(r)
             d["upheld"] = json.loads(d["upheld_json"])
             d["out_of_bounds"] = json.loads(d["out_of_bounds_json"])
+            d["supersedes"] = json.loads(d.get("supersedes_json") or "[]")
             out.append(d)
         return out
+
+    def active_supersessions(self, item: str, *, spec_sha256: str | None = None) -> list[dict[str, Any]]:
+        """Read applicable withdrawals and their targets from the same scope snapshot."""
+        from .chair import SupersededRuling
+
+        rows = self._conn.execute(_ITEM_ANCESTOR_SCOPES + """
+            SELECT r.id, r.stage, r.created_at, r.upheld_json,
+                   CASE WHEN r.item = ? THEN
+                       CASE WHEN ? IS NULL OR r.spec_sha256 = ? THEN r.supersedes_json END
+                   WHEN r.spec_sha256 = w.spec_sha256 THEN r.supersedes_json END AS supersedes_json
+            FROM scopes JOIN chair_rulings r ON r.item = scopes.name
+            LEFT JOIN work_items w ON w.item = scopes.name
+            ORDER BY r.id DESC
+            """, (item, item, spec_sha256, spec_sha256)).fetchall()
+        targets = {row["id"]: row for row in rows}
+        active: list[dict[str, Any]] = []
+        for row in rows:
+            entries = json.loads(row["supersedes_json"] or "[]")
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                try:
+                    withdrawal = SupersededRuling.from_dict(entry)
+                except ValueError:
+                    continue
+                target = targets.get(withdrawal.ruling_id)
+                if target is None or target["id"] == row["id"] or target["created_at"] > row["created_at"]:
+                    continue
+                upheld = json.loads(target["upheld_json"])
+                if not upheld or (withdrawal.finding_index is not None and withdrawal.finding_index >= len(upheld)):
+                    continue
+                active.append({**withdrawal.to_dict(), "stage": row["stage"], "created_at": row["created_at"],
+                               "superseding_ruling_id": row["id"]})
+        return active
 
     def settled_out_of_bounds_topics(
         self,
@@ -2475,13 +2528,7 @@ class FactoryStore:
     ) -> Iterator[tuple[dict[str, Any], set[str]]]:
         """Yield each ruling with the ancestor scopes it matches."""
         # Flat patches are physical siblings of their targets. Follow both links and deduplicate shared ancestors.
-        scopes = {r[0] for r in self._conn.execute(
-            """WITH RECURSIVE scopes(name) AS (
-                VALUES (?)
-                UNION SELECT s.parent FROM retrospective_slices s JOIN scopes ON s.item=scopes.name
-                UNION SELECT f.target FROM flat_split_patches f JOIN scopes ON f.item=scopes.name
-            ) SELECT name FROM scopes""", (item,),
-        )}
+        scopes = {r[0] for r in self._conn.execute(_ITEM_ANCESTOR_SCOPES + "SELECT name FROM scopes", (item,))}
         placeholders = ",".join("?" for _ in scopes)
         status_filter = "" if include_inactive else "AND status IN ('proxy_decided','overridden_by_doug')"
         rows = self._conn.execute(

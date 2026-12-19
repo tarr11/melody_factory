@@ -1,4 +1,5 @@
 ## Factory Execution Context
+- Challenge derived obligations through Chair reconsideration with the ruling ID, finding index when applicable, and concrete evidence. If assigned a clean-base rebuild, follow the sealed criteria and replacement contract from the assigned base. Consult the recovery ref for evidence.
 - Worktree: `{{worktree_path}}` (branch `{{branch_name}}`)
 {{memory_bullet}}- Sealed SQLite `allowed_languages`: `{{allowed_languages}}`
 - Commit changes on this worktree branch without pushing; cold reviews and landing receipts are recorded in Factory SQLite.

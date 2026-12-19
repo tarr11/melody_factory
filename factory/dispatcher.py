@@ -616,6 +616,8 @@ class Dispatcher:
                 )
             t_wt0 = time.time()
             branch_name = f"factory/{slug}"
+            from .chair import chair_spec_identity, current_repair_directives
+
             recent_item_runs = self.store.list_runs_for_item(row.item, limit=1)
             had_resumable_prior = bool(
                 recent_item_runs
@@ -630,13 +632,42 @@ class Dispatcher:
                     )
                 )
             )
-            preserve_commits = next_round >= 2 or had_resumable_prior
+            prior_run = recent_item_runs[0] if recent_item_runs else None
+            active_sups = self.store.active_supersessions(item_id, spec_sha256=chair_spec_identity(row))
+            expected_review_stage = "design_review" if row.pipeline_stage == "design" else "diff_review"
+            clean_base = bool(
+                prior_run and prior_run["stage"] == row.pipeline_stage and prior_run["status"] == "failed"
+                and any(s["stage"] == expected_review_stage and s["created_at"] > prior_run["started_at"]
+                        for s in active_sups)
+            )
+            if clean_base:
+                prior_review = self.store.latest_review_for_item(item_id, run_id=prior_run["run_id"])
+                clean_base = not (prior_review and prior_review["verdict"] == "approve")
+            preserve_commits = not clean_base and (next_round >= 2 or had_resumable_prior)
             if self.store.is_worktree_locked(
                 slug,
                 is_pgid_alive=self._is_pgid_alive,
                 read_proc_ticks=self._read_proc_ticks,
             ):
                 raise RuntimeError(f"worktree {slug!r} is locked by an active session")
+            clean_base_recovery_note = ""
+            if clean_base:
+                rejected_head = prior_run["head_sha"]
+                if (worktree_path / ".git").exists():
+                    current_head = subprocess.check_output(
+                        ["git", "rev-parse", "--verify", "HEAD^{commit}"], cwd=worktree_path, text=True,
+                    ).strip()
+                    if current_head != base_sha:
+                        rejected_head = current_head
+                clean_base_recovery_note = (
+                    f"## Clean-Base Rebuild\nA Chair supersession applies to the failed prior run in this stage. "
+                    f"Rebuild from `{base_sha}` using the sealed criteria and active Chair rulings.\n"
+                )
+                if rejected_head and rejected_head != base_sha:
+                    ref = f"refs/factory/recovery/{rejected_head}"
+                    subprocess.run(["git", "update-ref", ref, rejected_head], cwd=self.config.repo_root,
+                                   capture_output=True, check=True)
+                    clean_base_recovery_note += f"The rejected commit is preserved at `{ref}` for evidence.\n"
             material, superseded = None, superseded_run_awaiting_worker(self.store, item_id)
             if superseded:
                 # Pin leftover edits before the reset below discards them.
@@ -661,13 +692,14 @@ class Dispatcher:
                     base_sha=base_sha,
                     allowed_languages=row.allowed_languages,
                 )
-            if material:
+            if material and clean_base:
+                clean_base_recovery_note += f"Uncommitted score-gap edits are preserved at `{material[0]}` for evidence.\n"
+            elif material:
                 ref, commit = material
                 outcome = restore_uncommitted(worktree_path, commit, allowed_languages=row.allowed_languages)
                 worker_packet += recovery_note(superseded["run_id"], ref, evidence, outcome)
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
-            from .chair import current_repair_directives
             from .retrospective import format_active_guidance
             brief_path = write_worker_brief(
                 config=self.config,
@@ -685,6 +717,8 @@ class Dispatcher:
                     spec_sha256=row.spec_sha256,
                 ),
                 synthesized_guidance=format_active_guidance(self.store, "worker"),
+                superseded_rulings=active_sups,
+                clean_base_recovery_note=clean_base_recovery_note,
             )
             cmd = build_configured_worker_command(
                 config=self.config,

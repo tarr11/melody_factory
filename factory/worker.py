@@ -35,7 +35,7 @@ from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
 from .pool_slots import exclude_for_auth, resolve_sign_in_notice
 from .prompts import render_prompt
-from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context
+from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger
 from .reviewer import (
     ReviewOutcome, _cli_auth_failure, review_completed_run, review_waits_for_capacity, sealed_review_spec_identity,
 )
@@ -402,6 +402,8 @@ def write_worker_brief(
     settled_out_of_bounds: list[dict[str, str]] | None = None,
     repair_directives: str = "",
     synthesized_guidance: str = "",
+    superseded_rulings: list[dict[str, Any]] | None = None,
+    clean_base_recovery_note: str = "",
 ) -> Path:
     """Write sealed brief outside the repo under `<runs_dir>/<run_id>/brief.md`."""
     run_dir = config.effective_runs_dir / run_id
@@ -423,6 +425,10 @@ def write_worker_brief(
         extra_sections.append(proxy_context)
     if settled_out_of_bounds:
         extra_sections.append(format_out_of_bounds_ledger(settled_out_of_bounds))
+    if superseded_rulings:
+        extra_sections.append(format_superseded_rulings_ledger(superseded_rulings))
+    if clean_base_recovery_note:
+        extra_sections.append(clean_base_recovery_note)
     if synthesized_guidance:
         extra_sections.append(synthesized_guidance)
 

@@ -34,10 +34,12 @@ from .bandit import BanditRouter, PoolQuotaSnapshot, parse_429_cooldown_seconds
 from .chair import (
     ChairDecision,
     build_chair_prompt,
+    chair_spec_identity,
     format_atomic_group_context,
     format_downstream_dag_context,
     format_out_of_bounds_ledger,
     format_proxy_decisions_context,
+    format_superseded_rulings_ledger,
     parse_chair_json,
     select_chair_reviewer,
 )
@@ -1426,6 +1428,7 @@ def build_cold_review_prompt(
     base_sha: str = "",
     head_sha: str = "",
     settled_out_of_bounds: list[dict[str, str]] | None = None,
+    active_supersessions: list[dict[str, Any]] | None = None,
     atomic_siblings: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     downstream_slices: list[WorkItemRow] | tuple[WorkItemRow, ...] = (),
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
@@ -1491,7 +1494,9 @@ def build_cold_review_prompt(
         spec_block=spec_block.strip(),
         atomic_group_context=format_atomic_group_context(item, atomic_siblings)
         + format_downstream_dag_context(item, downstream_slices),
-        out_of_bounds_ledger=format_proxy_decisions_context(proxy_decisions) + format_out_of_bounds_ledger(settled_out_of_bounds or []),
+        out_of_bounds_ledger=(format_proxy_decisions_context(proxy_decisions)
+                              + format_out_of_bounds_ledger(settled_out_of_bounds or [])
+                              + format_superseded_rulings_ledger(active_supersessions or [])),
         design_section=design_section,
         claude_md_text=claude_md_text.strip(),
         memory_section=memory_section,
@@ -1552,7 +1557,7 @@ def review_completed_run(
         )
     finish_review = record_final_review or store.record_review
     t0 = time.time()
-    spec_sha = item.spec_sha256 or hashlib.sha256(item.item.encode("utf-8")).hexdigest()
+    spec_sha = chair_spec_identity(item)
 
     # Check clean worktree porcelain first so uncommitted/untracked worker files fail explicitly
     status_proc = subprocess.run(
@@ -1916,6 +1921,7 @@ def review_completed_run(
             mem_index_text = mem_idx.read_text(encoding="utf-8", errors="replace")
     recovering = recovery_identity is not None
     settled_oob = store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha)
+    active_sups = store.active_supersessions(item.item, spec_sha256=spec_sha)
     proxy_decs = store.effective_proxy_decisions(item.item)
     all_items = store.list_items()
     atomic_sibs = (
@@ -1979,6 +1985,7 @@ def review_completed_run(
         base_sha=base_sha,
         head_sha=head_sha,
         settled_out_of_bounds=settled_oob,
+        active_supersessions=active_sups,
         atomic_siblings=atomic_sibs,
         downstream_slices=downstream_slices,
         proxy_decisions=proxy_decs,
@@ -1993,6 +2000,8 @@ def review_completed_run(
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
     coverage_stage = f"{review_stage}_coverage"
     identity = (run_id, item.item, review_stage, sealed_review_spec_identity(item), base_sha, head_sha, diff_sha256)
+    if active_sups:
+        identity += (json.dumps(active_sups, sort_keys=True),)
     if recovering:
         identity += (f"recovery:{recovery_identity}",)
     # Only a review that could approve on its own is asked to attest the whole patch.
@@ -2559,6 +2568,10 @@ def review_completed_run(
             rej_tuples = [(pool, model, reason, f"[R{i}] {notes}")
                           for i, (pool, model, reason, notes) in enumerate(rej_tuples, 1)]
 
+        # Terminal recovery admits historical findings only from its pinned candidate.
+        prior_rulings = [] if recovering else [
+            r for r in store.list_chair_rulings(item=item.item) if r["spec_sha256"] == spec_sha
+        ]
         chair_prompt = build_chair_prompt(
             item=item,
             review_stage=review_stage,
@@ -2571,6 +2584,8 @@ def review_completed_run(
             base_sha=base_sha,
             head_sha=head_sha,
             settled_out_of_bounds=settled_oob,
+            active_supersessions=active_sups,
+            prior_chair_rulings=prior_rulings,
             reviewer_rejections=rej_tuples,
             atomic_siblings=atomic_sibs,
             downstream_slices=downstream_slices,
@@ -2649,6 +2664,10 @@ def review_completed_run(
                     )
 
         if chair_decision is not None:
+            if rej_tuples and chair_decision.supersedes and not (
+                chair_decision.upheld or chair_decision.out_of_bounds or chair_decision.escalation
+            ):
+                raise ValueError("Chair must classify current findings even when superseding a prior ruling")
             if recovering:
                 classified = [r.finding for r in (*chair_decision.upheld, *chair_decision.out_of_bounds)]
                 if chair_decision.escalation:
@@ -2676,6 +2695,7 @@ def review_completed_run(
                 final_verdict=chair_decision.final_verdict,
                 rejection_reason=chair_decision.rejection_reason,
                 upheld=[u.to_dict() for u in chair_decision.upheld],
+                supersedes=[s.to_dict() for s in chair_decision.supersedes],
                 out_of_bounds=[
                     {"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
                     for o in chair_decision.out_of_bounds
