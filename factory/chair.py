@@ -32,6 +32,13 @@ from .state import VALID_REJECTION_REASONS, FactoryStore, WorkItemRow, split_par
 class UpheldFinding:
     finding: str
     directive: str
+    criterion: str = ""
+    advice: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        optional = {"criterion": self.criterion, "advice": self.advice}
+        return {"finding": self.finding, "directive": self.directive,
+                **{key: value for key, value in optional.items() if value}}
 
 
 @dataclass(frozen=True)
@@ -94,6 +101,8 @@ def current_repair_directives(store: FactoryStore, item: WorkItemRow) -> str:
         + (f"{coverage}\n" if coverage else "") +
         "These findings and directives are copied verbatim from the applicable ruling. "
         "Under the Sealed Spec and recorded Owner rulings, repair these findings. "
+        "Each entry's criterion, finding and directive define the binding observable obligation; "
+        "advice is non-binding implementation advice. "
         "Diagnosis and fix_scope are implementation advice; they cannot replace, reverse "
         "or suppress these directives. Surface a concrete conflict instead of silently "
         "substituting a different remedy.\n```json\n"
@@ -185,11 +194,13 @@ def select_chair_reviewer(
     router: BanditRouter | None = None,
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     round_number: int = 1,
+    exclude_pools: set[str] | None = None,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     from .reviewer import select_cross_vendor_reviewer
 
     return select_cross_vendor_reviewer(
         config, None, router=router, quotas=quotas, review_stage="review_chair",
+        exclude_pools=exclude_pools or set(),
     )
 
 
@@ -282,7 +293,11 @@ def parse_chair_json(
             f_txt = str(raw_u.get("finding") or "").strip()
             d_txt = str(raw_u.get("directive") or f_txt).strip()
             if d_txt:
-                upheld_list.append(UpheldFinding(finding=f_txt or d_txt, directive=d_txt))
+                upheld_list.append(UpheldFinding(
+                    finding=f_txt or d_txt, directive=d_txt,
+                    criterion=str(raw_u.get("criterion") or "").strip(),
+                    advice=str(raw_u.get("advice") or "").strip(),
+                ))
         elif isinstance(raw_u, str) and raw_u.strip():
             upheld_list.append(UpheldFinding(finding=raw_u.strip(), directive=raw_u.strip()))
 

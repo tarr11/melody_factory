@@ -21,6 +21,7 @@ import unittest
 from unittest.mock import patch
 
 from factory.bandit import PoolQuotaSnapshot
+from factory.chair import build_chair_prompt, current_repair_directives, parse_chair_json, select_chair_reviewer
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
@@ -41,10 +42,10 @@ from factory.patch_recovery import (
 )
 from factory.retrospective import execute_split_item, needs_retrospective, run_retrospective_for_run
 from factory.retrospective_split import (
-    COMPLETION_HOLD, COMPLETION_REPAIR, admission_allowed, complete_split, dispatch_base, get_slice, get_split,
-    landed_chain, split_depth,
+    COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, admission_allowed, complete_split, dispatch_base,
+    get_slice, get_split, landed_chain, split_depth,
 )
-from factory.reviewer import _review_parts, review_completed_run
+from factory.reviewer import _review_parts, build_cold_review_prompt, review_completed_run
 from factory.reviewed_handoffs import digest
 from factory.spec import compute_spec_sha256, validate_acceptance_spec
 from factory.split_review import (
@@ -2558,11 +2559,32 @@ class RetrospectiveSplitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "gated base"):
             submit(legacy)
 
-    def run_split_review(self, dispatcher, head, reviewer):
+    def with_chair(self, reviewer, ruling=None):
+        """Answer the Chair's adjudication of split findings. By default every finding is upheld verbatim."""
+        self.chair_calls, self.call_log = [], []
+
+        def route(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            self.call_log.append((kwargs["suffix"], prompt))
+            if kwargs["review_stage"] != "review_chair":
+                return reviewer(**kwargs)
+            reports = re.findall(r"^\[F(\d+)\] \(requires=\w+\) (.*)$", prompt, re.MULTILINE)
+            self.chair_calls.append({"suffix": kwargs["suffix"], "prompt": prompt, "reports": reports,
+                                     "exclude_pools": kwargs["exclude_pools"]})
+            reply = ruling(reports, len(self.chair_calls)) if ruling else {
+                "upheld": [{"finding": f"[F{n}] {text}", "directive": text, "criterion": "Sealed parent Acceptance"}
+                           for n, text in reports],
+                "out_of_bounds": [], "escalate": None, "rejection_reason": "bug", "summary": "Upheld."}
+            return kwargs["selected"][0], "chair", "high", json.dumps(reply)
+
+        return route
+
+    def run_split_review(self, dispatcher, head, reviewer, ruling=None):
         with _claim_path(dispatcher.store).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse(schedule_split_review(dispatcher, config_path=None))
-            with patch("factory.split_review._invoke_one_cli_reviewer", side_effect=reviewer):
+            with patch("factory.split_review._invoke_one_cli_reviewer",
+                       side_effect=self.with_chair(reviewer, ruling)):
                 run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
 
     def cargo_receipt(self, job, head, fingerprint, args, *, checkout=None, incomplete=False, exit_code=0,
@@ -2719,6 +2741,210 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
+    def completion_reviewer(self, rejects):
+        """Approve every call except those `rejects` queues by suffix; each queued entry is one rejection's findings."""
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            queue = rejects.get(kwargs["suffix"])
+            findings = queue.pop(0) if queue else None
+            reply = ({**schema, "verdict": "reject", "rejection_reason": "bug", "findings": findings,
+                      "notes": findings[0]["finding"]} if findings else
+                     {**schema, "verdict": "approve", "rejection_reason": "none",
+                      "notes": "Verified every changed line against the sealed criteria."})
+            return "codex", "reviewer", "high", json.dumps(reply)
+
+        return reviewer
+
+    def oob_ruling(self, reports, call):
+        return {"upheld": [], "escalate": None, "rejection_reason": "none", "summary": "Not required by the spec.",
+                "out_of_bounds": [{"topic": "relation-evidence-history", "why_out_of_bounds": "No sealed criterion.",
+                                   "finding": " ".join(f"[F{n}]" for n, _ in reports)}]}
+
+    def landed_review_with_part_rejection(self, rejects, ruling, *, quotas=None):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        if quotas:
+            self.store.set_flag("live_pool_quotas", json.dumps({"captured_at": time.time(), "pools": quotas}))
+        self.run_split_review(self.dispatcher, head, self.completion_reviewer(rejects), ruling)
+        return head, [suffix for suffix, _ in self.call_log], dict(self.call_log)
+
+    def scope_events(self, head):
+        return [ev for ev in self.store.list_inbox_events() if ev["summary"] == f"{COMPLETION_SCOPE_DECISION} {head}"]
+
+    def test_chair_adjudicates_deduplicated_split_findings_and_repair_may_decompose(self):
+        draft = "close() still issues relation evidence from the draft."
+        pool = {"pool_id": "codex", "remaining_pct": 80.0, "reserve_pct": 1.0, "hours_until_reset": 5.0,
+                "weekly_remaining_pct": 80.0}
+        rejects = {
+            "_part-1": [[{"requires": "tracked_change", "finding": draft}]],
+            "_part-2": [[{"requires": "tracked_change", "finding": draft.upper()},
+                         {"requires": "execution_evidence", "finding": "Run the closure checks.",
+                          "cases": ["closure::accept"]}]],
+            "_part-3": [[{"requires": "execution_evidence", "finding": "Run  the closure checks.",
+                          "cases": ["closure::accept", "closure::refuse"]}]],
+        }
+
+        def ruling(reports, _call):
+            return {"upheld": [{"finding": f"[F{n}] {text}", "directive": f"Directive for {text}",
+                                "criterion": "Acceptance: verify failure owners",
+                                "advice": "Prefer deleting the draft path."} for n, text in reports],
+                    "out_of_bounds": [], "escalate": None, "rejection_reason": "bug", "summary": "Upheld."}
+
+        with patch("factory.split_review.select_chair_reviewer", wraps=select_chair_reviewer) as chooser:
+            head, suffixes, _ = self.landed_review_with_part_rejection(
+                rejects, ruling, quotas={"codex": pool, "agy": {**pool, "pool_id": "agy", "cancelling": True}})
+        self.assertEqual(suffixes[-1], "_chair-parts")
+        call, = self.chair_calls
+        self.assertEqual(len(call["reports"]), 2)
+        self.assertIn("Cases: closure::accept, closure::refuse.", call["prompt"])
+        self.assertEqual(call["exclude_pools"], {"agy"})
+        self.assertEqual(chooser.call_args.kwargs["exclude_pools"], {"agy"})
+        review, = self.store.list_reviews(item=PARENT)
+        self.assertTrue(review["notes"].startswith("[Chair Upheld (2 in-bounds, 0 ruled out of bounds)]"))
+        self.assertIn("[Criterion: Acceptance: verify failure owners] [Advice, non-binding: Prefer deleting",
+                      review["notes"])
+        findings = json.loads(self.store._conn.execute("SELECT findings_json FROM split_review_findings").fetchone()[0])
+        self.assertEqual([(f["requires"], f.get("cases"), f["criterion"], f["advice"]) for f in findings], [
+            ("tracked_change", None, "Acceptance: verify failure owners", "Prefer deleting the draft path."),
+            ("execution_evidence", ["closure::accept", "closure::refuse"], "Acceptance: verify failure owners",
+             "Prefer deleting the draft path."),
+        ])
+        ruled, = self.store.list_chair_rulings(item=PARENT)
+        self.assertEqual((ruled["stage"], ruled["run_id"], ruled["final_verdict"]), (STAGE, review["run_id"], "reject"))
+        self.assertEqual(ruled["upheld"][0]["criterion"], "Acceptance: verify failure owners")
+        repair, = self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall()
+        spec_text = self.store.get_item(repair["item"]).spec_text
+        self.assertNotIn("single buildable patch", spec_text)
+        self.assertIn("reviewed decomposition is allowed", spec_text)
+
+    def test_chair_escalation_surfaces_one_scope_decision_until_the_split_completes(self):
+        def escalate(reports, _call):
+            return {"upheld": [], "out_of_bounds": [], "rejection_reason": "bug", "summary": "Needs the owner.",
+                    "escalate": {"question_for_doug": "[F1] Must closure also own relation evidence?",
+                                 "recommendation": "Keep it with the draft owner."}}
+
+        finding = [{"requires": "tracked_change", "finding": "Closure must own relation evidence."}]
+        head, suffixes, _ = self.landed_review_with_part_rejection({"_part-2": [finding]}, escalate)
+        self.assertEqual(suffixes[-1], "_chair-parts")
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.assertEqual(self.store.list_reviews(item=PARENT), [])
+        event, = self.scope_events(head)
+        self.assertEqual((event["category"], event["push_notify"], event["resolved"]), ("needs_you", 1, 0))
+        self.assertIn("[Chair Escalation to Doug] [F1] Must closure also own relation evidence?", event["detail"])
+        self.assertIn(event["id"], [ev["id"] for ev in self.store.list_open_needs_you(notify_only=True)])
+        self.assertIn(event["id"], [ev["id"] for ev in self.store.list_open_needs_you()])
+        self.assertEqual(self.store.list_chair_rulings(item=PARENT)[0]["escalate_question"],
+                         "[F1] Must closure also own relation evidence?")
+        with patch("factory.split_review.launch_claimed_role") as launch:
+            self.assertFalse(schedule_split_review(self.dispatcher, config_path=None))
+            launch.assert_not_called()
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+
+        decision = self.review_decision(self.dispatcher)
+        self.assertEqual(complete_split(self.store, self.cfg, PARENT, decision), head)
+        resolved, = self.scope_events(head)
+        self.assertEqual((resolved["resolved"], resolved["resolution"]), (1, f"Verified at {head}"))
+        self.assertEqual(self.store.list_open_needs_you(notify_only=True), [])
+
+    def test_out_of_bounds_ruling_reasks_only_the_rejecting_part_and_approval_keeps_bound_receipts(self):
+        finding = [{"requires": "tracked_change", "finding": "Closure must keep relation evidence history."}]
+        head, suffixes, prompts = self.landed_review_with_part_rejection({"_part-2": [finding]}, self.oob_ruling)
+        first_pass = suffixes[:suffixes.index("_chair-parts")]
+        self.assertEqual(first_pass, [f"_part-{n}" for n in range(1, len(first_pass) + 1)])
+        self.assertEqual(suffixes[len(first_pass):], ["_chair-parts", "_part-2", "_full-spec"])
+        self.assertNotIn("Settled Out-of-Bounds Topics", prompts["_part-1"])
+        for label in ("_part-2", "_full-spec"):
+            self.assertIn("`relation-evidence-history`: No sealed criterion.", prompts[label])
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.assertEqual(self.scope_events(head), [])
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual([part["verdict"] for part in review["parts"]], ["approve"] * len(first_pass))
+        ruled, = self.store.list_chair_rulings(item=PARENT)
+        self.assertEqual((ruled["stage"], ruled["final_verdict"], ruled["upheld"]), (STAGE, "approve", []))
+        self.assertEqual(self.store.settled_out_of_bounds_topics(PARENT, spec_sha256=self.spec.spec_sha256),
+                         [{"topic": "relation-evidence-history", "why_out_of_bounds": "No sealed criterion."}])
+        self.assertIn("successor", self.eligible())
+
+    def test_out_of_bounds_full_spec_rejection_is_reasked_once_and_keeps_every_part_receipt(self):
+        finding = [{"requires": "tracked_change", "finding": "Closure must keep relation evidence history."}]
+        head, suffixes, _ = self.landed_review_with_part_rejection({"_full-spec": [finding]}, self.oob_ruling)
+        self.assertEqual(suffixes[-3:], ["_full-spec", "_chair-full-spec", "_full-spec"])
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.assertEqual(self.scope_events(head), [])
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["verdict"], "approve")
+        self.assertTrue(all(part["verdict"] == "approve" for part in review["parts"]))
+
+    def test_repeated_out_of_bounds_rejection_asks_the_owner_instead_of_minting_repair(self):
+        finding = [{"requires": "tracked_change", "finding": "Closure must keep relation evidence history."}]
+        head, suffixes, _ = self.landed_review_with_part_rejection({"_part-2": [finding, finding]}, self.oob_ruling)
+        self.assertEqual([call["suffix"] for call in self.chair_calls], ["_chair-parts", "_chair-parts-reasked"])
+        self.assertNotIn("_full-spec", suffixes)
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        event, = self.scope_events(head)
+        self.assertEqual(event["push_notify"], 1)
+        self.assertIn("ruled every finding out of bounds again", event["detail"])
+        self.assertIn(event["id"], [ev["id"] for ev in self.store.list_open_needs_you(notify_only=True)])
+        self.assertNotIn("successor", self.eligible())
+
+    def test_unclassified_finding_never_reaches_repair_or_scope_decision(self):
+        findings = [{"requires": "tracked_change", "finding": "First defect."},
+                    {"requires": "tracked_change", "finding": "Second defect."}]
+
+        def partial(reports, _call):
+            return {"upheld": [{"finding": "[F1] First defect.", "directive": "Fix it."}], "out_of_bounds": [],
+                    "escalate": None, "rejection_reason": "bug", "summary": "Partial."}
+
+        head, _, _ = self.landed_review_with_part_rejection({"_part-2": [findings]}, partial)
+        self.assertFalse(self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall())
+        self.assertEqual(self.scope_events(head), [])
+        self.assertEqual(self.store.list_chair_rulings(item=PARENT), [])
+        unavailable, = [ev for ev in self.store.list_inbox_events()
+                        if ev["summary"] == f"Split completion review unavailable at {head}"]
+        self.assertIn("Chair must classify every split completion finding", unavailable["detail"])
+
+    def test_both_stage_chairs_and_pre_screeners_require_a_governing_criterion(self):
+        item = self.store.get_item(PARENT)
+        for stage in ("design_review", "diff_review"):
+            chair = build_chair_prompt(
+                item=item, review_stage=stage, claude_md_text="", memory_index_text="", diff_stat="",
+                worktree_path=None, settled_out_of_bounds=[], reviewer_rejections=[("agy", "m", "bug", "[R1] x")])
+            for phrase in ("REQUIREMENT ADJUDICATION", "governing sealed criterion", "reviewer's proposed remedy",
+                           "simpler explicit interpretation", "deleting the mechanism",
+                           '"criterion": "...", "advice": "..."'):
+                with self.subTest(stage=stage, phrase=phrase):
+                    self.assertIn(phrase, chair)
+            screen = build_cold_review_prompt(item=item, claude_md_text="", diff_stat="", unified_diff="",
+                                              review_stage=stage)
+            self.assertIn("governing sealed criterion", screen)
+            self.assertIn("advice, not a requirement", screen)
+        self.assertIn("criterion", (Path(__file__).parents[2] / "prompts" / "README.md").read_text())
+
+    def test_chair_json_keeps_optional_criterion_and_advice_and_the_repair_brief_marks_advice_non_binding(self):
+        raw = json.dumps({"upheld": [
+            {"finding": "A", "directive": "Do A", "criterion": "Acceptance 1", "advice": "Try X"},
+            {"finding": "B", "directive": "Do B"}, "C"], "out_of_bounds": [], "escalate": None})
+        decision = parse_chair_json(raw, chair_pool="agy", chair_model="chair")
+        self.assertEqual([u.to_dict() for u in decision.upheld], [
+            {"finding": "A", "directive": "Do A", "criterion": "Acceptance 1", "advice": "Try X"},
+            {"finding": "B", "directive": "Do B"}, {"finding": "C", "directive": "C"}])
+        spec = self.spec.spec_sha256
+        self.store.record_chair_ruling(
+            run_id="r", item=PARENT, stage="diff_review", spec_sha256=spec, chair_pool="agy", chair_model="chair",
+            final_verdict="reject", rejection_reason="bug", upheld=[u.to_dict() for u in decision.upheld],
+            out_of_bounds=[], escalate_question=None, escalate_recommendation=None, chair_summary="s",
+            duration_sec=1, now=1.0)
+        self.store.record_review(
+            run_id="r", item=PARENT, reviewer_pool="agy", reviewer_model="m", spec_sha256=spec, diff_sha256="d",
+            verdict="reject", rejection_reason="bug", notes="n", duration_sec=1, stage="diff_review", now=2.0)
+        item = replace(self.store.get_item(PARENT), pipeline_stage="build")
+        brief = current_repair_directives(self.store, item)
+        self.assertIn("criterion, finding and directive define the binding observable obligation", brief)
+        self.assertIn("advice is non-binding implementation advice", brief)
+        self.assertIn('"criterion": "Acceptance 1"', brief)
 
     def reject_for_execution(self, head, *, mixed=False, cases=("closure::accept", "closure::refuse")):
         findings = [{"requires": "execution_evidence", "finding": "Verify the requested cases",

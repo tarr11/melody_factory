@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS flat_split_patch_replacements (
 
 COMPLETION_HOLD = "Retrospective split awaits a reviewed decision on the full parent spec"
 COMPLETION_REPAIR = "Repair required by split completion review at"
+COMPLETION_SCOPE_DECISION = "Owner scope decision required by split completion review at"
 MAX_AUTO_SPLIT_DEPTH = 1
 _DISPOSITION_ONLY = re.compile(r"\b(disposition[- ]only|zero[- ]diff|empty[- ]diff)\b", re.IGNORECASE)
 
@@ -229,7 +230,8 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
         f"Outcome: Resolve the split completion rejection in review #{review['id']} at {head}.\n"
         f"Source: Inbox #{event_id}, parent {parent_id}, sealed spec {spec_sha}.\n"
         "Non-goals: Preserve the sealed parent scope and all unaffected behavior.\n"
-        "Sketch: Fix only the cited findings in a single buildable patch. Outside parent scope, "
+        "Sketch: Fix only the cited findings within the sealed parent scope; reviewed decomposition "
+        "is allowed if the repair cannot be reviewed whole. Outside parent scope, "
         "restore only the changes identified as scope violations to their pre-split state.\n"
         "Acceptance: Cite evidence for each finding and applicable parent criterion. "
         "Verify named tests actually ran and compare affected dependencies with the pre-split base.\n"
@@ -676,8 +678,9 @@ def complete_split(
         store._mark_plan_items_done_tx([parent_id], landed_sha=final, now=ts)
         store._conn.execute(
             "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
-            "WHERE item=? AND summary IN (?,?) AND resolved=0",
-            (f"Verified at {final}", ts, parent_id, COMPLETION_HOLD, f"{COMPLETION_REPAIR} {final}"),
+            "WHERE item=? AND summary IN (?,?,?) AND resolved=0",
+            (f"Verified at {final}", ts, parent_id, COMPLETION_HOLD, f"{COMPLETION_REPAIR} {final}",
+             f"{COMPLETION_SCOPE_DECISION} {final}"),
         )
         store._add_inbox_event_tx(
             category="audit", item=parent_id, summary=f"Reviewed split completion at {final}",

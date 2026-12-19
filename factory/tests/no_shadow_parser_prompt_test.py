@@ -74,7 +74,9 @@ class NoShadowParserPromptTests(unittest.TestCase):
             '"verdict": "approve" | "reject", "rejection_reason": {{reason_enum}}',
             load_prompt("reviewer_diff"),
         )
-        self.assertIn('{"upheld": [{"finding": "...", "directive": "..."}]', load_prompt("review_chair_diff"))
+        for chair in ("review_chair_diff", "review_chair_design"):
+            self.assertIn('{"upheld": [{"finding": "...", "directive": "...", "criterion": "...", "advice": "..."}]',
+                          load_prompt(chair))
         self.assertIn(
             '{"verdict":"approve", "notes":"...", "plan_sha":"{{plan_sha}}", "spec_sha":"{{spec_sha}}", '
             '"inspected_head":"{{inspected_head}}"}',

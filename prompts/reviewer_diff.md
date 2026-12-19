@@ -10,6 +10,8 @@ Simulate the code on hardware across four mandatory first-principles checks:
      parser already exists in the repository; the mechanism itself is the defect even if its tests pass, so direct
      delegating to the native tool.
   4. `spec_or_thesis_conflicts`: violations of Sealed Spec, Approved Design, MEMORY.md, or Score purity.
+  Tie every defect to a governing sealed criterion and the observable behavior it requires. Do not invent
+  guarantees the spec never approved, and label any suggested implementation as advice, not a requirement.
 Note: Workers do not create in-repo review files; cold reviews and landing receipts live in Factory SQLite.
 
 Populate all four first-principles arrays FIRST, then set `verdict` (if ANY array is non-empty,

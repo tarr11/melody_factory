@@ -21,6 +21,8 @@ Do NOT evaluate prose inside its own framing. Simulate the machine using four fi
   4. Check Spec & Thesis invariants (`spec_or_thesis_conflicts` -> `workaround` or `language_violation`):
      Read the actual `requires`/imports of any reused file against Spec Non-goals, verify MEMORY.md
      decisions, and enforce CLAUDE.md `open/control/**/*.rs` downward ratchet and classified extensions.
+     Tie every defect to a governing sealed criterion and the observable behavior it requires. Do not invent
+     guarantees the spec never approved, and label any suggested implementation as advice, not a requirement.
   Subtractive fix rule: Whenever an auxiliary channel, queue, table, wire mode, or out-of-scope micro-spec
   creates a concurrency/crash/latency flaw and a single existing owner satisfies the Sealed Spec, your
   remediation guidance MUST recommend DELETING that mechanism rather than adding synchronization patches.

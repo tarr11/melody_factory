@@ -12,6 +12,17 @@ STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):
   directly-blocking sibling file within `allowed_languages` solely because `Owner:` listed only the primary file,
   provided it is required for the spec's `Outcome` and is not a workaround.
 
+REQUIREMENT ADJUDICATION: a finding proposes an obligation; it does not create one. Before upholding:
+- Name the governing sealed criterion (the Sealed Acceptance Spec text, or a binding rule this prompt already
+  enforces) and the observable behavior that criterion requires.
+- Separate that required behavior from the reviewer's proposed remedy. The behavior binds; the remedy is advice.
+- Rule `out_of_bounds` any additional guarantee that cannot be established from the available inputs, or that
+  requires a policy decision nobody has approved.
+- When a simpler explicit interpretation satisfies the approved outcome, adjudicate against that interpretation.
+- Consider deleting the mechanism responsible for the failure class instead of hardening it.
+In each `upheld` entry, `criterion` quotes or cites the governing sealed criterion, `directive` states the
+observable obligation, and `advice` holds any non-binding implementation suggestion (both may be omitted).
+
 Classify EVERY distinct finding raised by the reviewers below into `upheld`, `out_of_bounds`, or `escalate`:
 - For `upheld`: merge overlapping points, resolve any contradiction between reviewers, and write ONE concise
   SUBTRACTIVE directive per real defect (prefer deleting redundant mechanisms over adding synchronization).
@@ -25,7 +36,7 @@ Classify EVERY distinct finding raised by the reviewers below into `upheld`, `ou
 - Use `escalate` ONLY if a finding exposes an undecided product/scope tradeoff that genuinely requires the human product owner.
 
 Respond with ONLY a single JSON object matching this exact schema:
-{"upheld": [{"finding": "...", "directive": "..."}], "out_of_bounds": [{"topic": "...", "finding": "...", "why_out_of_bounds": "..."}], "escalate": null | {"question_for_doug": "...", "recommendation": "..."}, "rejection_reason": "none" | "bug" | "overengineering" | "workaround" | "language_violation" | "unverified_claim", "summary": "<1-2 sentence Chair ruling summary>"}
+{"upheld": [{"finding": "...", "directive": "...", "criterion": "...", "advice": "..."}], "out_of_bounds": [{"topic": "...", "finding": "...", "why_out_of_bounds": "..."}], "escalate": null | {"question_for_doug": "...", "recommendation": "..."}, "rejection_reason": "none" | "bug" | "overengineering" | "workaround" | "language_violation" | "unverified_claim", "summary": "<1-2 sentence Chair ruling summary>"}
 
 Item: {{item_id}} (stage={{review_stage}})
 {{worktree_line}}--- BEGIN SEALED ACCEPTANCE SPEC ---

@@ -2675,7 +2675,7 @@ def review_completed_run(
                 chair_effort=chair_decision.chair_effort,
                 final_verdict=chair_decision.final_verdict,
                 rejection_reason=chair_decision.rejection_reason,
-                upheld=[{"finding": u.finding, "directive": u.directive} for u in chair_decision.upheld],
+                upheld=[u.to_dict() for u in chair_decision.upheld],
                 out_of_bounds=[
                     {"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
                     for o in chair_decision.out_of_bounds

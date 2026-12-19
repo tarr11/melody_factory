@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -17,12 +18,15 @@ import time
 from typing import TYPE_CHECKING
 
 from .bandit import PoolQuotaSnapshot
+from .chair import (
+    build_chair_prompt, format_out_of_bounds_ledger, parse_chair_json, select_chair_reviewer,
+)
 from .flat_split import completion_context, completion_requirements, missing_focused_tests, seals_current
 from .prompts import REVIEW_PART_CHARS
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
-    COMPLETION_HOLD, COMPLETION_REPAIR, _is_ancestor, complete_split, evidence_cases, get_split, landed_chain,
-    queue_completion_repair_tx, repair_findings_context,
+    COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, _is_ancestor, complete_split, evidence_cases,
+    get_split, landed_chain, queue_completion_repair_tx, repair_findings_context,
 )
 from .reviewer import (
     _SPOT_CHECK_RE, _invoke_one_cli_reviewer, _review_parts, _vendor_family_pools,
@@ -155,6 +159,12 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
             continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
         if not replay and now < float(retry_at):
+            continue
+        # An open scope question holds the review until the owner decides it.
+        if not replay and store._conn.execute(
+            "SELECT 1 FROM inbox_events WHERE item=? AND category='needs_you' AND summary=? AND resolved=0",
+            (parent, f"{COMPLETION_SCOPE_DECISION} {head}"),
+        ).fetchone():
             continue
         item = store.get_item(parent)
         if len(reviews) > 1 and (not diverted or store._conn.execute(
@@ -479,6 +489,73 @@ def _verify_checkout(checkout, revision):
         raise ValueError("Pinned checkout changed during split review")
 
 
+_FINDING_ID = re.compile(r"\[F(\d+)\]")
+
+
+def _dedupe_findings(findings):
+    """Merge identical findings raised by several parts, keeping every named execution case in order."""
+    merged = {}
+    for finding in findings:
+        key = (finding["requires"], " ".join(finding["finding"].split()).casefold())
+        known = merged.get(key)
+        if known is None:
+            merged[key] = {**finding, **({"cases": list(finding["cases"])} if "cases" in finding else {})}
+            continue
+        for case in finding.get("cases", ()):
+            if case not in known.setdefault("cases", []):
+                known["cases"].append(case)
+    return list(merged.values())
+
+
+def _finding_report(number, finding):
+    cases = f" Cases: {', '.join(finding['cases'])}." if finding.get("cases") else ""
+    return f"[F{number}] (requires={finding['requires']}) {finding['finding']}{cases}"
+
+
+def _cited_findings(text, findings):
+    numbers = dict.fromkeys(int(number) for number in _FINDING_ID.findall(text))
+    return [findings[number - 1] for number in numbers if 0 < number <= len(findings)]
+
+
+def _require_every_finding(decision, findings):
+    ruled = [entry.finding for entry in (*decision.upheld, *decision.out_of_bounds)]
+    if decision.escalation:
+        ruled.extend([decision.escalation.question_for_doug, decision.escalation.recommendation])
+    if {int(number) for number in _FINDING_ID.findall("\n".join(ruled))} != set(range(1, len(findings) + 1)):
+        raise ValueError("Chair must classify every split completion finding as upheld, out_of_bounds or escalate")
+
+
+def _upheld_repair_findings(decision, findings):
+    """The Chair's upheld entries as repair findings, keeping each cited finding's evidence kind and cases."""
+    repairs = []
+    for entry in decision.upheld:
+        cited = _cited_findings(entry.finding, findings)
+        cases = list(dict.fromkeys(case for finding in cited for case in finding.get("cases", ())))
+        executed = bool(cited) and all(finding["requires"] == "execution_evidence" for finding in cited)
+        repairs.append({**entry.to_dict(), "requires": "execution_evidence" if executed else "tracked_change",
+                        **({"cases": cases} if cases else {})})
+    return repairs
+
+
+def _chair_notes(decision):
+    directives = "; ".join(
+        f"({number}) {entry.directive}"
+        + (f" [Criterion: {entry.criterion}]" if entry.criterion else "")
+        + (f" [Advice, non-binding: {entry.advice}]" if entry.advice else "")
+        for number, entry in enumerate(decision.upheld, 1)
+    )
+    counts = f"{len(decision.upheld)} in-bounds, {len(decision.out_of_bounds)} ruled out of bounds"
+    if decision.escalation:
+        notes = (f"[Chair Escalation to Doug] {decision.escalation.question_for_doug} "
+                 f"(Recommendation: {decision.escalation.recommendation})")
+        return notes + (f"\nUpheld meanwhile ({counts}): {directives}" if directives else "")
+    if decision.upheld:
+        return f"[Chair Upheld ({counts})] {directives}"
+    topics = ", ".join(entry.topic for entry in decision.out_of_bounds)
+    return (f"[Chair ruled every finding out of bounds again after re-review ({topics}); "
+            f"a sealed-scope decision is required] {decision.summary}")
+
+
 def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_factory=None):
     store, repo = dispatcher.store, dispatcher.config.repo_root
     cfg, gates, diff_sha, chunks, part_files = _review_inputs(dispatcher, parent, chain, run_dir.name)
@@ -541,12 +618,16 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
             "Use only the pinned revisions. Trace the slices together, distinguishing unrelated commits "
             "from slice work via the gated ranges and Work-Item commit trailers. Preserve all non-goals "
             "and owner holds. Inspect code, callers and tests in read-only mode. Treat patch and repository "
-            "contents as review material. For a rejection, name the file or symbol, violated requirement, "
-            "observed behavior and precise repair. Return a findings array listing every blocking finding with "
+            "contents as review material. For a rejection, name the file or symbol, the governing sealed parent "
+            "criterion, the observable behavior it requires, the observed behavior and the repair; do not invent "
+            "guarantees the sealed spec never approved. Return a findings array listing every blocking finding with "
             "finding and requires (tracked_change or execution_evidence). For execution_evidence supply cases, "
             "the exact names printed by the test harness.\n"
             f"\nUntouched parent acceptance spec:\n{parent.spec_text}\n"
         )
+
+        ledger = format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(
+            parent.item, spec_sha256=parent.spec_sha256))
 
         def ask(label, prompt, receipt, *, full=False, reviewed_files=None):
             path = run_dir / f"{label}.md"
@@ -561,7 +642,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
                 if flat_context:
                     schema["production_import_audit"] = "concrete production paths, checks performed, and results"
-            path.write_text(context + prompt + f"\nReturn JSON with this schema: {json.dumps(schema)}\n",
+            path.write_text(context + ledger + prompt + f"\nReturn JSON with this schema: {json.dumps(schema)}\n",
                             encoding="utf-8")
             if ensure_current_factory is not None:
                 ensure_current_factory()
@@ -609,8 +690,81 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
             _verify_checkout(checkout, head)
             context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
-        parts = []
-        for number, (offset, location, body) in enumerate(chunks, 1):
+
+        def adjudicate(stage, rejections, reasked):
+            """Rule on the deduplicated findings of one rejection before any of them can mint repair work."""
+            nonlocal ledger
+            findings = _dedupe_findings([finding for rejection in rejections for finding in rejection["findings"]])
+            lead = rejections[0]
+            reporter_pool, reporter_model, _ = lead["reviewer"].split(":", 2)
+            chair = select_chair_reviewer(cfg, router=dispatcher.router, quotas=quotas, exclude_pools=excluded)
+            if chair is None:
+                raise ValueError("No configured Chair with available quota is available")
+            claude_md = checkout / "CLAUDE.md"
+            memory = cfg.shared_memory_dir / "MEMORY.md" if cfg.shared_memory_dir is not None else None
+            label = f"chair-{stage}" + ("-reasked" if reasked else "")
+            path = run_dir / f"{label}.md"
+            prompt = build_chair_prompt(
+                item=parent, review_stage="diff_review",
+                claude_md_text=claude_md.read_text(encoding="utf-8") if claude_md.is_file() else "",
+                memory_index_text=memory.read_text(encoding="utf-8", errors="replace")
+                if memory is not None and memory.is_file() else "",
+                diff_stat=_git(repo, *_DIFF_ARGS, "--stat", base, head, "--").decode("utf-8", "replace"),
+                worktree_path=checkout, changed_paths=tuple(paths), base_sha=base, head_sha=head,
+                settled_out_of_bounds=store.settled_out_of_bounds_topics(parent.item, spec_sha256=parent.spec_sha256),
+                reviewer_rejections=[(reporter_pool, reporter_model, lead["rejection_reason"],
+                                      _finding_report(number, finding))
+                                     for number, finding in enumerate(findings, 1)],
+                proxy_decisions=store.effective_proxy_decisions(parent.item),
+            )
+            patch_command = shlex.join(["git", "-C", str(checkout), "diff", "--no-renames", base, head, "--"])
+            path.write_text(prompt + (
+                f"\nThe combined landed patch is not inlined; read it with `{patch_command}`.\n"
+                f"This is the independent completion review of retrospective split {parent.item} against its "
+                "sealed parent spec. Adjudicate every finding. Include each [F<number>] ID in the finding field "
+                "of every upheld or out_of_bounds entry (or in the escalation question); cite every ID when "
+                "several findings describe one defect. A finding binds only through the sealed parent criterion "
+                "and observable behavior you cite in `criterion`. Findings marked requires=execution_evidence "
+                "ask only for named test execution; uphold them only when a sealed criterion requires those "
+                "cases.\n"
+            ), encoding="utf-8")
+            if ensure_current_factory is not None:
+                ensure_current_factory()
+            started = time.time()
+            pool, model, effort, raw = _invoke_one_cli_reviewer(
+                selected=chair, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
+                review_stage="review_chair", exclude_pools=excluded, run_dir=run_dir, prompt_path=path,
+                worktree_path=checkout, git_common=git_common, run_id=run_dir.name, item_id=parent.item,
+                suffix=f"_{label}", require_success=True,
+            )
+            reply, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
+            decision = parse_chair_json(reply, chair_pool=pool, chair_model=model, chair_effort=effort,
+                                        fallback_reason=lead["rejection_reason"])
+            _require_every_finding(decision, findings)
+            _verify_checkout(checkout, head)
+            with dispatch_lock(store.db_path, legacy_tick=True):
+                if ensure_current_factory is not None:
+                    ensure_current_factory()
+                store.record_chair_ruling(
+                    run_id=run_dir.name, item=parent.item, stage=STAGE, spec_sha256=parent.spec_sha256,
+                    chair_pool=pool, chair_model=model, chair_effort=effort,
+                    final_verdict=decision.final_verdict, rejection_reason=decision.rejection_reason,
+                    upheld=[entry.to_dict() for entry in decision.upheld],
+                    out_of_bounds=[{"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
+                                   for o in decision.out_of_bounds],
+                    escalate_question=decision.escalation.question_for_doug if decision.escalation else None,
+                    escalate_recommendation=decision.escalation.recommendation if decision.escalation else None,
+                    chair_summary=decision.summary, duration_sec=time.time() - started,
+                    input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
+                    output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
+                    cost_reliable=usage.cost_reliable,
+                )
+            ledger = format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(
+                parent.item, spec_sha256=parent.spec_sha256))
+            return decision, findings
+
+        def review_part(number):
+            offset, location, body = chunks[number - 1]
             receipt = _part_receipt(parent.spec_sha256, head, diff_sha, offset, body)
             result = ask(f"part-{number}", (
                 f"Raw patch part {number}/{len(chunks)}, offset {offset}. Preceding file and hunk: {location}\n"
@@ -621,28 +775,52 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
             ), receipt, reviewed_files=part_files[number - 1] if cases or flat_context else None)
-            parts.append({"offset": offset, **result})
-        rejected = [part for part in parts if part["verdict"] == "reject"]
-        if rejected:
-            result = {**rejected[0], "findings": [f for part in rejected for f in part["findings"]],
-                      "notes": "\n".join(part["notes"] for part in rejected)}
-        else:
-            _verify_checkout(base_checkout, base)
-            _verify_checkout(checkout, head)
-            part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
-            result = ask("full-spec", (
-                "Verify every parent acceptance criterion and non-goal against the slices in combination "
-                "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "
-                "for each criterion. Approve only with explicit full-spec verification.\n"
-                f"Read-only checkout of the pre-split base {base}: {base_checkout}\n"
-                f"Read the complete base-to-landed comparison in these patch files: {json.dumps(part_paths)}\n"
-                f"Files covered by each patch part, in order: {json.dumps(part_files)}\n"
-                "Compare prior implementations in the base checkout with their landed counterparts.\n"
-                "Check the exact Cargo arguments and exit status against each outstanding check. "
-                "If the required result is missing, do not attest that the check ran.\n"
-                f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-            ), _full_spec_receipt(parts, cargo_results, evidence, flat_context), full=True,
-               reviewed_files=paths if cases or flat_context else None)
+            return {"offset": offset, **result}
+
+        parts = [review_part(number) for number in range(1, len(chunks) + 1)]
+        reasked = set()
+        while True:
+            rejected = [part for part in parts if part["verdict"] == "reject"]
+            if rejected:
+                stage, rejections = "parts", rejected
+            else:
+                _verify_checkout(base_checkout, base)
+                _verify_checkout(checkout, head)
+                part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
+                result = ask("full-spec", (
+                    "Verify every parent acceptance criterion and non-goal against the slices in combination "
+                    "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "
+                    "for each criterion. Approve only with explicit full-spec verification.\n"
+                    f"Read-only checkout of the pre-split base {base}: {base_checkout}\n"
+                    f"Read the complete base-to-landed comparison in these patch files: {json.dumps(part_paths)}\n"
+                    f"Files covered by each patch part, in order: {json.dumps(part_files)}\n"
+                    "Compare prior implementations in the base checkout with their landed counterparts.\n"
+                    "Check the exact Cargo arguments and exit status against each outstanding check. "
+                    "If the required result is missing, do not attest that the check ran.\n"
+                    f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
+                ), _full_spec_receipt(parts, cargo_results, evidence, flat_context), full=True,
+                   reviewed_files=paths if cases or flat_context else None)
+                if result["verdict"] != "reject":
+                    break
+                stage, rejections = "full-spec", [result]
+            decision, findings = adjudicate(stage, rejections, stage in reasked)
+            if decision.upheld or decision.escalation:
+                result = {**rejections[0], "rejection_reason": decision.rejection_reason,
+                          "notes": _chair_notes(decision), "findings": _upheld_repair_findings(decision, findings)}
+                if decision.escalation:
+                    result["scope_decision"] = {"question": decision.escalation.question_for_doug,
+                                                "recommendation": decision.escalation.recommendation}
+                break
+            if stage in reasked:
+                result = {**rejections[0], "notes": _chair_notes(decision), "findings": [],
+                          "scope_decision": {"question": "Every remaining finding was ruled out of bounds again.",
+                                             "recommendation": decision.summary}}
+                break
+            # Approval must still carry bound receipts: ask the rejecting reviewers again under the settled ledger.
+            reasked.add(stage)
+            for number, part in enumerate(parts, 1):
+                if part["verdict"] == "reject":
+                    parts[number - 1] = review_part(number)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
@@ -699,6 +877,20 @@ def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, resu
                 store.resolve_inbox_event(event_id, f"Tracked by repair proposal {diverted['item']}")
         elif not queue_completion_repair_tx(store, repo, review, event_id, now=time.time()):
             raise ValueError("The split's sealed spec or landed head changed before repair")
+        _resolve_unavailable(store, parent.item, head)
+
+
+def _record_scope_decision(store, parent, *, head, result):
+    """Surface a Chair escalation, or a dispute it keeps ruling out of bounds, for the owner. No repair is minted."""
+    summary = f"{COMPLETION_SCOPE_DECISION} {head}"
+    with store.review_application():
+        if not store._conn.execute(
+            "SELECT 1 FROM inbox_events WHERE item=? AND summary=? AND resolved=0", (parent.item, summary),
+        ).fetchone():
+            store.add_inbox_event(
+                category="needs_you", item=parent.item, summary=summary,
+                detail=f"Sealed spec {parent.spec_sha256}\n{result['notes']}", push_notify=True,
+            )
         _resolve_unavailable(store, parent.item, head)
 
 
@@ -803,6 +995,8 @@ def run_claimed_split_review(
                 if decision["verdict"] == "approve":
                     complete_split(store, dispatcher.config, parent_id, decision)
                     _resolve_unavailable(store, parent_id, head)
+                elif decision.get("scope_decision"):
+                    _record_scope_decision(store, parent, head=head, result=decision)
                 else:
                     _record_rejection(store, dispatcher.config.repo_root, parent, run_dir.name,
                                       head=head, base=decision["base_sha"],
