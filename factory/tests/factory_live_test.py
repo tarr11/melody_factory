@@ -21,7 +21,12 @@ if str(_REPO_ROOT) not in sys.path:
 from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
-from factory.reviewer import is_test_or_doc_path, review_completed_run, scan_diff_for_production_stubs
+from factory.reviewer import (
+    _is_python_macro_diagnostic_entry,
+    is_test_or_doc_path,
+    review_completed_run,
+    scan_diff_for_production_stubs,
+)
 from factory.spec import SpecValidationError, classify_repo_path_languages, validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.web import create_web_server, validate_bind_host
@@ -287,6 +292,203 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
         hits = scan_diff_for_production_stubs(cfg_test_then_script)
         self.assertEqual(len(hits), 1, hits)
         self.assertTrue(hits[0].startswith("open/bar/src/lib.rs: production todo!() macro"))
+
+    def test_python_macro_diagnostic_entry_shape_accepts_only_one_line_str_pairs_with_empty_macros(self) -> None:
+        todo_msg = "new production todo!() macro invocation"
+        for line in (
+            f'        ("todos", "{todo_msg}"),',
+            f'("todos", "{todo_msg}")',
+            f"('todos', '{todo_msg}'),  # trailing comment",
+            f'    "todos": "{todo_msg}",',
+            f'"todos": "{todo_msg}"',
+            '    "unimplementeds": "new production unimplemented!() macro invocation",',
+            '("a.b-c", "todo!() or unimplemented!(), then more words")',
+        ):
+            with self.subTest(accepted=line):
+                self.assertTrue(_is_python_macro_diagnostic_entry(line))
+        for line in (
+            "('std::todo!()', 'core::unimplemented!()')",
+            "['todo!()', 'unimplemented!()'],",
+            "['x: todo!()', 'y: unimplemented!()'],",
+            "('todos', 'std::' 'todo!()'),",
+            "('todos', 'new production ' 'todo!() macro'),",
+            '("todos", "todo!()"),',
+            '("todos", "x: todo!()"),',
+            '("todos", "new production todo!(\\"arg\\") macro invocation"),',
+            '("todos", "new production todo!( ) macro invocation"),',
+            '("todos", "new production todo! () macro invocation"),',
+            '("todos", "new production mytodo!() macro invocation"),',
+            '("todos", "new production (todo!()) macro invocation"),',
+            '("todos", "new production std::todo!() macro invocation"),',
+            '("todos", "new production x.todo!() macro invocation"),',
+            '("todos", "pub fn f() { todo!(); }"),',
+            '("todos", "new production todo!() macro; invocation"),',
+            '("todos", "new production todo!() macro = invocation"),',
+            '("todos", "new production todo!()\\nmacro invocation"),',
+            '("todos", f"new production todo!() {x} macro invocation"),',
+            '("todos", r"new production todo!() macro invocation"),',
+            '("todos", b"new production todo!() macro invocation"),',
+            '("todos", """new production todo!() macro invocation"""),',
+            "('todos', \'\'\'new production todo!() macro invocation\'\'\'),",
+            '("todo!", "new production todo!() macro invocation"),',
+            '("to dos", "new production todo!() macro invocation"),',
+            '("todos", "new production todo!() macro invocation"))){{{',
+            '("todos", "new production todo!() macro invocation"), x',
+            '("todos", "new production todo!() macro invocation", "extra"),',
+            '("todos", "new production todo!() macro invocation") + ("a", "b"),',
+            'x = ("todos", "new production todo!() macro invocation")',
+            '",todo!(),",",todo!(),"',
+            '"todos" "new production todo!() macro invocation",',
+            '"todos": "new production todo!() macro invocation", "b": "c"',
+            '"todos": todo!(),',
+            'foo("todos", "new production todo!() macro invocation")',
+            '("todos", "new production todo!() macro invocation"); y = 1',
+            "",
+        ):
+            with self.subTest(rejected=line):
+                self.assertFalse(_is_python_macro_diagnostic_entry(line))
+
+    def test_python_macro_diagnostic_catalog_exemption_requires_full_source_proof(self) -> None:
+        todo_entry = '    ("todos", "new production todo!() macro invocation"),'
+        unimpl_entry = '    ("unimplementeds", "new production unimplemented!() macro invocation"),'
+        catalog = "\n".join(
+            [
+                "NOTE = 'single-line string with \"\"\" inside'",
+                '# comment with """ triple quotes',
+                "categories = (",
+                todo_entry,
+                unimpl_entry,
+                ")",
+                "LABELS = {",
+                '    "todos": "new production todo!() macro invocation",',
+                '    "unimplementeds": "new production unimplemented!() macro invocation"',
+                "}",
+                "",
+            ]
+        )
+        poisoned = "\n".join(
+            [
+                'DOC = """catalog',
+                r"escaped \"\"\" is not a closer",
+                "categories = (",
+                todo_entry,
+                unimpl_entry,
+                ")",
+                '"""',
+                "",
+            ]
+        )
+
+        def diff_of(path: str, source: str, first: int, count: int, *, extra_head: str = "") -> str:
+            body = "".join(f"+{line}\n" for line in source.split("\n")[first - 1 : first - 1 + count])
+            return f"diff --git a/{path} b/{path}\n+++ b/{path}\n@@ -{first - 1},0 +{first},{count} @@{extra_head}\n{body}"
+
+        def scan(source: str | bytes, first: int, count: int, *, path: str = "pkg/diag.py", tree: bool = True) -> list[str]:
+            text = source if isinstance(source, str) else source.decode("latin-1")
+            diff = diff_of(path, text, first, count)
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(source if isinstance(source, bytes) else source.encode("utf-8"))
+                return scan_diff_for_production_stubs(diff, worktree_path=root if tree else None)
+
+        # Positive controls: real tuple and dict entries, with single-line triple-quote poison earlier in the file.
+        self.assertEqual(scan(catalog, 4, 2), [])
+        self.assertEqual(scan(catalog, 8, 2), [])
+        self.assertEqual(scan(catalog, 4, 2, path="pkg/sub/mod.py"), [])
+
+        # Negative controls: no source context, poisoned multi-line string, wrong file kinds, other stub patterns.
+        self.assertEqual(len(scan(catalog, 4, 2, tree=False)), 2)
+        self.assertEqual(len(scan(poisoned, 4, 2)), 2)
+        self.assertEqual(len(scan(poisoned, 4, 2, tree=False)), 2)
+        self.assertEqual(len(scan(catalog + "def (:\n", 4, 2)), 2)
+        self.assertEqual(len(scan(catalog.encode() + b"\xff\n", 4, 2)), 2)
+        self.assertEqual(len(scan(catalog.replace("\n", "\r\n"), 4, 2)), 2)
+        with tempfile.TemporaryDirectory() as tmp:  # no such file in the worktree
+            self.assertEqual(len(scan_diff_for_production_stubs(diff_of("pkg/gone.py", catalog, 4, 2), worktree_path=Path(tmp))), 2)
+        self.assertEqual(len(scan(catalog, 4, 2, path="open/x/src/lib.rs")), 2)
+        self.assertEqual(len(scan('X = f"""\n' + todo_entry + '\n{1}"""\n', 2, 1)), 1)  # inside an f-string body
+        self.assertEqual(len(scan(catalog, 3, 1)), 0)  # `categories = (` has no stub pattern
+        self.assertEqual(len(scan(catalog.replace(todo_entry, "    x = 1"), 4, 2)), 1)  # diff text != source line
+
+        # Every non-exempt shape from the brief stays blocking even inside a parseable container.
+        for line in (
+            "    ('std::todo!()', 'core::unimplemented!()'),",
+            "    ['todo!()', 'unimplemented!()'],",
+            "    ['x: todo!()', 'y: unimplemented!()'],",
+            "    ('todos', 'std::' 'todo!()'),",
+            '    ("todos", "todo!()"),',
+            '    ("todos", \'new production todo!("arg") macro invocation\'),',
+            '    ("todos", "pub fn f() { todo!(); }"),',
+            '    ("todos", """new production todo!() macro invocation"""),',
+            '    ("todos", f"new production todo!() {x} macro invocation"),',
+            '    ",todo!(),",",todo!(),"',
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(scan("X = (\n" + line + "\n)\n", 2, 1), line)
+
+        # Only the two Rust macro labels can be exempted; a valid entry never shields NotImplementedError or runner stubs.
+        stub_bin = "/bin/" + "true"
+        for line in (
+            '    ("todos", "new production todo!() macro invocation"); raise NotImplementedError',
+            f'    ("todos", "new production todo!() macro invocation", "{stub_bin}"),',
+            "    raise NotImplementedError",
+            f'    cmd = ["{stub_bin}"]',
+        ):
+            with self.subTest(line=line):
+                self.assertTrue(scan("def f():\n" + line + "\n", 2, 1), line)
+
+        # A symlink escaping the worktree is never read as the post-image source.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "wt"
+            (root / "pkg").mkdir(parents=True)
+            outside = Path(tmp) / "outside.py"
+            outside.write_text(catalog, encoding="utf-8")
+            (root / "pkg" / "diag.py").symlink_to(outside)
+            hits = scan_diff_for_production_stubs(diff_of("pkg/diag.py", catalog, 4, 2), worktree_path=root)
+            self.assertEqual(len(hits), 2)
+
+        # Hunk line tracking: context, removed, and no-newline marker lines are counted correctly.
+        tracked = (
+            "diff --git a/pkg/diag.py b/pkg/diag.py\n+++ b/pkg/diag.py\n@@ -1,3 +1,4 @@ def f():\n"
+            " NOTE = 'single-line string with \"\"\" inside'\n"
+            "-OLD = 1\n"
+            "+# comment with \"\"\" triple quotes\n"
+            " categories = (\n"
+            f"+{todo_entry}\n"
+            "\\ No newline at end of file\n"
+            f"+{unimpl_entry}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "diag.py").write_text(catalog, encoding="utf-8")
+            self.assertEqual(scan_diff_for_production_stubs(tracked, worktree_path=root), [])
+            shifted = tracked.replace("@@ -1,3 +1,4 @@", "@@ -1,3 +2,4 @@")
+            self.assertEqual(len(scan_diff_for_production_stubs(shifted, worktree_path=root)), 2)
+            self.assertEqual(len(scan_diff_for_production_stubs(tracked.replace("@@ -1,3 +1,4 @@", "@@ nope @@"), worktree_path=root)), 2)
+
+        # With head_sha the committed blob decides, never a dirty working-tree file.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            git = ["git", "-C", str(root), "-c", "user.name=Factory Test", "-c", "user.email=factory@example.test"]
+            subprocess.run(["git", "init", "-q", "-b", "master", str(root)], check=True, capture_output=True)
+            (root / "pkg").mkdir()
+            (root / "pkg" / "diag.py").write_text(catalog, encoding="utf-8")
+            subprocess.run([*git, "add", "."], check=True, capture_output=True)
+            subprocess.run([*git, "commit", "-q", "-m", "catalog"], check=True, capture_output=True)
+            good_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            (root / "pkg" / "diag.py").write_text(poisoned, encoding="utf-8")  # dirty working tree
+            diff = diff_of("pkg/diag.py", catalog, 4, 2)
+            self.assertEqual(scan_diff_for_production_stubs(diff, worktree_path=root, head_sha=good_sha), [])
+            self.assertEqual(len(scan_diff_for_production_stubs(diff, worktree_path=root)), 2)
+            self.assertEqual(len(scan_diff_for_production_stubs(diff, worktree_path=root, head_sha="0" * 40)), 2)
+            self.assertEqual(len(scan_diff_for_production_stubs(diff, worktree_path=root, head_sha="--version")), 2)
+            subprocess.run([*git, "add", "."], check=True, capture_output=True)
+            subprocess.run([*git, "commit", "-q", "-m", "poisoned"], check=True, capture_output=True)
+            bad_sha = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+            (root / "pkg" / "diag.py").write_text(catalog, encoding="utf-8")  # clean dirty file must not rescue it
+            self.assertEqual(len(scan_diff_for_production_stubs(diff_of("pkg/diag.py", poisoned, 4, 2), worktree_path=root, head_sha=bad_sha)), 2)
 
     def test_end_to_end_web_approval_real_git_worker_cold_review_and_batch_land(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

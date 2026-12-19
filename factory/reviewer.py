@@ -11,18 +11,21 @@ Enforces three independent layers before any worker branch can reach `ready_to_l
 
 from __future__ import annotations
 
+import ast
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
+import io
 import json
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
 import time
+import tokenize
 from threading import get_ident
 from typing import Any, Callable
 from uuid import uuid4
@@ -163,24 +166,149 @@ def is_test_or_doc_path(path: str) -> bool:
     return p.name.endswith(("_test.py", "_tests.py", "_test.rs", "_tests.rs", "tests.rs"))
 
 
-def scan_diff_for_production_stubs(unified_diff: str) -> list[str]:
-    """Scan added lines (`+...`) in production files for stub/mock escape hatches."""
+_PY_DIAGNOSTIC_EXEMPT_LABELS = frozenset({"production todo!() macro", "production unimplemented!() macro"})
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+_DIAG_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
+_DIAG_FORBIDDEN_MSG_PARTS = ("::", ";", "{", "}", "[", "]", "->", "=>", "=", "//", "/*", "*/")
+_DIAG_QUALIFIED_MACRO_RE = re.compile(r"[:.]\s*(?:todo|unimplemented)!|(?:todo|unimplemented)!\s*\([^)]+\)")
+_DIAG_EMPTY_MACRO_RE = re.compile(r"(?<!\S)(?:todo|unimplemented)!\(\)(?=[\s,]|$)")
+_DIAG_ANY_MACRO_RE = re.compile(r"(?:todo|unimplemented)!")
+_TOKENS_IGNORED_IN_DIAG_ENTRY = frozenset(
+    {tokenize.INDENT, tokenize.DEDENT, tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT, tokenize.ENDMARKER, tokenize.ENCODING}
+)
+
+
+def _diag_string_literal(tok: tokenize.TokenInfo) -> str | None:
+    """Decode a plain single-line `'...'`/`"..."` STRING token; None for prefixed, triple-quoted, or non-str tokens."""
+    if tok.type != tokenize.STRING or tok.string[:1] not in ("'", '"') or tok.string[:3] in ('"""', "'''"):
+        return None
+    try:
+        value = ast.literal_eval(tok.string)
+    except (SyntaxError, ValueError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _is_python_macro_diagnostic_entry(line: str) -> bool:
+    """True only for a lone `("key", "prose"),` tuple or `"key": "prose",` dict entry naming empty `todo!()`/`unimplemented!()`."""
+    try:
+        toks = [
+            t for t in tokenize.generate_tokens(io.StringIO(line).readline) if t.type not in _TOKENS_IGNORED_IN_DIAG_ENTRY
+        ]
+    except (tokenize.TokenError, SyntaxError):  # IndentationError is a SyntaxError
+        return False
+    ops = [(t.type == tokenize.OP, t.string) for t in toks]
+    if ops[:1] == [(True, "(")] and len(toks) in (5, 6) and ops[2] == (True, ",") and ops[4] == (True, ")") and (
+        len(toks) == 5 or ops[5] == (True, ",")
+    ):
+        key_tok, msg_tok = toks[1], toks[3]
+    elif len(toks) in (3, 4) and ops[1] == (True, ":") and (len(toks) == 3 or ops[3] == (True, ",")):
+        key_tok, msg_tok = toks[0], toks[2]
+    else:
+        return False
+    key, msg = _diag_string_literal(key_tok), _diag_string_literal(msg_tok)
+    if key is None or msg is None or not _DIAG_KEY_RE.fullmatch(key):
+        return False
+    if "\n" in msg or "\r" in msg or any(part in msg for part in _DIAG_FORBIDDEN_MSG_PARTS):
+        return False
+    if _DIAG_QUALIFIED_MACRO_RE.search(msg):
+        return False
+    prose = _DIAG_EMPTY_MACRO_RE.sub(" ", msg)
+    return not _DIAG_ANY_MACRO_RE.search(prose) and len(re.findall(r"[A-Za-z]{2,}", prose)) >= 3
+
+
+def _is_str_constant(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+
+
+def _python_source_facts(source: str) -> tuple[list[str], frozenset[int]] | None:
+    """Physical lines plus the lines that hold a real one-line str pair (2-tuple or dict entry) outside any multi-line token."""
+    if "\r" in source:
+        return None
+    try:
+        tree = ast.parse(source)
+        multiline: set[int] = set()
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.start[0] != tok.end[0]:
+                multiline.update(range(tok.start[0], tok.end[0] + 1))
+    except (SyntaxError, ValueError, tokenize.TokenError, RecursionError):
+        return None
+    entries: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Tuple) and len(node.elts) == 2 and all(map(_is_str_constant, node.elts)):
+            if node.lineno == node.end_lineno:
+                entries.add(node.lineno)
+        elif isinstance(node, ast.Dict):
+            for key, val in zip(node.keys, node.values):
+                if _is_str_constant(key) and _is_str_constant(val):
+                    if key.lineno == key.end_lineno == val.lineno == val.end_lineno:
+                        entries.add(key.lineno)
+    return source.split("\n"), frozenset(entries - multiline)
+
+
+def _read_python_source(worktree_path: Path, head_sha: str | None, rel_path: str) -> str | None:
+    """Full post-image text of `rel_path`: the committed blob at `head_sha`, else a file confined to the worktree."""
+    try:
+        if head_sha:
+            if head_sha.startswith("-"):
+                return None
+            shown = subprocess.run(
+                ["git", "-C", str(worktree_path), "show", "--no-textconv", f"{head_sha}:{rel_path}"],
+                capture_output=True, check=False, timeout=60,
+            )
+            return shown.stdout.decode("utf-8") if shown.returncode == 0 else None
+        root = worktree_path.resolve()
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            return None
+        return target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return None
+
+
+def scan_diff_for_production_stubs(
+    unified_diff: str, *, worktree_path: Path | None = None, head_sha: str | None = None
+) -> list[str]:
+    """Scan added lines (`+...`) in production files for stub/mock escape hatches.
+
+    A production `.py` line naming an empty Rust `todo!()`/`unimplemented!()` macro is exempt only when it is proven,
+    from the full post-image source (never from the hunk alone), to be a one-line diagnostic catalog entry.
+    """
     findings: list[str] = []
     current_file: str | None = None
     in_rust_cfg_test = False
+    new_lineno: int | None = None
+    py_facts: dict[str, tuple[list[str], frozenset[int]] | None] = {}
     rust_test_attr_re = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:\w+::)*test)\s*\]")
+
+    def proven_diagnostic_entry(path: str, lineno: int | None, added: str) -> bool:
+        if worktree_path is None or lineno is None or not path.endswith(".py"):
+            return False
+        if path not in py_facts:
+            source = _read_python_source(worktree_path, head_sha, path)
+            py_facts[path] = None if source is None else _python_source_facts(source)
+        facts = py_facts[path]
+        if facts is None or not 1 <= lineno <= len(facts[0]) or facts[0][lineno - 1] != added:
+            return False
+        return lineno in facts[1] and _is_python_macro_diagnostic_entry(added)
 
     for raw_line in unified_diff.splitlines():
         if raw_line.startswith("+++ b/"):
             current_file = raw_line[6:].strip()
             in_rust_cfg_test = False
+            new_lineno = None
             continue
         if not current_file or is_test_or_doc_path(current_file):
             continue
         is_rust = current_file.endswith((".rs", ".rs.txt"))
         if raw_line.startswith("@@"):
             in_rust_cfg_test = is_rust and ("#[cfg(test)]" in raw_line or "mod tests" in raw_line)
+            hunk = _HUNK_HEADER_RE.match(raw_line)
+            new_lineno = int(hunk.group(1)) if hunk else None
             continue
+        lineno = new_lineno
+        if new_lineno is not None and raw_line[:1] in ("+", " "):
+            new_lineno += 1
         if not raw_line.startswith("+") or raw_line.startswith("+++"):
             continue
         added = raw_line[1:]
@@ -196,9 +324,16 @@ def scan_diff_for_production_stubs(unified_diff: str) -> list[str]:
         else:
             if stripped.startswith(("//", "#", '"""', "'''")):
                 continue
+        exempt: bool | None = None
         for label, pattern in _STUB_PATTERNS:
-            if pattern.search(added):
-                findings.append(f"{current_file}: {label} in added line `{stripped[:100]}`")
+            if not pattern.search(added):
+                continue
+            if label in _PY_DIAGNOSTIC_EXEMPT_LABELS:
+                if exempt is None:
+                    exempt = proven_diagnostic_entry(current_file, lineno, added)
+                if exempt:
+                    continue
+            findings.append(f"{current_file}: {label} in added line `{stripped[:100]}`")
     return findings
 
 
@@ -1473,7 +1608,7 @@ def review_completed_run(
         )
 
     # Layer 2: Static production stub/mock check
-    stub_hits = scan_diff_for_production_stubs(unified_diff)
+    stub_hits = scan_diff_for_production_stubs(unified_diff, worktree_path=worktree_path, head_sha=head_sha)
     t_check = time.time()
     store.record_phase_span(
         run_id=run_id,
