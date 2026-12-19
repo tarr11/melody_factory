@@ -644,6 +644,10 @@ def build_steward_prompt(
             f"disk_free_gib={hs.get('disk_free_gib')} sources={hs.get('config_sources')}"
         )
 
+    from .repair_history import build_repair_history_context
+
+    repair_history = ("(fleet incident: no single item's repair history)" if row.item == "_fleet"
+                      else build_repair_history_context(config.repo_root, store, row))
     prompt = render_prompt(
         "steward",
         incident_kind=incident.kind,
@@ -663,6 +667,7 @@ def build_steward_prompt(
         chair_summary=chair_summary or "(none)",
         wlog_tail=wlog_tail or "(empty)",
         fleet_telemetry="\n".join(fleet_lines) if fleet_lines else "(no host samples)",
+        repair_history=repair_history,
     )
     proxy_context = format_proxy_decisions_context(store.effective_proxy_decisions(row.item))
     return f"{prompt}\n{proxy_context}" if proxy_context else prompt

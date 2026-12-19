@@ -561,6 +561,9 @@ def run_retrospective_for_run(
     if dp:
         evidence_bits.append(f"Development plan: state={dp['state']} err={(dp['error'] or '')[:300]}")
     evidence_bits.append(_failed_patch_context(config.repo_root, run))
+    from .repair_history import build_repair_history_context
+
+    evidence_bits.append(build_repair_history_context(config.repo_root, store, row))
     evidence_text = "\n".join(evidence_bits)
 
     from .retrospective_split import split_depth
@@ -574,18 +577,24 @@ def run_retrospective_for_run(
     )
     if first_item_occurrence_allows_fix:
         recurrence_rule_text = (
-            "Check the prior retrospectives below. On the first occurrence of a `pattern_key` for THIS item "
+            "Check the prior retrospectives below. The ratchet counts concluded retrospectives with the same "
+            "`pattern_key` across the fleet. On the first occurrence of a `pattern_key` for THIS item "
             f"(round={run_round}, split_depth={current_split_depth}/{max_split_depth}), `item_fix` IS permitted "
-            "when the reviewer cited concrete code/test defects. If the same `pattern_key` has already recurred "
-            "on this item (or `>= 2` times without a first-occurrence exception), `item_fix` is forbidden — escalate "
+            "when the reviewer cited concrete code/test defects. Once that `pattern_key` already has a concluded "
+            "retrospective on this item AND has occurred `>= 2` times fleet-wide, `item_fix` is forbidden — escalate "
             "to `split_item`, `factory_or_harness_fix`, or `spec_conflict`."
         )
     else:
         recurrence_rule_text = (
             "Check the prior retrospectives below. If the same `pattern_key` has already occurred `>= 2` times "
-            "(`recurrence_count >= 2`), you are mechanically forbidden from choosing `item_fix` — you MUST escalate "
-            "to `split_item`, `factory_or_harness_fix`, or `spec_conflict`."
+            "fleet-wide in concluded retrospectives, you are mechanically forbidden from choosing `item_fix` — "
+            "you MUST escalate to `split_item`, `factory_or_harness_fix`, or `spec_conflict`."
         )
+    recurrence_rule_text += (
+        " `pattern_key` names the reusable failure diagnosis only. Track the originating acceptance obligation "
+        "separately, through the parent acceptance text and the Chair ruling and finding references in the "
+        "Repair History: different pattern keys can serve the same unmet obligation."
+    )
 
     prompt = render_prompt(
         "retrospective_facilitator",

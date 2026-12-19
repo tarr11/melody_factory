@@ -314,6 +314,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "chair_summary": "(none)",
             "wlog_tail": "(empty)",
             "fleet_telemetry": "(healthy)",
+            "repair_history": "## Repair History for demo",
             "source_role": "chair",
             "question": "Which default?",
             "recommendation": "Option A",

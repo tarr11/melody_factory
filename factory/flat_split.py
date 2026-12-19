@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from .development_plans import obj
+from .repair_history import RECONSIDERATION_QUESTION, build_repair_history_context
 from .reviewed_handoffs import digest
 from .reviewer import (
     LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES, _invoke_one_cli_reviewer,
@@ -28,6 +29,18 @@ from .split_review_cargo import (
 )
 from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks, round_cap_park
 from .usage import unwrap_cli_output_and_usage
+
+
+_IMPORT_CYCLE_RE = re.compile(
+    r"(?i)\b(?:(?:dependency|import|module|crate|package)[- ]cycles?|cyclic (?:dependenc|import)\w*"
+    r"|circular (?:dependenc|import)\w*|opaque[- ]ids?|import[- ]edges?|forbidden (?:production )?imports?"
+    r"|production imports?)\b"
+)
+
+
+def involves_import_cycle(text: str) -> bool:
+    """Whether the evidence names a dependency cycle, opaque-ID cut or forbidden import edge to repair."""
+    return bool(_IMPORT_CYCLE_RE.search(text or ""))
 
 
 def _row(store, sql, value):
@@ -1248,6 +1261,10 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
         raise ValueError(error)
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", ruling_id)
     event = _row(store, "SELECT detail FROM inbox_events WHERE id=?", event_id)
+    rejection = _row(store, "SELECT notes FROM reviews WHERE id=?", review_id)
+    # Cycle-breaking checkpoints apply only when the pinned evidence identifies an import cycle.
+    import_cycle = involves_import_cycle("\n".join(
+        (event["detail"] or "", ruling["upheld_json"] or "", rejection["notes"] or "", guidance or "")))
     source = (
         f"Pinned evidence: {json.dumps(pins)}\n"
         f"Inbox direction: {event['detail']}\nChair findings in order (one-based): {ruling['upheld_json']}\n"
@@ -1272,6 +1289,12 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
             f"Untouched spec of the held plan target:\n{owner.spec_text}\n"
             + _revision_context(store, owner.item, item)
         )
+    retired = (_retired_since(_installed_plan(store, installed["target"]), _patch_revisions(store, installed["target"]))
+               if installed else None)
+
+    def redact(text):
+        return _scrub(text, retired)
+
     config.effective_runs_dir.mkdir(parents=True, exist_ok=True)
     approved_payload = None
     approved_review = None
@@ -1371,6 +1394,11 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. "
                         )
                         draft_prompt = footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
+                        draft_prompt += (
+                            "\n" + build_repair_history_context(repo, store, store.get_item(item), redact=redact)
+                            + "Preserve the rejected commits as recovery evidence without inheriting their architecture. "
+                            "Before partitioning, answer: " + RECONSIDERATION_QUESTION + "\n"
+                        )
                         if installed:
                             draft_prompt += (
                                 "Revise the existing patch in place as one buildable candidate. Preserve its sealed spec, "
@@ -1393,12 +1421,18 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 + "\n".join(f"{kind}: {criteria}" for kind, criteria in _PATCH_SCOPES.items()) + "\n"
                             )
                         else:
-                            draft_prompt += (
-                                output_format + "Start with the prerequisite change "
+                            draft_prompt += output_format + (
+                                "Start with the prerequisite change "
                                 "that breaks the dependency cycle identified by the inbox and ruling. When the cycle comes "
                                 "from shared identity types, put the opaque IDs in the first patch. Assign each forbidden "
                                 "production import edge to a checkpoint and explain the migration or compatibility path "
-                                "for changed interfaces. Cover the sealed specs and every upheld review/Chair finding across the series. "
+                                "for changed interfaces. "
+                                if import_cycle else
+                                "Order the patches as clean, independently verifiable checkpoints that together deliver "
+                                "the sealed specs and upheld findings, and explain the migration or compatibility path "
+                                "for changed interfaces. "
+                            ) + (
+                                "Cover the sealed specs and every upheld review/Chair finding across the series. "
                                 "Measure file moves using `git diff --no-renames`. Each patch has item, title, "
                                 "spec_text (Acceptance Spec), findings (one-based indices), and scope with changed_paths, "
                                 "owners, callers, tests and estimated_diff_chars. Include both paths of renamed files. "
@@ -1409,8 +1443,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 "without depending on a later checkpoint. Preserve the pins, recovery SHA, serial prerequisites and downstream holds. "
                                 f"At {LARGE_REVIEW_FLAG_FILES} distinct paths or {LARGE_REVIEW_FLAG_CHARS:,} predecessor-relative "
                                 "raw diff characters, include scope.split_recommendation explaining a buildable cut or why edits "
-                                "belong together. These inclusive thresholds are advisory. The specs must name the production import edges "
-                                "they own, how to verify each checkpoint and how they preserve the seals and unrelated behavior. final_tests "
+                                "belong together. These inclusive thresholds are advisory. The specs must name "
+                                + ("the production import edges they own, " if import_cycle else "")
+                                + "how to verify each checkpoint and how they preserve the seals and unrelated behavior. final_tests "
                                 "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
                             )
                         if redraft:
@@ -1478,9 +1513,13 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                     review_prompt = (
                         "Independently verify this exact plan against the sealed specs, source, and Chair findings. "
                         "Verify coherent, ordered, independently verifiable checkpoints against their landed predecessors, "
-                        "with no circular dependencies or reliance on a later patch. Check that the first patch breaks the "
-                        "identified cycle with opaque IDs when required, and that each forbidden production import edge has "
-                        "an assigned checkpoint. Verify coverage of the parent spec and every upheld review/Chair finding "
+                        "with no circular dependencies or reliance on a later patch. "
+                        + ("Check that the first patch breaks the identified cycle with opaque IDs when required, and "
+                           "that each forbidden production import edge has an assigned checkpoint. "
+                           if import_cycle else
+                           "Check that the patches deliver clean, independently verifiable checkpoints covering the "
+                           "sealed specs and upheld findings. ")
+                        + "Verify coverage of the parent spec and every upheld review/Chair finding "
                         "across the series, the exact final tests, and intact pins, recovery SHA, serial prerequisites and downstream holds. "
                         "The path list describes each checkpoint's primary ownership cut. Do not reject solely because an "
                         "incidental caller file, constructor call site or exact test-harness path is absent from the JSON path "

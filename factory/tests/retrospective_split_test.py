@@ -32,7 +32,7 @@ from factory.flat_split import (
     _active_flat_patch_rows, _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision,
     _installed_patch_pins, _normalize_draft_acceptance, _patch_choices, _pins, _plan_choices, _record_revision,
     _redraft_key, _scope_receipt, completion_context, completion_requirements, duty_route_context, install_slices,
-    list_revisions, patch_context, route, seals_current, validate_install,
+    involves_import_cycle, list_revisions, patch_context, route, seals_current, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
 from factory.multipart_recovery import due_recovery, recover_multipart_review
@@ -364,6 +364,66 @@ class RetrospectiveSplitTests(unittest.TestCase):
         cap_event = self.store.add_inbox_event(category="needs_you", item=patch_item, summary="Round cap reached",
                                               detail="Prior opportunity to assess progress timed out.")
         return patch_item, successor, legacy, old_ruling, cap_event, head, worktree, parts, findings
+
+    def flat_plan_prompts(self, *, import_cycle):
+        children, base, _, event_id, review_id, ruling_id = self.prepare_flat_replacement()
+        if not import_cycle:
+            self.store._conn.execute("UPDATE chair_rulings SET upheld_json=? WHERE id=?", (json.dumps(
+                [{"finding": "Lint findings lose their source spans."},
+                 {"finding": "The report type is not public."}]), ruling_id))
+            self.store._conn.execute("UPDATE reviews SET notes='Spans drift in the Python linter.' WHERE id=?",
+                                     (review_id,))
+            self.store._conn.execute("UPDATE inbox_events SET detail=? WHERE id=?",
+                                     (f"Replace {children[1]} with independently reviewed patches.", event_id))
+            self.store._conn.commit()
+        patches = [dict(self.proposed_slice(item, 2, 450_000), findings=[i])
+                   for i, item in enumerate(("lint-spans", "lint-report"), 1)]
+        for part in patches:
+            part["scope"]["split_recommendation"] = "The engine and its callers change together."
+        prompts = {}
+
+        def plan(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            prompts[kwargs["suffix"]] = prompt
+            reply = ({"patches": patches, "final_tests": [{"package": "compiler", "harness": "lib", "name": "a::b"}]}
+                     if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Verified checkpoints.",
+                      "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=plan):
+            # Oversized but justified patches are installed: the history adds no size cap.
+            self.assertEqual(route(self.dispatcher, children[1], event_id, review_id, ruling_id, quotas=self.quotas),
+                             ["lint-spans", "lint-report"])
+        return prompts["_draft"], prompts["_review"]
+
+    CYCLE_DRAFT = ("breaks the dependency cycle", "put the opaque IDs in the first patch",
+                   "Assign each forbidden production import edge", "the production import edges they own")
+    CYCLE_REVIEW = ("breaks the identified cycle with opaque IDs", "each forbidden production import edge has an assigned")
+
+    def test_flat_plan_prompts_require_cycle_checkpoints_only_for_import_cycles(self):
+        self.assertTrue(involves_import_cycle("Separate opaque IDs from refs."))
+        self.assertTrue(involves_import_cycle("A circular import between closure and compiler."))
+        self.assertFalse(involves_import_cycle("Lint findings lose spans; lifecycle hooks recycle buffers."))
+        draft, review = self.flat_plan_prompts(import_cycle=True)
+        for clause in self.CYCLE_DRAFT:
+            self.assertIn(clause, draft)
+        for clause in self.CYCLE_REVIEW:
+            self.assertIn(clause, review)
+        self.assertIn("## Repair History for", draft)
+        self.assertIn("Does the remaining failure demonstrate an implementation defect", draft)
+        self.assertIn("without inheriting their architecture", draft)
+
+    def test_flat_plan_prompts_omit_cycle_checkpoints_for_non_cycle_repairs(self):
+        draft, review = self.flat_plan_prompts(import_cycle=False)
+        for clause in (*self.CYCLE_DRAFT, *self.CYCLE_REVIEW):
+            self.assertNotIn(clause, draft)
+            self.assertNotIn(clause, review)
+        self.assertIn("clean, independently verifiable checkpoints that together deliver the sealed specs", draft)
+        self.assertIn("Check that the patches deliver clean, independently verifiable checkpoints covering the "
+                      "sealed specs and upheld findings.", review)
+        self.assertIn("Does the remaining failure demonstrate an implementation defect", draft)
+        self.assertIn("Lint findings lose their source spans.", draft)
 
     def test_terminal_multipart_recovery_resumes_timeout_and_authorizes_only_reviewed_flat_revision(self):
         item, _, source, old_ruling, cap_event, _, _, parts, historical = self.terminal_multipart_patch()

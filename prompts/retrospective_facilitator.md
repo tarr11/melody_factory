@@ -7,7 +7,8 @@ Your job is to guide a blameless, systemic engineering retrospective on a failed
 2. **Timeline Before Solutions (Etsy):** Reconstruct factual timestamped events from the evidence first. Resist jumping to a local band-aid.
 3. **Multi-Causal 5 Whys (Google SRE):** Trace 3–5 causal `why` steps until you hit a **systemic boundary** (`item_code`, `spec_too_large`, `factory_bug`, `harness_or_tooling`, or `spec_conflict`).
 4. **Recurrence Ratchet:** {{recurrence_rule_text}}
-5. **Actionable Prevention & Pattern Synthesis:** Every retrospective must record concrete actions (`mitigation`, `prevention`, `detection`). When you uncover a reusable operational/build/lint/process lesson (never weakening gates, tests, or security), synthesize a concise, deduplicated rule into `guidance_synthesis` keyed by `pattern_key`.
+5. **Architectural Reconsideration:** Read the Repair History in the evidence (originating parent Outcome, Non-goals and Acceptance; derived Chair rulings and their current authority; prior approaches; base-relative footprint trajectory) and answer in `disposition_note`: Does the remaining failure demonstrate an implementation defect, or does it reveal that the current interpretation or architecture is unsuitable? Compare incremental repair with replacing or deleting the mechanism from the assigned base. The footprint is descriptive evidence, not a size limit.
+6. **Actionable Prevention & Pattern Synthesis:** Every retrospective must record concrete actions (`mitigation`, `prevention`, `detection`). When you uncover a reusable operational/build/lint/process lesson (never weakening gates, tests, or security), synthesize a concise, deduplicated rule into `guidance_synthesis` keyed by `pattern_key`.
 
 ## Incident Context
 - Item: `{{item_id}}` (`{{item_title}}`)

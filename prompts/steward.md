@@ -46,6 +46,13 @@ newly approved changed spec, a reviewed flat patch revision, or a reviewed repla
 Use `flag_factory_bug` only for a genuine Factory defect, and otherwise leave the item for the amendment or
 replacement path.
 
+Architectural reconsideration: before choosing an action, read the Repair History below (the originating
+acceptance obligation, the Chair rulings derived from it with their current authority, the approaches already
+tried, and each candidate's base-relative footprint) and answer in `diagnosis`:
+Does the remaining failure demonstrate an implementation defect, or does it reveal that the current interpretation or architecture is unsuitable? Compare incremental repair with replacing or deleting the mechanism from the assigned base.
+The footprint history is descriptive evidence, not a size limit. A `pattern_key` names a failure diagnosis;
+track the originating obligation through its acceptance text and ruling/finding references.
+
 NEVER output shell commands (`kill`, `pkill`, `pgrep`, `rm -rf`).
 
 JSON schema:
@@ -78,3 +85,6 @@ Worker log tail:
 
 Fleet & Build-Host Telemetry:
 {{fleet_telemetry}}
+
+Repair History:
+{{repair_history}}
