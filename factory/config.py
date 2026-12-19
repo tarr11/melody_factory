@@ -78,6 +78,7 @@ class FactoryConfig:
     usage_history_tsv: Path | None = None
     deferred_failed_file: Path | None = None
     deferred_check_cmd: tuple[str, ...] = ()
+    rust_stub_analyzer_cmd: tuple[str, ...] = ()
     backoff_ladder: tuple[int, ...] = BACKOFF_LADDER
     max_rounds_off_milestone: int = 4
     diagnosis_pause_failures: int = 2
@@ -373,6 +374,9 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
     raw_def_cmd = data.get("deferred_check_cmd", [])
     if not isinstance(raw_def_cmd, list) or any(not isinstance(x, str) or not x for x in raw_def_cmd):
         raise ValueError("deferred_check_cmd must be a list of non-empty strings")
+    raw_rust_cmd = data.get("rust_stub_analyzer_cmd", [])
+    if not isinstance(raw_rust_cmd, (list, tuple)) or any(not isinstance(x, str) or not x for x in raw_rust_cmd):
+        raise ValueError("rust_stub_analyzer_cmd must be a list of non-empty strings")
 
     model_cards = _parse_model_cards(data.get("model_cards"))
     # Treat legacy pins as restrictions until the host configuration is migrated.
@@ -421,6 +425,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
         usage_history_tsv=resolve_optional_path("usage_history_tsv"),
         deferred_failed_file=resolve_optional_path("deferred_failed_file"),
         deferred_check_cmd=tuple(raw_def_cmd),
+        rust_stub_analyzer_cmd=tuple(raw_rust_cmd),
         backoff_ladder=ladder,
         max_rounds_off_milestone=int(data.get("max_rounds_off_milestone", 4)),
         diagnosis_pause_failures=int(data.get("diagnosis_pause_failures", 2)),

@@ -167,6 +167,10 @@ def is_test_or_doc_path(path: str) -> bool:
 
 
 _PY_DIAGNOSTIC_EXEMPT_LABELS = frozenset({"production todo!() macro", "production unimplemented!() macro"})
+_RUST_MACRO_LABELS = _PY_DIAGNOSTIC_EXEMPT_LABELS
+_RUST_MACRO_MARKER_RE = re.compile(r"\b(?:todo|unimplemented)\s*!")
+_RUST_NATIVE_KINDS = frozenset({"todo", "unimplemented"})
+_NON_LF_BREAK_RE = re.compile("[\r\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")  # str.splitlines() breaks, which rustc/syn do not share
 _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _DIAG_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]*")
 _DIAG_FORBIDDEN_MSG_PARTS = ("::", ";", "{", "}", "[", "]", "->", "=>", "=", "//", "/*", "*/")
@@ -246,7 +250,7 @@ def _python_source_facts(source: str) -> tuple[list[str], frozenset[int]] | None
     return source.split("\n"), frozenset(entries - multiline)
 
 
-def _read_python_source(worktree_path: Path, head_sha: str | None, rel_path: str) -> str | None:
+def _read_candidate_source(worktree_path: Path, head_sha: str | None, rel_path: str) -> str | None:
     """Full post-image text of `rel_path`: the committed blob at `head_sha`, else a file confined to the worktree."""
     try:
         if head_sha:
@@ -266,10 +270,89 @@ def _read_python_source(worktree_path: Path, head_sha: str | None, rel_path: str
         return None
 
 
+def _native_entry_findings(entry: Any) -> tuple[list[dict[str, Any]], str]:
+    """The analyzer's findings for one path when its entry is well formed and `ok`, else `([], failure reason)`."""
+    if not (isinstance(entry, dict) and entry.get("ok") is True and isinstance(entry.get("findings"), list)):
+        error = entry.get("error") if isinstance(entry, dict) else None
+        return [], f"reported error: {str(error)[:200]}" if error else "returned a malformed entry"
+    if not all(
+        isinstance(f, dict) and type(f.get("line")) is int and f["line"] >= 1
+        and isinstance(f.get("kind"), str) and f["kind"] in _RUST_NATIVE_KINDS
+        for f in entry["findings"]
+    ):
+        return [], "returned a malformed finding"
+    return entry["findings"], ""
+
+
+def _native_rust_macro_findings(
+    cmd: tuple[str, ...],
+    worktree_path: Path,
+    head_sha: str | None,
+    pending: dict[str, list[tuple[int, str]]],
+    deferred: dict[str, list[str]],
+) -> list[str]:
+    """Ask the configured native Rust analyzer which `todo!`/`unimplemented!` macros sit on added lines (fail closed).
+
+    Stdin is `{"files": [{"path", "source"}]}`; the answer is `{"files": {path: {"ok": true, "findings": [{"line", "kind"}]}}}`
+    with 1-based lines in that exact source. A path's deferred regex hits are dropped only on a verified, well-formed answer.
+    """
+    findings: list[str] = []
+    verified: dict[str, str] = {}
+    for path, added_lines in pending.items():
+        source = _read_candidate_source(worktree_path, head_sha, path)
+        if source is None:
+            reason = "could not read candidate source"
+        elif _NON_LF_BREAK_RE.search(source):
+            reason = "refused source with non-LF line breaks"
+        else:
+            lines = source[:-1].split("\n") if source.endswith("\n") else source.split("\n")
+            if all(1 <= n <= len(lines) and lines[n - 1] == text for n, text in added_lines):
+                verified[path] = source
+                continue
+            reason = "could not align added lines with candidate source"
+        findings.append(f"{path}: native rust stub analyzer {reason}")
+        findings.extend(deferred.get(path, []))
+    if not verified:
+        return findings
+    failure, files_map = "", None
+    try:
+        run = subprocess.run(
+            list(cmd), input=json.dumps({"files": [{"path": p, "source": src} for p, src in verified.items()]}),
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        if run.returncode != 0:
+            failure = f"exited with status {run.returncode}"
+        else:
+            root = json.loads(run.stdout)
+            files_map = root.get("files") if isinstance(root, dict) else None
+            failure = "" if isinstance(files_map, dict) else "returned a malformed result"
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        failure = f"failed ({type(exc).__name__})"
+    for path in verified:
+        items, reason = ([], failure) if failure else _native_entry_findings(files_map.get(path))
+        if reason:
+            findings.append(f"{path}: native rust stub analyzer {reason}")
+            findings.extend(deferred.get(path, []))
+            continue
+        added_text = dict(pending[path])
+        findings.extend(
+            f"{path}:{line}: production {kind}!() macro in added line `{added_text[line].strip()[:100]}`"
+            for line, kind in sorted({(f["line"], f["kind"]) for f in items if f["line"] in added_text})
+        )
+    return findings
+
+
 def scan_diff_for_production_stubs(
-    unified_diff: str, *, worktree_path: Path | None = None, head_sha: str | None = None
+    unified_diff: str,
+    *,
+    worktree_path: Path | None = None,
+    head_sha: str | None = None,
+    rust_stub_analyzer_cmd: tuple[str, ...] = (),
 ) -> list[str]:
     """Scan added lines (`+...`) in production files for stub/mock escape hatches.
+
+    With `rust_stub_analyzer_cmd` and a `worktree_path`, production `.rs` macro hits are decided by that native analyzer
+    over the full candidate source (it alone knows `#[cfg(test)]`/`#[test]` scope) and fail closed; no Rust is parsed here.
 
     A production `.py` line naming an empty Rust `todo!()`/`unimplemented!()` macro is exempt only when it is proven,
     from the full post-image source (never from the hunk alone), to be a one-line diagnostic catalog entry.
@@ -279,13 +362,17 @@ def scan_diff_for_production_stubs(
     in_rust_cfg_test = False
     new_lineno: int | None = None
     py_facts: dict[str, tuple[list[str], frozenset[int]] | None] = {}
+    use_native = bool(rust_stub_analyzer_cmd) and worktree_path is not None
+    rs_added: dict[str, list[tuple[int, str]]] = {}
+    rs_marked: set[str] = set()
+    rs_deferred: dict[str, list[str]] = {}
     rust_test_attr_re = re.compile(r"#\s*\[\s*(?:cfg\s*\(\s*test\s*\)|(?:\w+::)*test)\s*\]")
 
     def proven_diagnostic_entry(path: str, lineno: int | None, added: str) -> bool:
         if worktree_path is None or lineno is None or not path.endswith(".py"):
             return False
         if path not in py_facts:
-            source = _read_python_source(worktree_path, head_sha, path)
+            source = _read_candidate_source(worktree_path, head_sha, path)
             py_facts[path] = None if source is None else _python_source_facts(source)
         facts = py_facts[path]
         if facts is None or not 1 <= lineno <= len(facts[0]) or facts[0][lineno - 1] != added:
@@ -301,8 +388,9 @@ def scan_diff_for_production_stubs(
         if not current_file or is_test_or_doc_path(current_file):
             continue
         is_rust = current_file.endswith((".rs", ".rs.txt"))
+        native_rs = use_native and current_file.endswith(".rs")
         if raw_line.startswith("@@"):
-            in_rust_cfg_test = is_rust and ("#[cfg(test)]" in raw_line or "mod tests" in raw_line)
+            in_rust_cfg_test = is_rust and not native_rs and ("#[cfg(test)]" in raw_line or "mod tests" in raw_line)
             hunk = _HUNK_HEADER_RE.match(raw_line)
             new_lineno = int(hunk.group(1)) if hunk else None
             continue
@@ -313,10 +401,14 @@ def scan_diff_for_production_stubs(
             continue
         added = raw_line[1:]
         stripped = added.strip()
+        if native_rs:  # before the `//` skip: `/*` ... `// */ todo!();` is real code
+            rs_added.setdefault(current_file, []).append((lineno or 0, added))
+            if _RUST_MACRO_MARKER_RE.search(added):
+                rs_marked.add(current_file)
         if is_rust:
             if stripped.startswith("//"):
                 continue
-            if rust_test_attr_re.search(stripped):
+            if not native_rs and rust_test_attr_re.search(stripped):
                 in_rust_cfg_test = True
                 continue
             if in_rust_cfg_test:
@@ -333,7 +425,16 @@ def scan_diff_for_production_stubs(
                     exempt = proven_diagnostic_entry(current_file, lineno, added)
                 if exempt:
                     continue
-            findings.append(f"{current_file}: {label} in added line `{stripped[:100]}`")
+            hit = f"{current_file}: {label} in added line `{stripped[:100]}`"
+            if native_rs and label in _RUST_MACRO_LABELS:
+                rs_deferred.setdefault(current_file, []).append(hit)
+            else:
+                findings.append(hit)
+    if rs_marked and worktree_path is not None:
+        pending = {path: rs_added[path] for path in rs_added if path in rs_marked}
+        findings.extend(
+            _native_rust_macro_findings(rust_stub_analyzer_cmd, worktree_path, head_sha, pending, rs_deferred)
+        )
     return findings
 
 
@@ -1608,7 +1709,12 @@ def review_completed_run(
         )
 
     # Layer 2: Static production stub/mock check
-    stub_hits = scan_diff_for_production_stubs(unified_diff, worktree_path=worktree_path, head_sha=head_sha)
+    stub_hits = scan_diff_for_production_stubs(
+        unified_diff,
+        worktree_path=worktree_path,
+        head_sha=head_sha,
+        rust_stub_analyzer_cmd=config.rust_stub_analyzer_cmd,
+    )
     t_check = time.time()
     store.record_phase_span(
         run_id=run_id,

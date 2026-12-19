@@ -19,7 +19,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from factory.bandit import PoolQuotaSnapshot
-from factory.config import FactoryConfig, PoolConfig
+from factory.config import FactoryConfig, PoolConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.reviewer import (
     _is_python_macro_diagnostic_entry,
@@ -53,6 +53,25 @@ def _python_spec_text(item: str = "factory-job-01") -> str:
             "# Verified via python3 -m unittest",
         ]
     )
+
+
+def _fake_rust_analyzer(root: Path, response: object, *, raw: str | None = None, code: int = 0) -> tuple[str, ...]:
+    """Script speaking the `rust_stub_analyzer_cmd` stdin/stdout JSON contract (no Rust toolchain); logs each request."""
+    script = root / "analyzer.py"
+    script.write_text(
+        "import json, sys\n"
+        f"open({str(root / 'calls.jsonl')!r}, 'a').write(json.dumps(json.load(sys.stdin)) + '\\n')\n"
+        f"sys.stdout.write({json.dumps(response) if raw is None else raw!r})\n"
+        f"sys.exit({code})\n"
+    )
+    return (sys.executable, str(script))
+
+
+def _rs_diff(path: str, source: str, added: set[int], first: int = 1) -> str:
+    """Whole-file hunk (header names a fn, never `#[cfg(test)]`); `added` holds the 1-based `+` lines, the rest is context."""
+    lines = source[:-1].split("\n") if source.endswith("\n") else source.split("\n")
+    body = "".join(("+" if n in added else " ") + text + "\n" for n, text in enumerate(lines, 1))
+    return f"diff --git a/{path} b/{path}\n+++ b/{path}\n@@ -1,0 +{first},{len(lines)} @@ fn helper()\n{body}"
 
 
 def _init_git_repo_with_origin(root: Path) -> tuple[Path, Path, str]:
@@ -698,6 +717,119 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+    def test_native_rust_stub_analyzer_decides_rust_macros_and_fails_closed(self) -> None:
+        path = "src/lib.rs"
+        clean = {"files": {path: {"ok": True, "findings": []}}}
+
+        def answer(*findings: dict[str, object]) -> dict[str, object]:
+            return {"files": {path: {"ok": True, "findings": list(findings)}}}
+
+        def scan(source, added, response=None, *, first=1, write=True, tree=True, cmd=None, **fake):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                if write:
+                    (root / "src").mkdir()
+                    (root / path).write_bytes(source.encode())
+                argv = cmd or _fake_rust_analyzer(root, response, **fake)
+                hits = scan_diff_for_production_stubs(
+                    _rs_diff(path, source, added, first), worktree_path=root if tree else None, rust_stub_analyzer_cmd=argv
+                )
+                log = root / "calls.jsonl"
+                return hits, [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+        prod = "pub fn prod() {\n    todo!()\n}\n"
+        # 1. A test-module edit under a hunk header that does not name #[cfg(test)]: heuristic flags it, the analyzer clears it.
+        in_tests = "pub fn real() {}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        todo!();\n    }\n}\n"
+        self.assertEqual(len(scan(in_tests, {6}, clean, tree=False)[0]), 1)
+        hits, calls = scan(in_tests, {6}, clean)
+        self.assertEqual((hits, len(calls)), ([], 1))
+        self.assertEqual(calls[0]["files"][0], {"path": path, "source": in_tests})
+        # 2. A production macro on an added line is flagged once; findings on context lines are ignored.
+        pre_existing = "pub fn old() { todo!() }\n" + prod
+        hits, _ = scan(pre_existing, {2, 3, 4}, answer({"line": 1, "kind": "todo"}, {"line": 3, "kind": "todo", "text": "todo!()"}))
+        self.assertEqual(hits, [f"{path}:3: production todo!() macro in added line `todo!()`"])
+        # Two files, one batched call.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            for name in ("lib", "other"):
+                (root / f"src/{name}.rs").write_text(prod)
+            both = {f"src/{n}.rs": {"ok": True, "findings": [{"line": 2, "kind": "unimplemented"}] if n == "other" else []} for n in ("lib", "other")}
+            diff = _rs_diff("src/lib.rs", prod, {1, 2, 3}) + _rs_diff("src/other.rs", prod, {1, 2, 3})
+            hits = scan_diff_for_production_stubs(diff, worktree_path=root, rust_stub_analyzer_cmd=_fake_rust_analyzer(root, {"files": both}))
+            self.assertEqual(hits, ["src/other.rs:2: production unimplemented!() macro in added line `todo!()`"])
+            self.assertEqual([[f["path"] for f in c["files"]] for c in map(json.loads, (root / "calls.jsonl").read_text().splitlines())], [["src/lib.rs", "src/other.rs"]])
+        # 3. `/*` then `// */ code`: the `//` line is real code, so the analyzer must still see it.
+        block = "/*\n// */ pub fn prod() { todo!(); }\n"
+        self.assertEqual(scan(block, {1, 2}, clean, tree=False)[0], [])
+        hits, calls = scan(block, {1, 2}, answer({"line": 2, "kind": "todo"}))
+        self.assertEqual((hits, len(calls)), ([f"{path}:2: production todo!() macro in added line `// */ pub fn prod() {{ todo!(); }}`"], 1))
+        spaced = "pub fn prod() {\n    todo !()\n}\n"
+        self.assertEqual(len(scan(spaced, {1, 2, 3}, answer({"line": 2, "kind": "todo"}))[0]), 1)
+        # 4. Non-macro patterns never defer to the analyzer.
+        runner = 'pub fn prod() {\n    let p = "/bin/' + 'true";\n    let s = "todo!()";\n}\n'
+        hits, _ = scan(runner, {1, 2, 3, 4}, clean)
+        self.assertEqual(len(hits), 1)
+        self.assertIn("stub /bin/true or /bin/false runner command", hits[0])
+        # 5. Every analyzer, response, or source problem fails closed (and the analyzer is not even run for a bad source).
+        entry = lambda **kw: {"files": {path: kw}}  # noqa: E731
+        bad_line = lambda line, kind="todo": answer({"line": line, "kind": kind})  # noqa: E731
+        cases = [
+            ("exit code", prod, dict(response=clean, code=3)),
+            ("malformed json", prod, dict(raw="not json")),
+            ("non-dict root", prod, dict(raw="[]")),
+            ("no files map", prod, dict(raw="{}")),
+            ("path missing", prod, dict(response={"files": {}})),
+            ("parse error", prod, dict(response=entry(ok=False, error="parse error: boom"))),
+            ("ok not true", prod, dict(response=entry(ok=1, findings=[]))),
+            ("findings not list", prod, dict(response=entry(ok=True, findings={}))),
+            ("non-dict finding", prod, dict(response=answer(1))),
+            ("string line", prod, dict(response=bad_line("2"))),
+            ("bool line", prod, dict(response=bad_line(True))),
+            ("zero line", prod, dict(response=bad_line(0))),
+            ("negative line", prod, dict(response=bad_line(-1))),
+            ("unknown kind", prod, dict(response=bad_line(2, "panic"))),
+            ("unhashable kind", prod, dict(response=bad_line(2, []))),
+            ("unrunnable command", prod, dict(response=clean, cmd=("/nonexistent/rust-stub-analyzer",))),
+            ("missing candidate", prod, dict(response=clean, write=False, calls=0)),
+            ("shifted hunk", prod, dict(response=clean, first=2, added={1, 2}, calls=0)),
+            ("hunk past end of file", prod, dict(response=clean, first=3, added={2, 3}, calls=0)),
+            ("unparseable hunk header", prod, dict(response=clean, first="x", calls=0)),
+            ("carriage return", prod.replace("\n", "\r\n"), dict(response=clean, added={2, 3}, calls=0)),
+            ("form feed", prod.replace("{\n", "{\x0c\n"), dict(response=clean, added={2, 3}, calls=0)),
+        ]
+        for name, source, kwargs in cases:
+            with self.subTest(name):
+                expected_calls, added = kwargs.pop("calls", None), kwargs.pop("added", {1, 2, 3})
+                hits, calls = scan(source, added, **kwargs)
+                self.assertTrue(any("native rust stub analyzer" in h for h in hits), hits)
+                self.assertTrue(any("production todo!() macro" in h for h in hits), hits)
+                if expected_calls is not None:
+                    self.assertEqual(len(calls), expected_calls)
+        self.assertIn("parse error: boom", scan(prod, {1, 2, 3}, entry(ok=False, error="parse error: boom"))[0][0])
+        # Without a worktree the regex scan still flags, and an empty command leaves behavior unchanged.
+        self.assertEqual(scan(prod, {1, 2, 3}, clean, tree=False)[0], [f"{path}: production todo!() macro in added line `todo!()`"])
+        self.assertEqual(scan_diff_for_production_stubs(_rs_diff(path, prod, {1, 2, 3}), worktree_path=Path("/nonexistent")), [f"{path}: production todo!() macro in added line `todo!()`"])
+
+    def test_load_config_parses_rust_stub_analyzer_cmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = {
+                "repo_root": str(root), "state_db_path": str(root / "state.db"), "pools": {"codex": {}},
+                "model_cli_ids": {"astra": "m"}, "class_routing": {"architectural_design": ["codex:astra:high"]},
+                "worker_commands": {"codex": ["codex", "-m", "{model}"]},
+            }
+
+            def load(**extra: object) -> FactoryConfig:
+                (root / "factory.json").write_text(json.dumps({**base, **extra}))
+                return load_config(root / "factory.json")
+
+            self.assertEqual(load().rust_stub_analyzer_cmd, ())
+            self.assertEqual(load(rust_stub_analyzer_cmd=["python3", "/path/to/tool.py"]).rust_stub_analyzer_cmd, ("python3", "/path/to/tool.py"))
+            for bad in ("python3", [""], ["python3", 7], {"cmd": "x"}):
+                with self.subTest(bad), self.assertRaises(ValueError):
+                    load(rust_stub_analyzer_cmd=bad)
 
     def test_reviewer_regressions_cfg_test_hunk_reset_comment_transitions_dns_rebind_and_batch_isolation(self) -> None:
         # 1. .rs.txt template classified as rust, not wildcard .txt
