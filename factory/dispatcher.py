@@ -49,6 +49,7 @@ from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
     REBASE_CONFLICT_RC,
     LandingDiskRefusal,
+    LandingEligibilityRefusal,
     build_configured_worker_command,
     build_real_merge_and_gate_fn,
     landing_capacity_blocked,
@@ -1966,6 +1967,11 @@ class Dispatcher:
         return self._toposort_ready_items(eligible)
 
     def _requeue_after_gate_failure(self, item: WorkItemRow, rc: int, *, ts: float) -> None:
+        current = self.store.get_item(item.item)
+        if current is None or (current.status, current.hold_landing, current.spec_sha256, current.head_sha) != (
+                item.status, item.hold_landing, item.spec_sha256, item.head_sha):
+            # A hold or other decision made while the gate ran outranks this refusal.
+            return
         if rc == REBASE_CONFLICT_RC:
             # Zero-penalty 3-way merge overlap: origin/master moved underneath a clean run.
             self.store.update_item_state(
@@ -2039,6 +2045,9 @@ class Dispatcher:
             gate_rc, pushed_sha, changed_paths, score_loc, rust_loc = merge_and_gate_fn(ready)
         except LandingDiskRefusal as exc:
             return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
+        except LandingEligibilityRefusal as exc:
+            # No item is penalized; the next tick selects again from current state.
+            return BatchLandOutcome(False, names, None, 1, str(exc))
         gate_wait_min = max(0.01, (time.monotonic() - t0) / 60.0)
 
         if gate_rc == 75:
@@ -2081,6 +2090,9 @@ class Dispatcher:
                         if landed_items:
                             break
                         return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
+                    except LandingEligibilityRefusal:
+                        last_rc = 1
+                        continue
                     s_wait = max(0.01, (time.monotonic() - s_t0) / 60.0)
                     if s_rc == 75:
                         last_rc = 75

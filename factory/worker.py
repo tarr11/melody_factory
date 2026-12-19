@@ -35,9 +35,12 @@ from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
 from .pool_slots import exclude_for_auth, resolve_sign_in_notice
 from .prompts import render_prompt
-from .chair import format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger
+from .chair import (
+    chair_spec_identity, format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger,
+)
 from .reviewer import (
-    ReviewOutcome, _cli_auth_failure, review_completed_run, review_waits_for_capacity, sealed_review_spec_identity,
+    ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256, review_waits_for_capacity,
+    sealed_review_spec_identity,
 )
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
@@ -766,10 +769,13 @@ def launch_claimed_role(config: FactoryConfig, config_path: Path | None, path: P
     return True
 
 
-def _pause_changed_candidate(store: FactoryStore, run: dict[str, Any], detail: str, *, now=None) -> str:
-    note = "Completed review identity or candidate changed; inspect before resuming"
+def _pause_changed_candidate(
+    store: FactoryStore, run: dict[str, Any], detail: str, *, now=None,
+    note: str = "Completed review identity or candidate changed; inspect before resuming",
+    failure_class: str = "review_candidate_changed",
+) -> str:
     store.finish_run_record(run["run_id"], status="reviewer_error", exit_code=-2,
-        failure_class="review_candidate_changed", now=now)
+        failure_class=failure_class, now=now)
     store.release_worktree_lock(run["worktree_slug"], run_id=run["run_id"])
     row = store.get_item(run["item"])
     if row is not None and row.status in {"running", "reviewing"}:
@@ -777,6 +783,37 @@ def _pause_changed_candidate(store: FactoryStore, run: dict[str, Any], detail: s
     store.add_inbox_event(category="factory_plumbing", item=run["item"], summary=note,
         detail=f"run={run['run_id']} {detail}", now=now)
     return "paused_diagnosis"
+
+
+def _unchanged_rejection(
+    store: FactoryStore, run: dict[str, Any], row: WorkItemRow, review_stage: str, diff_sha256: str | None,
+) -> dict[str, Any] | None:
+    """The unresolved Chair ruling from another run that rejected this candidate's exact patch, if any."""
+    if not diff_sha256:
+        return None
+    return store.unresolved_chair_rejection(
+        row.item, stage=review_stage, spec_sha256=chair_spec_identity(row), diff_sha256=diff_sha256,
+        exclude_run_id=str(run["run_id"]))
+
+
+def _pause_unchanged_rejected_patch(
+    store: FactoryStore, run: dict[str, Any], row: WorkItemRow, review_stage: str, diff_sha256: str | None, *, now=None,
+) -> str | None:
+    """Stop a candidate whose exact patch an unresolved Chair ruling already rejected.
+
+    The ruling and its review stay recorded for diagnosis; no new review or approval is produced, so the
+    patch cannot reach landing unless the Chair withdraws the findings or the patch changes.
+    """
+    ruling = _unchanged_rejection(store, run, row, review_stage, diff_sha256)
+    if not ruling:
+        return None
+    indices = ",".join(str(i) for i in ruling["finding_indices"])
+    return _pause_changed_candidate(
+        store, run, f"ruling={ruling['ruling_id']} ruling_run={ruling['run_id']} findings={indices}", now=now,
+        note=(f"Candidate repeats a patch Chair ruling #{ruling['ruling_id']} already rejected "
+              f"({len(ruling['upheld'])} finding(s) outstanding); repair them or submit evidence to Chair "
+              "reconsideration before resubmitting"),
+        failure_class="unchanged_rejected_patch")
 
 
 def _review_is_stale(dispatcher, claim: ReviewClaim, *, now=None) -> str | None:
@@ -1032,6 +1069,12 @@ def poll_and_advance_runs(
             est_cost_usd=w_usage.est_cost_usd, cost_reliable=w_usage.cost_reliable, now=now)
         claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
                             sealed_review_spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
+        # A successful exit does not make a restored, already-rejected patch a new candidate.
+        state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage,
+                                                review_diff_sha256(wt_path, base_sha, head_sha), now=now)
+        if state is not None:
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state})
+            continue
         if review_waits_for_capacity(cfg, store, wt_path, claim.review_stage):
             # The pinned run keeps its candidate; no reviewer starts until the floor is met.
             store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
@@ -1168,8 +1211,19 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
                 return {"run_id": run_id, "item": item_id, "state": state}
         # Parts and cost are visible during review. Verdict and Chair guidance
         # become authoritative only after the claim has been revalidated.
-        if final_chair:
-            store.record_chair_ruling(**final_chair)
+        approval = rev_opt is not None and rev_opt.approved and not rev_opt.plumbing_failure
+        with store.provisional_writes() as discard:
+            if final_chair:
+                store.record_chair_ruling(**final_chair)
+            # A ruling published since this review began, or one this Chair only partly withdrew, still binds.
+            blocked = approval and _unchanged_rejection(
+                store, run, row, claim.review_stage, rev_opt.diff_sha256) is not None
+            if blocked:
+                # A blocked approval publishes none of its Chair guidance, so partial withdrawals cannot accumulate.
+                discard()
+        if blocked:
+            state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage, rev_opt.diff_sha256, now=now)
+            return {"run_id": run_id, "item": item_id, "state": state}
         if final_review:
             store.record_review(**final_review)
         w_usage = UsageMetrics(
@@ -1514,6 +1568,10 @@ class LandingDiskRefusal(Exception):
         self.gate_exit_code = gate_exit_code
 
 
+class LandingEligibilityRefusal(Exception):
+    """An item stopped being landable during the gate, so no receipt was recorded."""
+
+
 def _report_capacity_shortfall(store: FactoryStore, path: Path, floor_gib: int, free_bytes: int) -> None:
     """Route the measured deficit to the host operator; Factory must not free unrelated data itself."""
     gib = 1024**3
@@ -1845,12 +1903,20 @@ def build_real_merge_and_gate_fn(
             text=True,
             check=True,
         ).stdout.strip()
-        store.record_landing_receipt(
+        # The gate is long: a hold, spec change or Chair ruling may have arrived since selection.
+        refusal = store.issue_landing_receipt(
             candidate_sha=cand_sha,
             tree_sha=cand_tree_sha,
             base_sha=base_sha,
-            items=[r.item for r in ready_rows],
+            approvals=[(r, reviews[r.item]["id"]) for r in ready_rows],
         )
+        if refusal is not None:
+            store.record_landing(
+                candidate_sha=cand_sha, landed_sha=None, items=[r.item for r in ready_rows], gate_exit_code=1,
+                duration_sec=time.time() - t0, step_timings=step_timings,
+                score_loc_delta=score_loc, rust_loc_delta=rust_loc,
+            )
+            raise LandingEligibilityRefusal(f"landing receipt refused: {refusal}")
         cand_hooks_dir = cand_wt / "dev" / "hooks"
         push_cmd = ["git", "-C", str(cand_wt)]
         if (cand_hooks_dir / "pre-push").is_file():

@@ -1506,6 +1506,24 @@ def build_cold_review_prompt(
     ) + attestation
 
 
+def _review_unified_diff(worktree_path: Path, base_sha: str, head_sha: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(worktree_path), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+         "--no-color", base_sha, head_sha, "--"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def review_diff_sha256(worktree_path: Path, base_sha: str, head_sha: str) -> str | None:
+    """The diff identity stored on a review row, or None when the range cannot be diffed."""
+    try:
+        return hashlib.sha256(_review_unified_diff(worktree_path, base_sha, head_sha).encode("utf-8")).hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def review_waits_for_capacity(
     config: FactoryConfig, store: FactoryStore, worktree_path: Path, review_stage: str,
 ) -> bool:
@@ -1616,14 +1634,7 @@ def review_completed_run(
         check=True,
     )
     changed_paths = tuple(p.strip() for p in names_proc.stdout.splitlines() if p.strip())
-    diff_proc = subprocess.run(
-        ["git", "-C", str(worktree_path), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
-         "--no-color", base_sha, head_sha, "--"],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    unified_diff = diff_proc.stdout
+    unified_diff = _review_unified_diff(worktree_path, base_sha, head_sha)
     diff_sha256 = hashlib.sha256(unified_diff.encode("utf-8")).hexdigest()
 
     # Re-verify SQLite spec integrity if present

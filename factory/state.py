@@ -996,7 +996,23 @@ class FactoryStore:
         ))
 
     @contextmanager
+    def provisional_writes(self):
+        """A savepoint in the caller's write transaction; calling the yielded function discards its writes."""
+        def discard() -> None:
+            self._conn.execute("ROLLBACK TO provisional_writes")
+
+        self._conn.execute("SAVEPOINT provisional_writes")
+        try:
+            yield discard
+        except BaseException:
+            discard()
+            raise
+        finally:
+            self._conn.execute("RELEASE provisional_writes")
+
+    @contextmanager
     def review_application(self):
+        """One immediate write transaction that nested store writes join instead of committing."""
         with self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             self._conn.defer_transaction_exit = True
@@ -2064,8 +2080,48 @@ class FactoryStore:
                 )
             return int(cur.lastrowid or 0)
 
+    def unresolved_chair_rejection(
+        self, item: str, *, stage: str, spec_sha256: str, diff_sha256: str, exclude_run_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Newest Chair rejection of this exact patch that still binds, else None.
+
+        A patch is its item, review stage, sealed spec and diff text; commit IDs and runs are not part of it,
+        so a restored or recommitted copy of a rejected patch matches. A ruling stops binding once explicit
+        supersessions withdraw every upheld finding (a partial withdrawal leaves the rest binding), or when
+        a landed prerequisite superseded the failed run it judged. `exclude_run_id` skips the caller's own run.
+        """
+        rows = self._conn.execute(
+            """SELECT c.id, c.run_id, c.upheld_json FROM chair_rulings c
+               WHERE c.item = ? AND c.stage = ? AND c.spec_sha256 = ? AND c.final_verdict = 'reject'
+                 AND c.upheld_json <> '[]' AND c.run_id <> ?
+                 AND EXISTS (SELECT 1 FROM reviews v WHERE v.run_id = c.run_id AND v.item = c.item
+                             AND v.stage = c.stage AND v.spec_sha256 = c.spec_sha256
+                             AND v.verdict = 'reject' AND v.diff_sha256 = ?)
+               ORDER BY c.id DESC""",
+            (item, stage, spec_sha256, exclude_run_id or "", diff_sha256),
+        ).fetchall()
+        if not rows:
+            return None
+        from .score_gaps import run_superseded
+
+        withdrawn: dict[int, set[int | None]] = {}
+        for entry in self.active_supersessions(item, spec_sha256=spec_sha256):
+            withdrawn.setdefault(entry["ruling_id"], set()).add(entry["finding_index"])
+        for row in rows:
+            upheld = json.loads(row["upheld_json"])
+            gone = withdrawn.get(row["id"], set())
+            remaining = [] if None in gone else [i for i in range(len(upheld)) if i not in gone]
+            run = self.get_run(row["run_id"])
+            if remaining and not (run and run_superseded(self, run)):
+                return {"ruling_id": row["id"], "run_id": row["run_id"], "finding_indices": remaining,
+                        "upheld": [upheld[i] for i in remaining]}
+        return None
+
     def landing_review(self, item: WorkItemRow) -> dict[str, Any] | None:
-        """Use the final review of the successful run that owns this exact patch."""
+        """Use the final review of the successful run that owns this exact patch.
+
+        An approval of a patch that an unresolved Chair ruling from another run rejected is not landable.
+        """
         row = self._conn.execute("""
             WITH winner AS (
                 SELECT * FROM runs WHERE item = ? AND head_sha = ? AND status IN ('succeeded', 'plumbing_ready')
@@ -2078,7 +2134,12 @@ class FactoryStore:
               AND v.id = (SELECT MAX(last.id) FROM reviews last WHERE last.run_id = r.run_id)
             ORDER BY v.id DESC LIMIT 1
         """, (item.item, item.head_sha, item.spec_sha256, item.spec_sha256)).fetchone()
-        return dict(row) if row else None
+        if row is None or self.unresolved_chair_rejection(
+            item.item, stage=row["stage"], spec_sha256=row["spec_sha256"], diff_sha256=row["diff_sha256"],
+            exclude_run_id=row["run_id"],
+        ):
+            return None
+        return dict(row)
 
     def list_reviews(self, *, item: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         if item is not None:
@@ -2646,6 +2707,48 @@ class FactoryStore:
                 """,
                 (candidate_sha, tree_sha, base_sha, json.dumps(list(items)), ts),
             )
+
+    def issue_landing_receipt(
+        self,
+        *,
+        candidate_sha: str,
+        tree_sha: str,
+        base_sha: str,
+        approvals: list[tuple[WorkItemRow, int]],
+        now: float | None = None,
+    ) -> str | None:
+        """Revalidate every item and record the receipt in one write transaction.
+
+        `approvals` pairs each row as selected for the batch with the review its patch was taken from.
+        Returns why the receipt was refused, having written nothing, or None once it is recorded.
+        """
+        from .reviewed_handoffs import admission_allowed
+
+        with self.review_application():
+            for selected, review_id in approvals:
+                current = self.get_item(selected.item)
+                if current is None:
+                    refusal = "no longer exists"
+                elif current.status != "ready_to_land":
+                    refusal = f"status is now {current.status}"
+                elif current.hold_landing:
+                    refusal = "landing is held"
+                elif (current.spec_sha256, current.head_sha) != (selected.spec_sha256, selected.head_sha):
+                    refusal = "spec or head changed"
+                elif (current.depends_on, current.atomic_group, current.requires_landed_dependencies) != (
+                        selected.depends_on, selected.atomic_group, selected.requires_landed_dependencies):
+                    refusal = "dependencies changed"
+                elif not admission_allowed(self, current.item, landing=True):
+                    refusal = "landing admission withdrawn"
+                elif (self.landing_review(current) or {}).get("id") != review_id:
+                    refusal = "winning approval changed or an unresolved Chair ruling rejects this patch"
+                else:
+                    continue
+                return f"{selected.item}: {refusal}"
+            self.record_landing_receipt(
+                candidate_sha=candidate_sha, tree_sha=tree_sha, base_sha=base_sha,
+                items=[selected.item for selected, _ in approvals], now=now)
+        return None
 
     def has_landing_receipt(
         self,
