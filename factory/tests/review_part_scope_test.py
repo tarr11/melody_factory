@@ -13,7 +13,7 @@ from factory.retrospective_split import execute_split_item
 from factory.reviewer import _review_parts, review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
-from factory.tests.review_coverage_test import RECEIPT_RE, _long_candidate
+from factory.tests.review_coverage_test import RECEIPT_RE, _long_candidate, attest_patch
 
 PART_RE = re.compile(r"Raw patch part (\d+),")
 AUDIT_PROBES = ("cfg exclusions", "glob exports", "precise-capture")
@@ -72,6 +72,7 @@ class ReviewPartScopeTest(unittest.TestCase):
                 reply["reviewed_part"] = RECEIPT_RE.search(prompt)[1]
             if index in rejecting:
                 reply.update(verdict="reject", rejection_reason="bug", notes="Counter is off by one")
+            reply = attest_patch(prompt, reply)
             model = f"synthetic-model-{index}" if arm_per_part else "synthetic-model"
             return "primary", model, "high", json.dumps(dict(
                 total_cost_usd=0.01, usage=dict(input_tokens=10, output_tokens=5), result=json.dumps(reply)))

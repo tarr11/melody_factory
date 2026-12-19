@@ -1359,14 +1359,9 @@ def _part_receipt_state(reply: str, receipt: str) -> str:
     return "missing"
 
 
-def _part_unread(notes: str) -> bool:
-    """True when a refused part faults the review (no receipt, or admitted sampling), not the candidate.
-
-    An explicitly empty receipt without a sampling admission stays a candidate rejection.
-    """
-    return notes.startswith(f"[{REVIEW_RECEIPT_MISSING}]") or (
-        notes.startswith(_PART_REFUSED) and bool(_SPOT_CHECK_RE.search(notes))
-    )
+def _attests_patch(reply: str, token: str) -> bool:
+    """True only when the reviewer affirmatively returned the token for the exact patch it was shown."""
+    return bool(token) and decode_reviewer_json(reply).get("reviewed_patch") == token
 
 
 def _chair_feedback(
@@ -1436,6 +1431,7 @@ def build_cold_review_prompt(
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     receipt: str = "",
     require_split_rationale: bool = False,
+    patch_token: str = "",
 ) -> str:
     spec_block = item.spec_text or f"item: {item.item}\ntitle: {item.title}\n"
     design_section = ""
@@ -1473,6 +1469,18 @@ def build_cold_review_prompt(
     if require_split_rationale:
         additional_fields += ', "split_recommendation": "<buildable cut or why the edits belong together>"'
         wt_header += "Advisory size warning. Explain the split recommendation for this review.\n"
+    attestation = ""
+    if patch_token:
+        additional_fields += ', "reviewed_patch": "<coverage token printed after the diff, else empty>"'
+        # After the diff, so a read that stops early never sees it.
+        attestation = (
+            f"Coverage token for this exact pinned patch: {patch_token}\n"
+            "Read every added AND deleted line of the diff above, paging through anything your tools truncate "
+            "or elide; a diff stat, summary, sample or split rationale is not a read. Copy the token into "
+            '`reviewed_patch` only if that is true. After a truncated, sampled or partial read set it to "" '
+            "and the Factory will review the patch in parts. Never report your own incomplete read as a "
+            "finding: the empty token is how you say so.\n"
+        )
     return render_prompt(
         template_name,
         reason_enum=reason_enum,
@@ -1490,7 +1498,7 @@ def build_cold_review_prompt(
         worktree_header=wt_header,
         diff_stat=diff_stat.strip(),
         clipped_diff=clipped_diff,
-    )
+    ) + attestation
 
 
 def review_waits_for_capacity(
@@ -1980,9 +1988,6 @@ def review_completed_run(
     slice_context = slice_scope_context(store, item.item)
     needs_part_review = recovering or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
     large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
-    prompt = build_cold_review_prompt(
-        unified_diff=review_diff, require_split_rationale=large_review, **prompt_args,
-    ) + development_context + slice_context
 
     # Keep coverage in the existing review log, with a stage that cannot serve
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
@@ -1990,6 +1995,11 @@ def review_completed_run(
     identity = (run_id, item.item, review_stage, sealed_review_spec_identity(item), base_sha, head_sha, diff_sha256)
     if recovering:
         identity += (f"recovery:{recovery_identity}",)
+    # Only a review that could approve on its own is asked to attest the whole patch.
+    patch_token = "" if needs_part_review else _coverage_receipt(identity, "patch", review_diff)
+    prompt = build_cold_review_prompt(
+        unified_diff=review_diff, require_split_rationale=large_review, patch_token=patch_token, **prompt_args,
+    ) + development_context + slice_context
     saved: dict[str, list[_ReviewEntry]] = {}
     for row in store._conn.execute(
         """SELECT * FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
@@ -2137,6 +2147,7 @@ def review_completed_run(
     reviewer_effort = "high"
     rev_usage = UsageMetrics()
     eval_entries: list[_ReviewEntry] = []
+    attested: list[bool] = []  # per overview entry from this pass
 
     if overview_receipts[0] in saved:
         eval_entries = [saved[key][0] for key in overview_receipts if key in saved]
@@ -2157,6 +2168,8 @@ def review_completed_run(
         )
         verdict, reason, notes = parse_reviewer_json(unwrapped_reply, require_split_rationale=large_review)
         eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, 0.05))
+        # An in-process stand-in is handed the whole prompt as an argument: nothing can page past it.
+        attested.append(True)
     elif review_stage == "design_review" and len(config.reviewer_commands) >= 2:
         dual = select_dual_red_team_reviewers(
             config,
@@ -2223,6 +2236,7 @@ def review_completed_run(
                 review_errors.append(exc)
                 continue
             eval_entries.append((r_pool, r_model, r_eff, v_i, r_i, n_i, u_i, dur_i))
+            attested.append(_attests_patch(r_unwrapped, patch_token))
             tot_in += u_i.uncached_input_tokens
             tot_c += u_i.cached_tokens
             tot_out += u_i.output_tokens
@@ -2322,6 +2336,7 @@ def review_completed_run(
             _record_role_error(review_stage, selected, dur_single, exc)
             raise
         eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, dur_single))
+        attested.append(_attests_patch(unwrapped_reply, patch_token))
         cost_usd = rev_usage.learning_cost_usd(reviewer_pool)
         if router is not None and cost_usd is not None:
             router.record_outcome(
@@ -2334,6 +2349,15 @@ def review_completed_run(
             )
 
     needs_part_review |= any(_SPOT_CHECK_RE.search(entry[5]) for entry in eval_entries)
+    chair_available = chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands))
+    # Silence is not coverage: each approval must attest the exact patch. Rejections need one
+    # attestation too when a Chair could overrule them into an approval. A saved overview
+    # means this run already required parts.
+    needs_part_review |= (
+        overview_receipts[0] in saved
+        or any(entry[3] == "approve" and not ok for entry, ok in zip(eval_entries, attested))
+        or (chair_available and not any(attested))
+    )
     if needs_part_review and overview_receipts[0] not in saved:
         with store.review_application():
             for receipt, entry in zip(overview_receipts, eval_entries):
@@ -2371,11 +2395,16 @@ def review_completed_run(
                AND review_base_sha=? AND review_head_sha=? AND diff_sha256=? AND instr(notes, ?) = 1""",
             (run_id, item.item, review_stage, spec_sha, base_sha, head_sha, diff_sha256, f"[{REVIEW_RECEIPT_MISSING}]"),
         ).fetchone()
+
+        def _part_entries(receipt: str) -> list[_ReviewEntry]:
+            # A refused approval saved by an earlier Factory revision is not coverage.
+            return [e for e in saved.get(receipt, []) if not e[5].startswith(_PART_REFUSED)]
+
         pending = [
             part for part in parts
-            if not saved.get(part[4]) or (
+            if not _part_entries(part[4]) or (
                 (recovering or retry_unattested)
-                and all(e[5].startswith(_UNATTESTED_FINDING) for e in saved[part[4]])
+                and all(e[5].startswith(_UNATTESTED_FINDING) for e in _part_entries(part[4]))
             )
         ]
         part_reviewer = None
@@ -2420,7 +2449,7 @@ def review_completed_run(
                 "defects solely from files or hunks outside this part; a defect that a change in this part "
                 "causes elsewhere is still in scope. `reviewed_part` is a required key "
                 "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
-                'If you only sampled it, set it to "".'
+                'If you only sampled or partly read it, set it to "" and do not report that as a finding.'
             )
             pool, model, effort, reply, usage, duration = _ask_part(part_prompt, body, f"part_{index}")
             part_verdict, part_reason, part_notes = parse_reviewer_json(reply)
@@ -2458,15 +2487,11 @@ def review_completed_run(
 
         def _collect_part(receipt: str, entry: _ReviewEntry) -> None:
             nonlocal part_blocker
-            # An unread part is not saved as coverage, so a retry asks for it again.
-            if _part_unread(entry[5]) or (recovering and entry[5].startswith(_PART_REFUSED)):
-                # An unread part outranks a refused one, so approval still reports the missing receipt.
-                if not (part_blocker and _part_unread(part_blocker[5])):
-                    part_blocker = entry
+            # A missing or partial read is not saved as coverage, so a retry asks for it again.
+            if entry[5].startswith((_PART_REFUSED, f"[{REVIEW_RECEIPT_MISSING}]")):
+                part_blocker = part_blocker or entry
             else:
                 _save_coverage(receipt, entry)
-                if entry[5].startswith(_PART_REFUSED):
-                    part_blocker = part_blocker or entry
 
         # A blocked part never ends the pass: another reviewer's rejection would discard the
         # blocker and reach the worker with the later parts never read.
@@ -2491,16 +2516,14 @@ def review_completed_run(
 
         unread: list[str] = []
         for index, offset, _, _, receipt in parts:
-            entries = saved.get(receipt, [])
-            if all(e[5].startswith((_PART_REFUSED, _UNATTESTED_FINDING)) for e in entries):
+            entries = _part_entries(receipt)
+            if all(e[5].startswith(_UNATTESTED_FINDING) for e in entries):
                 unread.append(f"part {index} at offset {offset}")
-            if entries and all(e[5].startswith(_UNATTESTED_FINDING) for e in entries):
-                unattested_parts.append(index)
+                if entries:
+                    unattested_parts.append(index)
             seen_findings = set()
             for entry in entries:
-                if entry[5].startswith(_PART_REFUSED):
-                    part_blocker = part_blocker or entry
-                elif entry[3] == "reject" and entry[5] not in seen_findings:
+                if entry[3] == "reject" and entry[5] not in seen_findings:
                     eval_entries.append(entry)
                     seen_findings.add(entry[5])
         if unread:
@@ -2509,7 +2532,7 @@ def review_completed_run(
                 f"unread: {', '.join(unread)}."
             )
 
-        if not part_blocker and any(receipt not in saved for *_, receipt in parts):
+        if not part_blocker and any(not _part_entries(receipt) for *_, receipt in parts):
             raise RuntimeError("missing independent patch coverage")
         if recovering and (part_blocker or unattested_parts):
             raise RuntimeError("terminal recovery requires fresh independent receipts for every raw patch part")
@@ -2520,9 +2543,7 @@ def review_completed_run(
         notes = " || ".join(entry[5] for entry in rej_entries)
     chair_record = None
     # Layer 4: Review Chair (Scope & Altitude Arbiter)
-    should_run_chair = (verdict == "reject" or prior_findings) and (
-        chair_fn is not None or (reviewer_fn is None and bool(config.reviewer_commands))
-    )
+    should_run_chair = (verdict == "reject" or prior_findings) and chair_available
     if recovering and (verdict == "reject" or prior_findings) and not should_run_chair:
         raise NoPoolSlot("no Chair available to adjudicate recovery findings")
     if should_run_chair:
@@ -2721,11 +2742,10 @@ def review_completed_run(
     plumbing_failure: str | None = None
     if verdict == "approve" and part_blocker:
         _, _, _, verdict, reason, notes, _, _ = part_blocker
-        if _part_unread(notes):
-            plumbing_failure = REVIEW_RECEIPT_MISSING
-            if not notes.startswith(f"[{plumbing_failure}]"):
-                # The worker's retry bound and the latest-finding filter both key on this prefix.
-                notes = f"[{plumbing_failure}] {notes}"
+        plumbing_failure = REVIEW_RECEIPT_MISSING
+        if not notes.startswith(f"[{plumbing_failure}]"):
+            # The worker's retry bound and the latest-finding filter both key on this prefix.
+            notes = f"[{plumbing_failure}] {notes}"
         chair_record = None
     elif verdict == "approve" and unattested_parts:
         plumbing_failure = REVIEW_RECEIPT_MISSING

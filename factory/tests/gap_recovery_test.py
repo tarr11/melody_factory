@@ -19,6 +19,7 @@ from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.worker import build_real_merge_and_gate_fn
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
+from factory.tests.review_coverage_test import PATCH_RE
 
 
 class GapRecoveryTests(unittest.TestCase):
@@ -359,7 +360,8 @@ class GapRecoveryTests(unittest.TestCase):
             " out=dict(verdict='approve',reason='Scope and real output verified',spec_sha256=r['spec_sha'],authority_sha256=r['authority_sha'])\n"
             "else:\n"
             " assert 'def greeting' in prompt\n"
-            " out=dict(verdict='approve',rejection_reason='none',notes='Implementation matches exact spec')\n"
+            f" import re;token=re.search({PATCH_RE.pattern!r},prompt)[1]\n"
+            " out=dict(verdict='approve',rejection_reason='none',notes='Implementation matches exact spec',reviewed_patch=token)\n"
             "print(json.dumps(out))\n")
         worker = self.root/"worker.py"
         implementation = "def greeting(name):\n    return 'hello ' + name\n"

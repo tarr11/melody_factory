@@ -23,7 +23,7 @@ from factory.reviewer import (
 )
 from factory.state import FactoryStore
 from factory.tests.multipart_review_resume_test import _start_run
-from factory.tests.review_coverage_test import RECEIPT_RE, _long_candidate
+from factory.tests.review_coverage_test import RECEIPT_RE, _long_candidate, attest_patch
 
 # The envelope fields and message reported for run f80cf37b; identifiers are placeholders.
 INCIDENT = json.dumps({
@@ -254,7 +254,8 @@ class ReviewerAuthFailoverTest(unittest.TestCase):
             # Other processes lose both logins while this review is in flight.
             for pool in cfg.pools:
                 exclude_for_auth(cfg, pool)
-            return _done(0, VERDICT)
+            reply = attest_patch(Path(argv[2]).read_text(), json.loads(VERDICT))
+            return _done(0, json.dumps(reply))
 
         with closing(FactoryStore(cfg.state_db_path)) as store, \
                 patch("factory.reviewer.subprocess.run", side_effect=launch):

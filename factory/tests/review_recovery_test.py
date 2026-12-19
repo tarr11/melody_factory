@@ -15,6 +15,7 @@ from factory.reviewer import _invoke_one_cli_reviewer
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.chair_test import _init_repo, _spec_text
+from factory.tests.review_coverage_test import attest_patch
 from factory.usage import UsageMetrics
 from factory.worker import poll_and_advance_runs
 
@@ -47,11 +48,11 @@ class ReviewRecoveryTests(unittest.TestCase):
                     disp = Dispatcher(cfg, store, read_proc_ticks=lambda _: None)
                     dual = [('claude', 'opus', 'opus', 'high', ('claude',)),
                             ('codex', 'terra', 'terra', 'high', ('codex',))]
-                    def invoke(*, selected, **_):
+                    def invoke(*, selected, prompt_path, **_):
                         if selected[0] == 'codex':
                             raise subprocess.TimeoutExpired('reviewer', 900)
-                        return selected[0], selected[1], selected[3], json.dumps(
-                            {'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'checked'})
+                        return selected[0], selected[1], selected[3], json.dumps(attest_patch(prompt_path.read_text(),
+                            {'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'checked'}))
                     with patch('factory.reviewer.select_dual_red_team_reviewers', return_value=dual), \
                             patch('factory.reviewer._invoke_one_cli_reviewer', side_effect=invoke), \
                             patch('factory.worker.unwrap_cli_output_and_usage', return_value=('', UsageMetrics(10, 20, 30, 40, 0.5))):
@@ -83,9 +84,9 @@ class ReviewRecoveryTests(unittest.TestCase):
                         raise subprocess.TimeoutExpired('reviewer', 900)
                     late_winner = (patch('factory.worker.review_completed_run', side_effect=winner_during_review)
                         if drift == 'winner_during_review' else nullcontext())
-                    def approve(*, selected, **_):
-                        return selected[0], selected[1], selected[3], json.dumps(
-                            {'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'checked'})
+                    def approve(*, selected, prompt_path, **_):
+                        return selected[0], selected[1], selected[3], json.dumps(attest_patch(prompt_path.read_text(),
+                            {'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'checked'}))
                     with patch('factory.reviewer.select_dual_red_team_reviewers', return_value=dual), \
                             patch('factory.reviewer._invoke_one_cli_reviewer', side_effect=approve) as reviewer, \
                             patch('factory.worker.unwrap_cli_output_and_usage', side_effect=AssertionError('worker usage reparsed')), late_winner:

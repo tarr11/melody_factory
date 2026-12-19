@@ -16,6 +16,7 @@ from factory.reviewer import review_completed_run
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.usage import unwrap_cli_output_and_usage
+from factory.tests.review_coverage_test import PATCH_RE
 
 
 def _init_repo(root: Path) -> tuple[Path, str, str]:
@@ -155,7 +156,9 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             # Verify Chair overruling a weed-only CLI reviewer records a failure in role_arm_outcomes & router
             fake_claude = root / "fake_claude.py"
             fake_claude.write_text(
-                "#!/usr/bin/env python3\nimport json\nprint(json.dumps({'type':'result','total_cost_usd':0.22,'usage':{'input_tokens':500,'cache_read_input_tokens':5000,'output_tokens':300},'result':json.dumps({'multiply_n_and_rtt_flaws':[],'concurrency_and_crash_bugs':['PRAGMA nitpick'],'redundant_layers_or_stepping_stones':[],'spec_or_thesis_conflicts':[],'verdict':'reject','rejection_reason':'bug','notes':'PRAGMA nitpick'})}))\n",
+                "#!/usr/bin/env python3\nimport json,re,sys\n"
+                f"token = re.search({PATCH_RE.pattern!r}, open(sys.argv[1]).read())[1]\n"
+                "print(json.dumps({'type':'result','total_cost_usd':0.22,'usage':{'input_tokens':500,'cache_read_input_tokens':5000,'output_tokens':300},'result':json.dumps({'multiply_n_and_rtt_flaws':[],'concurrency_and_crash_bugs':['PRAGMA nitpick'],'redundant_layers_or_stepping_stones':[],'spec_or_thesis_conflicts':[],'verdict':'reject','rejection_reason':'bug','notes':'PRAGMA nitpick','reviewed_patch':token})}))\n",
                 encoding="utf-8",
             )
             fake_claude.chmod(0o755)
@@ -224,10 +227,11 @@ class BanditAllRolesAndTokenCostTests(unittest.TestCase):
             repo, base, head = _init_repo(root)
             stub = root / "review.py"
             stub.write_text(
-                "import json,sys\n"
+                "import json,re,sys\n"
                 "if 'carbon' in sys.argv[1]:\n"
                 "    sys.exit('HTTP 429 rate_limit_error')\n"
-                "print(json.dumps(dict(verdict='approve', rejection_reason='none', notes='checked')))\n"
+                f"token = re.search({PATCH_RE.pattern!r}, sys.stdin.read())[1]\n"
+                "print(json.dumps(dict(verdict='approve', rejection_reason='none', notes='checked', reviewed_patch=token)))\n"
             )
             commands = {p: (sys.executable, str(stub), "{model}") for p in ("agy", "codex", "claude")}
             cfg = FactoryConfig(root / "state.db", root / "wt", root / "gaps", repo_root=repo,

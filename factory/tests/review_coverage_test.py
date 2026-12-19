@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from factory.config import FactoryConfig
 from factory.dispatcher import Dispatcher
-from factory.reviewer import parse_reviewer_json, review_completed_run
+from factory.reviewer import _review_parts, parse_reviewer_json, review_completed_run
 from factory.split_review import _part_files, _part_receipt, _patch_parts, validate_split_approval
 from factory.state import FactoryStore
 from factory.tests.chair_test import _init_repo
@@ -18,7 +18,15 @@ from factory.worker import poll_and_advance_runs
 
 # The receipt is a key of the required verdict schema, not trailing prose.
 RECEIPT_RE = re.compile(r'exact schema:\n\{.*"reviewed_part": "([0-9a-f]{64})"\}')
+# The whole-patch token follows the diff; a part prompt never carries one.
+PATCH_RE = re.compile(r"--- END GIT DIFF ---\nCoverage token for this exact pinned patch: ([0-9a-f]{64})\n")
 OMIT = object()
+
+
+def attest_patch(prompt, reply):
+    """What a CLI reviewer that read the whole patch returns when its prompt asks for coverage."""
+    match = PATCH_RE.search(prompt)
+    return {**reply, "reviewed_patch": match[1]} if match else reply
 
 
 def _long_candidate(root):
@@ -47,6 +55,118 @@ def _part_reviewer(calls, attest):
             reply['reviewed_part'] = value
         return json.dumps(reply)
     return review
+
+
+# A CLI reviewer driven by a plan of per-call behaviors: attest, silent, empty, wrong, reject_attest, reject_silent.
+_CLI_STUB = (
+    "import json, re, sys\n"
+    "from pathlib import Path\n"
+    "plan, log = json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2])\n"
+    "prompt = sys.stdin.read()\n"
+    f"part, patch = re.search({RECEIPT_RE.pattern!r}, prompt), re.search({PATCH_RE.pattern!r}, prompt)\n"
+    "index = re.search(r'Raw patch part (\\d+),', prompt)\n"
+    "label = f'part{index[1]}' if index else 'overview'\n"
+    "with log.open('a') as calls: print(label, file=calls)\n"
+    "mode = plan.get(label, 'attest')\n"
+    "reply = dict(verdict='approve', rejection_reason='none', notes='Read the changes')\n"
+    "if mode.startswith('reject'): reply.update(verdict='reject', rejection_reason='bug', notes='Counter is off by one')\n"
+    "key, token = ('reviewed_part', part[1]) if part else ('reviewed_patch', patch[1] if patch else '')\n"
+    "if mode.endswith('attest'): reply[key] = token\n"
+    "elif mode.endswith('empty'): reply[key] = ''\n"
+    "elif mode.endswith('wrong'): reply[key] = '0' * 64\n"
+    "if 'Advisory size warning' in prompt: reply['split_recommendation'] = 'Callers move with the definition.'\n"
+    "print(json.dumps(reply))\n"
+)
+PART_CHARS = 1000
+
+
+class PatchAttestationTests(unittest.TestCase):
+    """A single-session approval counts only when the reviewer attests the exact pinned patch."""
+
+    def _session(self, **flags):
+        import sys
+        from factory.config import PoolConfig
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo, base, head, raw = _long_candidate(root)
+        (root / "reviewer.py").write_text(_CLI_STUB)
+        self.plan, self.log = root / "plan.json", root / "calls.log"
+        self.plan.write_text("{}")
+        cfg = FactoryConfig(root / 'state.db', root / 'wts', root / 'gaps', repo_root=repo,
+                            pools={"agy": PoolConfig("agy", max_slots=1)},
+                            reviewer_commands={"agy": (sys.executable, str(root / "reviewer.py"), str(self.plan), str(self.log))})
+        store = FactoryStore(cfg.state_db_path)
+        self.addCleanup(store.close)
+        store.upsert_item('s1', 'S1', requires_spec=False)
+        store.record_run_start(run_id='run', item='s1', worktree_slug='repo', stage='build', round_number=1,
+                               arm_key='standard:astra:high:codex', pid=10, pgid=10, base_sha=base)
+        self.args = dict(config=cfg, store=store, run_id='run', base_sha=base, head_sha=head,
+                         worktree_path=repo, worker_pool='codex')
+        self.store, self.raw = store, raw
+        self.parts = len(list(_review_parts(raw, PART_CHARS)))
+        self.assertGreater(self.parts, 2)
+
+    def _review(self, plan, **kwargs):
+        self.plan.write_text(json.dumps(plan))
+        self.log.write_text("")
+        with patch('factory.reviewer.REVIEW_PART_CHARS', PART_CHARS):
+            outcome = review_completed_run(item=self.store.get_item('s1'), **self.args, **kwargs)
+        return outcome, self.log.read_text().split()
+
+    def test_complete_single_session_coverage_needs_no_parts_even_when_the_size_warning_fires(self):
+        for flag in (None, 1000):
+            with self.subTest(size_warning=flag):
+                self._session()
+                with patch('factory.reviewer.LARGE_REVIEW_FLAG_CHARS', flag or 200_000):
+                    outcome, calls = self._review({})
+                self.assertTrue(outcome.approved, outcome.notes)
+                self.assertEqual(calls, ['overview'])
+                self.assertNotIn('raw patch parts', outcome.notes)
+                self.assertEqual(bool([e for e in self.store.list_inbox_events()
+                                       if e['summary'].startswith('Large review diff')]), bool(flag))
+
+    def test_silent_sampling_below_the_truncation_ceiling_is_reviewed_in_receipted_parts(self):
+        for overview in ('silent', 'empty', 'wrong'):
+            with self.subTest(overview=overview):
+                self._session()
+                outcome, calls = self._review({'overview': overview})
+                self.assertTrue(outcome.approved, outcome.notes)
+                self.assertEqual(calls, ['overview', *(f'part{i}' for i in range(1, self.parts + 1))])
+                self.assertIn(f'approved all {self.parts} raw patch parts', outcome.notes)
+
+    def test_partial_read_without_the_phrase_spot_check_blocks_approval_but_not_the_candidate(self):
+        self._session()
+        outcome, calls = self._review({'overview': 'empty', 'part2': 'empty'})
+        self.assertFalse(outcome.approved)
+        self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
+        self.assertNotIn('spot', outcome.notes.lower())
+        self.assertEqual(calls, ['overview', *(f'part{i}' for i in range(1, self.parts + 1))])
+        self.assertIsNone(self.store.get_item('s1').review_verdict)
+        self.assertIsNone(self.store.latest_review_for_item('s1'))
+
+    def test_missing_part_review_resumes_without_rereading_completed_work(self):
+        self._session()
+        outcome, calls = self._review({'overview': 'silent', 'part2': 'empty'})
+        self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
+        outcome, calls = self._review({'overview': 'silent'})
+        self.assertTrue(outcome.approved, outcome.notes)
+        self.assertEqual(calls, ['part2'])
+        self.assertIn(f'approved all {self.parts} raw patch parts', outcome.notes)
+
+    def test_chair_cannot_overrule_an_unattested_rejection_into_an_approval(self):
+        ruling = json.dumps(dict(out_of_bounds=[dict(
+            topic='counter', finding='Counter is off by one', why_out_of_bounds='Later item')]))
+        for overview, parts_read in (('reject_silent', True), ('reject_attest', False)):
+            with self.subTest(overview=overview):
+                self._session()
+                chair_calls = []
+                outcome, calls = self._review(
+                    {'overview': overview}, chair_fn=lambda prompt, _: chair_calls.append(prompt) or ruling)
+                self.assertEqual(calls, ['overview', *(f'part{i}' for i in range(1, self.parts + 1) if parts_read)])
+                self.assertTrue(outcome.approved, outcome.notes)
+                self.assertEqual(len(chair_calls), 1)
+                self.assertEqual('raw patch parts' in outcome.notes, parts_read)
 
 
 class ReviewCoverageTests(unittest.TestCase):
@@ -341,16 +461,17 @@ class ReviewCoverageTests(unittest.TestCase):
                 rows = [r for r in store.list_reviews(item='s1') if r['diff_sha256'] in parts]
                 self.assertEqual([r['verdict'] for r in rows], ['approve'] * len(parts))
 
-    def test_empty_receipt_rejects_the_candidate_without_reask(self):
+    def test_empty_receipt_is_a_partial_read_and_not_charged_to_the_candidate(self):
         for empty in ('', None):
             with self.subTest(empty=empty), tempfile.TemporaryDirectory() as tmp:
                 outcome, store, calls, raw = self._review_long(Path(tmp), lambda *_: empty)
                 self.assertFalse(outcome.approved)
-                self.assertEqual(outcome.rejection_reason, 'unverified_claim')
-                self.assertIsNone(outcome.plumbing_failure)
+                self.assertEqual(outcome.plumbing_failure, 'review_receipt_missing')
+                self.assertTrue(outcome.notes.startswith('[review_receipt_missing] '))
                 parts = dict(calls)
                 self.assertEqual((len(calls), ''.join(parts.values())), (len(parts), raw))
-                self.assertEqual(store.get_item('s1').review_reason, 'unverified_claim')
+                self.assertIsNone(store.get_item('s1').review_verdict)
+                self.assertIsNone(store.latest_review_for_item('s1'))
 
     def test_receipt_missing_after_reask_is_not_charged_to_the_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:

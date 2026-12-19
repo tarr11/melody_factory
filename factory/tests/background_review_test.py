@@ -24,6 +24,7 @@ from factory.state import FactoryStore, read_proc_start_ticks
 from factory.tests.chair_test import _init_repo, _spec_text
 from factory.tests.review_coverage_test import RECEIPT_RE
 from factory.worker import poll_and_advance_runs
+from factory.tests.review_coverage_test import PATCH_RE
 
 
 class BackgroundReviewTest(unittest.TestCase):
@@ -76,6 +77,9 @@ class BackgroundReviewTest(unittest.TestCase):
                 "from pathlib import Path\n"
                 "prompt = Path(sys.argv[1])\n"
                 "answer = dict(verdict='approve', rejection_reason='none', notes='Checked')\n"
+                f"token = re.search({PATCH_RE.pattern!r}, prompt.read_text())\n"
+                "if token:\n"
+                "    answer['reviewed_patch'] = token[1]\n"
                 "if 'Advisory size warning' in prompt.read_text():\n"
                 "    answer['split_recommendation'] = 'The fixture and its callers build together.'\n"
                 f"match = re.search({RECEIPT_RE.pattern!r}, prompt.read_text())\n"

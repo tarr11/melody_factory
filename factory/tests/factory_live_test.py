@@ -31,6 +31,7 @@ from factory.spec import SpecValidationError, classify_repo_path_languages, vali
 from factory.state import FactoryStore
 from factory.web import create_web_server, validate_bind_host
 from factory.worker import _ensure_delivery_plan_citation, build_real_merge_and_gate_fn, review_stem_for_item
+from factory.tests.review_coverage_test import PATCH_RE
 
 
 def _python_spec_text(item: str = "factory-job-01") -> str:
@@ -536,10 +537,11 @@ class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
             reviewer_script.write_text(
                 "\n".join(
                     [
-                        "import json, sys",
+                        "import json, re, sys",
                         "prompt = sys.stdin.read()",
                         "assert 'def greeting' in prompt",
-                        "print(json.dumps({'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'app.py matches spec cleanly.'}))",
+                        f"token = re.search({PATCH_RE.pattern!r}, prompt)[1]",
+                        "print(json.dumps({'verdict': 'approve', 'rejection_reason': 'none', 'notes': 'app.py matches spec cleanly.', 'reviewed_patch': token}))",
                     ]
                 ),
                 encoding="utf-8",

@@ -2662,6 +2662,31 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIn(f"stage={STAGE}", warning["detail"])
         self.assertIn("truncated=False", warning["detail"])
 
+    def test_partial_part_read_without_spot_check_wording_cannot_complete_the_split_review(self):
+        holds, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        prompts = []
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            prompts.append(prompt)
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            # Approves after reading only some of the part, and never says "spot-check".
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none",
+                "notes": "Read the first half of this part.", "receipt": "",
+            })
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("every added and deleted line of this part was returned to you", prompts[0])
+        self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+        unavailable, = [ev for ev in self.store.list_inbox_events()
+                        if ev["summary"] == f"Split completion review unavailable at {head}"]
+        self.assertIn("Missing bound review evidence for part-1", unavailable["detail"])
+        self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
+
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)

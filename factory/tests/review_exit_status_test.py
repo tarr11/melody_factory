@@ -14,6 +14,7 @@ from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.chair_test import _init_repo, _spec_text
 from factory.worker import poll_and_advance_runs
+from factory.tests.review_coverage_test import PATCH_RE
 
 
 class ReviewExitStatusTests(unittest.TestCase):
@@ -27,8 +28,11 @@ class ReviewExitStatusTests(unittest.TestCase):
         repo, base, head = _init_repo(root)
         script = root / "reviewer.py"
         script.write_text(
-            "from pathlib import Path\nimport sys\n"
-            "reply = Path(sys.argv[2]).read_text()\n"
+            "from pathlib import Path\nimport json, re, sys\n"
+            "reply = json.loads(Path(sys.argv[2]).read_text())\n"
+            f"token = re.search({PATCH_RE.pattern!r}, sys.stdin.read())\n"
+            "if token and 'verdict' in reply: reply['reviewed_patch'] = token[1]\n"
+            "reply = json.dumps(reply)\n"
             "if sys.argv[1] == 'stdout': print(reply)\n"
             "else: Path(sys.argv[4]).write_text(reply)\n"
             "sys.exit(int(Path(sys.argv[3]).read_text()))\n"

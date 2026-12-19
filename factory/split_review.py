@@ -616,6 +616,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 f"Raw patch part {number}/{len(chunks)}, offset {offset}. Preceding file and hunk: {location}\n"
                 f"Files covered by this part: {json.dumps(part_files[number - 1])}\n"
                 "Inspect every change, including deletions. Attest only after reviewing the entire part. "
+                "Approve with `receipt` only if every added and deleted line of this part was returned to you "
+                'and inspected; after a partial read set `receipt` to "" unless rejecting a verified defect. '
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
             ), receipt, reviewed_files=part_files[number - 1] if cases or flat_context else None)
