@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 import time
 
-from .state import FactoryStore
+from .state import FactoryStore, WorkItemRow
+
+_SUPERSEDED_RUN_FLAG = "gap_superseded_run:"
+# Steward actions that route a failed run's remaining defect through a score gap.
+_GAP_ROUTING_ACTIONS = ("park", "request_gap_spec", "wait_for_prerequisites")
 
 
 def gap_context(store: FactoryStore, item: str, kind: str, dependencies=()) -> str:
@@ -110,27 +114,101 @@ def resolve_gap_tx(store: FactoryStore, item: str, *, gap_id: int,
             push_notify=False, now=ts)
 
 
+def _landed_wait(store: FactoryStore, row: WorkItemRow) -> tuple[dict, dict, list[str]] | None:
+    """Return (gap, resolution, waited items) once a current recorded wait has fully landed."""
+    gap = store.latest_score_gap(row.item)
+    resolution = store.score_gap_resolution(gap["id"]) if gap else None
+    if not resolution or resolution["kind"] != "wait" or not resolution_current(store, row.item, resolution):
+        return None
+    deps = json.loads(resolution["depends_on_json"])
+    if not deps or not set(deps).issubset(row.depends_on):
+        return None
+    prerequisites = [store.get_item(dep) for dep in row.depends_on]
+    if not all(p and p.status == "landed" and p.spec_approved_by for p in prerequisites):
+        return None
+    return gap, resolution, deps
+
+
+def prerequisite_supersession(store: FactoryStore, run: dict) -> str | None:
+    """Current evidence that a verified, landed prerequisite resolved this exact failed run, or None.
+
+    The score gap must have been routed from this run (no other attempt in between), and a prerequisite it
+    waits on must have a successful landing receipt recorded after the run ended.
+    """
+    item, run_id, ended = run.get("item"), run.get("run_id"), run.get("ended_at")
+    row = store.get_item(item)
+    if row is None or run.get("status") != "failed" or ended is None:
+        return None
+    waited = _landed_wait(store, row)
+    if waited is None:
+        return None
+    gap, resolution, deps = waited
+    query = store._conn.execute
+    if gap["created_at"] < ended or query(
+            "SELECT 1 FROM runs WHERE item=? AND run_id<>? AND started_at>=? AND started_at<=?",
+            (item, run_id, run.get("started_at") or 0.0, gap["created_at"])).fetchone():
+        return None
+    if not query(
+            "SELECT 1 FROM steward_actions WHERE item=? AND run_id=? AND action IN (?,?,?) AND created_at>=?",
+            (item, run_id, *_GAP_ROUTING_ACTIONS, gap["created_at"])).fetchone():
+        return None
+    for dep in deps:
+        sha = query("SELECT head_sha FROM work_items WHERE item=?", (dep,)).fetchone()["head_sha"]
+        landing = query(
+            "SELECT id FROM landings WHERE gate_exit_code=0 AND landed_sha=? AND created_at>=? "
+            "AND EXISTS (SELECT 1 FROM json_each(landings.items_json) WHERE value=?) ORDER BY id DESC LIMIT 1",
+            (sha, ended, dep)).fetchone()
+        if landing:
+            return (f"superseded_by_landed_prerequisite: run {run_id}, score gap #{gap['id']}, "
+                    f"resolution #{resolution['id']}, prerequisite {dep}@{sha}, landing #{landing['id']}")
+    return None
+
+
+def run_superseded(store: FactoryStore, run: dict) -> str | None:
+    """A recorded supersession is permanent for its run; otherwise require current evidence."""
+    return store.get_flag(_SUPERSEDED_RUN_FLAG + str(run.get("run_id"))) or prerequisite_supersession(store, run)
+
+
+def record_supersession(store: FactoryStore, run_id: str, evidence: str, *, now: float | None = None) -> None:
+    store.set_flag(_SUPERSEDED_RUN_FLAG + run_id, evidence, now=now)
+
+
+def latest_failed_run(store: FactoryStore, item: str) -> dict | None:
+    """The item's newest failed attempt that was not a quota or infrastructure interruption."""
+    row = store._conn.execute(
+        "SELECT * FROM runs WHERE item=? AND status='failed' AND ended_at IS NOT NULL "
+        "AND COALESCE(failure_class,'') NOT IN ('worker_quota_429','worker_infra') "
+        "ORDER BY started_at DESC, rowid DESC LIMIT 1", (item,)).fetchone()
+    return dict(row) if row else None
+
+
+def superseded_run_awaiting_worker(store: FactoryStore, item: str) -> dict | None:
+    """The superseded failed run whose leftover edits no later worker has taken to an outcome yet."""
+    run = latest_failed_run(store, item)
+    if not run or not run_superseded(store, run):
+        return None
+    concluded = store._conn.execute(
+        "SELECT 1 FROM runs WHERE item=? AND started_at>? "
+        "AND status NOT IN ('stopped','quota_exhausted','auth_failed') "
+        "AND COALESCE(failure_class,'') NOT IN ('worker_quota_429','worker_infra')",
+        (item, run["started_at"])).fetchone()
+    return None if concluded else run
+
+
 def reconcile_gap_prerequisites(store: FactoryStore, *, now: float | None = None) -> list[str]:
     """Only recorded, unchanged resolutions whose prerequisites landed can wake."""
     ts = time.time() if now is None else now
     resumed = []
-    with store._conn:
-        store._conn.execute("BEGIN IMMEDIATE")
+    with store.review_application():
         for row in store.list_items(status="parked_score_gap"):
-            gap = store.latest_score_gap(row.item)
-            resolution = store.score_gap_resolution(gap["id"]) if gap else None
-            if not resolution or resolution["kind"] != "wait":
-                continue
-            if not resolution_current(store, row.item, resolution):
-                continue
-            deps = json.loads(resolution["depends_on_json"])
-            if not deps or not set(deps).issubset(row.depends_on):
-                continue
-            prerequisites = [store.get_item(dep) for dep in row.depends_on]
-            if not all(p and p.status == "landed" and p.spec_approved_by for p in prerequisites):
+            if _landed_wait(store, row) is None:
                 continue
             store._conn.execute(
                 "UPDATE work_items SET status = 'queued', park_reason = NULL, updated_at = ? WHERE item = ?",
                 (ts, row.item))
+            failed = latest_failed_run(store, row.item)
+            evidence = failed and prerequisite_supersession(store, failed)
+            if evidence:
+                record_supersession(store, failed["run_id"], evidence, now=ts)
             resumed.append(row.item)
     return resumed

@@ -19,6 +19,7 @@ from .development_plans import obj as extract_json_obj
 from .prompts import render_prompt
 from .retrospective_split import execute_split_item
 from .reviewer import LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES
+from .score_gaps import prerequisite_supersession, record_supersession, run_superseded
 from .state import FactoryStore
 
 SCHEMA = """
@@ -107,7 +108,8 @@ def is_pause_summary(summary: str, disposition: str, pattern_key: str) -> bool:
 def needs_retrospective(store: FactoryStore, item_id: str, *, repo: Path | None = None) -> dict[str, Any] | None:
     """Return the latest real failed run for `item_id` lacking a recovery disposition, or None.
 
-    A concluded retrospective is one. With `repo`, so is an approved patch revision covering that exact run.
+    A concluded retrospective is one. So is a landed prerequisite that resolved that exact run. With `repo`,
+    so is an approved patch revision covering it.
     """
     row = store._conn.execute(
         "SELECT * FROM runs WHERE item=? AND status='failed' AND ended_at IS NOT NULL "
@@ -135,12 +137,65 @@ def needs_retrospective(store: FactoryStore, item_id: str, *, repo: Path | None 
     ).fetchone()
     if done is not None:
         return None
+    if run_superseded(store, run):
+        return None
     if repo is not None:
         from .patch_recovery import covering_revision
 
         if covering_revision(store, repo, run):
             return None
     return run
+
+
+def restore_gap_superseded_pauses(store: FactoryStore, *, now: float | None = None) -> list[str]:
+    """Requeue items that a retrospective paused over a failure their landed prerequisite had resolved.
+
+    Only the pause and owner alert written by that run's own retrospective are undone. Spec, dependencies,
+    round and failure counts, recovery stops and any other hold stay as they are.
+    """
+    ts = time.time() if now is None else float(now)
+    restored = []
+    for (item,) in store._conn.execute(
+        "SELECT item FROM work_items WHERE status='paused_diagnosis' "
+        "AND item IN (SELECT app_item FROM score_gaps) ORDER BY item"
+    ).fetchall():
+        with store.review_application():
+            if _restore_gap_superseded_pause(store, item, ts):
+                restored.append(item)
+    return restored
+
+
+def _restore_gap_superseded_pause(store: FactoryStore, item: str, now: float) -> bool:
+    row = store.get_item(item)
+    if (row.status != "paused_diagnosis" or row.park_reason or store.recovery_stop(item) is not None
+            or not (row.on_milestone or row.round_count < row.max_rounds)):
+        return False
+    query = store._conn.execute
+    if query("SELECT 1 FROM worktree_locks WHERE item=?", (item,)).fetchone():
+        return False
+    run = query("SELECT * FROM runs WHERE item=? ORDER BY started_at DESC, rowid DESC LIMIT 1", (item,)).fetchone()
+    if run is None:
+        return False
+    evidence = prerequisite_supersession(store, dict(run))
+    retro = query("SELECT * FROM retrospectives WHERE run_id=? AND status='concluded'", (run["run_id"],)).fetchone()
+    if not evidence or not retro:
+        return False
+    note = retrospective_note(retro["retro_id"], retro["root_cause_class"], retro["pattern_key"],
+                              retro["disposition"], retro["disposition_note"])
+    questions = query(
+        "SELECT id, summary FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0 AND created_at>=?",
+        (item, retro["created_at"])).fetchall()
+    # An answered alert, a second alert or a rewritten note means someone else now holds the item.
+    if (not (row.diagnosis_note or "").startswith(note[:4000]) or len(questions) != 1
+            or not is_pause_summary(questions[0]["summary"], retro["disposition"], retro["pattern_key"])):
+        return False
+    if not store.update_item_state(item, status="queued", now=now, diagnosis_note=(
+            f"Restored after {retro['retro_id']} paused an already resolved failure "
+            f"(inbox #{questions[0]['id']}). {evidence}")):
+        return False
+    record_supersession(store, run["run_id"], evidence, now=now)
+    store.resolve_inbox_event(questions[0]["id"], evidence, now=now)
+    return True
 
 
 def list_retrospectives(
@@ -637,7 +692,7 @@ def run_retrospective_for_run(
     from .patch_recovery import covering_revision
 
     def recovered() -> bool:
-        return covering_revision(store, config.repo_root, run) is not None
+        return bool(run_superseded(store, run)) or covering_revision(store, config.repo_root, run) is not None
 
     disp = parsed["disposition"]
     note = retrospective_note(

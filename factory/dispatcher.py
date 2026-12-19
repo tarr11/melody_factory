@@ -41,7 +41,9 @@ from .metrics import (
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_slot, saturated_pools
 from .quota import collect_live_quotas
+from .recovery_material import RecoveryMaterialError, capture_uncommitted, recovery_note, restore_uncommitted
 from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, slice_scope_context
+from .score_gaps import record_supersession, run_superseded, superseded_run_awaiting_worker
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
 from .worker import (
@@ -635,6 +637,16 @@ class Dispatcher:
                 read_proc_ticks=self._read_proc_ticks,
             ):
                 raise RuntimeError(f"worktree {slug!r} is locked by an active session")
+            material, superseded = None, superseded_run_awaiting_worker(self.store, item_id)
+            if superseded:
+                # Pin leftover edits before the reset below discards them.
+                evidence = run_superseded(self.store, superseded)
+                record_supersession(self.store, superseded["run_id"], evidence, now=now)
+                material = capture_uncommitted(
+                    self.config.repo_root,
+                    self.config.worktrees_root / str(superseded["worktree_slug"]),
+                    superseded["run_id"],
+                )
             prepare_git_worktree(
                 repo_root=self.config.repo_root,
                 worktree_path=worktree_path,
@@ -649,6 +661,10 @@ class Dispatcher:
                     base_sha=base_sha,
                     allowed_languages=row.allowed_languages,
                 )
+            if material:
+                ref, commit = material
+                outcome = restore_uncommitted(worktree_path, commit, allowed_languages=row.allowed_languages)
+                worker_packet += recovery_note(superseded["run_id"], ref, evidence, outcome)
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
             from .chair import current_repair_directives
@@ -775,6 +791,8 @@ class Dispatcher:
         reconcile_persisted_repairs(self.store, now)
         from .patch_recovery import restore_superseded_recoveries
         restore_superseded_recoveries(self.store, self.config.repo_root, now=now)
+        from .retrospective import restore_gap_superseded_pauses
+        restore_gap_superseded_pauses(self.store, now=now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -850,6 +868,14 @@ class Dispatcher:
                     now=now,
                 )
             except NoPoolSlot:
+                continue
+            except RecoveryMaterialError as exc:
+                summary = f"Dispatch held: uncommitted edits for {row.item} could not be preserved and reapplied"
+                if not self.store._conn.execute(
+                    "SELECT 1 FROM inbox_events WHERE item=? AND summary=? AND resolved=0", (row.item, summary),
+                ).fetchone():
+                    self.store.add_inbox_event(category="factory_plumbing", item=row.item, summary=summary,
+                                               detail=str(exc), push_notify=False, now=now)
                 continue
             except StaleConfigurationError:
                 break  # Next tick reloads config; this is not an item failure or a round.
