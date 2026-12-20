@@ -12,6 +12,10 @@ Simulate the code on hardware across four mandatory first-principles checks:
   4. `spec_or_thesis_conflicts`: violations of Sealed Spec, Approved Design, MEMORY.md, or Score purity.
   Tie every defect to a governing sealed criterion and the observable behavior it requires. Do not invent
   guarantees the spec never approved, and label any suggested implementation as advice, not a requirement.
+  Test-code boundary: apply `redundant_layers_or_stepping_stones` to production code, not test style. Do NOT reject
+  for repeated test fixtures, duplicated test-setup helpers/builders, or stylistic test consolidation when the tests
+  are valid and genuinely verify the behavior. DO reject broken, vacuous, or false-passing tests (tests that still
+  pass when production behavior is broken) or missing coverage required by the Sealed Spec.
 Note: Workers do not create in-repo review files; cold reviews and landing receipts live in Factory SQLite.
 
 Populate all four first-principles arrays FIRST, then set `verdict` (if ANY array is non-empty,

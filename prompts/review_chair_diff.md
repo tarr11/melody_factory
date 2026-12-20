@@ -11,6 +11,10 @@ STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):
   Sealed Spec, or violate a Spec Non-goal. Do NOT uphold scope rejections against a genuine owning-layer fix in a
   directly-blocking sibling file within `allowed_languages` solely because `Owner:` listed only the primary file,
   provided it is required for the spec's `Outcome` and is not a workaround.
+- RULE `out_of_bounds` test-style and test-fixture consolidation nitpicks (e.g. deduplicating repeated test fixture
+  builders, sharing test-store setup helpers, or trimming redundant valid tests) when the tests are valid and
+  genuinely verify the behavior. Still UPHOLD tests that are broken, vacuous, or false-passing (can pass even when
+  production behavior is broken) or missing coverage required by the Sealed Spec.
 
 REQUIREMENT ADJUDICATION: a finding proposes an obligation; it does not create one. Before upholding:
 - Name the governing sealed criterion (the Sealed Acceptance Spec text, or a binding rule this prompt already
