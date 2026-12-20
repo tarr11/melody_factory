@@ -601,7 +601,8 @@ def reconsider_ruling(
         )
     reply, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
     decision = parse_chair_json(reply, chair_pool=pool, chair_model=model, chair_effort=effort,
-                                fallback_reason=ruling["rejection_reason"])
+                                fallback_reason=ruling["rejection_reason"],
+                                strict_contract=(chair_fn is None))
     if any(s.ruling_id != ruling_id or (finding_index is not None and s.finding_index != finding_index)
            or (s.finding_index is not None and s.finding_index >= len(ruling["upheld"]))
            for s in decision.supersedes):

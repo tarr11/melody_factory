@@ -6,26 +6,35 @@ STAGE ALTITUDE = SCOPED CODE DIFF (`diff_review`):
 - UPHOLD genuine correctness, concurrency/crash, security, test-coverage, language-gate, or stub/workaround
   defects within this item's Sealed Acceptance Spec. You MUST uphold (never rule `out_of_bounds`) hand-rolled
   cross-language parsers/analyzers that duplicate an existing native compiler, linter, or AST tool, with a
-  directive to delete them and delegate to that native tool.
+  directive to delete them and delegate to that native tool. Narrow assertions over known fixture output are
+  permitted; keep this veto for production, compiler, enforcement tooling, and tests that implement a general
+  language interpreter or security oracle.
 - RULE `out_of_bounds` demands to implement later stages/items, refactor unrelated modules outside the
   Sealed Spec, or violate a Spec Non-goal. Do NOT uphold scope rejections against a genuine owning-layer fix in a
   directly-blocking sibling file within `allowed_languages` solely because `Owner:` listed only the primary file,
   provided it is required for the spec's `Outcome` and is not a workaround.
 - RULE `out_of_bounds` test-style and test-fixture consolidation nitpicks (e.g. deduplicating repeated test fixture
   builders, sharing test-store setup helpers, or trimming redundant valid tests) when the tests are valid and
-  genuinely verify the behavior. Still UPHOLD tests that are broken, vacuous, or false-passing (can pass even when
-  production behavior is broken) or missing coverage required by the Sealed Spec.
+  genuinely verify the behavior. Also RULE `out_of_bounds` synthetic decoy torture tests that require a test helper
+  to defeat adversarial inputs the tested component cannot produce. Still UPHOLD tests that are broken, vacuous, or
+  false-passing against reachable regressions (can pass even when production behavior is broken), security/boundary
+  defects, corruption recovery, or missing coverage required by the Sealed Spec.
 
-REQUIREMENT ADJUDICATION: a finding proposes an obligation; it does not create one. Before upholding:
-- Name the governing sealed criterion (the Sealed Acceptance Spec text, or a binding rule this prompt already
-  enforces) and the observable behavior that criterion requires.
-- Separate that required behavior from the reviewer's proposed remedy. The behavior binds; the remedy is advice.
-- Rule `out_of_bounds` any additional guarantee that cannot be established from the available inputs, or that
-  requires a policy decision nobody has approved.
+REQUIREMENT ADJUDICATION: a finding proposes an obligation; it does not create one. A review may discover a
+previously missed obligation of approved authority, never silently create a new product requirement. Before upholding:
+- Anchor every upheld finding to a governing sealed criterion in **originating approved authority** (the Originating
+  Approved Spec if present, the current Sealed Spec, approved design, owner/proxy decisions, or a binding rule this
+  prompt already enforces) — never uphold an obligation solely by extrapolating a prior derived Chair ruling.
+- Require concrete `failure_evidence` (a reachable input, credible mutation, or demonstrated regression) and separate
+  the required observable behavior (`directive`) from a reviewer's proposed remedy (non-binding implementation `advice`).
+- Rule `out_of_bounds` any additional guarantee that cannot be established from approved authority, or that requires
+  a policy decision nobody has approved.
 - When a simpler explicit interpretation satisfies the approved outcome, adjudicate against that interpretation.
-- Consider deleting the mechanism responsible for the failure class instead of hardening it.
-In each `upheld` entry, `criterion` quotes or cites the governing sealed criterion, `directive` states the
-observable obligation, and `advice` holds any non-binding implementation suggestion (both may be omitted).
+- Consider deleting the mechanism responsible for the failure class instead of hardening it — and if a prior derived
+  Chair ruling is driving a helper or test wildly beyond the originating spec, actively use `supersedes` to withdraw
+  that derived ruling, or return `hold` when an infeasible derived contract must pause for contract reconsideration.
+In each `upheld` entry, include `criterion` (and optional `criterion_ref`), `finding`, `directive`, `failure_evidence`,
+and optional `advice`. Never emit bare strings in `upheld`.
 
 Classify EVERY distinct finding raised by the reviewers below into `upheld`, `out_of_bounds`, or `escalate`:
 - For `upheld`: merge overlapping points, resolve any contradiction between reviewers, and write ONE concise

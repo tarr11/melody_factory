@@ -224,7 +224,8 @@ class RetrospectiveTests(unittest.TestCase):
                 retro.run_retrospective_for_run(self.cfg, self.store, run, invoke=fake_invoke, max_split_depth=1)
 
         self.assertEqual(len(captured), 2)
-        self.assertIn("Split Over Grind:", captured[0])
+        self.assertIn("Architectural Reconsideration (Before Splitting):", captured[0])
+        self.assertIn("Split Over Grind (After Reconsideration):", captured[0])
         self.assertIn("prefer disposition='item_fix'", captured[0])
         self.assertIn("has failed round 4", captured[1])
         self.assertIn("prefer disposition='split_item' with empty split_slices: []", captured[1])

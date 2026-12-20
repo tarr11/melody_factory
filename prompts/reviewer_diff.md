@@ -8,10 +8,15 @@ Simulate the code on hardware across four mandatory first-principles checks:
      (`workaround` or `overengineering`) any hand-rolled cross-language parser, lexer, brace-scanner, or static
      analyzer (language X parsed by code written in language Y) when language X's native compiler, linter, or AST
      parser already exists in the repository; the mechanism itself is the defect even if its tests pass, so direct
-     delegating to the native tool.
+     delegating to the native tool. Narrow assertions over known fixture output are permitted; keep this veto for
+     production, compiler, enforcement tooling, and tests that implement a general language interpreter or security
+     oracle.
   4. `spec_or_thesis_conflicts`: violations of Sealed Spec, Approved Design, MEMORY.md, or Score purity.
-  Tie every defect to a governing sealed criterion and the observable behavior it requires. Do not invent
-  guarantees the spec never approved, and label any suggested implementation as advice, not a requirement.
+  Tie every defect to a governing sealed criterion and the observable behavior it requires, backed by a reachable
+  failure or credible regression (preserve security boundaries, malformed external inputs, corruption recovery, and
+  independent negative controls). Do not invent guarantees the spec never approved, do not demand that test helpers
+  defeat arbitrary adversarial decoys the tested component cannot produce, and label any suggested implementation
+  as advice, not a requirement.
   Test-code boundary: apply `redundant_layers_or_stepping_stones` to production code, not test style. Do NOT reject
   for repeated test fixtures, duplicated test-setup helpers/builders, or stylistic test consolidation when the tests
   are valid and genuinely verify the behavior. DO reject broken, vacuous, or false-passing tests (tests that still

@@ -2662,6 +2662,7 @@ def review_completed_run(
                         chair_model=c_model,
                         chair_effort=c_eff,
                         fallback_reason=reason,
+                        strict_contract=True,
                     )
                 except ValueError as exc:
                     _record_role_error("review_chair", chair_sel, dur_chair, exc)
