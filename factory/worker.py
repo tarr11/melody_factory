@@ -796,6 +796,15 @@ def _unchanged_rejection(
         exclude_run_id=str(run["run_id"]))
 
 
+def _active_chair_hold(store: FactoryStore, row: WorkItemRow, review_stage: str) -> dict[str, Any] | None:
+    """Return the newest Chair ruling for this item/stage/seal if it ordered a structured hold."""
+    spec_sha = chair_spec_identity(row)
+    for ruling in store.list_chair_rulings(item=row.item, limit=10):
+        if ruling["stage"] == review_stage and ruling["spec_sha256"] == spec_sha:
+            return ruling if ruling["final_verdict"] == "hold" else None
+    return None
+
+
 def _pause_unchanged_rejected_patch(
     store: FactoryStore, run: dict[str, Any], row: WorkItemRow, review_stage: str, diff_sha256: str | None, *, now=None,
 ) -> str | None:
@@ -803,7 +812,20 @@ def _pause_unchanged_rejected_patch(
 
     The ruling and its review stay recorded for diagnosis; no new review or approval is produced, so the
     patch cannot reach landing unless the Chair withdraws the findings or the patch changes.
+    When a Chair reconsideration already ordered a structured hold, preserve the hold cleanly without
+    misclassifying the hold-compliant run as a reviewer_error.
     """
+    hold = _active_chair_hold(store, row, review_stage)
+    if hold is not None:
+        store.finish_run_record(
+            run["run_id"], status="stopped", exit_code=0, failure_class="chair_hold", now=now,
+        )
+        store.release_worktree_lock(run["worktree_slug"], run_id=run["run_id"])
+        latest = store.get_item(row.item)
+        if latest is not None and latest.status in {"running", "reviewing", "queued"}:
+            note = latest.diagnosis_note or f"[Chair Hold #{hold['id']}] {hold.get('chair_summary') or 'Held by Chair'}"
+            store.update_item_state(row.item, status="paused_diagnosis", diagnosis_note=note[:4000], now=now)
+        return "paused_diagnosis"
     ruling = _unchanged_rejection(store, run, row, review_stage, diff_sha256)
     if not ruling:
         return None

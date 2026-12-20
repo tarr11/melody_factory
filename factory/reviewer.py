@@ -2579,6 +2579,8 @@ def review_completed_run(
             rej_tuples = [(pool, model, reason, f"[R{i}] {notes}")
                           for i, (pool, model, reason, notes) in enumerate(rej_tuples, 1)]
 
+        from .authority import format_originating_authority_context
+
         # Terminal recovery admits historical findings only from its pinned candidate.
         prior_rulings = [] if recovering else [
             r for r in store.list_chair_rulings(item=item.item) if r["spec_sha256"] == spec_sha
@@ -2601,6 +2603,7 @@ def review_completed_run(
             atomic_siblings=atomic_sibs,
             downstream_slices=downstream_slices,
             proxy_decisions=proxy_decs,
+            originating_authority=format_originating_authority_context(store, item.item),
         ) + slice_context
         if coverage_line:
             chair_prompt += f"\n{coverage_line}\n"
@@ -2676,7 +2679,7 @@ def review_completed_run(
 
         if chair_decision is not None:
             if rej_tuples and chair_decision.supersedes and not (
-                chair_decision.upheld or chair_decision.out_of_bounds or chair_decision.escalation
+                chair_decision.upheld or chair_decision.out_of_bounds or chair_decision.escalation or chair_decision.hold
             ):
                 raise ValueError("Chair must classify current findings even when superseding a prior ruling")
             if recovering:
@@ -2758,6 +2761,12 @@ def review_completed_run(
                 reason = "none"
                 oob_topics = ", ".join(o.topic for o in chair_decision.out_of_bounds[:6])
                 notes = f"[Chair {chair_decision.chair_pool}:{chair_decision.chair_model} APPROVED — ruled {len(chair_decision.out_of_bounds)} finding(s) out of bounds ({oob_topics})] {chair_decision.summary}"
+            elif chair_decision.final_verdict == "hold" and chair_decision.hold is not None:
+                verdict = "reject"
+                reason = chair_decision.rejection_reason
+                escalated_q = f"Chair hold: {chair_decision.hold.reason}"
+                escalated_rec = chair_decision.hold.next_action or "Resolve blocking derived contract or prerequisite before resuming."
+                notes = f"[Chair Hold] {chair_decision.hold.reason}"
             elif chair_decision.final_verdict == "escalate" and chair_decision.escalation is not None:
                 verdict = "reject"
                 reason = chair_decision.rejection_reason

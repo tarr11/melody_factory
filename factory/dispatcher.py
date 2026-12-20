@@ -717,7 +717,7 @@ class Dispatcher:
                     item_id,
                     spec_sha256=row.spec_sha256,
                 ),
-                synthesized_guidance=format_active_guidance(self.store, "worker"),
+                synthesized_guidance=format_active_guidance(self.store, "worker", item_row=row),
                 superseded_rulings=active_sups,
                 clean_base_recovery_note=clean_base_recovery_note,
             )

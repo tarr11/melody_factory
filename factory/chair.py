@@ -38,11 +38,23 @@ class UpheldFinding:
     directive: str
     criterion: str = ""
     advice: str = ""
+    criterion_ref: str = ""
+    failure_evidence: str = ""
+    source_finding_ids: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, str]:
-        optional = {"criterion": self.criterion, "advice": self.advice}
-        return {"finding": self.finding, "directive": self.directive,
-                **{key: value for key, value in optional.items() if value}}
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"finding": self.finding, "directive": self.directive}
+        for key, value in (
+            ("criterion", self.criterion),
+            ("advice", self.advice),
+            ("criterion_ref", self.criterion_ref),
+            ("failure_evidence", self.failure_evidence),
+        ):
+            if value:
+                out[key] = value
+        if self.source_finding_ids:
+            out["source_finding_ids"] = list(self.source_finding_ids)
+        return out
 
 
 @dataclass(frozen=True)
@@ -56,6 +68,21 @@ class OutOfBoundsRuling:
 class ChairEscalation:
     question_for_doug: str
     recommendation: str
+
+
+@dataclass(frozen=True)
+class ChairHold:
+    reason: str
+    blocking_authority: str = ""
+    next_action: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        out = {"reason": self.reason}
+        if self.blocking_authority:
+            out["blocking_authority"] = self.blocking_authority
+        if self.next_action:
+            out["next_action"] = self.next_action
+        return out
 
 
 @dataclass(frozen=True)
@@ -89,7 +116,7 @@ class SupersededRuling:
 
 @dataclass(frozen=True)
 class ChairDecision:
-    final_verdict: str  # "approve" | "reject" | "escalate"
+    final_verdict: str  # "approve" | "reject" | "escalate" | "hold"
     rejection_reason: str
     upheld: tuple[UpheldFinding, ...]
     out_of_bounds: tuple[OutOfBoundsRuling, ...]
@@ -99,6 +126,7 @@ class ChairDecision:
     chair_model: str
     chair_effort: str = "high"
     supersedes: tuple[SupersededRuling, ...] = ()
+    hold: ChairHold | None = None
 
 
 
@@ -233,16 +261,21 @@ def format_superseded_rulings_ledger(supersessions: list[dict[str, Any]]) -> str
     return "\n".join(lines) + "\n"
 
 
-def format_prior_chair_rulings_context(rulings: list[dict[str, Any]]) -> str:
+def format_prior_chair_rulings_context(
+    rulings: list[dict[str, Any]],
+    active_supersessions: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+) -> str:
+    from .authority import filter_prior_chair_rulings
+
     blocks = []
-    for ruling in rulings:
-        if ruling["upheld"]:
-            findings = [{**finding, "finding_index": i} for i, finding in enumerate(ruling["upheld"])]
-            blocks.append(f"- Ruling #{ruling['id']} ({ruling['item']}, {ruling['stage']})\n"
-                          + json.dumps(findings, ensure_ascii=False))
+    for ruling in filter_prior_chair_rulings(rulings, active_supersessions or ()):
+        blocks.append(
+            f"- Ruling #{ruling['id']} ({ruling['item']}, {ruling['stage']})\n"
+            + json.dumps(ruling["effective_upheld"], ensure_ascii=False)
+        )
     if not blocks:
         return ""
-    return "## Prior Chair Rulings and 0-based Finding Indices\n" + "\n".join(blocks) + "\n"
+    return "## Prior Chair Rulings and 0-based Finding Indices (Unwithdrawn Only)\n" + "\n".join(blocks) + "\n"
 
 
 def format_proxy_decisions_context(decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> str:
@@ -302,6 +335,7 @@ def build_chair_prompt(
     proxy_decisions: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
     active_supersessions: list[dict[str, Any]] | None = None,
     prior_chair_rulings: list[dict[str, Any]] | None = None,
+    originating_authority: str = "",
 ) -> str:
     """Build prompt for Review Chair. `reviewer_rejections` has `(pool, model, reason, notes)`."""
     spec_block = (item.spec_text or f"item: {item.item}\ntitle: {item.title}").strip()
@@ -312,10 +346,11 @@ def build_chair_prompt(
             f"{item.design_text.strip()}\n"
             "--- END APPROVED DESIGN ---\n\n"
         )
-    oob_section = (format_proxy_decisions_context(proxy_decisions)
+    oob_section = (originating_authority
+                   + format_proxy_decisions_context(proxy_decisions)
                    + format_out_of_bounds_ledger(settled_out_of_bounds)
                    + format_superseded_rulings_ledger(active_supersessions or [])
-                   + format_prior_chair_rulings_context(prior_chair_rulings or []))
+                   + format_prior_chair_rulings_context(prior_chair_rulings or [], active_supersessions))
     atomic_section = format_atomic_group_context(item, atomic_siblings) + format_downstream_dag_context(
         item, downstream_slices
     )
@@ -354,8 +389,9 @@ def parse_chair_json(
     chair_model: str,
     chair_effort: str = "high",
     fallback_reason: str = "bug",
+    strict_contract: bool = False,
 ) -> ChairDecision:
-    """Parse and validate a Chair ruling, including withdrawals of earlier findings."""
+    """Parse and validate a Chair ruling, including withdrawals and structured holds."""
     text = raw_text.strip()
     decoder = json.JSONDecoder(strict=False)
     parsed: dict[str, Any] | None = None
@@ -363,7 +399,7 @@ def parse_chair_json(
         if text[idx] == "{":
             try:
                 obj, _ = decoder.raw_decode(text, idx)
-                if isinstance(obj, dict) and {"upheld", "out_of_bounds", "escalate", "supersedes"}.intersection(obj):
+                if isinstance(obj, dict) and {"upheld", "out_of_bounds", "escalate", "supersedes", "hold"}.intersection(obj):
                     parsed = obj
                     break
             except json.JSONDecodeError:
@@ -384,14 +420,24 @@ def parse_chair_json(
     for raw_u in parsed.get("upheld") or []:
         if isinstance(raw_u, dict):
             f_txt = str(raw_u.get("finding") or "").strip()
-            d_txt = str(raw_u.get("directive") or f_txt).strip()
+            d_txt = str(raw_u.get("directive") or raw_u.get("required_behavior") or f_txt).strip()
+            crit_ref = str(raw_u.get("criterion_ref") or "").strip()
+            crit_txt = str(raw_u.get("criterion") or crit_ref).strip()
+            ev_txt = str(raw_u.get("failure_evidence") or "").strip()
+            raw_ids = raw_u.get("source_finding_ids") or []
+            src_ids = tuple(str(x).strip() for x in raw_ids if str(x).strip()) if isinstance(raw_ids, list) else ()
             if d_txt:
                 upheld_list.append(UpheldFinding(
                     finding=f_txt or d_txt, directive=d_txt,
-                    criterion=str(raw_u.get("criterion") or "").strip(),
+                    criterion=crit_txt,
                     advice=str(raw_u.get("advice") or "").strip(),
+                    criterion_ref=crit_ref,
+                    failure_evidence=ev_txt,
+                    source_finding_ids=src_ids,
                 ))
         elif isinstance(raw_u, str) and raw_u.strip():
+            if strict_contract:
+                raise ValueError("Chair upheld entries must be structured objects, not bare strings")
             upheld_list.append(UpheldFinding(finding=raw_u.strip(), directive=raw_u.strip()))
 
     oob_list: list[OutOfBoundsRuling] = []
@@ -414,8 +460,21 @@ def parse_chair_json(
                 recommendation=rec or "Follow the simpler option aligned with the Sealed Spec.",
             )
 
-    if not upheld_list and not oob_list and escalation is None and not supersedes:
-        raise ValueError("Chair returned zero rulings (expected upheld, out_of_bounds, escalate, or supersedes)")
+    hold_raw = parsed.get("hold")
+    hold: ChairHold | None = None
+    if isinstance(hold_raw, dict):
+        h_reason = str(hold_raw.get("reason") or "").strip()
+        if h_reason:
+            hold = ChairHold(
+                reason=h_reason,
+                blocking_authority=str(hold_raw.get("blocking_authority") or "").strip(),
+                next_action=str(hold_raw.get("next_action") or "").strip(),
+            )
+    elif hold_raw is not None:
+        raise ValueError("Chair hold must be an object or null")
+
+    if not upheld_list and not oob_list and escalation is None and not supersedes and hold is None:
+        raise ValueError("Chair returned zero rulings (expected upheld, out_of_bounds, escalate, hold, or supersedes)")
 
     summary = str(parsed.get("summary") or "").strip()
     raw_reason = str(parsed.get("rejection_reason") or fallback_reason).strip().lower()
@@ -427,6 +486,11 @@ def parse_chair_json(
         reason = raw_reason
         if not summary:
             summary = f"Escalated product/scope question to Doug: {escalation.question_for_doug}"
+    elif hold is not None:
+        final_verdict = "hold"
+        reason = raw_reason
+        if not summary:
+            summary = f"Chair held item pending contract/prerequisite resolution: {hold.reason}"
     elif not upheld_list:
         final_verdict = "approve"
         reason = "none"
@@ -450,6 +514,7 @@ def parse_chair_json(
         chair_model=chair_model,
         chair_effort=chair_effort,
         supersedes=supersedes,
+        hold=hold,
     )
 
 
@@ -489,19 +554,23 @@ def reconsider_ruling(
         raise ValueError("Reconsideration requires upheld findings under the current sealed spec")
     if finding_index is not None and finding_index >= len(ruling["upheld"]):
         raise ValueError(f"Unknown finding index {finding_index} in ruling #{ruling_id}")
+    from .authority import format_originating_authority_context
+
     authority = sealed_review_spec_identity(row)
     proxy_decisions = store.effective_proxy_decisions(item)
     active = store.active_supersessions(item, spec_sha256=spec_sha)
+    originating_auth = format_originating_authority_context(store, item)
     prompt = build_chair_prompt(
         item=row, review_stage=stage, claude_md_text="", memory_index_text="", diff_stat="",
         worktree_path=None, settled_out_of_bounds=store.settled_out_of_bounds_topics(item, spec_sha256=spec_sha),
         reviewer_rejections=[], proxy_decisions=proxy_decisions, active_supersessions=active,
-        prior_chair_rulings=rulings,
+        prior_chair_rulings=rulings, originating_authority=originating_auth,
     ) + (
         "\n## Targeted Reconsideration\n"
-        "Evaluate the evidence against the current sealed spec and authoritative owner rulings. "
+        "Evaluate the evidence against the originating approved spec, current sealed spec, and authoritative owner rulings. "
         "Reconfirm a still-required obligation in upheld, withdraw only the challenged derived obligation "
-        "using supersedes, or escalate a genuine owner product decision. "
+        "using supersedes, return `hold`: {\"reason\": \"...\", \"blocking_authority\": \"...\", \"next_action\": \"...\"} "
+        "if an infeasible derived contract must be paused without further worker retries, or escalate a genuine owner product decision. "
         "A withdrawal cannot alter owner-approved acceptance or independent verification. "
         "Use escalate alone when owner approval is required. This ruling does not approve a candidate.\n"
         + json.dumps({"challenger_role": role, "ruling_id": ruling_id, "finding_index": finding_index,
@@ -539,8 +608,8 @@ def reconsider_ruling(
         raise ValueError("Chair supersession must address only the challenged ruling and finding")
     if decision.supersedes and decision.escalation:
         raise ValueError("Resolve the owner escalation before withdrawing the obligation")
-    if not (decision.supersedes or decision.escalation or decision.upheld):
-        raise ValueError("Chair must reconfirm, supersede, or escalate the challenged obligation")
+    if not (decision.supersedes or decision.escalation or decision.upheld or decision.hold):
+        raise ValueError("Chair must reconfirm, supersede, hold, or escalate the challenged obligation")
 
     with store.review_application():
         config.ensure_current_source()
@@ -551,7 +620,7 @@ def reconsider_ruling(
             raise ValueError("The sealed authority changed during Chair reconsideration")
         if now is not None and now < ruling["created_at"]:
             raise ValueError("Reconsideration cannot predate its target ruling")
-        store.record_chair_ruling(
+        new_ruling_id = store.record_chair_ruling(
             run_id=run_id, item=item, stage=stage, spec_sha256=spec_sha,
             chair_pool=pool, chair_model=model, chair_effort=effort,
             final_verdict=decision.final_verdict, rejection_reason=decision.rejection_reason,
@@ -566,4 +635,19 @@ def reconsider_ruling(
             output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
             cost_reliable=usage.cost_reliable, now=now,
         )
+        if decision.hold is not None:
+            hold_note = (
+                f"[Chair Hold #{new_ruling_id}] {decision.hold.reason}"
+                + (f" (Blocking authority: {decision.hold.blocking_authority})" if decision.hold.blocking_authority else "")
+                + (f" Next: {decision.hold.next_action}" if decision.hold.next_action else "")
+            )
+            store.update_item_state(item, status="paused_diagnosis", diagnosis_note=hold_note[:4000], now=now)
+            store.add_inbox_event(
+                category="needs_you",
+                item=item,
+                summary=f"Chair held {item} (ruling #{new_ruling_id}): {decision.hold.reason[:180]}",
+                detail=hold_note,
+                push_notify=True,
+                now=now,
+            )
     return decision

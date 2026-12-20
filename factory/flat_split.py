@@ -135,15 +135,27 @@ def _pins(store, item, event_id, review_id, ruling_id):
             or (run["item"], run["base_sha"], run["head_sha"]) != (review["item"], review["review_base_sha"], head)
             or (target.head_sha and not head.startswith(target.head_sha))):
         raise ValueError("Failed run and rejected candidate review must match the paused slice")
+    from .authority import effective_ruling_findings, supersessions_digest
+
     findings = json.loads(ruling["upheld_json"])
     if not findings:
         raise ValueError("A flat replacement requires upheld findings")
+    active_sups = store.active_supersessions(item, spec_sha256=slot["spec_sha"])
+    open_pairs = effective_ruling_findings(
+        store, item, ruling_id, findings, active_supersessions=active_sups,
+    )
+    if not open_pairs:
+        raise ValueError("A flat replacement requires active (non-superseded) upheld findings")
+    open_indices = [idx + 1 for idx, _ in open_pairs]
     pins = {
         "item": item, "outer_item": outer.item, "outer_spec": outer.spec_sha256, "slice_spec": target.spec_sha256,
         "prerequisites": list(target.depends_on), "event": event_id, "review": review_id, "ruling": ruling_id,
         "evidence": digest([event, review, ruling]), "rejected_head": head,
         "rejected_base": review["review_base_sha"], "finding_count": len(findings),
     }
+    if active_sups:
+        pins["active_findings"] = open_indices
+        pins["supersessions"] = supersessions_digest(active_sups)
     installed = store._conn.execute(
         "SELECT f.position, f.target, p.* FROM flat_split_patches f JOIN flat_split_plans p ON p.item=f.target "
         "WHERE f.item=?", (item,),
@@ -170,7 +182,17 @@ def _pins(store, item, event_id, review_id, ruling_id):
     return pins
 
 
-def _plan_choices(patches, finding_count):
+def _required_finding_indices(pins_or_count) -> set[int]:
+    if isinstance(pins_or_count, dict):
+        if "active_findings" in pins_or_count:
+            return {int(i) for i in pins_or_count["active_findings"]}
+        return set(range(1, int(pins_or_count["finding_count"]) + 1))
+    if isinstance(pins_or_count, (set, list, tuple)):
+        return {int(i) for i in pins_or_count}
+    return set(range(1, int(pins_or_count) + 1))
+
+
+def _plan_choices(patches, expected_findings):
     if not isinstance(patches, list) or len(patches) < MIN_FLAT_REPLACEMENT_PATCHES:
         raise ValueError(f"A flat replacement requires at least {MIN_FLAT_REPLACEMENT_PATCHES} ordered patches")
     for patch in patches:
@@ -179,11 +201,12 @@ def _plan_choices(patches, finding_count):
                        for key in ("item", "title", "spec_text"))
                 or not isinstance(patch.get("scope"), dict)):
             raise ValueError("Each replacement patch needs an identity, spec and scope map")
-    return _scope_choices(((patch["item"], patch) for patch in patches), finding_count, allow_empty=False)
+    return _scope_choices(((patch["item"], patch) for patch in patches), expected_findings, allow_empty=True)
 
 
-def _scope_choices(parts, finding_count, *, allow_empty):
+def _scope_choices(parts, expected_findings, *, allow_empty):
     warnings = []
+    required = _required_finding_indices(expected_findings)
     assigned = set()
     for name, part in parts:
         _, oversized, rationale = _assess_slice_scope(name, part.get("scope"))
@@ -194,10 +217,10 @@ def _scope_choices(parts, finding_count, *, allow_empty):
                 raise ValueError(f"Invalid repository path {path!r}")
         findings = part.get("findings")
         if (not isinstance(findings, list) or (not findings and not allow_empty) or any(
-                type(index) is not int or not 1 <= index <= finding_count for index in findings)):
+                type(index) is not int or index not in required for index in findings)):
             raise ValueError("Each scope must identify the upheld findings it addresses")
         assigned.update(findings)
-    if assigned != set(range(1, finding_count + 1)):
+    if assigned != required:
         raise ValueError("The patches must cover every upheld finding")
     return warnings
 
@@ -324,7 +347,7 @@ def _install_patch_revision(store, repo, payload, review):
     item, event = pins["item"], pins["event"]
     receipt = _approved_receipt(payload, review)
     amendment = _check_amendment(payload)
-    _patch_choices(payload.get("scopes"), pins["finding_count"], amendment)
+    _patch_choices(payload.get("scopes"), pins, amendment)
     _check_revision_tests(payload)
     ts = time.time()
     payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
@@ -402,7 +425,7 @@ def install_sibling_replacement(store, repo, payload, review):
     receipt = _approved_sibling_replacement(payload, review)
     patches = payload["replacement_patches"]
     ids = [patch["item"] for patch in patches]
-    _plan_choices(patches, pins["finding_count"])
+    _plan_choices(patches, pins)
     ts = time.time()
     payload_json, review_json = (json.dumps(value, sort_keys=True) for value in (payload, review))
     with store.review_application():
@@ -649,7 +672,7 @@ def validate_install(store, payload, review):
         return pins, True
     if pins != _pins(store, item, pins["event"], pins["review"], pins["ruling"]):
         raise ValueError("Flat replacement evidence changed during review")
-    _plan_choices(payload["patches"], pins["finding_count"])
+    _plan_choices(payload["patches"], pins)
     _focused_commands(payload["final_tests"])
     return pins, False
 
@@ -670,6 +693,20 @@ def seals_current(store, target):
     return True
 
 
+def _live_finding_list(store, item_id, ruling_id, raw_findings, indices=None):
+    """Filter ruling findings against active supersessions at render time."""
+    from .authority import effective_ruling_findings
+
+    row = store.get_item(item_id)
+    spec_sha = row.spec_sha256 if row else None
+    open_map = {idx + 1: finding for idx, finding in effective_ruling_findings(
+        store, item_id, ruling_id, raw_findings, spec_sha256=spec_sha,
+    )}
+    if indices is None:
+        return [finding for _, finding in sorted(open_map.items())]
+    return [open_map[i] for i in indices if i in open_map]
+
+
 def patch_context(store, item):
     row = store._conn.execute(
         "SELECT p.payload_json FROM flat_split_patches f JOIN flat_split_plans p ON p.item=f.target WHERE f.item=?",
@@ -684,8 +721,9 @@ def patch_context(store, item):
     # A sibling's finding indices refer to the replacing revision's Chair ruling, not the plan's.
     made = next((rev for rev in history if any(p["item"] == item for p in rev.get("replacement_patches", ()))), None)
     source = made["pins"] if made else pins
-    findings = source["upheld"] if made else json.loads(
+    raw_findings = source["upheld"] if made else json.loads(
         _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])["upheld_json"])
+    live_assigned = _live_finding_list(store, item, source["ruling"], raw_findings, part["findings"])
     outer = store.get_item(pins["outer_item"])
     retired = _retired_since(plan, history)
     return (
@@ -701,7 +739,7 @@ def patch_context(store, item):
         f"Batch exact tests for this patch by package and harness, up to {MAX_EXACT_TESTS_PER_BATCH} names per job. "
         "Use the bounded Cargo offload wrapper with `test -p PACKAGE --lib --no-fail-fast -- --exact NAME1 NAME2` "
         "or replace `--lib` with `--test HARNESS`. Each requested name must show an explicit passing result.\n"
-        f"Assigned upheld findings: {json.dumps(_scrub([findings[i - 1] for i in part['findings']], retired))}\n"
+        f"Assigned upheld findings: {json.dumps(_scrub(live_assigned, retired))}\n"
         f"Outer sealed spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
         + (f"Exact tests required on the final candidate: {json.dumps(_scrub(_active_tests(plan, history), retired))}\n"
            if made else "")
@@ -719,10 +757,11 @@ def _revision_context(store, target, item=None):
         if item is not None and item not in {pins["item"], *(p["item"] for p in revision.get("replacement_patches", ()))}:
             continue
         retired = _retired_since(plan, history, index)
+        live_upheld = _live_finding_list(store, pins["item"], pins["ruling"], pins["upheld"])
         block = (
             f"Reviewed patch revision {digest(revision)} for {pins['item']}, inbox #{pins['event']}. "
             f"Recover valid work from refs/factory/recovery/{pins['rejected_head']} against the assigned base.\n"
-            f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(_scrub(pins['upheld'], retired))}\n"
+            f"Chair ruling #{pins['ruling']} findings (one-based): {json.dumps(_scrub(live_upheld, retired))}\n"
         )
         if "replacement_patches" in revision:
             summary = [{key: part[key] for key in ("item", "scope", "findings")} for part in revision["replacement_patches"]]
@@ -772,16 +811,21 @@ def completion_context(store, item):
     pins = plan["pins"]
     ruling = _row(store, "SELECT upheld_json FROM chair_rulings WHERE id=?", pins["ruling"])
     outer = store.get_item(pins["outer_item"])
-    findings = ruling["upheld_json"]
-    if retired := _retired_since(plan, _patch_revisions(store, item)):
-        findings = json.dumps(_scrub(json.loads(findings), retired))
-    return (
-        f"\nReviewed flat replacement plan {digest(plan)} for inbox #{pins['event']}. "
-        f"Original upheld findings from ruling #{pins['ruling']}: {findings}\n"
-        f"Outer acceptance spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
+    live_findings = _live_finding_list(store, item, pins["ruling"], json.loads(ruling["upheld_json"]))
+    retired = _retired_since(plan, _patch_revisions(store, item))
+    findings_json = json.dumps(_scrub(live_findings, retired)) if retired else json.dumps(live_findings)
+    needs_cycle_audit = involves_import_cycle(f"{outer.spec_text or ''}\n{findings_json}")
+    audit_sentence = (
         "Audit production imports and dependency edges in the pinned candidate. Trace each forbidden import "
         "and its callers across the patches and verify the original cycle is absent. Cite the paths, checks "
-        "and results of this audit. Resolve every upheld finding and verify all focused tests and the "
+        "and results of this audit. "
+        if needs_cycle_audit else ""
+    )
+    return (
+        f"\nReviewed flat replacement plan {digest(plan)} for inbox #{pins['event']}. "
+        f"Original upheld findings from ruling #{pins['ruling']}: {findings_json}\n"
+        f"Outer acceptance spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
+        f"{audit_sentence}Resolve every upheld finding and verify all focused tests and the "
         "workspace check from the candidate-matched receipts.\n"
         + _revision_context(store, item)
     )
@@ -1348,8 +1392,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                         payload = pending
                         receipt = latest["plan_digest"]
                         drafter = payload["author"]
-                        warnings = (_patch_choices(payload["scopes"], pins["finding_count"], "retires" in payload)
-                                    if installed else _plan_choices(payload["patches"], pins["finding_count"]))
+                        warnings = (_patch_choices(payload["scopes"], pins, "retires" in payload)
+                                    if installed else _plan_choices(payload["patches"], pins))
                     else:
                         failures = _failures(prior_revs, watermark)
                         if not new_diagnosis and sum(failures.values()) >= 3:
@@ -1478,12 +1522,12 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 payload.update({key: draft[key] for key in amended if key in draft})
                                 amendment = _check_amendment(payload)
                                 _normalize_draft_acceptance(payload["scopes"])
-                                warnings = _patch_choices(payload["scopes"], pins["finding_count"], amendment)
+                                warnings = _patch_choices(payload["scopes"], pins, amendment)
                             else:
                                 if prior_plan:
                                     patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
                                     payload.update(patches=patches, final_tests=tests)
-                                warnings = _plan_choices(payload["patches"], pins["finding_count"])
+                                warnings = _plan_choices(payload["patches"], pins)
                                 _validate_patch_specs(store.get_item(item), payload["patches"], event_id)
                             _check_revision_tests(payload)
                             if "retires" in payload:

@@ -55,11 +55,34 @@ CREATE TABLE IF NOT EXISTS factory_guidance (
     evidence_retro_ids_json TEXT NOT NULL DEFAULT '[]',
     hit_count INTEGER NOT NULL DEFAULT 1,
     active INTEGER NOT NULL DEFAULT 1,
+    scope_tags TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS factory_guidance_role_idx ON factory_guidance(target_role, active, updated_at);
 """
+
+_DOMAIN_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("html", re.compile(r"\b(?:html5?|libxml2|dom|xpath|iframe|teamnotes|preview_web_journey|markup)\b", re.I)),
+    ("sqlite", re.compile(r"\b(?:sqlite3?|rusqlite|b[- ]?tree|wal|pragmas?)\b", re.I)),
+    ("jsonfiles", re.compile(r"\b(?:jsonfiles?|filesystem/store)\b", re.I)),
+    ("cloudflare", re.compile(r"\b(?:cloudflare|pages|wrangler)\b", re.I)),
+    ("systemd", re.compile(r"\b(?:systemd|unit\s+file|service\s+unit)\b", re.I)),
+    ("syn", re.compile(r"\b(?:syn|rust[-_ ]?syn[-_ ]?stub|ast\s+analyzer)\b", re.I)),
+)
+
+
+def _ensure_guidance_scope_column(store: FactoryStore) -> None:
+    cols = {r[1] for r in store._conn.execute("PRAGMA table_info(factory_guidance)").fetchall()}
+    if cols and "scope_tags" not in cols:
+        with store._conn:
+            store._conn.execute("ALTER TABLE factory_guidance ADD COLUMN scope_tags TEXT NOT NULL DEFAULT ''")
+
+
+def _extract_domain_tags(text: str) -> set[str]:
+    if not text:
+        return set()
+    return {tag for tag, pat in _DOMAIN_SCOPE_PATTERNS if pat.search(text)}
 
 VALID_ROOT_CAUSE_CLASSES = frozenset({
     "item_code",
@@ -243,13 +266,58 @@ def list_active_guidance(
     return [dict(r) for r in rows]
 
 
-def format_active_guidance(store: FactoryStore, target_role: str, *, limit: int = 15) -> str:
-    """Format synthesized active guidance rules for injection into worker/reviewer prompts."""
-    rules = list_active_guidance(store, target_role=target_role, limit=limit)
-    if not rules:
+def _guidance_backed_only_by_cancelled_items(store: FactoryStore, evidence_json: str | None) -> bool:
+    """True when every recorded retrospective for a rule belongs to a cancelled item."""
+    try:
+        retro_ids = [str(r) for r in json.loads(evidence_json or "[]") if str(r)]
+    except (TypeError, ValueError):
+        return False
+    if not retro_ids:
+        return False
+    marks = ",".join("?" * len(retro_ids))
+    rows = store._conn.execute(
+        f"SELECT w.status FROM retrospectives r JOIN work_items w ON w.item=r.item WHERE r.retro_id IN ({marks})",
+        tuple(retro_ids),
+    ).fetchall()
+    return bool(rows) and all(str(r["status"]) == "cancelled" for r in rows)
+
+
+def _guidance_applies_to_item(rule: dict[str, Any], item_row: Any) -> bool:
+    """Keep narrow subsystem guidance from polluting unrelated worker briefs."""
+    if item_row is None:
+        return True
+    stored_tags = {t.strip().lower() for t in str(rule.get("scope_tags") or "").split(",") if t.strip()}
+    inferred_tags = _extract_domain_tags(f"{rule.get('pattern_key') or ''} {rule.get('rule_text') or ''}")
+    rule_domains = stored_tags | inferred_tags
+    if not rule_domains:
+        return True
+    item_blob = " ".join(
+        str(getattr(item_row, attr, "") or "")
+        for attr in ("item", "title", "task_class", "spec_text", "design_text")
+    )
+    item_domains = _extract_domain_tags(item_blob)
+    return bool(rule_domains & item_domains)
+
+
+def format_active_guidance(
+    store: FactoryStore,
+    target_role: str,
+    *,
+    item_row: Any = None,
+    limit: int = 15,
+) -> str:
+    """Format applicable synthesized active guidance rules for injection into worker/reviewer prompts."""
+    _ensure_guidance_scope_column(store)
+    rules = list_active_guidance(store, target_role=target_role, limit=max(limit * 3, 30))
+    selected = [
+        r for r in rules
+        if not _guidance_backed_only_by_cancelled_items(store, r.get("evidence_retro_ids_json"))
+        and _guidance_applies_to_item(r, item_row)
+    ][:limit]
+    if not selected:
         return ""
     lines = ["## Synthesized Factory Guidance (from Recorded Retrospectives)"]
-    for r in rules:
+    for r in selected:
         lines.append(f"- [{r['pattern_key']}] {r['rule_text']}")
     return "\n".join(lines) + "\n"
 
@@ -377,10 +445,12 @@ def upsert_synthesized_guidance(
     entries: list[dict[str, str]],
     *,
     retro_id: str,
+    scope_tags: str = "",
     now: float | None = None,
     max_active_per_role: int = 15,
 ) -> list[str]:
     """Deduplicate and persist synthesized guidance patterns into `factory_guidance`."""
+    _ensure_guidance_scope_column(store)
     ts = time.time() if now is None else float(now)
     saved_keys: list[str] = []
     with store._conn:
@@ -388,24 +458,29 @@ def upsert_synthesized_guidance(
             key = entry["pattern_key"]
             role = entry["target_role"]
             rule = entry["rule_text"]
+            inferred = _extract_domain_tags(f"{key} {rule}")
+            explicit = {t.strip().lower() for t in scope_tags.split(",") if t.strip()}
+            merged_tags = ",".join(sorted(inferred | explicit))
             existing = store._conn.execute(
-                "SELECT evidence_retro_ids_json, hit_count FROM factory_guidance WHERE pattern_key=?",
+                "SELECT evidence_retro_ids_json, hit_count, scope_tags FROM factory_guidance WHERE pattern_key=?",
                 (key,),
             ).fetchone()
             if existing is not None:
                 ids = json.loads(existing["evidence_retro_ids_json"] or "[]")
                 if retro_id not in ids:
                     ids.append(retro_id)
+                old_tags = {t.strip().lower() for t in str(existing["scope_tags"] or "").split(",") if t.strip()}
+                all_tags = ",".join(sorted(old_tags | inferred | explicit))
                 store._conn.execute(
                     "UPDATE factory_guidance SET target_role=?, rule_text=?, evidence_retro_ids_json=?, "
-                    "hit_count=?, active=1, updated_at=? WHERE pattern_key=?",
-                    (role, rule, json.dumps(ids[-20:]), int(existing["hit_count"]) + 1, ts, key),
+                    "hit_count=?, active=1, scope_tags=?, updated_at=? WHERE pattern_key=?",
+                    (role, rule, json.dumps(ids[-20:]), int(existing["hit_count"]) + 1, all_tags, ts, key),
                 )
             else:
                 store._conn.execute(
-                    "INSERT INTO factory_guidance(pattern_key,target_role,rule_text,evidence_retro_ids_json,hit_count,active,created_at,updated_at) "
-                    "VALUES(?,?,?,?,1,1,?,?)",
-                    (key, role, rule, json.dumps([retro_id]), ts, ts),
+                    "INSERT INTO factory_guidance(pattern_key,target_role,rule_text,evidence_retro_ids_json,hit_count,active,scope_tags,created_at,updated_at) "
+                    "VALUES(?,?,?,?,1,1,?,?,?)",
+                    (key, role, rule, json.dumps([retro_id]), merged_tags, ts, ts),
                 )
             saved_keys.append(key)
             # Enforce bounded active guidance cap per role (retire oldest low-hit rules past cap)

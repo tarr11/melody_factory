@@ -125,11 +125,14 @@ def _obligation_section(store: FactoryStore, row: WorkItemRow, ancestors: list[s
                 "originating parent" if depth == len(scopes) - 1 else "intermediate parent")
         lines.append(f"#### {scope} ({role}, seal {scope_row.spec_sha256 or 'unsealed'})")
         sections = originating_sections(scope_row.spec_text)
-        if not sections:
+        sketch = spec_sections(scope_row.spec_text).get("sketch", "")
+        if not sections and not sketch:
             lines.append("(no Outcome, Non-goals or Acceptance section in the sealed spec)")
         # Sealed acceptance text is authoritative and never redacted.
         for name, body in sections.items():
             lines.append(f"{name.capitalize()}:\n{body}")
+        if sketch:
+            lines.append(f"Sketch:\n{sketch}")
         split = store._conn.execute(
             "SELECT retro_id, spec_sha, rejected_head FROM retrospective_splits WHERE parent=?", (scope,),
         ).fetchone()
@@ -179,6 +182,8 @@ def _rulings_section(store: FactoryStore, row: WorkItemRow, ancestors: list[str]
     for scope in (row.item, *ancestors):
         scope_row = row if scope == row.item else store.get_item(scope)
         seal = _seal(scope_row, scope)
+        for entry in store.active_supersessions(scope, spec_sha256=seal or None):
+            withdrawals.setdefault((int(entry["ruling_id"]), entry["finding_index"]), entry)
         rulings = list(reversed(store.list_chair_rulings(item=scope, limit=200)))
         if not rulings:
             continue
@@ -244,7 +249,8 @@ def _finding_trajectory(rulings: list[dict[str, Any]]) -> list[str]:
         repeated = [new[k] for k in new if k in old]
         lines.append(f"  Ruling #{before['id']} -> #{ruling['id']} ({key[0]}): "
                      f"resolved #{before['id']} findings {resolved}, newly introduced #{ruling['id']} findings "
-                     f"{introduced}, repeated #{ruling['id']} findings {repeated}.")
+                     f"{introduced}, repeated #{ruling['id']} findings {repeated}. "
+                     "(Literal prose comparison only; verify underlying obligations independently.)")
     return lines
 
 
