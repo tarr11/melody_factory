@@ -200,3 +200,31 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertLess(len(compact), len(raw_diff) // 4)
         self.assertIn("return 999", compact)
         self.assertIn("Factory versioned-copy delta", compact)
+
+    def test_split_over_grind_prompt_nudges_flat_split_at_round_four_and_max_depth(self):
+        from unittest.mock import patch
+
+        self.store.upsert_item("child-s1", "Child slice", requires_spec=False)
+        captured: list[str] = []
+
+        def fake_invoke(_cfg, _store, prompt, _run, **_kw):
+            captured.append(prompt)
+            return _sample_retro_json(disposition="item_fix"), "codex", "astra"
+
+        for rnd in (2, 4):
+            run_id = f"run-child-r{rnd}"
+            self.store.record_run_start(
+                run_id=run_id, item="child-s1", worktree_slug="child-s1",
+                round_number=rnd, arm_key="single_module_rust:neon:xhigh:agy",
+                pid=100 + rnd, pgid=100 + rnd, pool="agy",
+            )
+            self.store.finish_run_record(run_id, status="failed", exit_code=1, failure_class="review_reject:bug")
+            run = dict(self.store._conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone())
+            with patch("factory.retrospective_split.split_depth", return_value=1):
+                retro.run_retrospective_for_run(self.cfg, self.store, run, invoke=fake_invoke, max_split_depth=1)
+
+        self.assertEqual(len(captured), 2)
+        self.assertIn("Split Over Grind:", captured[0])
+        self.assertIn("prefer disposition='item_fix'", captured[0])
+        self.assertIn("has failed round 4", captured[1])
+        self.assertIn("prefer disposition='split_item' with empty split_slices: []", captured[1])

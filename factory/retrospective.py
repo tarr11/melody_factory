@@ -636,12 +636,22 @@ def run_retrospective_for_run(
         "Use depends_on for additional prerequisites and preserve all existing holds.\n"
     )
     if current_split_depth >= max_split_depth:
-        prompt += (
-            f"\nNOTE: {item_id} is already at retrospective split depth {current_split_depth} "
-            f"(max automatic split depth is {max_split_depth}). Do NOT emit nested automatic split_slices. "
-            "If the reviewer identified concrete code/test defects, prefer disposition='item_fix' with a "
-            "bounded repair plan; otherwise leave split_slices empty so a reviewed flat plan can be created.\n"
-        )
+        if run_round >= 4:
+            prompt += (
+                f"\nNOTE: {item_id} is already at retrospective split depth {current_split_depth} "
+                f"(max automatic split depth is {max_split_depth}) and has failed round {run_round}. "
+                "Do NOT emit nested automatic split_slices. Unless only 1–2 isolated, shrinking defects remain, "
+                "prefer disposition='split_item' with empty split_slices: [] so a reviewed flat replacement plan "
+                "can split the remaining work instead of grinding through further retries.\n"
+            )
+        else:
+            prompt += (
+                f"\nNOTE: {item_id} is already at retrospective split depth {current_split_depth} "
+                f"(max automatic split depth is {max_split_depth}). Do NOT emit nested automatic split_slices. "
+                "On early rounds with concrete, shrinking code/test defects, prefer disposition='item_fix' with a "
+                "bounded repair plan; if the diff is already oversized/truncated or findings are rebounding, "
+                "prefer disposition='split_item' with empty split_slices: [] so a reviewed flat plan can be created.\n"
+            )
     caller = invoke if invoke is not None else _default_invoke_facilitator
     raw_reply, fac_pool, fac_model = caller(config, store, prompt, run, quotas=quotas)
 
