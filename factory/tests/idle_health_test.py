@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from factory.config import FactoryConfig
+from unittest.mock import patch
+from factory.config import FactoryConfig, load_config, StaleConfigurationError
 from factory.dispatcher import Dispatcher
-from factory.duty_officer import run_duty_audit, should_run_duty_audit
+from factory.duty_officer import CONFIG_RELOAD_DEFERRED, run_duty_audit, should_run_duty_audit
 from factory.idle_health import reconcile, read, audit_due, AUDIT_DEADLINE_SEC, REPAIR_GRACE_SEC
 from factory.split_review import _claim_path
 from factory.state import FactoryStore,read_proc_start_ticks
@@ -178,3 +179,52 @@ class IdleHealthTests(unittest.TestCase):
             self.store.set_flag('last_duty_audit_at','170')
             self.assertFalse(should_run_duty_audit(self.cfg,self.store,now=171)[0])
         self.assertEqual(reconcile(self.store,now=172)['state'],'needs_owner')
+
+    def test_stale_config_during_flat_replacement_retries_after_reload_instead_of_escalating(self):
+        cfg_path = Path(self.tmp.name) / "factory.json"
+        cfg_path.write_text(json.dumps({
+            "repo_root": self.tmp.name,
+            "state_db_path": str(self.cfg.state_db_path),
+            "pools": {"codex": {}},
+        }))
+        stale_cfg = load_config(cfg_path)
+        disp = Dispatcher(stale_cfg, self.store)
+        reconcile(self.store, now=100)
+        reason = audit_due(self.store, now=160)[1]
+
+        def route_stale(*_, **__):
+            cfg_path.write_text(json.dumps({
+                "repo_root": self.tmp.name,
+                "state_db_path": str(self.cfg.state_db_path),
+                "pools": {"codex": {}, "claude": {"cancelling": True}},
+            }))
+            stale_cfg.ensure_current_source()
+
+        with patch("factory.flat_split.route", side_effect=route_stale):
+            result = run_duty_audit(
+                disp,
+                force=True,
+                trigger_reason_override=reason,
+                now=160,
+                audit_fn=lambda *_: json.dumps({
+                    "action": "route_flat_replacement",
+                    "item": "task",
+                    "event_id": 1,
+                    "review_id": 2,
+                    "ruling_id": 3,
+                    "diagnosis": "Needs flat replacement",
+                    "evidence": "test",
+                    "fix_scope": "Split cleanly",
+                }),
+            )
+        self.assertEqual(result["action"], CONFIG_RELOAD_DEFERRED)
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "0")
+        self.assertEqual(reconcile(self.store, now=161)["state"], "repairing")
+        self.assertEqual(self.store.list_open_needs_you(), [])
+        # Before reload, stale config does not waste a retry.
+        self.assertEqual(should_run_duty_audit(stale_cfg, self.store, now=161), (False, "config_reload_pending"))
+        # After reload, next tick retries immediately with the original idle trigger.
+        reloaded_cfg = load_config(cfg_path)
+        self.assertEqual(should_run_duty_audit(reloaded_cfg, self.store, now=162), (True, reason))
+        # If reload never recovers within grace, idle health still escalates rather than staying silent.
+        self.assertEqual(reconcile(self.store, now=160 + REPAIR_GRACE_SEC)["state"], "needs_owner")

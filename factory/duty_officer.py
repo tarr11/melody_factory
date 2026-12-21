@@ -18,7 +18,7 @@ import time
 from typing import Any, Callable
 
 from .bandit import BanditRouter, PoolQuotaSnapshot
-from .config import FactoryConfig
+from .config import FactoryConfig, StaleConfigurationError
 from . import duty_owner
 from .flat_split import abandoned_route, duty_route_context, route_in_flight
 from .multipart_recovery import due_recovery, recover_multipart_review
@@ -51,6 +51,7 @@ FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
 MULTIPART_REVIEW_RECOVERY = "terminal_multipart_review"
 SELF_REPAIR_WAKEUP = "factory_self_repair_promoted"
 SELF_REPAIR_DEFERRED = "factory_self_repair_deferred"
+CONFIG_RELOAD_DEFERRED = "config_reload_deferred"
 
 
 @dataclass(frozen=True)
@@ -132,6 +133,12 @@ def should_run_duty_audit(
             if split_review_in_flight(store):
                 return False, "split_review_in_progress"
             return True, last_audit.get("trigger") or SELF_REPAIR_DEFERRED
+        if last_audit.get("action") == CONFIG_RELOAD_DEFERRED:
+            try:
+                config.ensure_current_source()
+            except StaleConfigurationError:
+                return False, "config_reload_pending"
+            return True, last_audit.get("trigger") or CONFIG_RELOAD_DEFERRED
         # Keep the original trigger identity for the Duty repair's item-scoped attempt budget.
         if (last_audit.get("self_repair") or {}).get("status") == "landed":
             return True, last_audit.get("trigger") or SELF_REPAIR_WAKEUP
@@ -533,7 +540,7 @@ def _run_owned_audit(
             if promoted:
                 # A landed repair always wakes Duty again, even when its result is stale.
                 store.set_flag("last_duty_audit_at", "0")
-            elif current and payload.get("action") == SELF_REPAIR_DEFERRED:
+            elif current and payload.get("action") in {SELF_REPAIR_DEFERRED, CONFIG_RELOAD_DEFERRED}:
                 store.set_flag("last_duty_audit_at", "0")
             elif current and not wakeup:
                 store.set_flag("last_duty_audit_at", str(ts))
@@ -613,6 +620,16 @@ def _run_owned_audit(
                 duty_model=d_model,
                 duty_effort=d_eff,
             )
+    except StaleConfigurationError as exc:
+        err_payload = {
+            "at": ts,
+            "trigger": trigger_reason,
+            "action": CONFIG_RELOAD_DEFERRED,
+            "diagnosis": f"Duty Officer deferred until configuration reload: {exc}",
+            "evidence": "",
+        }
+        finish(err_payload)
+        return err_payload
     except Exception as exc:
         err_payload = {
             "at": ts,
@@ -673,6 +690,9 @@ def _run_owned_audit(
                 guidance=(decision.fix_scope if recovery is not None else decision.fix_scope or decision.diagnosis).strip(),
             )
             applied_note = f"Reviewed flat replacement queued: {', '.join(patches)}"
+        except StaleConfigurationError as exc:
+            applied_action = CONFIG_RELOAD_DEFERRED
+            applied_note = f"Flat replacement for {decision.item} deferred until configuration reload: {exc}"
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             applied_action = "flat_replacement_deferred"
             applied_note = f"Flat replacement for {decision.item} deferred: {exc}"

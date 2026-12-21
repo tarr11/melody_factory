@@ -149,7 +149,7 @@ def reconcile(store, *, now=None, diagnosis_available=True):
         else:
             # A marker without process identity can only be bounded by the launch guard.
             duty_busy = bool(duty_act_raw) and (ts - duty_started) < duty_owner.IN_FLIGHT_GUARD_SEC
-        from .duty_officer import FLAT_REPLACEMENT_RECOVERY
+        from .duty_officer import CONFIG_RELOAD_DEFERRED, FLAT_REPLACEMENT_RECOVERY
         from .flat_split import route_in_flight
         same_audit = (
             audit.get('at', 0) >= incident['since']
@@ -168,7 +168,7 @@ def reconcile(store, *, now=None, diagnosis_available=True):
                 incident.update(state='investigating', summary='Factory is idle. A flat replacement plan is in progress.')
         elif same_audit:
             action = audit.get('action')
-            if action in {'enqueue_master_fix', 'retry_gap_recovery', 'pause_and_flag_item', 'route_flat_replacement'}:
+            if action in {'enqueue_master_fix', 'retry_gap_recovery', 'pause_and_flag_item', 'route_flat_replacement', CONFIG_RELOAD_DEFERRED}:
                 if ts - audit['at'] < REPAIR_GRACE_SEC:
                     incident.update(state='repairing', summary='Factory is idle. Waiting for the attempted recovery to resume work.')
                 else:
