@@ -405,6 +405,25 @@ class BanditAndConfigTests(unittest.TestCase):
             self.assertEqual(pick.arm.pool, "codex-expiring")
             self.assertEqual(pick.mode, "middle_preferred")
 
+    def test_cancelling_pool_drains_first_while_preserving_cross_vendor_reviews(self) -> None:
+        router = BanditRouter()
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=80.0, hours_until_reset=4.0, weekly_remaining_pct=80.0),
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=80.0, hours_until_reset=4.0, weekly_remaining_pct=80.0),
+            "claude": PoolQuotaSnapshot(
+                "claude", remaining_pct=100.0, hours_until_reset=5.0, weekly_remaining_pct=100.0, cancelling=True
+            ),
+            "pi": PoolQuotaSnapshot("pi", remaining_pct=0.0, hours_until_reset=5.0, weekly_remaining_pct=0.0),
+        }
+        # Worker dispatch drains the cancelling pool first (preferring opus over fable on tier 3)
+        strongest = router.select_arm("compiler_k3_core", quotas)
+        self.assertEqual((strongest.arm.pool, strongest.arm.model), ("claude", "opus"))
+        middle = router.select_arm("single_module_rust", quotas)
+        self.assertEqual(middle.arm.pool, "claude")
+        # Cross-vendor diff review still avoids the worker's cancelling pool
+        review = router.select_arm("diff_review", quotas, avoid_pools=({"claude"},))
+        self.assertNotEqual(review.arm.pool, "claude")
+
     def test_external_toml_config_and_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -785,15 +785,18 @@ class BanditRouter:
                     if blockers is not None:
                         blockers.add(reason)
                     continue
-                # Cross-vendor review precedes model preference. Stable ordering
-                # resolves exact ties without reading scores or drawing samples.
+                # Cross-vendor review precedes cancelling-pool burn-down and model
+                # preference. Within equal tier/effort, prefer lower cost prior
+                # (e.g. opus over fable) before alphabetical arm_key tie-breaking.
                 rank = (
                     tuple(arm.pool in group for group in avoid_pools),
                     bool(avoid_arm_keys and arm.arm_key in avoid_arm_keys),
+                    not (snap.cancelling if snap else False),
                     arm.model != preferred,
                     -(snap.headroom if snap else 0.0),
                     arm.tier,
                     EFFORT_ORDER.index(arm.effort) if arm.effort in EFFORT_ORDER else len(EFFORT_ORDER),
+                    arm.cost_prior_usd,
                     arm.arm_key,
                 )
                 ranked.append((rank, arm))
