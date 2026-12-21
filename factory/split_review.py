@@ -69,6 +69,17 @@ def split_review_in_flight(store: FactoryStore) -> bool:
     return file_claim_held(_claim_path(store))
 
 
+@contextmanager
+def _claim_supervisor(store: FactoryStore):
+    with _claim_path(store).with_suffix(".supervisor.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
+
+
 def _review_enabled(dispatcher: Dispatcher) -> bool:
     return (bool(dispatcher.config.reviewer_commands) and dispatcher.is_master_green()
             and not dispatcher.is_global_hold() and not dispatcher.is_sleep_active())
@@ -188,11 +199,8 @@ def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, n
     store = dispatcher.store
     now = time.time() if now is None else now
     try:
-        coordination = _claim_path(store).with_suffix(".supervisor.lock")
-        with coordination.open("a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
+        with _claim_supervisor(store) as acquired:
+            if not acquired:
                 return False
             if drain_in_progress(store):
                 drain_legacy_cargo(store, _FACTORY_ROOT)
@@ -229,6 +237,23 @@ def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, n
 def _review_target(ready) -> ReviewTarget:
     parent, chain, prior = ready
     return ReviewTarget(parent.item, parent.spec_sha256, chain[-1][1], prior["id"] if prior else 0)
+
+
+@contextmanager
+def factory_promotion_claim(dispatcher: Dispatcher, *, enabled: bool, target_item: str = ""):
+    """Exclude new claims through promotion, allowing a repair of the active review itself."""
+    if not enabled:
+        yield True, None
+        return
+    store = dispatcher.store
+    with _claim_supervisor(store) as acquired:
+        if not acquired:
+            yield False, None
+        elif split_review_in_flight(store):
+            target = promotion_review_target(dispatcher, target_item)
+            yield target is not None, target
+        else:
+            yield True, None
 
 
 def promotion_review_target(dispatcher: Dispatcher, parent_id: str) -> ReviewTarget | None:
@@ -689,13 +714,12 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     path = run_dir / f"{label}{retry}.md"
                     path.write_text(prompt + "\nReturn only one JSON object. Omit introductory prose, "
                                     "Markdown fences, and trailing commentary.\n" + schema_text, encoding="utf-8")
-                if ensure_current_factory is not None:
-                    ensure_current_factory()
                 pool, model, effort, raw = _invoke_one_cli_reviewer(
                     selected=route, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
                     review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded, _tried=tried,
                     run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
                     run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}{retry}", require_success=True,
+                    retry_on_timeout=part or full, before_attempt=ensure_current_factory,
                 )
                 if part:
                     check_part_pins()
@@ -967,7 +991,9 @@ def _record_scope_decision(store, parent, *, head, result):
 def replay_split_rejection(dispatcher, parent_id, landed_sha, responses):
     """Record saved independent replies after rebuilding their original receipt chain."""
     store = dispatcher.store
-    with _claim_path(store).open("a") as lock:
+    with _claim_supervisor(store) as acquired, _claim_path(store).open("a") as lock:
+        if not acquired:
+            raise BlockingIOError("Split review claims are being supervised")
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with dispatch_lock(store.db_path, legacy_tick=True):
             target = next(_pending(dispatcher, time.time(), parent_id=parent_id, replay=True), None)

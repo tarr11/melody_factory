@@ -50,6 +50,7 @@ IN_FLIGHT_GUARD_SEC: float = duty_owner.IN_FLIGHT_GUARD_SEC  # launch/dead-owner
 FLAT_REPLACEMENT_RECOVERY = "flat_replacement_owner_exited"
 MULTIPART_REVIEW_RECOVERY = "terminal_multipart_review"
 SELF_REPAIR_WAKEUP = "factory_self_repair_promoted"
+SELF_REPAIR_DEFERRED = "factory_self_repair_deferred"
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,12 @@ def should_run_duty_audit(
         return (True, FLAT_REPLACEMENT_RECOVERY)
 
     if wakeup:
+        if last_audit.get("action") == SELF_REPAIR_DEFERRED:
+            from .split_review import split_review_in_flight
+
+            if split_review_in_flight(store):
+                return False, "split_review_in_progress"
+            return True, last_audit.get("trigger") or SELF_REPAIR_DEFERRED
         # Keep the original trigger identity for the Duty repair's item-scoped attempt budget.
         if (last_audit.get("self_repair") or {}).get("status") == "landed":
             return True, last_audit.get("trigger") or SELF_REPAIR_WAKEUP
@@ -526,6 +533,8 @@ def _run_owned_audit(
             if promoted:
                 # A landed repair always wakes Duty again, even when its result is stale.
                 store.set_flag("last_duty_audit_at", "0")
+            elif current and payload.get("action") == SELF_REPAIR_DEFERRED:
+                store.set_flag("last_duty_audit_at", "0")
             elif current and not wakeup:
                 store.set_flag("last_duty_audit_at", str(ts))
             duty_owner.release_tx(store, token)
@@ -745,10 +754,9 @@ def _run_owned_audit(
             if already_handled:
                 applied_note = f"[Factory Bug already self-repaired or staged ({bug_key})] {decision.diagnosis}"
             elif attempts_so_far < MAX_SELF_REPAIR_ATTEMPTS:
-                from .split_review import promotion_review_target
+                from .split_review import factory_promotion_claim
                 from .split_review_handoff import track_incident
 
-                review_target = promotion_review_target(dispatcher, decision.item)
                 retro_record = {
                     "retro_id": bug_key,
                     "item": decision.item or "_fleet",
@@ -759,25 +767,30 @@ def _run_owned_audit(
                         {"category": "prevention", "description": decision.fix_scope or decision.diagnosis}
                     ]),
                 }
-                if self_repair_fn is not None:
-                    self_repair_result = self_repair_fn(cfg, store, retro_record)
-                else:
-                    self_repair_result = execute_factory_self_repair(
-                        cfg,
-                        store,
-                        retro_record,
-                        quotas=quotas,
-                        now=ts,
-                    )
+                with factory_promotion_claim(
+                    dispatcher, enabled=cfg.self_repair_auto_merge or self_repair_fn is not None,
+                    target_item=decision.item,
+                ) as (allowed, review_target):
+                    if allowed:
+                        if self_repair_fn is not None:
+                            self_repair_result = self_repair_fn(cfg, store, retro_record)
+                        else:
+                            self_repair_result = execute_factory_self_repair(
+                                cfg, store, retro_record, quotas=quotas, now=ts,
+                            )
+                        if (review_target is not None and event_id is not None
+                                and (self_repair_result or {}).get("status") == "landed"):
+                            track_incident(store, review_target, event_id=event_id)
                 r_status = str((self_repair_result or {}).get("status") or "failed")
                 r_sha = str((self_repair_result or {}).get("commit_sha") or "")[:12]
                 r_err = str((self_repair_result or {}).get("error") or "")[:240]
-                if r_status == "landed":
+                if not allowed:
+                    applied_action = SELF_REPAIR_DEFERRED
+                    applied_note = "Factory self-repair deferred until split review releases its claim"
+                elif r_status == "landed":
                     target_row = store.get_item(decision.item) if decision.item and decision.item != "_fleet" else None
                     if review_target is not None:
                         applied_note = f"[Factory Bug -> Self-Repair Promoted {r_sha}, awaiting review handoff] {decision.diagnosis}"
-                        if event_id is not None:
-                            track_incident(store, review_target, event_id=event_id)
                     elif target_row is not None and target_row.status not in {"landed", "running", "reviewing"}:
                         from .retrospective_split import get_slice
                         from .self_repair import record_pending_recovery

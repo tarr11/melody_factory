@@ -20,13 +20,14 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from factory.bandit import PoolQuotaSnapshot
+from factory.bandit import ArmSpec, PoolQuotaSnapshot
 from factory.chair import build_chair_prompt, current_repair_directives, parse_chair_json, select_chair_reviewer
 from factory.cli import main
 from factory.config import FactoryConfig, PoolConfig, load_config
-from factory.dispatcher import Dispatcher
+from factory.dispatcher import Dispatcher, FactoryRepairPromoted
 from factory.duty_officer import (
-    FLAT_REPLACEMENT_RECOVERY, MULTIPART_REVIEW_RECOVERY, SELF_REPAIR_WAKEUP, run_duty_audit, should_run_duty_audit,
+    FLAT_REPLACEMENT_RECOVERY, MULTIPART_REVIEW_RECOVERY, SELF_REPAIR_DEFERRED, SELF_REPAIR_WAKEUP,
+    run_duty_audit, should_run_duty_audit,
 )
 from factory.flat_split import (
     _active_flat_patch_rows, _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision,
@@ -2869,6 +2870,100 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual([label for label, _ in self.call_log], ["_part-1", "_part-2", "_full-spec"])
         self.assertIn("successor", self.eligible())
 
+    def test_split_review_timeouts_fail_over_and_resume_without_repeating_coverage(self):
+        nested = self.proposed_slice("nested-review", 21, 60_000)
+        nested["spec_text"] += "Run cargo check --workspace --tests.\n"
+        outer_slices = [nested, self.proposed_slice("trailing", 1, 3000)]
+        target, trailing = execute_split_item(
+            self.store, PARENT, [dict(slice_spec, task_class="standard") for slice_spec in outer_slices],
+            retro_id="outer",
+        )
+        _, last, head = self.landed_review_fixture(target, files_per_slice=(7, 7, 7))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        spec = self.store.get_item(target).spec_sha256
+        self.cargo_receipt("workspace", head, _capture_fingerprint(self.repo), list(WORKSPACE_CHECK))
+        cfg = replace(self.cfg,
+                      arms=(ArmSpec("design_review", "carbon", "high", "agy", 3),
+                            ArmSpec("design_review", "astra", "high", "codex", 3)),
+                      reviewer_commands={pool: ("review-cli", pool, "{model}", "{prompt_path}",
+                                                "{worktree}", "{result_path}") for pool in self.quotas})
+        dispatcher = Dispatcher(cfg, self.store)
+        real_run = subprocess.run
+        attempts = []
+        fallback_available = False
+
+        def invoke(argv, **kwargs):
+            if argv[0] != "review-cli":
+                return real_run(argv, **kwargs)
+            _, pool, model, prompt_path, checkout, result_path = argv
+            stage = Path(prompt_path).stem
+            prompt = Path(prompt_path).read_text()
+            attempts.append((stage, pool, model, prompt, result_path))
+            self.assertEqual(kwargs["timeout"], 900)
+            self.assertEqual(self.git("-C", checkout, "rev-parse", "HEAD"), head)
+            self.assertIn(self.store.get_item(target).spec_text, prompt)
+            self.assertFalse(Path(result_path).exists())
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            reply = {**schema, "verdict": "approve", "rejection_reason": "none", "notes": "Verified the pinned patch."}
+            output = json.dumps(reply).encode()
+            if ((stage == "part-1" and pool == "agy")
+                    or (stage == "full-spec" and (pool == "agy" or not fallback_available))):
+                Path(result_path).write_bytes(output)
+                raise subprocess.TimeoutExpired(argv, 900, output=output)
+            return subprocess.CompletedProcess(argv, 0, output, b"")
+
+        def review():
+            with _claim_path(self.store).open("a") as lock:
+                run_claimed_split_review(dispatcher, target, head, os.dup(lock.fileno()))
+
+        with (patch("factory.reviewer.subprocess.run", side_effect=invoke),
+              patch("factory.split_review.REVIEW_PART_CHARS", 16_000)):
+            review()
+            self.assertIsNone(get_split(self.store, target)["completion_review_json"])
+            self.assertNotIn(trailing, self.eligible())
+            self.assertEqual([(stage, pool) for stage, pool, *_ in attempts], [
+                ("part-1", "agy"), ("part-1", "codex"), ("part-2", "agy"), ("part-3", "agy"),
+                ("part-4", "agy"), ("full-spec", "agy"), ("full-spec", "codex"),
+            ])
+            for first, second in ((attempts[0], attempts[1]), (attempts[-2], attempts[-1])):
+                self.assertEqual(first[3], second[3])
+                self.assertNotEqual(first[2], second[2])
+                self.assertNotEqual(first[4], second[4])
+            final_prompt = attempts[-1][3]
+            self.store.set_flag(f"{STAGE}:{target}:{spec}:{head}", "0")
+            fallback_available = True
+            attempts.clear()
+            review()
+
+        self.assertEqual([(stage, pool, prompt) for stage, pool, _, prompt, _ in attempts], [
+            ("full-spec", "agy", final_prompt), ("full-spec", "codex", final_prompt),
+        ])
+        verdict = json.loads(get_split(self.store, target)["completion_review_json"])
+        self.assertEqual((verdict["spec_sha256"], verdict["landed_sha"]), (spec, head))
+        self.assertEqual(verdict["reviewer"], "codex:astra:high")
+        self.assertEqual(verdict["parts"][0]["reviewer"], "codex:astra:high")
+        self.assertEqual(len({path for files in verdict["part_files"] for path in files}), 21)
+        self.assertEqual([result["job"] for result in verdict["cargo_results"]], ["workspace"])
+        self.assertIn(trailing, self.eligible())
+
+        final = self.commit("trailing.rs", "// Final outer slice\n")
+        self.store.record_run_start(run_id=trailing, item=trailing, worktree_slug=trailing, round_number=1,
+                                    arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123)
+        self.store.finish_run_record(trailing, status="succeeded", exit_code=0, head_sha=final)
+        self.store.record_landing_receipt(candidate_sha=final, tree_sha=self.git("rev-parse", "HEAD^{tree}"),
+                                          base_sha=head, items=[trailing])
+        self.store.record_landing(candidate_sha=final, landed_sha=final, items=[trailing], gate_exit_code=0,
+                                  duration_sec=1)
+        self.store.update_item_state(trailing, status="landed", head_sha=final)
+        self.git("update-ref", "refs/remotes/origin/master", final)
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertTrue(schedule_split_review(dispatcher, config_path=None))
+        self.assertEqual(launch.call_args.args[-1][:5], ["review-split", "--parent", PARENT, "--landed-sha", final])
+        self.run_split_review(dispatcher, final, self.completion_reviewer({}))
+        self.assertEqual(self.store.get_item(PARENT).status, "landed")
+        outer = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual((outer["spec_sha256"], outer["landed_sha"]), (self.spec.spec_sha256, final))
+
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)
@@ -3534,6 +3629,60 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertFalse(self.store.list_reviews(item=PARENT))
         self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
         self.assertNotIn("successor", self.eligible())
+
+    def test_unrelated_automatic_promotions_wait_until_final_review_completes(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.store.upsert_item("other", "Unrelated failure", requires_spec=False)
+        dispatcher = Dispatcher(replace(self.cfg, self_repair_auto_merge=True), self.store)
+        approve = self.completion_reviewer({})
+
+        def diagnose(**_):
+            return "agy", "carbon", "high", json.dumps({
+                "action": "flag_factory_bug", "item": "other", "diagnosis": "Unrelated Factory bug",
+                "fix_scope": "Repair unrelated dispatch behavior.",
+            })
+
+        def check_promotion_guard(*_, **__):
+            with patch("factory.split_review._pending") as pending:
+                self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+                pending.assert_not_called()
+            return {"status": "landed", "commit_sha": "a" * 40}
+
+        def dispatch():
+            return dispatcher._dispatch_eligible_batch(quotas=self.quotas, host_overloaded=False,
+                                                       explicit_base_sha=self.master, cached_default_base=[], now=None)
+
+        def reviewer(**kwargs):
+            if kwargs["suffix"] == "_full-spec":
+                self.assertTrue(split_review_in_flight(self.store))
+                audit = run_duty_audit(dispatcher, force=True, quotas=self.quotas)
+                self.assertEqual(audit["action"], SELF_REPAIR_DEFERRED)
+                self.assertIsNone(audit["self_repair"])
+                self.assertEqual(should_run_duty_audit(dispatcher.config, self.store), (False, "split_review_in_progress"))
+                self.assertEqual(dispatch(), [])
+                duty_repair.assert_not_called()
+                retrospective.assert_not_called()
+            return approve(**kwargs)
+
+        with (patch.object(dispatcher, "select_dispatchable_items", return_value=[self.store.get_item("other")]),
+              patch("factory.retrospective.needs_retrospective", return_value={"run_id": "failed"}),
+              patch("factory.retrospective.run_retrospective_for_run") as retrospective,
+              patch.object(dispatcher, "dispatch_one") as launch,
+              patch("factory.duty_officer._invoke_one_cli_reviewer", side_effect=diagnose),
+              patch("factory.self_repair.execute_factory_self_repair", side_effect=check_promotion_guard) as duty_repair):
+            retrospective.side_effect = lambda *a, **kw: {"self_repair": check_promotion_guard()}
+            self.run_split_review(dispatcher, head, reviewer)
+            self.assertEqual(self.store.get_item(PARENT).status, "landed")
+            self.assertIn("successor", self.eligible())
+            self.assertEqual(should_run_duty_audit(dispatcher.config, self.store), (True, "manual_force"))
+            audit = run_duty_audit(dispatcher, quotas=self.quotas)
+            self.assertEqual(audit["self_repair"]["status"], "landed")
+            duty_repair.assert_called_once()
+            with self.assertRaises(FactoryRepairPromoted):
+                dispatch()
+            retrospective.assert_called_once()
+            launch.assert_not_called()
 
     def test_promotion_drains_a_reviewer_launched_without_revision_checks(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))

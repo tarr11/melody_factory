@@ -849,6 +849,7 @@ class Dispatcher:
         review_worktrees = {r["worktree_slug"] for r in active_runs if r["head_sha"]}
         dispatched_ids: list[str] = []
         from .retrospective import needs_retrospective, run_retrospective_for_run
+        from .split_review import factory_promotion_claim
         for row in eligible:
             if row.item in active_items or row.item.lower().replace(".", "-") in review_worktrees:
                 continue
@@ -856,14 +857,17 @@ class Dispatcher:
                 pending_retro_run = needs_retrospective(self.store, row.item, repo=self.config.repo_root)
                 if pending_retro_run is not None:
                     try:
-                        retro = run_retrospective_for_run(
-                            self.config,
-                            self.store,
-                            pending_retro_run,
-                            quotas=quotas,
-                            enable_self_repair=True,
-                            now=now,
-                        )
+                        with factory_promotion_claim(self, enabled=self.config.self_repair_auto_merge) as (allowed, _):
+                            if not allowed:
+                                continue
+                            retro = run_retrospective_for_run(
+                                self.config,
+                                self.store,
+                                pending_retro_run,
+                                quotas=quotas,
+                                enable_self_repair=True,
+                                now=now,
+                            )
                     except Exception as exc:
                         self.store.add_inbox_event(
                             category="factory_plumbing",

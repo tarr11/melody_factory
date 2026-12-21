@@ -907,6 +907,7 @@ def _invoke_one_cli_reviewer(
     _timeout_error: subprocess.TimeoutExpired | None = None,
     deadline: float | None = None,
     codex_log: list[str] | None = None,
+    before_attempt: Callable[[], None] | None = None,
 ) -> tuple[str, str, str, str]:
     # The self-repair caller identifies its independent review by this suffix.
     retry_on_timeout = retry_on_timeout or suffix == "_self_repair_review"
@@ -938,6 +939,8 @@ def _invoke_one_cli_reviewer(
             if not acquired:
                 busy.add(reviewer_pool)
                 continue
+            if before_attempt is not None:
+                before_attempt()
             tried.add(model_key)
             tag = f"_{reviewer_pool}{suffix}" if suffix or len(reviewer_pool) else ""
             if timeout_error is not None:
@@ -1052,7 +1055,7 @@ def _invoke_one_cli_reviewer(
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success, retry_on_timeout=retry_on_timeout,
                 _timeout_error=timeout_error, deadline=deadline,
-                codex_log=codex_log,
+                codex_log=codex_log, before_attempt=before_attempt,
             )
         raise RuntimeError(f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) {failure}")
     if valid_json_reply:
