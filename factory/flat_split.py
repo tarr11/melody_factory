@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import contextmanager
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ from .repair_history import RECONSIDERATION_QUESTION, build_repair_history_conte
 from .reviewed_handoffs import digest
 from .reviewer import (
     LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES, _invoke_one_cli_reviewer,
-    select_cross_vendor_reviewer,
+    review_diff_sha256, select_cross_vendor_reviewer,
 )
 from .retrospective_split import (
     MIN_FLAT_REPLACEMENT_PATCHES,
@@ -793,6 +794,33 @@ def completion_requirements(store, target):
     if row:
         return (WORKSPACE_CHECK, *_completion_tests(store, target.item, json.loads(row[0])))
     return required_cargo_checks(target.item, target.spec_text)
+
+
+def completion_approved_head(store, repo, target, chain):
+    """Recover the final installed patch's approved head before the landing rewrote it."""
+    plan = _installed_plan(store, target)
+    final = _active_patches(plan, _patch_revisions(store, target))[-1]
+    item = store.get_item(final["item"])
+    landed = dict(chain).get(final["item"])
+    if not item or not landed or item.spec_sha256 != compute_spec_sha256(final["spec_text"]):
+        return None
+    row = store._conn.execute(
+        """SELECT r.run_id, r.head_sha, l.created_at FROM factory_landing_receipts l
+           JOIN json_each(l.items_json) i JOIN runs r ON r.item=i.value
+           WHERE l.candidate_sha=? AND i.value=? AND r.stage='build'
+             AND r.status IN ('succeeded','plumbing_ready') AND r.ended_at<=l.created_at
+           ORDER BY r.ended_at DESC, r.rowid DESC LIMIT 1""",
+        (landed, item.item),
+    ).fetchone()
+    if not row or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", row["head_sha"] or ""):
+        return None
+    review = store.landing_review(replace(item, head_sha=row["head_sha"]))
+    if (review and review["run_id"] == row["run_id"] and review["created_at"] <= row["created_at"]
+            and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", review["review_base_sha"] or "")
+            and review_diff_sha256(repo, review["review_base_sha"], row["head_sha"]) == review["diff_sha256"]
+            and review["diff_sha256"]):
+        return row["head_sha"]
+    return None
 
 
 def missing_focused_tests(store, item, results):

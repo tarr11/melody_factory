@@ -44,6 +44,11 @@ _SPEC_TEST_LINE = re.compile(
     rf"(?P<options>(?:[ \t]+(?:{_SPEC_TARGET_OPTION}))+)(?:[ \t]+--(?:[ \t]+{_EXACT_TEST_NAME.pattern})*)?"
     r"(?P=quote)"
 )
+_SUITE_CARGO_ARGS = re.compile(
+    rf"(?:{_SPEC_TARGET_OPTION}|--locked|--offline)(?: (?:{_SPEC_TARGET_OPTION}|--locked|--offline))*"
+    rf"(?: (?P<filter>{_EXACT_TEST_NAME.pattern}))?"
+)
+_SUITE_OUTPUT_ARG = re.compile(r"--test-threads=[1-9][0-9]*|--nocapture|--show-output")
 
 # The installed runner derives evidence_path from its own cache, caller and job.
 # The submitting machine's receipt is evidence to match, not a path authority.
@@ -265,12 +270,12 @@ def _remote_names(offload_dir: Path, receipt: CargoReceipt) -> list[dict]:
     return []
 
 
-def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path) -> dict:
+def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path | None) -> dict:
     result = {"job": receipt.job, "head": head, "args": list(receipt.args),
               "exit_code": receipt.exit_code, "source_fingerprint": receipt.fingerprint}
     if receipt.args[0] == "test" and receipt.exit_code == 0:
         relative = Path(receipt.path.parent.parent.name, receipt.job)
-        names = _named_results(logs, Path(f"{receipt.job}.log"))
+        names = _named_results(logs, Path(f"{receipt.job}.log")) if logs is not None else []
         offload_dir = cargo_offload_dir(config)
         if not names:
             if receipt.host in (None, "codex", "local"):
@@ -358,7 +363,11 @@ def _passing_test_names(result) -> set[str]:
     names = {test["name"] for test in result["tests"] if isinstance(test, dict)
              and test.get("status") == "ok" and isinstance(test.get("name"), str) and test["name"].strip()}
     selection = _exact_test_selection(result["args"])
-    return names.intersection(selection[1]) if selection else names
+    if selection:
+        return names.intersection(selection[1])
+    if suite := _suite_test_selection(result["args"]):
+        return {name for name in names if not suite[1] or any(word in name for word in suite[1])}
+    return names
 
 
 def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[dict]) -> list[tuple[str, ...]]:
@@ -412,6 +421,67 @@ def _test_target(args):
     return None
 
 
+def _suite_test_selection(args):
+    """Accept selectors from single-harness runs with ordinary libtest filters."""
+    args = tuple(args)
+    if args[:1] != ("test",) or not all(isinstance(arg, str) for arg in args):
+        return None
+    if args[1:1 + len(_STACK_CONFIG)] == _STACK_CONFIG:
+        args = (args[0], *args[1 + len(_STACK_CONFIG):])
+    if any(not arg or any(char.isspace() for char in arg) for arg in args):
+        return None
+    separator = args.index("--") if "--" in args else len(args)
+    options, filters = args[1:separator], args[separator + 1:]
+    cargo = _SUITE_CARGO_ARGS.fullmatch(" ".join(options))
+    if not cargo or not all(_EXACT_TEST_NAME.fullmatch(arg) or _SUITE_OUTPUT_ARG.fullmatch(arg) for arg in filters):
+        return None
+    target = _test_target(args[:separator])
+    if target:
+        filters = tuple(arg for arg in filters if _EXACT_TEST_NAME.fullmatch(arg))
+        return target, ((cargo["filter"],) if cargo["filter"] else ()) + filters
+    return None
+
+
+def _suite_targets(cases, required, approved_suites):
+    """Retain only targets from reviewed tests or source-verified suite results."""
+    if not all(_EXACT_TEST_NAME.fullmatch(case) for case in cases):
+        raise ValueError("Execution findings require exact Cargo test names")
+    reviewed = {selection[0] for args in required if (selection := _exact_test_selection(args)) and selection[0]}
+    observed, retained = {}, {}
+    for result in approved_suites:
+        suite = _suite_test_selection(result["args"])
+        if not suite or result["exit_code"] != 0:
+            continue
+        target, filters = suite
+        names = {test["name"] for test in result.get("tests", ())}
+        for case in cases:
+            if filters and not any(word in case for word in filters):
+                continue
+            if case in names:
+                observed.setdefault(case, set()).add(target)
+            elif not names:
+                # Completed receipts can supply selectors after their test output expires.
+                retained.setdefault(case, set()).add(target)
+    targets = {}
+    for case in cases:
+        known = retained.get(case, set())
+        targets[case] = sorted(observed[case]) if case in observed else [*sorted(known), *sorted(reviewed - known)]
+    return targets
+
+
+def _suite_checks(targets_by_case, results):
+    commands = {}
+    for case, targets in targets_by_case.items():
+        module, sep, _ = case.rpartition("::")
+        for target in targets:
+            filters = (module + sep if sep else case,) if target[2] == "--lib" else ()
+            args = ("test", *target, "--no-fail-fast", "--", _BATCH_THREADS, *filters)
+            commands.setdefault(args, []).append(case)
+    for args, names in commands.items():
+        if missing_test_cases(names, results) and missing_cargo_checks((args,), results):
+            yield args
+
+
 def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     """Read a single package and harness from the sealed Cargo test line(s)."""
     targets = set()
@@ -431,7 +501,7 @@ def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     return None
 
 
-def _named_checks(cases, results, *, spec_text="", earlier_results=()):
+def _named_checks(cases, results, *, spec_text="", earlier_results=(), suite_targets=None):
     missing = missing_test_cases(cases, results)
     if not missing:
         return []
@@ -446,13 +516,17 @@ def _named_checks(cases, results, *, spec_text="", earlier_results=()):
         elif any(_matches_cargo_args(result["args"], ("test", case, "--no-fail-fast", "--", "--exact"))
                  for case in passed):
             legacy_filter = True
-    if not targets and not legacy_filter and (target := _sealed_test_target(spec_text)):
+    if not targets and not legacy_filter and not suite_targets and (target := _sealed_test_target(spec_text)):
         # Carry forward only the selectors. The Chair's recorded names determine the batch.
         return exact_test_batches({target: missing})
     batches = {}
     for case in missing:
-        owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules]
-        if not owners:
+        eligible = (suite_targets or {}).get(case, ())
+        owners = eligible
+        if len(eligible) != 1:
+            owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules
+                      and (not eligible or target in eligible)]
+        if not owners and not eligible:
             if legacy_filter:
                 # Reuse the old job's default target selection with one exact-name batch.
                 owners = [()]
@@ -477,6 +551,7 @@ def ensure_required_cargo_checks(
     required: tuple[tuple[str, ...], ...],
     logs: Path,
     *, cases=(), spec_text: str = "", before_submit: Callable[[], None] | None = None,
+    recover_suites: bool = False, approved_source: tuple[str, str] | None = None,
 ) -> list[dict]:
     """Collect source-bound results and run missing checks through the configured wrapper."""
     offload_dir = cargo_offload_dir(config)
@@ -525,15 +600,32 @@ def ensure_required_cargo_checks(
         (results if fresh(receipt) else earlier_results).append(_result(config, receipt, head, logs))
 
     def pending_checks():
-        yield from missing_cargo_checks(required, results)
-        yield from _named_checks(cases, results, spec_text=spec_text, earlier_results=earlier_results)
+        for args in missing_cargo_checks(required, results):
+            yield args, True
+        suite_targets = None
+        if recover_suites and (missing := missing_test_cases(cases, results)):
+            approved_suites = list(earlier_results)
+            if approved_source:
+                old_head, old_fingerprint = approved_source
+                approved_suites.extend(_result(config, receipt, old_head, None)
+                                       for receipt in cargo_receipts(offload_dir, checkout, old_head,
+                                                                     fingerprint=old_fingerprint, exact_head=True)
+                                       if receipt.exit_code == 0 and _suite_test_selection(receipt.args))
+            suite_targets = _suite_targets(missing, required, approved_suites)
+            for args in _suite_checks(suite_targets, results):
+                yield args, False
+        for args in _named_checks(cases, results, spec_text=spec_text, earlier_results=earlier_results,
+                                  suite_targets=suite_targets):
+            yield args, True
 
     last_step = steps[0][0] if steps else 0
-    for step, args in enumerate(pending_checks(), last_step + 1):
+    for step, (args, require_named) in enumerate(pending_checks(), last_step + 1):
         if (selection := _exact_test_selection(args)) and len(selection[1]) > 1:
             separator = args.index("--")
             args = (*args[:separator + 1], _BATCH_THREADS, *args[separator + 1:])
         command = shlex.join(("cargo", *args))
+        if not require_named and config.cargo_runner is None:
+            raise ValueError(f"Configure the gate-owning Cargo runner to execute {command}")
         if runner is None:
             fallback = checkout / "dev" / "scripts" / "cargo-offload.sh"
             if fallback.is_file():
@@ -566,7 +658,7 @@ def ensure_required_cargo_checks(
         receipt = submitted[0]
         bound_log = output.rename(logs / f"{receipt.job}.log")
         evidence = _result(config, receipt, head, logs)
-        if missing := missing_cargo_checks((args,), [evidence]):
+        if require_named and (missing := missing_cargo_checks((args,), [evidence])):
             if selection := _exact_test_selection(missing[0]):
                 raise ValueError(f"Cargo runner did not produce passing results for {selection[1]} "
                                  f"in {command}; log: {bound_log}")

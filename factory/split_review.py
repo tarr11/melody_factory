@@ -21,7 +21,9 @@ from .bandit import PoolQuotaSnapshot
 from .chair import (
     build_chair_prompt, format_out_of_bounds_ledger, parse_chair_json, select_chair_reviewer,
 )
-from .flat_split import completion_context, completion_requirements, missing_focused_tests, seals_current
+from .flat_split import (
+    completion_approved_head, completion_context, completion_requirements, missing_focused_tests, seals_current,
+)
 from .prompts import REVIEW_PART_CHARS
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
@@ -633,9 +635,16 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         classifying = diverted and not cases
         if diverted and (prior["review_base_sha"] != base or prior["diff_sha256"] != diff_sha):
             raise ValueError("Persisted rejection does not match the sealed parent comparison")
+        suite_recovery = bool(cases and flat_context)
+        approved_source = None
+        if suite_recovery:
+            approved_head = completion_approved_head(store, repo, parent.item, chain)
+            if approved_head:
+                approved_source = (approved_head, _landed_fingerprint(repo, approved_head))
         cargo_results = [] if classifying else ensure_required_cargo_checks(
             cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
             spec_text=parent.spec_text, before_submit=ensure_current_factory,
+            recover_suites=suite_recovery, approved_source=approved_source,
         )
         if missing := missing_focused_tests(store, parent.item, cargo_results):
             raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")

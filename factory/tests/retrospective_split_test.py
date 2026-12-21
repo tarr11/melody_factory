@@ -46,7 +46,7 @@ from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, admission_allowed, complete_split, dispatch_base,
     get_slice, get_split, landed_chain, split_depth,
 )
-from factory.reviewer import _review_parts, build_cold_review_prompt, review_completed_run
+from factory.reviewer import _review_parts, build_cold_review_prompt, review_completed_run, review_diff_sha256
 from factory.reviewed_handoffs import digest
 from factory.spec import compute_spec_sha256, validate_acceptance_spec
 from factory.split_review import (
@@ -2640,13 +2640,13 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
         return route
 
-    def run_split_review(self, dispatcher, head, reviewer, ruling=None):
+    def run_split_review(self, dispatcher, head, reviewer, ruling=None, *, parent=PARENT):
         with _claim_path(dispatcher.store).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertFalse(schedule_split_review(dispatcher, config_path=None))
             with patch("factory.split_review._invoke_one_cli_reviewer",
                        side_effect=self.with_chair(reviewer, ruling)):
-                run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
+                run_claimed_split_review(dispatcher, parent, head, os.dup(lock.fileno()))
 
     def cargo_receipt(self, job, head, fingerprint, args, *, checkout=None, incomplete=False, exit_code=0,
                       caller="caller"):
@@ -3201,7 +3201,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIn("advice is non-binding implementation advice", brief)
         self.assertIn('"criterion": "Acceptance 1"', brief)
 
-    def reject_for_execution(self, head, *, mixed=False, cases=("closure::accept", "closure::refuse")):
+    def reject_for_execution(self, head, *, mixed=False, cases=("closure::accept", "closure::refuse"), parent=PARENT):
         findings = [{"requires": "execution_evidence", "finding": "Verify the requested cases",
                      "cases": list(cases)}]
         if mixed:
@@ -3216,7 +3216,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 "notes": "Verify the closure findings." if reject else "Verified patch.",
             })
 
-        self.run_split_review(self.dispatcher, head, reviewer)
+        self.run_split_review(self.dispatcher, head, reviewer, parent=parent)
 
     def resume_legacy_repair(self, head, *, mixed=False):
         decision = self.review_decision(self.dispatcher)
@@ -3330,6 +3330,134 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
     def test_execution_only_receipts_precede_full_parent_review_at_rejected_sha(self):
         self.check_execution_receipts(legacy=False)
+
+    def test_flat_execution_recovery_uses_approved_selectors_and_fresh_landed_results(self):
+        children, base, _, *pins = self.prepare_flat_replacement()
+        parent, successor = children[1:3]
+        patches = [dict(self.proposed_slice(item, 2, 3000), findings=[i])
+                   for i, item in enumerate(("first-checkpoint", "final-checkpoint"), 1)]
+        final_tests = [{"package": "engine", "harness": harness, "name": name}
+                       for harness, name in (("lib", "units::focus"), ("transport", "transport_focus"))]
+
+        def plan(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            reply = ({"patches": patches, "final_tests": final_tests} if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Verified scoped checkpoints and focused tests.",
+                      "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=plan):
+            first, final = route(self.dispatcher, parent, *pins, quotas=self.quotas)
+        row = self.store.get_item(parent)
+        self.assertNotIn("cargo test", row.spec_text)
+        predecessor = self.commit("ids.rs", "pub struct Token(u32);\n")
+        candidate = self.commit("facade.rs", "pub use crate::ids::Token;\n")
+        capture = _capture_fingerprint(self.repo)
+        self.git("commit", "--allow-empty", "-m", "Same tree with a different head")
+        wrong_head = self.git("rev-parse", "HEAD")
+        for item, start, end in ((first, base, predecessor), (final, predecessor, candidate)):
+            self.store.record_run_start(run_id=item, item=item, worktree_slug=item, round_number=1,
+                                        arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123, base_sha=start)
+            self.store.record_review(
+                run_id=item, item=item, reviewer_pool="agy", reviewer_model="reviewer", verdict="approve",
+                rejection_reason="none", notes="Verified the exact patch.", duration_sec=1,
+                spec_sha256=self.store.get_item(item).spec_sha256, diff_sha256=review_diff_sha256(self.repo, start, end),
+                review_base_sha=start, review_head_sha=end,
+            )
+            self.store.finish_run_record(item, status="succeeded", exit_code=0, head_sha=end)
+        self.land(first, base, predecessor)
+        self.git("checkout", "--detach", predecessor)
+        advanced = self.commit("upstream.rs", "// Unrelated upstream changes\n")
+        head = self.commit("facade.rs", "pub use crate::ids::Token;\n")
+        self.land(final, advanced, head)
+        landed_capture = _capture_fingerprint(self.repo)
+        self.assertNotEqual(capture, landed_capture)
+
+        def record(job, sha, fingerprint, args, output, **kwargs):
+            self.cargo_receipt(job, sha, fingerprint, args, **kwargs)
+            log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+            log.parent.mkdir(parents=True)
+            log.write_bytes(output)
+
+        def passing(names):
+            return "".join(f"test {name} ... ok\n" for name in names).encode()
+
+        required = completion_requirements(self.store, row)
+        record("workspace", head, landed_capture, WORKSPACE_CHECK, b"")
+        for n, args in enumerate(required[1:]):
+            record(f"focused-{n}", head, landed_capture, args, passing(args[args.index("--exact") + 1:]))
+        transport = ("test", "-p", "engine", "--test", "transport")
+        journal = ("test", "-p", "storage", "--test", "journal")
+        unit = ("test", "-p", "engine", "--lib")
+        threads = ("--no-fail-fast", "--", "--test-threads=3")
+        cases = ("a_round_trip", "b_restart", "units::reports::empty", "units::replay::duplicate")
+        self.cargo_receipt("approved-journal", candidate, capture, (*journal, cases[1]))
+        record("approved-units", candidate, capture, (*unit, "units::"), passing(cases[2:]))
+        wrong_target = ("test", "-p", "alternate", "--test", "journal")
+        record("wrong-capture", candidate, landed_capture, wrong_target, passing(cases))
+        record("wrong-head", wrong_head, capture, wrong_target, passing(cases))
+        record("incomplete", candidate, capture, wrong_target, passing(cases), incomplete=True)
+        record("stale-landed-capture", head, capture, journal, passing(cases[1:2]))
+
+        self.reject_for_execution(head, cases=cases, parent=parent)
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+        self.assertNotIn(successor, self.eligible())
+        suites = {(*unit, *threads, cases[0]): (), (*transport, *threads): cases[:1], (*journal, *threads): cases[1:2],
+                  (*unit, *threads, "units::reports::"): cases[2:3], (*unit, *threads, "units::replay::"): cases[3:]}
+        runner = self.repo.parent / "bounded-cargo"
+        cfg = replace(self.cfg, cargo_runner=runner)
+        dispatcher = Dispatcher(cfg, self.store)
+        commands = []
+        run = subprocess.run
+        replay_suite = (*unit, *threads, "units::replay::")
+        replay_case = (*unit, "--no-fail-fast", "--", "--exact", cases[-1])
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            checkout = kwargs["cwd"]
+            self.assertEqual(self.git("-C", str(checkout), "rev-parse", "HEAD"), head)
+            self.assertEqual(_capture_fingerprint(checkout), landed_capture)
+            if args == replay_case or (args == replay_suite and commands.count(args) == 1):
+                output = f"test {cases[-1]} ... ignored\n".encode()
+            else:
+                output = passing(suites[args])
+            record(f"suite-{len(commands)}", head, landed_capture, args, output, checkout=checkout)
+            kwargs["stdout"].write(output)
+            return subprocess.CompletedProcess(argv, 0)
+
+        approve = self.completion_reviewer({})
+        stages = []
+
+        def reviewer(**kwargs):
+            self.assertNotIn(successor, self.eligible())
+            self.assertCountEqual(commands, [*suites, replay_suite, replay_case])
+            stages.append(kwargs["suffix"])
+            return approve(**kwargs)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            self.run_split_review(dispatcher, head, lambda **_: self.fail("Ignored case reached review"), parent=parent)
+            self.assertCountEqual(commands, [*suites, replay_case])
+            self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+            self.assertNotIn(successor, self.eligible())
+            self.store.set_flag(f"{STAGE}:{parent}:{row.spec_sha256}:{head}", "0")
+            self.run_split_review(dispatcher, head, reviewer, parent=parent)
+            self.assertEqual(stages[0], "_execution-evidence")
+            with tempfile.TemporaryDirectory(dir=self.repo.parent) as retry:
+                reused = ensure_required_cargo_checks(
+                    cfg, self.repo, head, required, Path(retry), cases=cases,
+                    recover_suites=True, approved_source=(candidate, capture),
+                )
+        self.assertCountEqual(commands, [*suites, replay_suite, replay_case])
+        self.assertIn("_part-1", stages)
+        self.assertEqual(stages[-1], "_full-spec")
+        verdict = json.loads(get_split(self.store, parent)["completion_review_json"])
+        self.assertEqual(reused, verdict["cargo_results"])
+        self.assertEqual([r["head"] for r in reused], [head] * len(reused))
+        self.assertEqual(set(verdict["reviewed_files"]), {"ids.rs", "upstream.rs", "facade.rs"})
+        self.assertIn(successor, self.eligible())
 
     def test_execution_only_review_seeds_exact_batch_from_sealed_spec(self):
         self.spec = validate_acceptance_spec(
