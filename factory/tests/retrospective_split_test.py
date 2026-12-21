@@ -3269,7 +3269,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(self.git("-C", str(checkout), "status", "--porcelain"), "")
             self.assertEqual(_capture_fingerprint(checkout), fingerprint)
             self.cargo_receipt(f"batch-{len(commands)}", head, fingerprint, args, checkout=checkout)
-            for case in args[len(prefix):]:
+            for case in args[args.index("--exact") + 1:]:
                 status = "ignored" if len(commands) == 1 and case == cases[-1] else "ok"
                 kwargs["stdout"].write(f"test {case} ... {status}\n".encode())
             return subprocess.CompletedProcess(argv, 0)
@@ -3287,7 +3287,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
             self.assertEqual(list(self.cfg.cargo_offload_dir.glob("requests/*/*/request.json")), [])
             self.run_split_review(dispatcher, head, lambda **kw: self.fail("Ignored case reached review"))
-            self.assertEqual(commands, [(*prefix, *cases)])
+            bounded = (*prefix[:-1], "--test-threads=3", "--exact", *cases)
+            self.assertEqual(commands, [bounded])
             self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
             self.assertNotIn("successor", self.eligible())
 
@@ -3304,7 +3305,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
             self.run_split_review(dispatcher, head, review_evidence)
 
-        self.assertEqual(commands, [(*prefix, *cases), (*prefix, cases[-1])])
+        self.assertEqual(commands, [bounded, (*prefix, cases[-1])])
         stages = [label for label, _ in self.call_log]
         self.assertEqual(stages, ["_execution-evidence", "_part-1", "_part-2", "_part-3", "_part-4", "_full-spec"])
         review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
@@ -3312,6 +3313,97 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual({result["job"] for result in review["cargo_results"]}, {"batch-1", "batch-2"})
         self.assertEqual(set(review["reviewed_files"]), set(self.git("diff", "--name-only", self.master, head).splitlines()))
         self.assertIn("successor", self.eligible())
+
+    def test_overtime_recovery_resumes_the_same_review_with_fresh_passing_probes(self):
+        self.spec = validate_acceptance_spec(
+            self.spec.raw_text + "Run cargo test -p compiler --lib -- r510258_\n", approved_by="Doug",
+        )
+        self.store.attach_spec(self.spec)
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        cases = ("r510258_direct_start_run_survives_revocation_of_later_ticket",
+                 "r510258_parent_revocation_cancels_child_ticket_run",
+                 "r510258_ticket_revocation_cancels_only_dependent_run")
+        self.reject_for_execution(head, cases=cases)
+        prior, = self.store.list_reviews(item=PARENT)
+        spec = self.spec.spec_sha256
+        logs = self.cfg.runs_dir / f"split-review-{spec}-{head}-after-{prior['id']}" / "cargo-logs"
+        fingerprint = _capture_fingerprint(self.repo)
+        runner = self.repo.parent / "cargo-client"
+        dispatcher = Dispatcher(replace(self.cfg, cargo_runner=runner), self.store)
+        batch = ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--test-threads=3", "--exact", *cases)
+        gate_check = ("--gate-check",)
+        commands = []
+        gate_open = False
+        real_run = subprocess.run
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(runner):
+                return real_run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            checkout = kwargs["cwd"]
+            self.assertEqual(self.git("-C", str(checkout), "rev-parse", "HEAD"), head)
+            self.assertEqual(_capture_fingerprint(checkout), fingerprint)
+            stream = kwargs["stdout"]
+            if args == gate_check:
+                if not gate_open:
+                    stream.write(b"pc-cargo: FAILURE GATE CLOSED\n  kind: overtime\n")
+                return subprocess.CompletedProcess(argv, 0 if gate_open else 4)
+            self.assertEqual(args, batch)
+            if not gate_open:
+                self.assertEqual(commands, [batch])
+                self.cargo_receipt("cancelled", head, fingerprint, args, checkout=checkout,
+                                   incomplete=True, exit_code=124)
+                stream.write(f"test {cases[0]} ... ok\n".encode())
+                return subprocess.CompletedProcess(argv, 124)
+            stack = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
+            self.cargo_receipt("recovered", head, fingerprint, ("test", *stack, *args[1:]), checkout=checkout)
+            for case in cases:
+                stream.write(f"test {case} ... ok\n".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        retry = f"{STAGE}:{PARENT}:{spec}:{head}"
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            self.run_split_review(dispatcher, head, lambda **_: self.fail("Overtime reached review"))
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
+            self.assertEqual(commands, [batch])
+
+            # A prior pass on the exact source and a newer pass on a different
+            # commit with the same tree both leave all three probes pending.
+            self.git("commit", "--allow-empty", "-m", "Same tree, other revision")
+            for job, revision in (("old-pass", head), ("other-head", self.git("rev-parse", "HEAD"))):
+                path = self.cargo_receipt(job, revision, fingerprint, batch)
+                if job == "old-pass":
+                    request = json.loads(path.read_text())
+                    request["receipt"]["evidence"]["retained_at"] = (logs / "step-1-gate.log").stat().st_mtime - 1
+                    path.write_text(json.dumps(request))
+                log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+                log.parent.mkdir(parents=True)
+                log.write_text("".join(f"test {case} ... ok\n" for case in cases))
+
+            self.store.set_flag(retry, "0")
+            self.run_split_review(dispatcher, head, lambda **_: self.fail("Closed gate reached review"))
+            self.assertEqual(commands, [batch, gate_check])
+            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+            recovery, = [ev for ev in self.store.list_inbox_events(unresolved_only=True)
+                         if "Cargo runner requires recovery" in ev["summary"]]
+            for text in ("independent, read-only", "why-missed-", "900 seconds", head, f"#{prior['id']}"):
+                self.assertIn(text, recovery["detail"])
+
+            gate_open = True
+            self.store.set_flag(retry, "0")
+            self.run_split_review(dispatcher, head, self.completion_reviewer({}))
+
+        self.assertEqual(commands, [batch, gate_check, gate_check, batch])
+        self.assertEqual(self.call_log[0][0], "_execution-evidence")
+        self.assertEqual(self.call_log[-1][0], "_full-spec")
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["landed_sha"], head)
+        receipt, = review["cargo_results"]
+        self.assertEqual(receipt["job"], "recovered")
+        self.assertEqual({test["name"] for test in receipt["tests"] if test["status"] == "ok"}, set(cases))
+        self.assertNotIn(recovery["id"], {ev["id"] for ev in self.store.list_inbox_events(unresolved_only=True)})
 
     def test_factory_promotion_between_submissions_resumes_pinned_review_with_missing_tests(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))
@@ -3343,7 +3435,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         commands = []
         stages = []
         before_promotion = ("test", "--no-fail-fast", "--", "--exact", "ir::refuse")
-        after_promotion = (*closure, "--no-fail-fast", "--", "--exact", "closure::refuse", "closure::reject")
+        after_promotion = (*closure, "--no-fail-fast", "--", "--test-threads=3", "--exact",
+                           "closure::refuse", "closure::reject")
 
         def simulate(argv, **kwargs):
             if argv[0] != str(runner):
@@ -3517,7 +3610,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
         commands, stages = [], []
         real_run = subprocess.run
         fingerprint = _capture_fingerprint(self.repo)
-        batch_prefix = ("test", "--no-fail-fast", "--", "--exact")
+        batch_prefix = ("test", "--no-fail-fast", "--", "--test-threads=3", "--exact")
         expected_batches = [(*batch_prefix, *cases[start:start + MAX_EXACT_TESTS_PER_BATCH])
                             for start in range(1, len(cases), MAX_EXACT_TESTS_PER_BATCH)]
 
@@ -4022,7 +4115,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 ensure_required_cargo_checks(config, self.repo, head, required, logs)
             results = ensure_required_cargo_checks(config, self.repo, head, required, logs)
             self.assertEqual(results, ensure_required_cargo_checks(config, self.repo, head, required, logs))
-        self.assertEqual(commands, [(*lib, *lib_names[34:39]), (*lib, lib_names[38])])
+        self.assertEqual(commands, [(*lib[:-1], "--test-threads=3", "--exact", *lib_names[34:39]),
+                                    (*lib, lib_names[38])])
         self.assertNotIn("wrong-source", {result["job"] for result in results})
 
     def test_stack_config_receipt_matches_only_the_requested_filter(self):
@@ -4137,7 +4231,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
             first = ensure_required_cargo_checks(config, self.repo, self.master, (), log_dir, cases=cases)
             second = ensure_required_cargo_checks(config, self.repo, self.master, (), log_dir, cases=cases)
         self.assertEqual(first, second)
-        self.assertEqual(calls, [["test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact",
+        self.assertEqual(calls, [["test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--test-threads=3", "--exact",
                                  "module::three", "module::two"]])
         self.assertEqual([result["job"] for result in first if result.get("tests")], ["prior", "rest", "resume"])
         self.assertEqual((log_dir / "step-51.log").read_text(), "unfinished attempt\n")

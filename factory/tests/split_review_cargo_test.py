@@ -1,7 +1,15 @@
 from io import StringIO
+from pathlib import Path
+from subprocess import CompletedProcess
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from factory.split_review_cargo import _named_checks, _parse_results, missing_cargo_checks
+from factory.config import FactoryConfig
+from factory.split_review_cargo import (
+    CargoRunnerGateBlocked, WORKSPACE_CHECK, _matches_cargo_args, _named_checks, _parse_results,
+    ensure_required_cargo_checks, missing_cargo_checks,
+)
 
 
 TARGET = ("-p", "compiler", "--lib")
@@ -94,6 +102,17 @@ class SplitReviewCargoTargetTests(unittest.TestCase):
 
 
 class SplitReviewCargoResultTests(unittest.TestCase):
+    def test_bounded_batch_receipt_binds_threads_and_exact_names(self):
+        names = ("unit::one", "unit::two")
+        bounded = ("test", *TARGET, "--no-fail-fast", "--", "--test-threads=3", "--exact", *names)
+        log = "test unit::one ... ok\ntest unit::two ... ok\n"
+        self.assertEqual(missing_cargo_checks((command(*names),), [evidence(bounded, log)]), [])
+        self.assertTrue(_matches_cargo_args(bounded, bounded))
+        for other in (command(*names), (*bounded[:-1], "unit::three"),
+                      (*bounded[:6], "--test-threads=1", *bounded[7:])):
+            with self.subTest(args=other):
+                self.assertFalse(_matches_cargo_args(other, bounded))
+
     def test_observed_summaries_in_singleton_receipts(self):
         for name, summaries in SHAPES.items():
             with self.subTest(name=name):
@@ -157,3 +176,34 @@ class SplitReviewCargoResultTests(unittest.TestCase):
         self.assertEqual(missing_cargo_checks((args,), [evidence(args, split)]), [])
         for log in ("ok\n", f"test {name} ...\nok\n", f"test {name} ...\n\nok\n"):
             self.assertEqual(missing_cargo_checks((args,), [evidence(args, log)]), [args])
+
+
+class SplitReviewCargoGateTests(unittest.TestCase):
+    def test_closed_gate_refusal_is_held_across_invocations_including_legacy_logs(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                checkout = root / "checkout"
+                checkout.mkdir()
+                logs = root / "logs"
+                logs.mkdir()
+                config = FactoryConfig(state_db_path=root / "state.db", worktrees_root=root / "worktrees",
+                                       score_gaps_dir=root / "gaps", repo_root=checkout,
+                                       cargo_runner=root / "pc-cargo.sh", cargo_offload_dir=root / "offload")
+                if legacy:
+                    (logs / "step-1.log").write_text("pc-cargo: FAILURE GATE CLOSED for review. A long run failed:\n"
+                                                     "  kind: overtime\n")
+                calls = []
+
+                def refuse(argv, **kwargs):
+                    calls.append(tuple(argv[1:]))
+                    return CompletedProcess(argv, 4)
+
+                with (patch("factory.split_review_cargo.cargo_receipts", return_value=()),
+                      patch("factory.split_review_cargo.subprocess.run", side_effect=refuse)):
+                    for _ in range(2):
+                        with self.assertRaises(CargoRunnerGateBlocked):
+                            ensure_required_cargo_checks(config, checkout, "head", (WORKSPACE_CHECK,), logs)
+
+                self.assertEqual(calls, [("--gate-check",), ("--gate-check",)] if legacy else
+                                 [WORKSPACE_CHECK, ("--gate-check",)])

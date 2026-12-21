@@ -34,8 +34,8 @@ from .reviewer import (
 )
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
-    _capture_fingerprint, cargo_check_overlaps, cargo_offload_dir, cargo_receipts, ensure_required_cargo_checks,
-    missing_cargo_checks, missing_test_cases,
+    CargoRunnerGateBlocked, _capture_fingerprint, cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
+    ensure_required_cargo_checks, missing_cargo_checks, missing_test_cases,
 )
 from .split_review_handoff import (
     STAGE, ReviewTarget, claim_path as _claim_path, drain_in_progress, drain_legacy_cargo, find_holder,
@@ -901,10 +901,14 @@ def _resolve_unavailable(store, parent_id, head):
     with store._conn:
         store._conn.execute(
             "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
-            "WHERE item=? AND summary=? AND resolved=0",
+            "WHERE item=? AND summary IN (?,?) AND resolved=0",
             ("Independent review decision recorded", time.time(), parent_id,
-             f"Split completion review unavailable at {head}"),
+             f"Split completion review unavailable at {head}", _cargo_recovery_summary(head)),
         )
+
+
+def _cargo_recovery_summary(head):
+    return f"Split review Cargo runner requires recovery at {head}"
 
 
 def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
@@ -1063,6 +1067,7 @@ def run_claimed_split_review(
                     _resolve_unavailable(store, parent_id, head)
                 elif decision.get("scope_decision"):
                     _record_scope_decision(store, parent, head=head, result=decision)
+                    _resolve_unavailable(store, parent_id, head)
                 else:
                     _record_rejection(store, dispatcher.config.repo_root, parent, run_dir.name,
                                       head=head, base=decision["base_sha"],
@@ -1072,13 +1077,28 @@ def run_claimed_split_review(
             # Keep the pending split and its receipts available to the next detached claim.
             print(f"Yielding split review {parent_id} at {head}: {exc}", file=sys.stderr, flush=True)
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+            gate_blocked = isinstance(exc, CargoRunnerGateBlocked)
+            summary = _cargo_recovery_summary(head) if gate_blocked else unavailable
+            detail = f"{exc}\nReview logs: {run_dir}"
+            if gate_blocked:
+                detail += (
+                    f"\nSealed spec {spec}, landed SHA {head}, prior review #{pin.prior}.\n"
+                    "The authorized runner operator must obtain an independent, read-only whole-path failure review "
+                    f"finished after the failure. Use it to write why-missed-{run_dir.name}.md with the "
+                    "runner-required sections and, for overtime, explain how to finish within 900 seconds. "
+                    "Runner gate diagnostics are recorded in cargo-logs/gate-check.log after the next check. "
+                    "Factory will check the gate before submitting fresh checks at the same landed head."
+                )
             with dispatch_lock(store.db_path, legacy_tick=True):
                 with store.review_application():
                     store.set_flag(f"{STAGE}:{parent_id}:{spec}:{head}", str(time.time() + RETRY_DELAY_SEC))
-                    if not store._conn.execute(
-                        "SELECT 1 FROM inbox_events WHERE item=? AND summary=? AND resolved=0",
-                        (parent_id, unavailable),
-                    ).fetchone():
-                        store.add_inbox_event(category="factory_plumbing", item=parent_id, summary=unavailable,
-                                              detail=f"{exc}\nReview logs: {run_dir}", push_notify=False)
-            print(f"{unavailable}: {exc}", file=sys.stderr, flush=True)
+                    event = store._conn.execute(
+                        "SELECT id, detail FROM inbox_events WHERE item=? AND summary=? AND resolved=0",
+                        (parent_id, summary),
+                    ).fetchone()
+                    if event is None:
+                        store.add_inbox_event(category="factory_plumbing", item=parent_id, summary=summary,
+                                              detail=detail, push_notify=False)
+                    elif gate_blocked and event["detail"] != detail:
+                        store._conn.execute("UPDATE inbox_events SET detail=? WHERE id=?", (detail, event["id"]))
+            print(f"{summary}: {exc}", file=sys.stderr, flush=True)

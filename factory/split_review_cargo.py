@@ -20,7 +20,13 @@ from .hosts import offload_job_ssh
 WORKSPACE_CHECK = ("check", "--workspace", "--tests")
 MAX_EXACT_TESTS_PER_BATCH = 32
 _EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
+_BATCH_THREADS = "--test-threads=3"
 _STACK_CONFIG = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
+_STEP_LOG = re.compile(r"step-([0-9]+)(-gate)?\.log")
+_GATE_MESSAGE = re.compile(
+    r"^pc-cargo: (?:FAILURE GATE CLOSED|.*\bclosed the failure gate\b)"
+    r"|^\[pc-cargo\] Test execution exceeded \d+s post-compile cap"
+)
 _TEST_RESULT = re.compile(r"^test (.+?) \.\.\. (ok|FAILED|ignored)(?:, .*)?$")
 _SCORE_SUMMARY = re.compile(r"score-compile-summary \S.*")
 _TEST_START = re.compile(rf"test ([\w:]+) \.\.\.(?: ({_SCORE_SUMMARY.pattern}))?")
@@ -99,6 +105,10 @@ class CargoReceipt:
     @property
     def job(self) -> str:
         return self.path.parent.name
+
+
+class CargoRunnerGateBlocked(ValueError):
+    """The configured runner must authorize recovery before more Cargo work."""
 
 
 def _commit_tree(repo: Path, rev: str) -> str | None:
@@ -306,13 +316,15 @@ def exact_test_batches(tests_by_target) -> list[tuple[str, ...]]:
 
 
 def _exact_test_selection(args):
-    """Recognize the Factory batch command, including older singleton runs."""
+    """Recognize bounded Factory batches and legacy exact-name receipts."""
     if not isinstance(args, (list, tuple)):
         return None
     args = tuple(args)
     if args[:1] != ("test",) or "--" not in args:
         return None
     separator = args.index("--")
+    if args[separator + 1:separator + 2] == (_BATCH_THREADS,):
+        args = (*args[:separator + 1], *args[separator + 2:])
     if args[separator - 1:separator + 2] == _EXACT_TEST_ARGS:
         target, names = args[1:separator - 1], args[separator + 2:]
     elif (separator >= 3 and args[separator - 2:separator - 1] == _EXACT_TEST_ARGS[:1]
@@ -343,8 +355,10 @@ def _passing_test_names(result) -> set[str]:
             or not isinstance(result.get("args"), (list, tuple)) or not result["args"] or result["args"][0] != "test"
             or not isinstance(result.get("tests"), list)):
         return set()
-    return {test["name"] for test in result["tests"] if isinstance(test, dict)
-            and test.get("status") == "ok" and isinstance(test.get("name"), str) and test["name"].strip()}
+    names = {test["name"] for test in result["tests"] if isinstance(test, dict)
+             and test.get("status") == "ok" and isinstance(test.get("name"), str) and test["name"].strip()}
+    selection = _exact_test_selection(result["args"])
+    return names.intersection(selection[1]) if selection else names
 
 
 def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[dict]) -> list[tuple[str, ...]]:
@@ -417,7 +431,7 @@ def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     return None
 
 
-def _named_checks(cases, results, *, spec_text=""):
+def _named_checks(cases, results, *, spec_text="", earlier_results=()):
     missing = missing_test_cases(cases, results)
     if not missing:
         return []
@@ -425,7 +439,7 @@ def _named_checks(cases, results, *, spec_text=""):
         raise ValueError("Execution findings require exact Cargo test names")
     targets = {}
     legacy_filter = False
-    for result in results:
+    for result in (*results, *earlier_results):
         passed = set(cases) - set(missing_test_cases(cases, [result]))
         if passed and (target := _test_target(result["args"])):
             targets.setdefault(target, set()).update(case.rpartition("::")[0] for case in passed)
@@ -451,6 +465,11 @@ def _named_checks(cases, results, *, spec_text=""):
     return exact_test_batches(dict(sorted(batches.items())))
 
 
+def _reports_closed_gate(log: Path) -> bool:
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        return any(_GATE_MESSAGE.match(line) for line in stream)
+
+
 def ensure_required_cargo_checks(
     config: FactoryConfig,
     checkout: Path,
@@ -462,54 +481,85 @@ def ensure_required_cargo_checks(
     """Collect source-bound results and run missing checks through the configured wrapper."""
     offload_dir = cargo_offload_dir(config)
     fingerprint = _capture_fingerprint(checkout)
+    steps = sorted(((int(match[1]), bool(match[2]), path) for path in logs.glob("step-*.log")
+                    if (match := _STEP_LOG.fullmatch(path.name))), reverse=True)
+    # Older reviewers left overtime and refusal transcripts as ordinary step logs.
+    blocked = next((path for _, marked, path in steps if marked or _reports_closed_gate(path)), None)
+    after = blocked.stat().st_mtime if blocked else None
+    runner = config.cargo_runner
+
+    def run_wrapper(args, output):
+        if before_submit is not None:
+            before_submit()
+        config.ensure_current_source()
+        logs.mkdir(parents=True, exist_ok=True)
+        try:
+            with output.open("wb") as stream:
+                # The configured runner owns test execution limits and cleanup.
+                return subprocess.run([str(runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
+                                      stdout=stream, stderr=subprocess.STDOUT, check=False).returncode
+        except OSError as exc:
+            raise ValueError(f"Cargo runner could not start {shlex.join(args)}: {exc}; log: {output}") from exc
+
+    if blocked:
+        if runner is None:
+            raise CargoRunnerGateBlocked(f"Configure the gate-owning Cargo runner for recovery; failure log: {blocked}")
+        output = logs / "gate-check.log"
+        rc = run_wrapper(("--gate-check",), output)
+        if rc:
+            raise CargoRunnerGateBlocked(f"Cargo runner gate check refused recovery (exit {rc}); "
+                                         f"failure log: {blocked}; gate requirements: {output}")
+        if _capture_fingerprint(checkout) != fingerprint:
+            raise ValueError(f"Cargo runner changed the pinned source during gate recovery; log: {output}")
 
     def matching():
         return {receipt.path: receipt for receipt in cargo_receipts(offload_dir, checkout, head, fingerprint=fingerprint,
-                                                                  exact_head=bool(cases))}
+                                                                  exact_head=bool(cases or blocked))}
+
+    def fresh(receipt):
+        return after is None or (receipt.retained_at is not None and receipt.retained_at > after)
 
     receipts = matching()
-    results = [_result(config, receipt, head, logs) for receipt in receipts.values()]
+    results, earlier_results = [], []
+    for receipt in receipts.values():
+        (results if fresh(receipt) else earlier_results).append(_result(config, receipt, head, logs))
 
     def pending_checks():
         yield from missing_cargo_checks(required, results)
-        yield from _named_checks(cases, results, spec_text=spec_text)
+        yield from _named_checks(cases, results, spec_text=spec_text, earlier_results=earlier_results)
 
-    last_step = max((int(path.stem[5:]) for path in logs.glob("step-*.log")
-                     if re.fullmatch(r"step-[0-9]+", path.stem)), default=0)
+    last_step = steps[0][0] if steps else 0
     for step, args in enumerate(pending_checks(), last_step + 1):
+        if (selection := _exact_test_selection(args)) and len(selection[1]) > 1:
+            separator = args.index("--")
+            args = (*args[:separator + 1], _BATCH_THREADS, *args[separator + 1:])
         command = shlex.join(("cargo", *args))
-        runner = config.cargo_runner
         if runner is None:
             fallback = checkout / "dev" / "scripts" / "cargo-offload.sh"
             if fallback.is_file():
                 runner = fallback
         if runner is None:
             raise ValueError(f"Configure cargo_runner to execute {command}")
-        logs.mkdir(parents=True, exist_ok=True)
         output = logs / f"step-{step}.log"
         for attempt in range(3):
-            if before_submit is not None:
-                before_submit()
-            config.ensure_current_source()
-            try:
-                with output.open("wb") as stream:
-                    # Configured Cargo runner owns test execution limits and cleanup.
-                    run = subprocess.run([str(runner), *args], cwd=checkout, stdin=subprocess.DEVNULL,
-                                         stdout=stream, stderr=subprocess.STDOUT, check=False)
-            except OSError as exc:
-                raise ValueError(f"Cargo runner could not start {command}: {exc}; log: {output}") from exc
-            if run.returncode == 70 and attempt < 2:
+            rc = run_wrapper(args, output)
+            if rc and (rc in (4, 124) or _reports_closed_gate(output)):
+                output = output.rename(logs / f"step-{step}-gate.log")
+                failure = "overtime" if rc == 124 else "failure gate closed"
+                raise CargoRunnerGateBlocked(f"Cargo runner {failure} during {command} (exit {rc}); log: {output}")
+            if rc == 70 and attempt < 2:
                 time.sleep(10)
                 continue
             break
-        if run.returncode:
-            raise ValueError(f"Cargo runner failed {command} (exit {run.returncode}); log: {output}")
+        if rc:
+            raise ValueError(f"Cargo runner failed {command} (exit {rc}); log: {output}")
         if _capture_fingerprint(checkout) != fingerprint:
             raise ValueError(f"Cargo runner changed the pinned source during {command}; log: {output}")
         refreshed = matching()
         resolved_checkout = checkout.resolve()
         submitted = [receipt for path, receipt in refreshed.items() if path not in receipts
                      and receipt.checkout and Path(receipt.checkout).resolve() == resolved_checkout
+                     and fresh(receipt)
                      and _matches_cargo_args(receipt.args, args) and receipt.exit_code == 0]
         if len(submitted) != 1:
             raise ValueError(f"Cargo runner did not produce a unique source-matched receipt for {command}; log: {output}")
