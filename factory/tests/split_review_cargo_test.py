@@ -7,8 +7,9 @@ from unittest.mock import patch
 
 from factory.config import FactoryConfig
 from factory.split_review_cargo import (
-    CargoRunnerGateBlocked, WORKSPACE_CHECK, _matches_cargo_args, _named_checks, _parse_results,
-    ensure_required_cargo_checks, missing_cargo_checks,
+    CargoRunnerGateBlocked, MAX_SUITE_REQUIREMENTS, WORKSPACE_CHECK, _matches_cargo_args, _named_checks, _parse_results,
+    _parse_listing, _test_output, ensure_required_cargo_checks, missing_cargo_checks, missing_suite_checks,
+    suite_commands, suite_execution,
 )
 
 
@@ -102,6 +103,61 @@ class SplitReviewCargoTargetTests(unittest.TestCase):
 
 
 class SplitReviewCargoResultTests(unittest.TestCase):
+    def test_suite_receipts_require_nonempty_successful_completion_of_the_listed_selection(self):
+        suites = [{"package": "compiler", "harness": "lib", "module": "codec"}]
+        execution = suite_execution(suites, ("other::case",), {TARGET: ["codec::one", "codec::two", "other::case"]})
+        self.assertEqual(execution["case_checks"], [list(command("other::case"))])
+        suite, = execution["suites"]
+        log = ("test codec::one ... subprocess status\nok\ntest codec::two ... ignored\n"
+               "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 1 filtered out; finished in 0.01s\n")
+        result = {"args": suite["args"], "exit_code": 0, **_test_output(StringIO(log))}
+        self.assertEqual(result["tests"], [{"name": "codec::two", "status": "ignored"}])
+        self.assertEqual(missing_suite_checks([suite], [result]), [])
+        for bad in ({**result, "suite_counts": [0, 2]}, {**result, "suite_counts": [0, 0]},
+                    {**result, "suite_counts": [1, 0]}, {**result, "suite_counts": None},
+                    {**result, "exit_code": 5}, {**result, "args": command("codec::one", "codec::two")}):
+            with self.subTest(bad=bad):
+                self.assertEqual(missing_suite_checks([suite], [bad]), [suite])
+
+    def test_suite_selection_rejects_empty_broad_and_ambiguous_filters(self):
+        suite = {"package": "compiler", "harness": "lib", "module": "codec"}
+        for names in (("other::ignored",), ("codec::case", "other_codec::case"),
+                      tuple(f"codec::case_{i}" for i in range(665))):
+            with self.subTest(count=len(names)), self.assertRaisesRegex(ValueError, "Empty|budget"):
+                suite_execution([suite], (), {TARGET: names})
+        with self.assertRaisesRegex(ValueError, "exact Cargo module path"):
+            suite_commands([{**suite, "module": ""}])
+        with self.assertRaisesRegex(ValueError, "complete Cargo harness"):
+            suite_commands([{**suite, "harness": "integration"}])
+        for log in ("codec::case: test\n", "codec::case: test\n2 tests, 0 benchmarks\n",
+                    "codec::case: test\ncodec::case: test\n2 tests, 0 benchmarks\n"):
+            self.assertIsNone(_parse_listing(StringIO(log)))
+
+    def test_complete_library_suites_handle_overlapping_namespaces_and_enforce_inventory_bound(self):
+        library = {"package": "compiler", "harness": "lib"}
+        command = ("test", *TARGET, "--no-fail-fast", "--", "--test-threads=3")
+        for count in (1, 27, 59, 128):
+            with self.subTest(count=count):
+                names = [f"tests::case_{i}" if i % 2 else f"module::tests::case_{i}" for i in range(count)]
+                suite, = suite_execution([library], (), {TARGET: names})["suites"]
+                self.assertEqual(suite, {"args": list(command), "tests": count})
+        with self.assertRaisesRegex(ValueError, "Empty Cargo suite"):
+            suite_execution([library], (), {TARGET: []})
+        oversized = [f"tests::case_{i}" for i in range(128)] + ["elsewhere::case"]
+        with self.assertRaisesRegex(ValueError, "128-test budget"):
+            suite_execution([library], (), {TARGET: oversized})
+        suite, = suite_execution([{**library, "module": "tests"}], (), {TARGET: oversized})["suites"]
+        self.assertEqual(suite, {"args": [*command, "tests::"], "tests": 128})
+
+    def test_sibling_harnesses_count_toward_the_same_suite_limit(self):
+        requirements = [{"package": "compiler", "harness": f"check_{i}"} for i in range(MAX_SUITE_REQUIREMENTS)]
+        listings = {("-p", "compiler", "--test", suite["harness"]): ["tests::case"] for suite in requirements}
+        self.assertEqual(len(suite_execution(requirements, (), listings)["suites"]), MAX_SUITE_REQUIREMENTS)
+        with self.assertRaisesRegex(ValueError, "1–16 Cargo suite requirements"):
+            suite_execution([*requirements, {"package": "compiler", "harness": "lib"}], (), listings)
+        with self.assertRaisesRegex(ValueError, "exactly one approved Cargo harness"):
+            suite_execution(requirements, ("tests::case",), listings)
+
     def test_bounded_batch_receipt_binds_threads_and_exact_names(self):
         names = ("unit::one", "unit::two")
         bounded = ("test", *TARGET, "--no-fail-fast", "--", "--test-threads=3", "--exact", *names)

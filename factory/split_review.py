@@ -22,7 +22,8 @@ from .chair import (
     build_chair_prompt, format_out_of_bounds_ledger, parse_chair_json, select_chair_reviewer,
 )
 from .flat_split import (
-    completion_approved_head, completion_context, completion_requirements, missing_focused_tests, seals_current,
+    SUITE_REQUIREMENT_PROMPT, completion_approved_head, completion_context, completion_requirements,
+    completion_suite_inputs, missing_focused_tests, seals_current,
 )
 from .prompts import REVIEW_PART_CHARS
 from .quota import collect_live_quotas, load_persisted_quotas
@@ -30,6 +31,7 @@ from .retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, _is_ancestor, complete_split, evidence_cases,
     get_split, landed_chain, queue_completion_repair_tx, repair_findings_context,
 )
+from .reviewed_handoffs import digest
 from .reviewer import (
     _SPOT_CHECK_RE, _invoke_one_cli_reviewer, _review_parts, _vendor_family_pools,
     decode_reviewer_json, select_cross_vendor_reviewer, validate_reviewer_verdict, warn_large_review_diff,
@@ -37,7 +39,8 @@ from .reviewer import (
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
     CargoRunnerGateBlocked, _capture_fingerprint, cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
-    ensure_required_cargo_checks, missing_cargo_checks, missing_test_cases,
+    ensure_required_cargo_checks, historical_suite_hints, missing_cargo_checks, missing_suite_checks,
+    missing_test_cases, suite_candidates, suite_execution,
 )
 from .split_review_handoff import (
     STAGE, ReviewTarget, claim_path as _claim_path, drain_in_progress, drain_legacy_cargo, find_holder,
@@ -347,21 +350,31 @@ def _part_receipt(spec, head, diff_sha, offset, body):
     return hashlib.sha256(f"{spec}:{head}:{diff_sha}:{offset}:{body}".encode()).hexdigest()
 
 
-def _full_spec_receipt(parts, cargo_results=(), evidence=None, flat_context=""):
+def _full_spec_receipt(parts, cargo_results=(), evidence=None, flat_context="", suite_plan=None):
     payload = {"parts": parts, "cargo_results": cargo_results} if cargo_results else parts
     if evidence:
         payload = [payload, evidence]
     if flat_context:
         payload = [payload, flat_context]
+    if suite_plan:
+        payload = [payload, suite_plan]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _evidence_receipt(spec, head, review_id, cases, results):
-    return hashlib.sha256(json.dumps([spec, head, review_id, cases, results], sort_keys=True).encode()).hexdigest()
+def _evidence_receipt(spec, head, review_id, cases, results, suite_plan=None):
+    payload = [spec, head, review_id, cases, results]
+    if suite_plan:
+        payload.append(suite_plan)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _part_checkpoint_receipt(inputs, result):
     return hashlib.sha256(json.dumps([inputs, result], sort_keys=True).encode()).hexdigest()
+
+
+def _suite_plan_key(parent, spec, head, prior, cases, flat_context):
+    pin = digest([spec, head, prior, cases, flat_context])
+    return f"{STAGE}:suites:{parent}:{pin}"
 
 
 def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_files=None, audit=False):
@@ -384,6 +397,8 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_
                                  or (full and reply.get("full_spec_verified") is not True)):
         raise ValueError(f"Incomplete verification in {label}: {notes}")
     extra = {}
+    if label == "suite-selection" and verdict == "approve":
+        extra["suite_requirements"] = reply.get("suite_requirements")
     if audit and verdict == "approve":
         evidence = reply.get("production_import_audit")
         if not isinstance(evidence, str) or not evidence.strip() or _SPOT_CHECK_RE.search(evidence):
@@ -471,6 +486,17 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
     if diverted and (not cases or prior["id"] != diverted["review_id"]):
         raise ValueError("Outstanding repair requires independent classification")
     evidence = review.get("evidence_review")
+    suite_plan = review.get("suite_plan")
+    if flat_context and (not already_recorded or suite_plan):
+        key = _suite_plan_key(parent, spec, head, prior["id"] if prior else None, cases, flat_context)
+        if not suite_plan or suite_plan != json.loads(store.get_flag(key, "null")):
+            raise ValueError("Full-spec approval requires the reviewed Cargo suite plan for this landed head")
+        execution = suite_plan["execution"]
+        if (missing_suite_checks(execution["suites"], cargo_results)
+                or missing_cargo_checks(tuple(map(tuple, execution["case_checks"])), cargo_results)):
+            raise ValueError("Full-spec approval requires every nonempty Cargo suite and named Chair pass")
+        if suite_plan.get("cargo_results_sha256") != digest(cargo_results):
+            raise ValueError("Full-spec approval requires the Cargo results collected for the reviewed suite plan")
     if (cases or flat_context) and not already_recorded:
         part_files = review["part_files"]
         if (any(part.get("reviewed_files") != files for part, files in zip(parts, part_files))
@@ -480,7 +506,8 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
         fingerprints = {r["source_fingerprint"] for r in cargo_results}
         if missing_test_cases(cases, cargo_results) or fingerprints != {_landed_fingerprint(repo, head)}:
             raise ValueError("Missing named test evidence for the rejected head")
-        receipt = _evidence_receipt(spec, head, prior["id"], cases, cargo_results)
+    if cases or suite_plan:
+        receipt = _evidence_receipt(spec, head, prior["id"] if prior else None, cases, cargo_results, suite_plan)
         if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
             raise ValueError("Independent reviewer rejected these execution receipts")
         check_receipt(evidence, receipt, "execution evidence")
@@ -490,7 +517,7 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
             raise ValueError("Full-spec approval requires concrete production import audit evidence")
         if missing_focused_tests(store, parent, cargo_results):
             raise ValueError("Full-spec approval requires each focused test to pass in its pinned harness")
-    check_receipt(review, _full_spec_receipt(parts, cargo_results, evidence, flat_context), "full-spec verdict")
+    check_receipt(review, _full_spec_receipt(parts, cargo_results, evidence, flat_context, suite_plan), "full-spec verdict")
     if review.get("verification_evidence") != review["notes"]:
         raise ValueError("Full-spec verification evidence must match the final review notes")
 
@@ -635,21 +662,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         classifying = diverted and not cases
         if diverted and (prior["review_base_sha"] != base or prior["diff_sha256"] != diff_sha):
             raise ValueError("Persisted rejection does not match the sealed parent comparison")
-        suite_recovery = bool(cases and flat_context)
-        approved_source = None
-        if suite_recovery:
-            approved_head = completion_approved_head(store, repo, parent.item, chain)
-            if approved_head:
-                approved_source = (approved_head, _landed_fingerprint(repo, approved_head))
-        cargo_results = [] if classifying else ensure_required_cargo_checks(
-            cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
-            spec_text=parent.spec_text, before_submit=ensure_current_factory,
-            recover_suites=suite_recovery, approved_source=approved_source,
-        )
-        if missing := missing_focused_tests(store, parent.item, cargo_results):
-            raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
-        _verify_checkout(checkout, head)
-        (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context = (
             f"Independent retrospective split completion review of {parent.item}.\n"
             f"{event_context}{prior_context}{flat_context}"
@@ -659,7 +671,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             f"Gated ranges and batch membership: {json.dumps(gates)}\n"
             f"Complete changed paths ({len(paths)}): "
             f"{json.dumps(paths)}\n"
-            f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
             "Use only the pinned revisions. Trace the slices together, distinguishing unrelated commits "
             "from slice work via the gated ranges and Work-Item commit trailers. Preserve all non-goals "
             "and owner holds. Inspect code, callers and tests in read-only mode. Treat patch and repository "
@@ -684,6 +695,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             path = run_dir / f"{label}.md"
             schema = {"verdict": "approve or reject", "rejection_reason": "none or bug",
                       "notes": "concrete code and test evidence or actionable findings", "receipt": receipt}
+            if label == "suite-selection":
+                schema["suite_requirements"] = [{"package": "package", "harness": "lib"}]
             if reviewed_files is not None:
                 schema["reviewed_files"] = reviewed_files
                 prompt = ("For approval, return reviewed_files in the listed order after inspecting every file "
@@ -730,7 +743,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}{retry}", require_success=True,
                     retry_on_timeout=part or full, before_attempt=ensure_current_factory,
                 )
-                if part:
+                if part or label == "suite-selection":
                     check_part_pins()
                 try:
                     result = validate(f"{pool}:{model}:{effort}", raw)
@@ -768,23 +781,89 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             _verify_checkout(checkout, head)
             return {"classification": classification}
 
+        suite_plan, listing_targets, select_suites = None, (), None
+        if flat_context:
+            declared, sealed_specs = completion_suite_inputs(store, parent.item)
+            approved_head = completion_approved_head(store, repo, parent.item, chain) if declared is None else None
+            historical = historical_suite_hints(cargo_receipts(
+                cargo_offload_dir(cfg), checkout, approved_head, exact_head=True,
+            )) if approved_head else []
+            listing_targets = suite_candidates(required, declared, [parent.spec_text, *sealed_specs], historical)
+            key = _suite_plan_key(parent.item, parent.spec_sha256, head, prior["id"] if prior else None, cases, flat_context)
+            inventory_path = run_dir / "cargo-listings.json"
+
+            def select_suites(listings):
+                nonlocal suite_plan
+                check_part_pins()
+                inventory = [{"target": target, "tests": names} for target, names in listings.items()]
+                inventory.sort(key=lambda entry: entry["target"])
+                inventory_text = json.dumps(inventory, indent=2)
+                inventory_path.write_text(inventory_text, encoding="utf-8")
+                receipt = digest([key, required, sealed_specs, historical, inventory])
+                requirements, approval = declared, None
+                if requirements is None:
+                    saved = json.loads(store.get_flag(key, "null"))
+                    if saved and saved["receipt"] == receipt:
+                        candidate = saved["approval"]
+                        approval = _bound_reply(cfg, candidate["reviewer"], json.dumps(candidate), receipt, "suite-selection")
+                    else:
+                        approval = ask("suite-selection", (
+                            "Select required suites using the pinned listings and sealed specs. "
+                            + SUITE_REQUIREMENT_PROMPT
+                            + "Justify each suite and verify the harness for every Chair case. "
+                            "Use historical commands only as hints.\n"
+                            f"Pinned listings: {inventory_path}\nSealed specs: {json.dumps(sealed_specs)}\n"
+                            f"Focused checks: {json.dumps(required)}\nChair cases: {json.dumps(cases)}\n"
+                            f"Historical selector hints: {json.dumps(historical)}\n"
+                        ), receipt)
+                        if inventory_path.read_text(encoding="utf-8") != inventory_text:
+                            raise ValueError("Pinned Cargo listings changed during suite selection")
+                    if approval["verdict"] != "approve":
+                        raise ValueError(f"Cargo suite selection rejected: {approval['notes']}")
+                    requirements = approval["suite_requirements"]
+                execution = suite_execution(requirements, cases, listings)
+                suite_plan = {"receipt": receipt, "requirements": requirements, "approval": approval, "execution": execution}
+                store.set_flag(key, json.dumps(suite_plan))
+                return execution
+
+        cargo_results = ensure_required_cargo_checks(
+            cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases, spec_text=parent.spec_text,
+            before_submit=ensure_current_factory, listing_targets=listing_targets, select_suites=select_suites,
+        )
+        if missing := missing_focused_tests(store, parent.item, cargo_results):
+            raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
+        _verify_checkout(checkout, head)
+        (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
+        context += f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
+        if suite_plan:
+            suite_plan["cargo_results_sha256"] = digest(cargo_results)
+            store.set_flag(key, json.dumps(suite_plan))
+            context += (f"Pinned Cargo listings: {inventory_path}\n"
+                        f"Cargo suite plan and exact Chair checks: {json.dumps(suite_plan)}\n")
+
         evidence = None
-        if cases:
-            receipt = _evidence_receipt(parent.spec_sha256, head, prior["id"], cases, cargo_results)
+        if cases or suite_plan:
+            receipt = _evidence_receipt(parent.spec_sha256, head, prior["id"] if prior else None,
+                                        cases, cargo_results, suite_plan)
             if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
                 raise ValueError("Independent reviewer rejected these execution receipts")
             findings = store._conn.execute(
                 "SELECT findings_json FROM split_review_findings WHERE review_id=?", (prior["id"],),
-            ).fetchone()[0]
-            evidence = ask("execution-evidence", f"Verify each finding against the pinned receipts: {findings}",
-                           receipt)
+            ).fetchone()[0] if cases else ""
+            evidence = ask("execution-evidence", (
+                "Verify the source-matched execution receipts and each named pass in its correct harness.\n"
+                + ("Check every required suite against the pinned inventory and verify nonempty completion.\n"
+                   if suite_plan else "")
+                + findings
+            ), receipt)
             if evidence["verdict"] != "approve":
-                with dispatch_lock(store.db_path, legacy_tick=True):
-                    if ensure_current_factory is not None:
-                        ensure_current_factory()
-                    with store._conn:
-                        store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
-                                            (receipt, prior["id"], json.dumps(evidence)))
+                if cases:
+                    with dispatch_lock(store.db_path, legacy_tick=True):
+                        if ensure_current_factory is not None:
+                            ensure_current_factory()
+                        with store._conn:
+                            store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
+                                                (receipt, prior["id"], json.dumps(evidence)))
                 raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
             _verify_checkout(checkout, head)
             context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
@@ -896,8 +975,10 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     "Compare prior implementations in the base checkout with their landed counterparts.\n"
                     "Check the exact Cargo arguments and exit status against each outstanding check. "
                     "If the required result is missing, do not attest that the check ran.\n"
-                    f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
-                ), _full_spec_receipt(parts, cargo_results, evidence, flat_context), full=True,
+                    + ("Check that the suite plan covers every required integration harness, complete library, or library module, "
+                       "including suites without individually cited tests.\n" if suite_plan else "")
+                    + f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"
+                ), _full_spec_receipt(parts, cargo_results, evidence, flat_context, suite_plan), full=True,
                    reviewed_files=paths if cases or flat_context else None)
                 if result["verdict"] != "reject":
                     break
@@ -923,7 +1004,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
-    return {**result, **({"evidence_review": evidence} if evidence else {}), "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
+    return {**result, **({"evidence_review": evidence} if evidence else {}), **({"suite_plan": suite_plan} if suite_plan else {}),
+            "spec_sha256": parent.spec_sha256, "landed_sha": head, "base_sha": base,
             "diff_sha256": diff_sha, "parts": parts, "part_files": part_files, "gated_ranges": gates, "cargo_results": cargo_results,
             "completion_event_id": event["id"] if event else None,
             "full_spec_verified": result["verdict"] == "approve",

@@ -32,7 +32,8 @@ from factory.duty_officer import (
 from factory.flat_split import (
     _active_flat_patch_rows, _active_tests, _amended_specs, _diagnosis_key, _focused_commands, _install_patch_revision,
     _installed_patch_pins, _normalize_draft_acceptance, _patch_choices, _pins, _plan_choices, _record_revision,
-    _redraft_key, _scope_receipt, completion_context, completion_requirements, duty_route_context, install_slices,
+    _redraft_key, _scope_receipt, completion_context, completion_requirements, completion_suite_inputs,
+    duty_route_context, install_slices,
     involves_import_cycle, list_revisions, patch_context, route, seals_current, validate_install,
 )
 from factory.idle_health import reconcile as reconcile_idle
@@ -50,8 +51,8 @@ from factory.reviewer import _review_parts, build_cold_review_prompt, review_com
 from factory.reviewed_handoffs import digest
 from factory.spec import compute_spec_sha256, validate_acceptance_spec
 from factory.split_review import (
-    STAGE, _claim_path, _factory_revision, _has_new_cargo_evidence, _review, run_claimed_split_review, schedule_split_review,
-    split_review_in_flight,
+    STAGE, _claim_path, _factory_revision, _has_new_cargo_evidence, _patch_parts, _record_rejection, _review,
+    run_claimed_split_review, schedule_split_review, split_review_in_flight,
 )
 from factory.split_review_cargo import (
     MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, _capture_fingerprint, ensure_required_cargo_checks,
@@ -1344,7 +1345,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
             part["scope"].update(changed_paths=[f"affected_{n}.rs" for n in range(start, start + 23)] + [f"{seam}.rs"],
                                  owners=[f"{seam}.rs::build"], callers=[f"{seam}.rs::register"])
             patches.append(part)
-        payload = dict(pins=pins, base=base, patches=patches, final_tests=[original_test], author=["codex", "sol"])
+        payload = dict(pins=pins, base=base, patches=patches, final_tests=[original_test], author=["codex", "sol"],
+                       suite_requirements=[{"package": "compiler", "harness": "lib", "module": "refs"}])
         for revision, notes in ((16, "Preserve the existing exact refs test."),
                                 (17, "Keep constructors with their signature changes."),
                                 (18, "Assign " + ", ".join(callers) + " and the exact search test.")):
@@ -1427,13 +1429,16 @@ class RetrospectiveSplitTests(unittest.TestCase):
         search["scope"]["tests"].append("tests/search/visibility.rs::resolves_visible_fields")
         search["scope"]["split_recommendation"] = "Move search, its adapter and its integration tests together."
         tests = [*prior["final_tests"], search_test]
-        expected = dict(prior, patches=[prior["patches"][0], *updates], final_tests=tests, author=["codex", "fixture"])
+        suite_requirements = [*prior["suite_requirements"], {"package": "compiler", "harness": "search"}]
+        expected = dict(prior, patches=[prior["patches"][0], *updates], final_tests=tests,
+                        suite_requirements=suite_requirements, author=["codex", "fixture"])
 
         def finish(**kwargs):
             pool = kwargs["selected"][0]
             if kwargs["suffix"] == "_draft":
                 check_prompt(kwargs)
-                reply = dict(source_digest=source_digest, patch_updates=updates, final_tests=tests)
+                reply = dict(source_digest=source_digest, patch_updates=updates, final_tests=tests,
+                             suite_requirements=suite_requirements)
             else:
                 prompt = kwargs["prompt_path"].read_text()
                 assembled = json.loads(prompt.splitlines()[-1])
@@ -1474,12 +1479,16 @@ class RetrospectiveSplitTests(unittest.TestCase):
             self.assertEqual(self.store.get_item(successor).status, "queued")
         fingerprint = _capture_fingerprint(self.repo)
 
-        def cargo(_config, _checkout, candidate, required, _logs, **_kwargs):
+        def cargo(_config, _checkout, candidate, required, _logs, **kwargs):
             self.assertEqual(candidate, head)
             self.assertEqual(required[-1], ("test", "-p", "compiler", "--test", "search", "--no-fail-fast",
                                             "--", "--exact", search_test["name"]))
-            return [dict(job=f"job-{i}", args=list(args), head=head, exit_code=0, source_fingerprint=fingerprint,
-                         tests=[dict(name=args[-1], status="ok")] if i else []) for i, args in enumerate(required)]
+            suites = kwargs["select_suites"]({("-p", "compiler", "--lib"): ["refs::resolve"],
+                                               ("-p", "compiler", "--test", "search"): [search_test["name"]]})["suites"]
+            rows = [dict(job=f"suite-{i}", args=suite["args"], head=head, exit_code=0,
+                         source_fingerprint=fingerprint, suite_counts=[1, 0]) for i, suite in enumerate(suites)]
+            return rows + [dict(job=f"job-{i}", args=list(args), head=head, exit_code=0, source_fingerprint=fingerprint,
+                                tests=[dict(name=args[-1], status="ok")] if i else []) for i, args in enumerate(required)]
 
         with patch("factory.split_review.ensure_required_cargo_checks", side_effect=cargo):
             approved = self.review_decision(self.dispatcher, key[0])
@@ -2102,6 +2111,15 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual([(row.item, row.depends_on, row.status, row.hold_landing)
                           for row in map(self.store.get_item, (second, held, downstream, PARENT))], orders)
         self.assertEqual((self.store.get_item(PARENT), self.store.get_item(held)), (sealed_outer, sealed_held))
+        # A landed patch can still cite retired verification alongside active acceptance.
+        landed_spec = f"Run {tool} and {derived}.\nRun cargo test -p compiler --test sibling\n"
+        active_patches = [{"spec_text": self.store.get_item(item).spec_text} for item in (first, second)]
+        with patch("factory.flat_split._active_patches", return_value=[*active_patches, {"spec_text": landed_spec}]):
+            self.assertEqual(completion_suite_inputs(self.store, held), (None, [
+                sealed_outer.spec_text, spec(first, "Trace every production import.") + "\n",
+                spec(second, "Verify the migration.") + "\n",
+                "Run [retired] and [retired].\nRun cargo test -p compiler --test sibling\n",
+            ]))
         self.assertEqual(self.store.get_item(PARENT).spec_sha256, self.spec.spec_sha256)
         self.assertEqual(self.store.get_item(first).depends_on, (children[0],))
         self.assertEqual(self.store.get_item(second).depends_on, (children[0], first))
@@ -2240,7 +2258,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
         first_patch = self.proposed_slice("opaque-ids", 24, 199_999)
         second_patch = self.proposed_slice("remove-imports", 24, 199_999)
         first_patch["findings"], second_patch["findings"] = [1], [2]
+        suite_requirements = [{"package": "compiler", "harness": "lib", "module": "refs"}]
         draft = {"patches": [first_patch, second_patch],
+                 "suite_requirements": suite_requirements,
                  "final_tests": [{"package": "compiler", "harness": "lib", "name": "refs::resolve"}]}
         decision = {"action": "route_flat_replacement", "item": blocked, "event_id": event_id,
                     "review_id": review_id, "ruling_id": ruling_id,
@@ -2356,14 +2376,18 @@ class RetrospectiveSplitTests(unittest.TestCase):
         fingerprint = _capture_fingerprint(self.repo)
         test = ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--exact", "refs::resolve")
 
-        def cargo(_config, _checkout, head, required, _logs, **_kwargs):
+        def cargo(_config, _checkout, head, required, _logs, **kwargs):
             self.assertEqual(head, final)
             self.assertEqual(required, (WORKSPACE_CHECK, test))
+            target, = kwargs["listing_targets"]
+            suite, = kwargs["select_suites"]({target: ["refs::resolve"]})["suites"]
             return [
                 {"job": "workspace", "args": list(WORKSPACE_CHECK), "head": final, "exit_code": 0,
                  "source_fingerprint": fingerprint},
                 {"job": "focused", "args": list(test), "head": final, "exit_code": 0,
                  "source_fingerprint": fingerprint, "tests": [{"name": "refs::resolve", "status": "ok"}]},
+                {"job": "suite", "args": suite["args"], "head": final, "exit_code": 0,
+                 "source_fingerprint": fingerprint, "suite_counts": [1, 0]},
             ]
 
         with patch("factory.split_review.ensure_required_cargo_checks", side_effect=cargo):
@@ -2377,6 +2401,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
             ({**approved, "production_import_audit": ""}, "production import audit"),
             ({**approved, "cargo_results": approved["cargo_results"][:1]}, "matching Cargo receipts"),
             ({**approved, "cargo_results": approved["cargo_results"][1:]}, "matching Cargo receipts"),
+            ({**approved, "cargo_results": approved["cargo_results"][:2]}, "nonempty Cargo suite"),
+            ({**approved, "suite_plan": None}, "reviewed Cargo suite plan"),
+            ({**approved, "evidence_review": None}, "bound approval receipt for execution evidence"),
         ):
             with self.assertRaisesRegex(ValueError, error):
                 complete_split(self.store, self.cfg, blocked, invalid)
@@ -3331,13 +3358,20 @@ class RetrospectiveSplitTests(unittest.TestCase):
     def test_execution_only_receipts_precede_full_parent_review_at_rejected_sha(self):
         self.check_execution_receipts(legacy=False)
 
-    def test_flat_execution_recovery_uses_approved_selectors_and_fresh_landed_results(self):
+    def test_flat_execution_recovery_replays_review_1210_with_pinned_suites(self):
         children, base, _, *pins = self.prepare_flat_replacement()
         parent, successor = children[1:3]
         patches = [dict(self.proposed_slice(item, 2, 3000), findings=[i])
                    for i, item in enumerate(("first-checkpoint", "final-checkpoint"), 1)]
-        final_tests = [{"package": "engine", "harness": harness, "name": name}
-                       for harness, name in (("lib", "units::focus"), ("transport", "transport_focus"))]
+        patches[0]["spec_text"] += ("\nRun cargo test -p storage --test journal --no-fail-fast "
+                                    "-- --exact b_restart\n")
+        focused_rows = tuple(f"admitted::focused_{i}" for i in range(70))
+        focused_units = tuple(f"tests::focused_{i}" for i in range(20))
+        final_tests = [
+            {"package": "melody-engine-drivers", "harness": harness, "name": name}
+            for harness, names in (("lib", focused_units), ("checked_rows", focused_rows)) for name in names
+        ]
+        self.assertEqual(len(final_tests), 90)
 
         def plan(**kwargs):
             prompt = kwargs["prompt_path"].read_text()
@@ -3350,6 +3384,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
             first, final = route(self.dispatcher, parent, *pins, quotas=self.quotas)
         row = self.store.get_item(parent)
         self.assertNotIn("cargo test", row.spec_text)
+        extra_paths = {f"slice_{index}.rs" for index in range(18)}
+        for path in extra_paths:
+            (self.repo / path).write_text("// Fixture for combined patch coverage\n" * 282)
+        self.git("add", "--", *sorted(extra_paths))
         predecessor = self.commit("ids.rs", "pub struct Token(u32);\n")
         candidate = self.commit("facade.rs", "pub use crate::ids::Token;\n")
         capture = _capture_fingerprint(self.repo)
@@ -3386,30 +3424,57 @@ class RetrospectiveSplitTests(unittest.TestCase):
         record("workspace", head, landed_capture, WORKSPACE_CHECK, b"")
         for n, args in enumerate(required[1:]):
             record(f"focused-{n}", head, landed_capture, args, passing(args[args.index("--exact") + 1:]))
-        transport = ("test", "-p", "engine", "--test", "transport")
+        checked_rows = ("test", "-p", "melody-engine-drivers", "--test", "checked_rows")
+        writes = ("test", "-p", "melody-engine-drivers", "--test", "writes")
         journal = ("test", "-p", "storage", "--test", "journal")
-        unit = ("test", "-p", "engine", "--lib")
+        unit = ("test", "-p", "melody-engine-drivers", "--lib")
+        protocol = ("test", "-p", "protocol", "--lib")
+        large = ("test", "-p", "large", "--lib")
         threads = ("--no-fail-fast", "--", "--test-threads=3")
-        cases = ("a_round_trip", "b_restart", "units::reports::empty", "units::replay::duplicate")
-        self.cargo_receipt("approved-journal", candidate, capture, (*journal, cases[1]))
-        record("approved-units", candidate, capture, (*unit, "units::"), passing(cases[2:]))
+        cases = ("admitted::round_trip", "b_restart", "nested::tests::empty", "tests::duplicate")
+        dirty_capture = "1" * 64
+        self.cargo_receipt("approved-siblings", candidate, dirty_capture, (*checked_rows, "--test", "writes", "--lib"))
+        record("approved-protocol", candidate, dirty_capture, protocol, passing(cases))
+        self.cargo_receipt("approved-large-module", candidate, dirty_capture, (*large, "codec::"))
         wrong_target = ("test", "-p", "alternate", "--test", "journal")
-        record("wrong-capture", candidate, landed_capture, wrong_target, passing(cases))
         record("wrong-head", wrong_head, capture, wrong_target, passing(cases))
         record("incomplete", candidate, capture, wrong_target, passing(cases), incomplete=True)
         record("stale-landed-capture", head, capture, journal, passing(cases[1:2]))
+        listing_args = ("--no-fail-fast", "--", "--list")
+        record("stale-listing", head, dirty_capture, (*writes, *listing_args), b"0 tests, 0 benchmarks\n")
+        record("wrong-head-listing", wrong_head, landed_capture, (*writes, *listing_args), b"0 tests, 0 benchmarks\n")
+        record("failed-melody-filter", head, landed_capture,
+               ("test", "-p", "melody", "--lib", *threads, "admitted::"),
+               b"test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1956 filtered out\n", exit_code=5)
 
-        self.reject_for_execution(head, cases=cases, parent=parent)
+        _record_rejection(self.store, self.repo, row, "historical-flat-review", head=head, base=base,
+                          diff_sha=_patch_parts(self.repo, base, head)[0], result={
+                              "reviewer": "agy:reviewer:high", "rejection_reason": "bug",
+                              "notes": "Chair upheld missing execution receipts for the landed source.",
+                              "findings": [{"requires": "execution_evidence", "cases": list(cases),
+                                            "finding": "Verify the requested cases and their suites."}],
+                          })
         self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
         self.assertNotIn(successor, self.eligible())
-        suites = {(*unit, *threads, cases[0]): (), (*transport, *threads): cases[:1], (*journal, *threads): cases[1:2],
-                  (*unit, *threads, "units::reports::"): cases[2:3], (*unit, *threads, "units::replay::"): cases[3:]}
+        codec = tuple(f"codec::test_{i}" for i in range(7))
+        inventories = {checked_rows: (*focused_rows, cases[0]), journal: cases[1:2], writes: ("writer::case",),
+                       unit: (*focused_units, *cases[2:], *(f"nested::tests::other_{i}" for i in range(5))),
+                       protocol: tuple(f"protocol::tests::case_{i}" for i in range(59)),
+                       large: (*codec, *(f"unrelated::case_{i}" for i in range(658)))}
+        requirements = [{"package": target[2], "harness": target[-1]} for target in (checked_rows, journal, writes)]
+        requirements.extend({"package": target[2], "harness": "lib"} for target in (unit, protocol))
+        requirements.append({"package": large[2], "harness": "lib", "module": "codec"})
+        suites = {(*target, *threads): names for target, names in inventories.items() if target != large}
+        suites[(*large, *threads, "codec::")] = codec
+        listings = {(*target, *listing_args): names for target, names in inventories.items()}
+        probes = [(*checked_rows, "--no-fail-fast", "--", "--exact", cases[0]),
+                  (*journal, "--no-fail-fast", "--", "--exact", cases[1]),
+                  (*unit, *threads, "--exact", *sorted(cases[2:]))]
         runner = self.repo.parent / "bounded-cargo"
         cfg = replace(self.cfg, cargo_runner=runner)
         dispatcher = Dispatcher(cfg, self.store)
         commands = []
         run = subprocess.run
-        replay_suite = (*unit, *threads, "units::replay::")
         replay_case = (*unit, "--no-fail-fast", "--", "--exact", cases[-1])
 
         def submit(argv, **kwargs):
@@ -3420,10 +3485,18 @@ class RetrospectiveSplitTests(unittest.TestCase):
             checkout = kwargs["cwd"]
             self.assertEqual(self.git("-C", str(checkout), "rev-parse", "HEAD"), head)
             self.assertEqual(_capture_fingerprint(checkout), landed_capture)
-            if args == replay_case or (args == replay_suite and commands.count(args) == 1):
-                output = f"test {cases[-1]} ... ignored\n".encode()
+            if args in listings:
+                names = listings[args]
+                output = ("".join(f"{name}: test\n" for name in names) + f"{len(names)} tests, 0 benchmarks\n").encode()
+            elif args in suites:
+                names = suites[args]
+                output = passing(names) + (f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; "
+                                           "0 measured; 0 filtered out\n").encode()
+            elif args == probes[-1]:
+                output = passing(cases[2:3]) + f"test {cases[-1]} ... ignored\n".encode()
             else:
-                output = passing(suites[args])
+                self.assertIn(args, (*probes, replay_case))
+                output = passing(args[-1:])
             record(f"suite-{len(commands)}", head, landed_capture, args, output, checkout=checkout)
             kwargs["stdout"].write(output)
             return subprocess.CompletedProcess(argv, 0)
@@ -3433,30 +3506,32 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
         def reviewer(**kwargs):
             self.assertNotIn(successor, self.eligible())
-            self.assertCountEqual(commands, [*suites, replay_suite, replay_case])
-            stages.append(kwargs["suffix"])
+            stage = kwargs["suffix"]
+            stages.append(stage)
+            if stage == "_suite-selection":
+                self.assertCountEqual(commands, listings)
+                prompt = kwargs["prompt_path"].read_text()
+                self.assertIn("Historical selector hints", prompt)
+                self.assertNotIn("alternate", prompt)
+                pool, model, effort, raw = approve(**kwargs)
+                return pool, model, effort, json.dumps(dict(json.loads(raw), suite_requirements=requirements))
+            self.assertCountEqual(commands, [*listings, *suites, *probes, replay_case])
             return approve(**kwargs)
 
         with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
-            self.run_split_review(dispatcher, head, lambda **_: self.fail("Ignored case reached review"), parent=parent)
-            self.assertCountEqual(commands, [*suites, replay_case])
+            self.run_split_review(dispatcher, head, reviewer, parent=parent)
+            self.assertEqual(stages, ["_suite-selection"])
+            self.assertCountEqual(commands, [*listings, *suites, *probes])
             self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
             self.assertNotIn(successor, self.eligible())
             self.store.set_flag(f"{STAGE}:{parent}:{row.spec_sha256}:{head}", "0")
             self.run_split_review(dispatcher, head, reviewer, parent=parent)
-            self.assertEqual(stages[0], "_execution-evidence")
-            with tempfile.TemporaryDirectory(dir=self.repo.parent) as retry:
-                reused = ensure_required_cargo_checks(
-                    cfg, self.repo, head, required, Path(retry), cases=cases,
-                    recover_suites=True, approved_source=(candidate, capture),
-                )
-        self.assertCountEqual(commands, [*suites, replay_suite, replay_case])
-        self.assertIn("_part-1", stages)
-        self.assertEqual(stages[-1], "_full-spec")
+        self.assertCountEqual(commands, [*listings, *suites, *probes, replay_case])
+        self.assertEqual(stages[1:], ["_execution-evidence", "_part-1", "_part-2", "_part-3", "_part-4", "_full-spec"])
         verdict = json.loads(get_split(self.store, parent)["completion_review_json"])
-        self.assertEqual(reused, verdict["cargo_results"])
-        self.assertEqual([r["head"] for r in reused], [head] * len(reused))
-        self.assertEqual(set(verdict["reviewed_files"]), {"ids.rs", "upstream.rs", "facade.rs"})
+        self.assertEqual({(r["head"], r["source_fingerprint"]) for r in verdict["cargo_results"]},
+                         {(head, landed_capture)})
+        self.assertEqual(set(verdict["reviewed_files"]), {*extra_paths, "ids.rs", "upstream.rs", "facade.rs"})
         self.assertIn(successor, self.eligible())
 
     def test_execution_only_review_seeds_exact_batch_from_sealed_spec(self):

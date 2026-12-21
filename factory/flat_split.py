@@ -26,7 +26,8 @@ from .retrospective_split import (
 )
 from .spec import compute_spec_sha256, validate_acceptance_spec, verify_untouched_spec
 from .split_review_cargo import (
-    MAX_EXACT_TESTS_PER_BATCH, WORKSPACE_CHECK, exact_test_batches, missing_cargo_checks, required_cargo_checks,
+    MAX_EXACT_TESTS_PER_BATCH, MAX_LIBRARY_SUITE_TESTS, MAX_SUITE_REQUIREMENTS, WORKSPACE_CHECK,
+    exact_test_batches, missing_cargo_checks, required_cargo_checks, suite_commands,
 )
 from .state import dispatch_lock, is_proc_zombie, read_proc_start_ticks, round_cap_park
 from .usage import unwrap_cli_output_and_usage
@@ -243,12 +244,22 @@ def _normalize_draft_acceptance(scopes):
 
 
 _AMENDMENT_KEYS = ("retires", "retired_tests", "patch_specs")
+SUITE_REQUIREMENT_PROMPT = (
+    f"suite_requirements lists 1–{MAX_SUITE_REQUIREMENTS} required suites separately from exact focused tests. "
+    "Use package and harness for each complete required integration harness, including siblings without focused cases. "
+    f"For harness 'lib', omit module for a complete library with 1–{MAX_LIBRARY_SUITE_TESTS} listed tests. "
+    f"For larger libraries, specify module paths with 1–{MAX_LIBRARY_SUITE_TESTS} matching tests each. "
+    "Each module filter must match only tests starting with that module path and '::'. Cover the sealed criteria. "
+)
 
 
 def _check_amendment(payload, body="scopes"):
     """Amendment fields exist only on a patch revision that names what it retires."""
     amendment = body == "scopes" and "retires" in payload
     allowed = {"pins", "base", "final_tests", "author", body, *(_AMENDMENT_KEYS if amendment else ())}
+    if body == "patches" and "suite_requirements" in payload:
+        allowed.add("suite_requirements")
+        suite_commands(payload["suite_requirements"])
     if unexpected := sorted(set(payload) - allowed):
         raise ValueError(f"Unexpected flat replacement fields {unexpected}; only a patch revision that retires may amend")
     if not amendment:
@@ -796,6 +807,15 @@ def completion_requirements(store, target):
     return required_cargo_checks(target.item, target.spec_text)
 
 
+def completion_suite_inputs(store, item):
+    plan = _installed_plan(store, item)
+    history = _patch_revisions(store, item)
+    outer = store.get_item(plan["pins"]["outer_item"])
+    retired = _retired_since(plan, history)
+    specs = [outer.spec_text, *(_scrub(patch["spec_text"], retired) for patch in _active_patches(plan, history))]
+    return plan.get("suite_requirements"), specs
+
+
 def completion_approved_head(store, repo, target, chain):
     """Recover the final installed patch's approved head before the landing rewrote it."""
     plan = _installed_plan(store, target)
@@ -855,6 +875,7 @@ def completion_context(store, item):
         f"Outer acceptance spec ({pins['outer_spec']}):\n{outer.spec_text}\n"
         f"{audit_sentence}Resolve every upheld finding and verify all focused tests and the "
         "workspace check from the candidate-matched receipts.\n"
+        + (f"Reviewed suite requirements: {json.dumps(plan['suite_requirements'])}\n" if "suite_requirements" in plan else "")
         + _revision_context(store, item)
     )
 
@@ -1461,9 +1482,9 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                             "Return JSON targeted edits with source_digest (echo exactly) and patch_updates (complete "
                             "objects for changed or new patches only). Omitted patches are retained verbatim. To add, "
                             "remove or reorder checkpoints, supply patch_order with every retained and new item in order. "
-                            "Supply final_tests only when changing the complete final test list. "
+                            "Supply final_tests or suite_requirements only when changing their complete lists. "
                             if prior_plan else
-                            f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered) and final_tests. "
+                            f"Return JSON with patches (at least {MIN_FLAT_REPLACEMENT_PATCHES}, ordered), final_tests and suite_requirements. "
                         )
                         draft_prompt = footprint + "\n" + "\n".join(_occupancy(r) for r in prior_revs[-3:]) + "\n" + feedback_block
                         draft_prompt += (
@@ -1519,6 +1540,7 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 + ("the production import edges they own, " if import_cycle else "")
                                 + "how to verify each checkpoint and how they preserve the seals and unrelated behavior. final_tests "
                                 "is a list of objects with package, harness ('lib' or the integration target), and exact test name.\n"
+                                + SUITE_REQUIREMENT_PROMPT
                             )
                         if redraft:
                             # Reserve a launch before calling out so a killed controller also consumes the budget.
@@ -1555,6 +1577,10 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                                 if prior_plan:
                                     patches, tests = _assemble_redraft(prior_plan, draft, redraft["source_digest"])
                                     payload.update(patches=patches, final_tests=tests)
+                                suites = draft if "suite_requirements" in draft else prior_plan or {}
+                                if "suite_requirements" in suites:
+                                    payload["suite_requirements"] = suites["suite_requirements"]
+                                    suite_commands(payload["suite_requirements"])
                                 warnings = _plan_choices(payload["patches"], pins)
                                 _validate_patch_specs(store.get_item(item), payload["patches"], event_id)
                             _check_revision_tests(payload)
@@ -1593,6 +1619,8 @@ def _route_claimed(dispatcher, item, event_id, review_id, ruling_id, renew, *, q
                            "sealed specs and upheld findings. ")
                         + "Verify coverage of the parent spec and every upheld review/Chair finding "
                         "across the series, the exact final tests, and intact pins, recovery SHA, serial prerequisites and downstream holds. "
+                        "Verify suite_requirements against the sealed criteria, including every required sibling harness "
+                        "and the limits on complete libraries and library modules. "
                         "The path list describes each checkpoint's primary ownership cut. Do not reject solely because an "
                         "incidental caller file, constructor call site or exact test-harness path is absent from the JSON path "
                         "list, or because the worker will update directly affected callers and tests surfaced by the workspace "
