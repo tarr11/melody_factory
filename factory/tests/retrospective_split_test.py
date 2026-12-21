@@ -3236,6 +3236,83 @@ class RetrospectiveSplitTests(unittest.TestCase):
     def test_execution_only_receipts_precede_full_parent_review_at_rejected_sha(self):
         self.check_execution_receipts(legacy=False)
 
+    def test_execution_only_review_seeds_exact_batch_from_sealed_spec(self):
+        self.spec = validate_acceptance_spec(
+            self.spec.raw_text + "Run cargo test -p melody-score-package --lib --no-fail-fast -- r510258_\n",
+            approved_by="Doug",
+        )
+        self.store.attach_spec(self.spec)
+        _, last, head = self.landed_review_fixture(files_per_slice=(22, 22, 22))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        module = "portable_compile::canonical_reader_build::correlation::emission::product::workflow_restricted_membership_tests"
+        cases = tuple(f"{module}::{name}" for name in (
+            "r510258_direct_start_run_survives_revocation_of_later_ticket",
+            "r510258_parent_revocation_cancels_child_ticket_run",
+            "r510258_ticket_revocation_cancels_only_dependent_run",
+        ))
+        self.reject_for_execution(head, cases=cases)
+        prior, = self.store.list_reviews(item=PARENT)
+        fingerprint = _capture_fingerprint(self.repo)
+        prefix = ("test", "-p", "melody-score-package", "--lib", "--no-fail-fast", "--", "--exact")
+        runner = self.repo.parent / "cargo-client"
+        dispatcher = Dispatcher(replace(self.cfg, cargo_runner=runner), self.store)
+        commands = []
+        run = subprocess.run
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            commands.append(args)
+            checkout = kwargs["cwd"]
+            self.assertEqual(self.git("-C", str(checkout), "rev-parse", "HEAD"), head)
+            self.assertEqual(self.git("-C", str(checkout), "status", "--porcelain"), "")
+            self.assertEqual(_capture_fingerprint(checkout), fingerprint)
+            self.cargo_receipt(f"batch-{len(commands)}", head, fingerprint, args, checkout=checkout)
+            for case in args[len(prefix):]:
+                status = "ignored" if len(commands) == 1 and case == cases[-1] else "ok"
+                kwargs["stdout"].write(f"test {case} ... {status}\n".encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        approve = self.completion_reviewer({})
+
+        def review_evidence(**kwargs):
+            self.assertNotIn("successor", self.eligible())
+            prompt = kwargs["prompt_path"].read_text()
+            self.assertIn(f"Prior rejected review #{prior['id']}", prompt)
+            self.assertIn(f"Landed SHA: {head}", prompt)
+            self.assertIn(f"Sealed spec SHA-256: {self.spec.spec_sha256}", prompt)
+            return approve(**kwargs)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            self.assertEqual(list(self.cfg.cargo_offload_dir.glob("requests/*/*/request.json")), [])
+            self.run_split_review(dispatcher, head, lambda **kw: self.fail("Ignored case reached review"))
+            self.assertEqual(commands, [(*prefix, *cases)])
+            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+            self.assertNotIn("successor", self.eligible())
+
+            self.git("commit", "--allow-empty", "-m", "Same tree, other revision")
+            for job, revision, capture in (
+                ("stale-head", self.git("rev-parse", "HEAD"), fingerprint),
+                ("stale-source", head, "0" * 64),
+            ):
+                self.cargo_receipt(job, revision, capture, (*prefix, cases[-1]))
+                log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+                log.parent.mkdir(parents=True)
+                log.write_text(f"test {cases[-1]} ... ok\n")
+
+            self.store.set_flag(f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}", "0")
+            self.run_split_review(dispatcher, head, review_evidence)
+
+        self.assertEqual(commands, [(*prefix, *cases), (*prefix, cases[-1])])
+        stages = [label for label, _ in self.call_log]
+        self.assertEqual(stages, ["_execution-evidence", "_part-1", "_part-2", "_part-3", "_part-4", "_full-spec"])
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["landed_sha"], head)
+        self.assertEqual({result["job"] for result in review["cargo_results"]}, {"batch-1", "batch-2"})
+        self.assertEqual(set(review["reviewed_files"]), set(self.git("diff", "--name-only", self.master, head).splitlines()))
+        self.assertIn("successor", self.eligible())
+
     def test_factory_promotion_between_submissions_resumes_pinned_review_with_missing_tests(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))
         self.store.update_item_state(last, status="landed", head_sha=head)

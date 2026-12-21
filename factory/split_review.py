@@ -610,7 +610,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             raise ValueError("Persisted rejection does not match the sealed parent comparison")
         cargo_results = [] if classifying else ensure_required_cargo_checks(
             cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases,
-            before_submit=ensure_current_factory,
+            spec_text=parent.spec_text, before_submit=ensure_current_factory,
         )
         if missing := missing_focused_tests(store, parent.item, cargo_results):
             raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")

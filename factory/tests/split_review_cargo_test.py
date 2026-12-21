@@ -1,7 +1,7 @@
 from io import StringIO
 import unittest
 
-from factory.split_review_cargo import _parse_results, missing_cargo_checks
+from factory.split_review_cargo import _named_checks, _parse_results, missing_cargo_checks
 
 
 TARGET = ("-p", "compiler", "--lib")
@@ -43,6 +43,54 @@ def command(*names, target=TARGET):
 
 def evidence(args, log, exit_code=0):
     return {"args": args, "exit_code": exit_code, "tests": _parse_results(StringIO(log))}
+
+
+class SplitReviewCargoTargetTests(unittest.TestCase):
+    def test_sealed_selectors_are_used_with_only_the_recorded_cases(self):
+        cases = ("unit::second", "unit::first")
+        for spec, target in (
+            ("Run cargo test -p compiler --lib", TARGET),
+            ("- Run `cargo test --lib --package=compiler -- unit::filter another_filter`", TARGET),
+            ("Run cargo test --no-fail-fast --test probes --package compiler -- r510258_",
+             ("-p", "compiler", "--test", "probes")),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(_named_checks(cases, [], spec_text=spec), [command(*sorted(cases), target=target)])
+                self.assertEqual(_named_checks((), [], spec_text=spec), [])
+
+    def test_rejects_ambiguous_targets_unsupported_arguments_and_shell_syntax(self):
+        for spec in (
+            "cargo test -p compiler",
+            "cargo test --lib",
+            "cargo test -p compiler -p other --lib",
+            "cargo test -p compiler --test probes --lib",
+            "Run cargo test -p compiler --lib\nRun cargo test -p other --lib",
+            "Run cargo test -p compiler --lib\nRun cargo test -p compiler --test probes",
+            "cargo test --workspace -p compiler --lib",
+            "cargo test -p compiler --lib --manifest-path elsewhere/Cargo.toml",
+            "cargo test -p compiler --lib --no-fail-fast --no-fail-fast",
+            "cargo test -p compiler --lib filter",
+            "cargo test -p compiler --lib -- filter --ignored",
+            "cargo test -p compiler --lib -- filter*",
+            "cargo test -p compiler --lib -- $FILTER",
+            "cargo test -p compiler --lib -- filter; other-command",
+            "cargo test -p compiler --lib -- filter > output",
+            "cargo test -p compiler --lib -- filter | other-command",
+            "Run `cargo test -p compiler --lib` && other-command",
+            "other-command && cargo test -p compiler --lib",
+            "cargo test --package=--lib --lib",
+        ):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "single Cargo test target"):
+                _named_checks(("unit::first",), [], spec_text=spec)
+
+    def test_sealed_target_cannot_resolve_conflicting_receipts_or_run_argument_like_cases(self):
+        spec = "Run cargo test -p compiler --lib"
+        results = [evidence(command("unit::first", target=("-p", package, "--lib")), "test unit::first ... ok\n")
+                   for package in ("compiler", "other")]
+        with self.assertRaisesRegex(ValueError, "single Cargo test target"):
+            _named_checks(("unit::first", "unit::second"), results, spec_text=spec)
+        with self.assertRaisesRegex(ValueError, "exact Cargo test names"):
+            _named_checks(("--ignored",), [], spec_text=spec)
 
 
 class SplitReviewCargoResultTests(unittest.TestCase):

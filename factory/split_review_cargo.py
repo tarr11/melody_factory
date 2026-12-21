@@ -26,6 +26,18 @@ _SCORE_SUMMARY = re.compile(r"score-compile-summary \S.*")
 _TEST_START = re.compile(rf"test ([\w:]+) \.\.\.(?: ({_SCORE_SUMMARY.pattern}))?")
 _TEST_STATUS = re.compile(r"ok|FAILED|ignored(?:, .*)?")
 _WORKSPACE_CHECK_RE = re.compile(r"\bcargo\s+check\s+(?:--workspace\s+--tests|--tests\s+--workspace)\b")
+_EXACT_TEST_NAME = re.compile(r"[\w:]+")
+_CARGO_NAME = r"[A-Za-z0-9_][A-Za-z0-9_-]*"
+_SPEC_TARGET_OPTION = (
+    rf"(?:-p[ \t]+|--package(?:[ \t]+|=)){_CARGO_NAME}"
+    rf"|--lib|--test(?:[ \t]+|=){_CARGO_NAME}|--no-fail-fast"
+)
+_SPEC_TEST_MENTION = re.compile(r"\bcargo[ \t]+test\b")
+_SPEC_TEST_LINE = re.compile(
+    r"(?:[-*][ \t]+)?(?:Acceptance:[ \t]*)?(?:Run[ \t]+)?(?P<quote>`?)cargo[ \t]+test"
+    rf"(?P<options>(?:[ \t]+(?:{_SPEC_TARGET_OPTION}))+)(?:[ \t]+--(?:[ \t]+{_EXACT_TEST_NAME.pattern})*)?"
+    r"(?P=quote)"
+)
 
 # The installed runner derives evidence_path from its own cache, caller and job.
 # The submitting machine's receipt is evidence to match, not a path authority.
@@ -309,7 +321,7 @@ def _exact_test_selection(args):
         target, names = args[1:separator - 2], args[separator - 1:separator]
     else:
         return None
-    if not names or not all(isinstance(name, str) and re.fullmatch(r"[\w:]+", name) for name in names):
+    if not names or not all(isinstance(name, str) and _EXACT_TEST_NAME.fullmatch(name) for name in names):
         return None
     if target[:len(_STACK_CONFIG)] == _STACK_CONFIG:
         target = target[len(_STACK_CONFIG):]
@@ -386,10 +398,31 @@ def _test_target(args):
     return None
 
 
-def _named_checks(cases, results):
+def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
+    """Read a single package and harness from the sealed Cargo test line(s)."""
+    targets = set()
+    for line in spec_text.split("\n"):
+        if not _SPEC_TEST_MENTION.search(line):
+            continue
+        match = _SPEC_TEST_LINE.fullmatch(line.removesuffix("\r").strip(" \t"))
+        if match is None:
+            return None
+        options = tuple(match["options"].split())
+        target = _test_target(("test", *options))
+        if target is None or options.count("--no-fail-fast") > 1:
+            return None
+        targets.add(target)
+    if len(targets) == 1:
+        return targets.pop()
+    return None
+
+
+def _named_checks(cases, results, *, spec_text=""):
     missing = missing_test_cases(cases, results)
     if not missing:
         return []
+    if not all(_EXACT_TEST_NAME.fullmatch(case) for case in missing):
+        raise ValueError("Execution findings require exact Cargo test names")
     targets = {}
     legacy_filter = False
     for result in results:
@@ -399,6 +432,9 @@ def _named_checks(cases, results):
         elif any(_matches_cargo_args(result["args"], ("test", case, "--no-fail-fast", "--", "--exact"))
                  for case in passed):
             legacy_filter = True
+    if not targets and not legacy_filter and (target := _sealed_test_target(spec_text)):
+        # Carry forward only the selectors. The Chair's recorded names determine the batch.
+        return exact_test_batches({target: missing})
     batches = {}
     for case in missing:
         owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules]
@@ -409,7 +445,8 @@ def _named_checks(cases, results):
             elif len(targets) == 1:
                 owners = list(targets)
         if len(owners) != 1:
-            raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts")
+            raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts "
+                             "or an explicit package-and-harness command in the sealed spec")
         batches.setdefault(owners[0], []).append(case)
     return exact_test_batches(dict(sorted(batches.items())))
 
@@ -420,7 +457,7 @@ def ensure_required_cargo_checks(
     head: str,
     required: tuple[tuple[str, ...], ...],
     logs: Path,
-    *, cases=(), before_submit: Callable[[], None] | None = None,
+    *, cases=(), spec_text: str = "", before_submit: Callable[[], None] | None = None,
 ) -> list[dict]:
     """Collect source-bound results and run missing checks through the configured wrapper."""
     offload_dir = cargo_offload_dir(config)
@@ -435,7 +472,7 @@ def ensure_required_cargo_checks(
 
     def pending_checks():
         yield from missing_cargo_checks(required, results)
-        yield from _named_checks(cases, results)
+        yield from _named_checks(cases, results, spec_text=spec_text)
 
     last_step = max((int(path.stem[5:]) for path in logs.glob("step-*.log")
                      if re.fullmatch(r"step-[0-9]+", path.stem)), default=0)
