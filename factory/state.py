@@ -2921,9 +2921,10 @@ class FactoryStore:
                 return True
             if row.status == "paused_escalated":
                 from .retrospective_split import COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION
-                if row.park_reason == COMPLETION_HOLD and str(event.get("summary") or "").startswith(
-                        (COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION)):
-                    return True
+                from .split_review import cargo_recovery_notice_is_current
+                if row.park_reason == COMPLETION_HOLD:
+                    return (str(event.get("summary") or "").startswith((COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION))
+                            or cargo_recovery_notice_is_current(self, row, event))
             return False
         if row.status == "paused_diagnosis":
             return bool(row.park_reason and event.get("push_notify"))

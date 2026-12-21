@@ -3612,96 +3612,228 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(set(review["reviewed_files"]), set(self.git("diff", "--name-only", self.master, head).splitlines()))
         self.assertIn("successor", self.eligible())
 
-    def test_overtime_recovery_resumes_the_same_review_with_fresh_passing_probes(self):
+    def test_overtime_recovery_resumes_review_1201_with_fresh_passing_probes(self):
+        self.check_overtime_recovery("success")
+
+    def test_malformed_overtime_diagnosis_notifies_once_across_restarts(self):
+        self.check_overtime_recovery("malformed")
+
+    def test_incomplete_overtime_diagnosis_keeps_gate_closed(self):
+        self.check_overtime_recovery("incomplete")
+
+    def test_repeat_overtime_cannot_reopen_automatically_across_restarts(self):
+        self.check_overtime_recovery("repeat")
+
+    def test_diagnosis_cannot_override_the_runners_refusal(self):
+        self.check_overtime_recovery("runner-refuses")
+
+    def test_overtime_diagnosis_preserves_existing_note(self):
+        self.check_overtime_recovery("existing-note")
+
+    def test_recovery_without_all_three_passes_cannot_reach_approval(self):
+        self.check_overtime_recovery("missing-probe")
+
+    def check_overtime_recovery(self, outcome):
         self.spec = validate_acceptance_spec(
-            self.spec.raw_text + "Run cargo test -p compiler --lib -- r510258_\n", approved_by="Doug",
+            self.spec.raw_text + "Run cargo test -p melody-score-package --lib --no-fail-fast -- r510258_\n",
+            approved_by="Doug",
         )
         self.store.attach_spec(self.spec)
         _, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)
-        cases = ("r510258_direct_start_run_survives_revocation_of_later_ticket",
-                 "r510258_parent_revocation_cancels_child_ticket_run",
-                 "r510258_ticket_revocation_cancels_only_dependent_run")
+        module = "portable_compile::canonical_reader_build::correlation::emission::product::workflow_restricted_membership_tests"
+        cases = tuple(f"{module}::{name}" for name in (
+            "r510258_direct_start_run_survives_revocation_of_later_ticket",
+            "r510258_parent_revocation_cancels_child_ticket_run",
+            "r510258_ticket_revocation_cancels_only_dependent_run",
+        ))
+        with self.store._conn:
+            self.store._conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES ('reviews', 1200)")
         self.reject_for_execution(head, cases=cases)
         prior, = self.store.list_reviews(item=PARENT)
+        self.assertEqual(prior["id"], 1201)
         spec = self.spec.spec_sha256
-        logs = self.cfg.runs_dir / f"split-review-{spec}-{head}-after-{prior['id']}" / "cargo-logs"
+        slug = f"split-review-{spec}-{head}-after-1201"
+        logs = self.cfg.runs_dir / slug / "cargo-logs"
+        log_failure = logs / "step-1.log"
         fingerprint = _capture_fingerprint(self.repo)
-        runner = self.repo.parent / "cargo-client"
-        dispatcher = Dispatcher(replace(self.cfg, cargo_runner=runner), self.store)
-        batch = ("test", "-p", "compiler", "--lib", "--no-fail-fast", "--", "--test-threads=3", "--exact", *cases)
+        runner = self.repo.parent / "pc-cargo.sh"
+        launcher = runner.with_name("astra-design.sh")
+        runner.touch()
+        launcher.touch(mode=0o700)
+        note = runner.with_name(f"why-missed-{slug}.md")
+        gate = runner.with_name(f"{slug}.failed")
+        cfg = replace(self.cfg, cargo_runner=runner)
+        dispatcher = Dispatcher(cfg, self.store)
+        batch = ("test", "-p", "melody-score-package", "--lib", "--no-fail-fast", "--", "--test-threads=3", "--exact", *cases)
+        headings = ("Why the passing tests missed it", "Same cause elsewhere", "Class fix",
+                    "Fast test at the failing entry point", "All remaining failures on the test path",
+                    "Why the test is slow and how to make it fast")
         gate_check = ("--gate-check",)
-        commands = []
-        gate_open = False
+        calls, diagnoses = [], []
+        summary = f"Split review Cargo runner requires recovery at {head}"
+        old_event = self.store.add_inbox_event(category="factory_plumbing", item=PARENT, summary=summary,
+                                               detail="Legacy recovery event.")
+        endpoint = "https://example.test/recovery-push"
+        self.store.upsert_push_subscription(endpoint=endpoint, p256dh="test", auth="test", max_subscriptions=1)
         real_run = subprocess.run
 
+        def close_gate(job):
+            gate.write_text(f"  kind: overtime\n  job: {job}\n")
+
+        def gate_message():
+            return (f"pc-cargo: FAILURE GATE CLOSED for {slug}. A long run failed:\n{gate.read_text()}"
+                    f"Stop. Do not rerun or patch the next symptom. Write {note} (newer than the failure) with:\n"
+                    + "".join(f"  ## {heading}\n" for heading in headings)
+                    + f"  ## Independent review: cite {runner.parent}/result-<name>.md from astra-design.sh, "
+                    "finished after the failure\n")
+
         def submit(argv, **kwargs):
+            if argv[0] == str(launcher):
+                _, name = argv
+                diagnoses.append(name)
+                task = runner.with_name(f"task-{name}.md").read_text()
+                for binding in (head, spec, "#1201", "900-second", "read-only", "--test-threads=3", *cases):
+                    self.assertIn(binding, task)
+                failure = logs / "step-1-gate.log" if outcome == "repeat" else log_failure
+                self.assertIn(f"Failed execution transcript: {failure}\n", task)
+                self.assertIn("c6f9f70e", failure.read_text())
+                self.assertIn(f"Runner refusal: {logs / 'gate-refusal.log'}\n", task)
+                self.assertTrue(gate.exists())
+                sections = {heading: f"Diagnosis for {heading}" for heading in headings}
+                if outcome == "incomplete":
+                    sections.pop(headings[-1])
+                reply = json.dumps({"retry_at_pinned_head": True, "sections": sections})
+                result = runner.with_name(f"result-{name}.md")
+                result.write_text("Unstructured preamble\n" + reply if outcome == "malformed"
+                                  else f"```json\n{reply}\n```\n")
+                runner.with_name(f"log-{name}.txt").write_text("exit=0\n")
+                return subprocess.CompletedProcess(argv, 0)
             if argv[0] != str(runner):
                 return real_run(argv, **kwargs)
             args = tuple(argv[1:])
-            commands.append(args)
+            calls.append(args)
             checkout = kwargs["cwd"]
             self.assertEqual(self.git("-C", str(checkout), "rev-parse", "HEAD"), head)
             self.assertEqual(_capture_fingerprint(checkout), fingerprint)
             stream = kwargs["stdout"]
             if args == gate_check:
-                if not gate_open:
-                    stream.write(b"pc-cargo: FAILURE GATE CLOSED\n  kind: overtime\n")
-                return subprocess.CompletedProcess(argv, 0 if gate_open else 4)
+                if gate.exists() and note.is_file() and note.stat().st_mtime_ns > gate.stat().st_mtime_ns:
+                    result = runner.with_name(f"result-{diagnoses[0]}.md")
+                    self.assertGreater(result.stat().st_mtime_ns, gate.stat().st_mtime_ns)
+                    text = note.read_text()
+                    self.assertIn(f"## Independent review\n\n{result}\n", text)
+                    for heading in headings:
+                        self.assertIn(f"## {heading}\n\nDiagnosis for {heading}", text)
+                    if outcome != "runner-refuses":
+                        gate.unlink()
+                if gate.exists():
+                    stream.write(gate_message().encode())
+                    return subprocess.CompletedProcess(argv, 4)
+                return subprocess.CompletedProcess(argv, 0)
             self.assertEqual(args, batch)
-            if not gate_open:
-                self.assertEqual(commands, [batch])
-                self.cargo_receipt("cancelled", head, fingerprint, args, checkout=checkout,
-                                   incomplete=True, exit_code=124)
-                stream.write(f"test {cases[0]} ... ok\n".encode())
+            self.assertFalse(gate.exists(), "Cargo submission preceded runner authorization")
+            if outcome == "repeat":
+                job = "c6f9f70e" if calls == [batch] else "repeat-overtime"
+                close_gate(job)
+                self.cargo_receipt(job, head, fingerprint, args, checkout=checkout, incomplete=True, exit_code=124)
+                stream.write(f"test {cases[0]} ... ok\n[pc-cargo] Test execution exceeded 900s post-compile cap "
+                             f"(cancelled job {job})\n".encode())
                 return subprocess.CompletedProcess(argv, 124)
+            self.assertTrue(note.is_file())
             stack = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
             self.cargo_receipt("recovered", head, fingerprint, ("test", *stack, *args[1:]), checkout=checkout)
-            for case in cases:
+            for case in cases[:-1] if outcome == "missing-probe" else cases:
                 stream.write(f"test {case} ... ok\n".encode())
             return subprocess.CompletedProcess(argv, 0)
 
-        retry = f"{STAGE}:{PARENT}:{spec}:{head}"
-        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
-            self.run_split_review(dispatcher, head, lambda **_: self.fail("Overtime reached review"))
-            self.assertFalse(schedule_split_review(dispatcher, config_path=None))
-            self.assertEqual(commands, [batch])
-
-            # A prior pass on the exact source and a newer pass on a different
-            # commit with the same tree both leave all three probes pending.
+        if outcome != "repeat":
+            now = time.time()
+            logs.mkdir(parents=True)
+            log_failure.write_text("[pc-cargo] Test execution exceeded 900s post-compile cap (cancelled job c6f9f70e)\n")
+            os.utime(log_failure, (now - 30, now - 30))
+            if outcome == "existing-note":
+                note.write_text("Existing operator note\n")
+                os.utime(note, (now - 40, now - 40))
+            close_gate("c6f9f70e")
+            legacy_refusal = logs / "step-11.log"
+            legacy_refusal.write_text(gate_message())
+            os.utime(legacy_refusal, (now - 10, now - 10))
             self.git("commit", "--allow-empty", "-m", "Same tree, other revision")
-            for job, revision in (("old-pass", head), ("other-head", self.git("rev-parse", "HEAD"))):
-                path = self.cargo_receipt(job, revision, fingerprint, batch)
-                if job == "old-pass":
-                    request = json.loads(path.read_text())
-                    request["receipt"]["evidence"]["retained_at"] = (logs / "step-1-gate.log").stat().st_mtime - 1
-                    path.write_text(json.dumps(request))
+            for job, revision, retained_at in (
+                ("pass-before-refusal", head, now - 20),
+                ("other-head", self.git("rev-parse", "HEAD"), now),
+            ):
+                receipt_path = self.cargo_receipt(job, revision, fingerprint, batch)
+                receipt = json.loads(receipt_path.read_text())
+                receipt["receipt"]["evidence"]["retained_at"] = retained_at
+                receipt_path.write_text(json.dumps(receipt))
                 log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
                 log.parent.mkdir(parents=True)
                 log.write_text("".join(f"test {case} ... ok\n" for case in cases))
 
-            self.store.set_flag(retry, "0")
-            self.run_split_review(dispatcher, head, lambda **_: self.fail("Closed gate reached review"))
-            self.assertEqual(commands, [batch, gate_check])
-            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
-            recovery, = [ev for ev in self.store.list_inbox_events(unresolved_only=True)
-                         if "Cargo runner requires recovery" in ev["summary"]]
-            for text in ("independent, read-only", "why-missed-", "900 seconds", head, f"#{prior['id']}"):
-                self.assertIn(text, recovery["detail"])
+        def independent_approval(**kwargs):
+            self.assertEqual(outcome, "success", "Unsuccessful Cargo recovery reached independent approval")
+            self.assertFalse(gate.exists())
+            self.assertNotIn("successor", self.eligible())
+            self.assertEqual(kwargs["selected"][0], "agy")
+            _, model, effort, raw = self.completion_reviewer({})(**kwargs)
+            return "agy", model, effort, raw
 
-            gate_open = True
-            self.store.set_flag(retry, "0")
-            self.run_split_review(dispatcher, head, self.completion_reviewer({}))
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            self.run_split_review(dispatcher, head, independent_approval)
+            if outcome == "success":
+                self.assertEqual(calls, [gate_check, gate_check, batch])
+                self.assertEqual(self.call_log[0][0], "_execution-evidence")
+                self.assertEqual(self.call_log[-1][0], "_full-spec")
+                review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+                self.assertEqual(review["landed_sha"], head)
+                self.assertTrue(review["full_spec_verified"])
+                self.assertTrue(review["reviewer"].startswith("agy:"))
+                receipt, = review["cargo_results"]
+                self.assertEqual(receipt["job"], "recovered")
+                self.assertEqual({test["name"] for test in receipt["tests"] if test["status"] == "ok"}, set(cases))
+                self.assertIn("successor", self.eligible())
+                self.assertEqual(self.store.list_pending_decision_pushes(endpoint), [])
+            else:
+                expected = {
+                    "malformed": "Malformed independent diagnosis JSON",
+                    "incomplete": "omitted a required runner section",
+                    "repeat": "overtime during",
+                    "runner-refuses": "gate check refused recovery",
+                    "existing-note": "Existing note preserved",
+                    "missing-probe": "did not produce passing results",
+                }[outcome]
+                notice, = self.store.list_pending_decision_pushes(endpoint)
+                self.assertNotEqual(notice["id"], old_event)
+                self.assertEqual((notice["summary"], notice["push_notify"]), (summary, 1))
+                for binding in ("independent, read-only", "why-missed-", "900 seconds", head, "#1201"):
+                    self.assertIn(binding, notice["detail"])
+                self.assertIn(expected, notice["detail"])
+                prior_note = note.read_text() if note.exists() else None
+                if outcome == "repeat":
+                    self.assertEqual(calls, [batch, gate_check, gate_check, batch])
+                    self.assertIn("repeat-overtime", (logs / "step-2-gate.log").read_text())
+                if outcome == "existing-note":
+                    self.assertEqual(prior_note, "Existing operator note\n")
+                if outcome in ("malformed", "incomplete"):
+                    self.assertIsNone(prior_note)
+                    self.assertEqual(calls, [gate_check])
+                if outcome != "missing-probe":
+                    # A new store at the same pin may check the gate. The pinned claim prevents relaunch.
+                    with closing(FactoryStore(cfg.state_db_path)) as restarted:
+                        restarted.set_flag(f"{STAGE}:{PARENT}:{spec}:{head}", "0")
+                        before = list(calls)
+                        self.run_split_review(Dispatcher(cfg, restarted), head, independent_approval)
+                        self.assertEqual(calls, [*before, gate_check])
+                        self.assertEqual(restarted.list_pending_decision_pushes(endpoint), [notice])
+                    self.assertEqual(note.read_text() if note.exists() else None, prior_note)
+                self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+                self.assertNotIn("successor", self.eligible())
 
-        self.assertEqual(commands, [batch, gate_check, gate_check, batch])
-        self.assertEqual(self.call_log[0][0], "_execution-evidence")
-        self.assertEqual(self.call_log[-1][0], "_full-spec")
-        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
-        self.assertEqual(review["landed_sha"], head)
-        receipt, = review["cargo_results"]
-        self.assertEqual(receipt["job"], "recovered")
-        self.assertEqual({test["name"] for test in receipt["tests"] if test["status"] == "ok"}, set(cases))
-        self.assertNotIn(recovery["id"], {ev["id"] for ev in self.store.list_inbox_events(unresolved_only=True)})
+        self.assertEqual(len(diagnoses), 1)
+        self.assertTrue((logs / "overtime-recovery.claim").is_file())
+        self.assertNotIn(old_event, {ev["id"] for ev in self.store.list_inbox_events(unresolved_only=True)})
 
     def test_factory_promotion_between_submissions_resumes_pinned_review_with_missing_tests(self):
         _, last, head = self.landed_review_fixture(files_per_slice=(9, 9, 10))

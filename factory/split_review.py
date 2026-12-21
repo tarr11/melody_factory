@@ -28,7 +28,7 @@ from .flat_split import (
 from .prompts import REVIEW_PART_CHARS
 from .quota import collect_live_quotas, load_persisted_quotas
 from .retrospective_split import (
-    COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, _is_ancestor, complete_split, evidence_cases,
+    COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, _is_ancestor, _landed_sha, complete_split, evidence_cases,
     get_split, landed_chain, queue_completion_repair_tx, repair_findings_context,
 )
 from .reviewed_handoffs import digest
@@ -38,7 +38,8 @@ from .reviewer import (
 )
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
-    CargoRunnerGateBlocked, _capture_fingerprint, cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
+    OVERTIME_RECOVERY_CLAIM, CargoRunnerGateBlocked, CargoRunnerOvertime, _capture_fingerprint,
+    cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
     ensure_required_cargo_checks, historical_suite_hints, missing_cargo_checks, missing_suite_checks,
     missing_test_cases, suite_candidates, suite_execution,
 )
@@ -826,12 +827,35 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 store.set_flag(key, json.dumps(suite_plan))
                 return execution
 
-        cargo_results = ensure_required_cargo_checks(
-            cfg, checkout, head, required, run_dir / "cargo-logs", cases=cases, spec_text=parent.spec_text,
-            before_submit=ensure_current_factory, listing_targets=listing_targets, select_suites=select_suites,
+        cargo_logs = run_dir / "cargo-logs"
+        diagnosis_context = (
+            f"Split parent: {parent.item}\nSealed spec SHA-256: {parent.spec_sha256}\n"
+            f"Review base: {base_checkout} ({base})\nLanded SHA: {head}\nCombined patch SHA-256: {diff_sha}\n"
+            f"Review directory with earlier transcripts: {run_dir}\n{prior_context}{flat_context}\n"
+            f"Required Cargo commands: {json.dumps(required)}\nExact required probes: {json.dumps(cases)}\n"
+            f"Harness listing targets: {json.dumps(listing_targets)}\nSealed acceptance spec:\n{parent.spec_text}"
         )
-        if missing := missing_focused_tests(store, parent.item, cargo_results):
-            raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
+
+        def collect_cargo():
+            return ensure_required_cargo_checks(
+                cfg, checkout, head, required, cargo_logs, cases=cases, spec_text=parent.spec_text,
+                before_submit=check_part_pins, listing_targets=listing_targets, select_suites=select_suites,
+                diagnosis_context=diagnosis_context,
+            )
+
+        try:
+            try:
+                cargo_results = collect_cargo()
+            except CargoRunnerOvertime:
+                cargo_results = collect_cargo()
+            if missing := missing_focused_tests(store, parent.item, cargo_results):
+                raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
+        except CargoRunnerGateBlocked:
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            if (cargo_logs / OVERTIME_RECOVERY_CLAIM).exists():
+                raise CargoRunnerGateBlocked(f"Cargo recovery did not produce the required evidence: {exc}") from exc
+            raise
         _verify_checkout(checkout, head)
         (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
         context += f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
@@ -1026,6 +1050,18 @@ def _cargo_recovery_summary(head):
     return f"Split review Cargo runner requires recovery at {head}"
 
 
+def cargo_recovery_notice_is_current(store, parent, event):
+    if (parent.hold_landing or not parent.spec_approved_by or not event["push_notify"]
+            or not event["detail"].startswith(f"Sealed spec {parent.spec_sha256}, ")
+            or not seals_current(store, parent.item)):
+        return False
+    last = store._conn.execute(
+        "SELECT * FROM split_completion_slices WHERE parent=? ORDER BY position DESC LIMIT 1", (parent.item,),
+    ).fetchone()
+    head = _landed_sha(store, last) if last else None
+    return bool(head and event["summary"] == _cargo_recovery_summary(head))
+
+
 def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
     pool, model, effort = result["reviewer"].split(":", 2)
     detail = f"Sealed spec {parent.spec_sha256}\n{result['notes']}"
@@ -1198,24 +1234,30 @@ def run_claimed_split_review(
             summary = _cargo_recovery_summary(head) if gate_blocked else unavailable
             detail = f"{exc}\nReview logs: {run_dir}"
             if gate_blocked:
-                detail += (
-                    f"\nSealed spec {spec}, landed SHA {head}, prior review #{pin.prior}.\n"
-                    "The authorized runner operator must obtain an independent, read-only whole-path failure review "
-                    f"finished after the failure. Use it to write why-missed-{run_dir.name}.md with the "
-                    "runner-required sections and, for overtime, explain how to finish within 900 seconds. "
-                    "Runner gate diagnostics are recorded in cargo-logs/gate-check.log after the next check. "
-                    "Factory will check the gate before submitting fresh checks at the same landed head."
+                detail = (
+                    f"Sealed spec {spec}, landed SHA {head}, prior review #{pin.prior}.\n{detail}\n"
+                    "Runner operator: inspect cargo-logs/gate-refusal.log and any overtime-recovery.claim. "
+                    "Use an independent, read-only whole-path diagnosis completed after the failed execution "
+                    f"to reconcile why-missed-{run_dir.name}.md at the runner's stated path. Cite the diagnosis, "
+                    "answer the runner's required sections, and explain how overtime checks can finish within 900 seconds. "
+                    "Factory will require runner authorization and fresh passing receipts at this landed SHA."
                 )
             with dispatch_lock(store.db_path, legacy_tick=True):
+                if gate_blocked and next(_pending(dispatcher, time.time(), parent_id=parent_id), None) != target:
+                    return
                 with store.review_application():
                     store.set_flag(f"{STAGE}:{parent_id}:{spec}:{head}", str(time.time() + RETRY_DELAY_SEC))
+                    if gate_blocked:
+                        store._conn.execute(
+                            "UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=? "
+                            "WHERE item=? AND summary=? AND resolved=0 AND category='factory_plumbing'",
+                            ("Superseded by runner operator request", time.time(), parent_id, summary),
+                        )
                     event = store._conn.execute(
-                        "SELECT id, detail FROM inbox_events WHERE item=? AND summary=? AND resolved=0",
+                        "SELECT 1 FROM inbox_events WHERE item=? AND summary=? AND resolved=0",
                         (parent_id, summary),
                     ).fetchone()
                     if event is None:
-                        store.add_inbox_event(category="factory_plumbing", item=parent_id, summary=summary,
-                                              detail=detail, push_notify=False)
-                    elif gate_blocked and event["detail"] != detail:
-                        store._conn.execute("UPDATE inbox_events SET detail=? WHERE id=?", (detail, event["id"]))
+                        store.add_inbox_event(category="needs_you" if gate_blocked else "factory_plumbing",
+                                              item=parent_id, summary=summary, detail=detail, push_notify=gate_blocked)
             print(f"{summary}: {exc}", file=sys.stderr, flush=True)
