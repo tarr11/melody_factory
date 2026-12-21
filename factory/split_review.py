@@ -57,6 +57,10 @@ class FactoryRevisionChanged(RuntimeError):
     """The claimed review must yield to the promoted Factory checkout."""
 
 
+class MalformedReviewerReply(ValueError):
+    """A reviewer response could not be decoded as a strict JSON object."""
+
+
 def _factory_revision() -> str:
     return _git(_FACTORY_ROOT, "rev-parse", "--verify", "HEAD").decode().strip()
 
@@ -329,6 +333,10 @@ def _evidence_receipt(spec, head, review_id, cases, results):
     return hashlib.sha256(json.dumps([spec, head, review_id, cases, results], sort_keys=True).encode()).hexdigest()
 
 
+def _part_checkpoint_receipt(inputs, result):
+    return hashlib.sha256(json.dumps([inputs, result], sort_keys=True).encode()).hexdigest()
+
+
 def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_files=None, audit=False):
     identity = reviewer.split(":", 2) if isinstance(reviewer, str) else []
     if len(identity) != 3 or not all(field.strip() for field in identity):
@@ -337,7 +345,10 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_
     if pool not in config.reviewer_commands:
         raise ValueError("Reviewer must be configured and independent of the slice workers")
     raw, _ = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=config.model_cards)
-    reply = decode_reviewer_json(raw, strict=True)
+    try:
+        reply = decode_reviewer_json(raw, strict=True)
+    except ValueError as exc:
+        raise MalformedReviewerReply(f"Malformed reviewer JSON for {label}: {exc}") from exc
     if (reply.get("receipt") != receipt
             or not isinstance(reply.get("notes"), str) or not reply["notes"].strip()):
         raise ValueError(f"Missing bound review evidence for {label}")
@@ -556,7 +567,7 @@ def _chair_notes(decision):
             f"a sealed-scope decision is required] {decision.summary}")
 
 
-def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_factory=None):
+def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=None, ensure_current_factory=None):
     store, repo = dispatcher.store, dispatcher.config.repo_root
     cfg, gates, diff_sha, chunks, part_files = _review_inputs(dispatcher, parent, chain, run_dir.name)
     base, head = gates[0]["base"], chain[-1][1]
@@ -629,7 +640,13 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
         ledger = format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(
             parent.item, spec_sha256=parent.spec_sha256))
 
-        def ask(label, prompt, receipt, *, full=False, reviewed_files=None):
+        def check_part_pins():
+            if ensure_current_factory is not None:
+                ensure_current_factory()
+            _verify_checkout(checkout, head)
+            _verify_checkout(base_checkout, base)
+
+        def ask(label, prompt, receipt, *, full=False, reviewed_files=None, part=False, reasked=False):
             path = run_dir / f"{label}.md"
             schema = {"verdict": "approve or reject", "rejection_reason": "none or bug",
                       "notes": "concrete code and test evidence or actionable findings", "receipt": receipt}
@@ -642,18 +659,66 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
                 if flat_context:
                     schema["production_import_audit"] = "concrete production paths, checks performed, and results"
-            path.write_text(context + ledger + prompt + f"\nReturn JSON with this schema: {json.dumps(schema)}\n",
-                            encoding="utf-8")
-            if ensure_current_factory is not None:
-                ensure_current_factory()
-            pool, model, effort, raw = _invoke_one_cli_reviewer(
-                selected=selected, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
-                review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded,
-                run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
-                run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}", require_success=True,
-            )
-            return _bound_reply(cfg, f"{pool}:{model}:{effort}", raw, receipt, label,
-                                full=full, reviewed_files=reviewed_files, audit=full and bool(flat_context))
+            prompt = context + ledger + prompt
+            schema_text = f"\nReturn JSON with this schema: {json.dumps(schema)}\n"
+            path.write_text(prompt + schema_text, encoding="utf-8")
+
+            def validate(reviewer, raw):
+                return _bound_reply(cfg, reviewer, raw, receipt, label, full=full,
+                                    reviewed_files=reviewed_files, audit=full and bool(flat_context))
+
+            # Only the claimed review writes checkpoints. Chair re-asks always take a fresh read.
+            checkpoint = part and factory_revision is not None and not reasked
+            if checkpoint:
+                key = f"{STAGE}:part:{parent.item}:{run_dir.name}:{label}"
+                inputs = (key, factory_revision, git_common, required, part_files, prompt, schema_text,
+                          cfg._source_sha256, cfg.reviewer_commands, cfg.model_cli_ids,
+                          sorted(cfg.runner_pools(review=True)), sorted(used))
+                check_part_pins()
+                # Evidence comes from Factory state, never reviewer-writable transcript files.
+                try:
+                    checksum, saved = json.loads(store.get_flag(key, "[]"))
+                    if isinstance(saved, dict) and checksum == _part_checkpoint_receipt(inputs, saved):
+                        return validate(saved.get("reviewer"), json.dumps(saved))
+                except (TypeError, ValueError):
+                    pass  # An absent or invalid checkpoint leaves this part pending.
+
+            route, tried = selected, set()
+            for retry in ("", "-json-retry", "-json-fallback") if part else ("",):
+                if retry:
+                    path = run_dir / f"{label}{retry}.md"
+                    path.write_text(prompt + "\nReturn only one JSON object. Omit introductory prose, "
+                                    "Markdown fences, and trailing commentary.\n" + schema_text, encoding="utf-8")
+                if ensure_current_factory is not None:
+                    ensure_current_factory()
+                pool, model, effort, raw = _invoke_one_cli_reviewer(
+                    selected=route, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
+                    review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded, _tried=tried,
+                    run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
+                    run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}{retry}", require_success=True,
+                )
+                if part:
+                    check_part_pins()
+                try:
+                    result = validate(f"{pool}:{model}:{effort}", raw)
+                except MalformedReviewerReply:
+                    if not part or retry == "-json-fallback":
+                        raise
+                    tried.add(f"{pool}:{model}")
+                    if retry:
+                        route = select_cross_vendor_reviewer(
+                            cfg, None, router=dispatcher.router, quotas=quotas, review_stage="design_review",
+                            avoid_pools=avoid, exclude_pools=excluded, tried=tried,
+                        )
+                        if route is None:
+                            raise
+                    else:
+                        route = (pool, model, cfg.resolve_cli_model(model, effort, pool=pool), effort,
+                                 cfg.reviewer_commands[pool])
+                    continue
+                if checkpoint:
+                    store.set_flag(key, json.dumps([_part_checkpoint_receipt(inputs, result), result]))
+                return result
 
         if classifying:
             receipt = hashlib.sha256(json.dumps([prior["id"], parent.spec_sha256, head, base, diff_sha,
@@ -763,7 +828,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 parent.item, spec_sha256=parent.spec_sha256))
             return decision, findings
 
-        def review_part(number):
+        def review_part(number, *, reasked=False):
             offset, location, body = chunks[number - 1]
             receipt = _part_receipt(parent.spec_sha256, head, diff_sha, offset, body)
             result = ask(f"part-{number}", (
@@ -774,7 +839,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
                 'and inspected; after a partial read set `receipt` to "" unless rejecting a verified defect. '
                 "Record evidence and any cross-part concern for the final full-spec decision.\n\n"
                 f"{body}\n"
-            ), receipt, reviewed_files=part_files[number - 1] if cases or flat_context else None)
+            ), receipt, reviewed_files=part_files[number - 1] if cases or flat_context else None,
+                         part=True, reasked=reasked)
             return {"offset": offset, **result}
 
         parts = [review_part(number) for number in range(1, len(chunks) + 1)]
@@ -820,7 +886,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, ensure_current_fa
             reasked.add(stage)
             for number, part in enumerate(parts, 1):
                 if part["verdict"] == "reject":
-                    parts[number - 1] = review_part(number)
+                    parts[number - 1] = review_part(number, reasked=True)
         for tree, revision in ((checkout, head), (base_checkout, base)):
             _verify_checkout(tree, revision)
 
@@ -968,7 +1034,7 @@ def run_claimed_split_review(
         unavailable = f"Split completion review unavailable at {head}"
         try:
             run_dir.mkdir(parents=True, exist_ok=True)
-            decision = _review(dispatcher, parent, chain, run_dir, prior=prior,
+            decision = _review(dispatcher, parent, chain, run_dir, prior=prior, factory_revision=factory_revision,
                                ensure_current_factory=ensure_current_factory)
 
             with dispatch_lock(store.db_path, legacy_tick=True):

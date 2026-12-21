@@ -2769,6 +2769,106 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertIn("Missing bound review evidence for part-1", unavailable["detail"])
         self.assertEqual({item: self.store.get_item(item) for item in holds}, holds)
 
+    def test_prose_prefixed_parts_retry_locally_then_use_an_eligible_fallback(self):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.reject_for_execution(head, cases=("closure::accept",))
+        self.cargo_receipt("closure", head, _capture_fingerprint(self.repo), ["test", "-p", "compiler", "--lib"])
+        log = self.cfg.cargo_offload_dir / "jobs" / "caller" / "closure" / "evidence.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("test closure::accept ... ok\n")
+        routes = {}
+        approve = self.completion_reviewer({})
+
+        def reviewer(**kwargs):
+            label = kwargs["suffix"]
+            pool, model, _, effort, _ = kwargs["selected"]
+            routes[label] = f"{pool}:{model}:{effort}"
+            prompt = kwargs["prompt_path"].read_text()
+            if "-json-" in label:
+                self.assertIn("Return only one JSON object. Omit introductory prose", prompt)
+            _, _, _, raw = approve(**kwargs)
+            if label in ("_part-3", "_part-5", "_part-5-json-retry"):
+                self.assertTrue(json.loads(raw)["reviewed_files"])
+                raw = f"I reviewed the whole part. Here is my verdict.\n```json\n{raw}\n```"
+            return pool, model, effort, raw
+
+        with patch("factory.split_review.REVIEW_PART_CHARS", 20_000):
+            self.run_split_review(self.dispatcher, head, reviewer)
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        labels = [label for label, _ in self.call_log]
+        self.assertEqual(labels, [
+            "_execution-evidence", "_part-1", "_part-2", "_part-3", "_part-3-json-retry", "_part-4", "_part-5",
+            "_part-5-json-retry", "_part-5-json-fallback",
+            *(f"_part-{n}" for n in range(6, len(review["parts"]) + 1)), "_full-spec",
+        ])
+        self.assertEqual(routes["_part-3"], routes["_part-3-json-retry"])
+        self.assertEqual(routes["_part-5"], routes["_part-5-json-retry"])
+        self.assertNotEqual(routes["_part-5"], routes["_part-5-json-fallback"])
+        self.assertEqual(review["parts"][4]["reviewer"], routes["_part-5-json-fallback"])
+        self.assertEqual([part["reviewed_files"] for part in review["parts"]], review["part_files"])
+        self.assertIn("successor", self.eligible())
+
+    def test_split_review_resume_requires_current_part_and_full_spec_evidence(self):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        retry_flag = f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}"
+        approve = self.completion_reviewer({})
+        old_receipt = None
+
+        def reviewer(**kwargs):
+            nonlocal old_receipt
+            label = kwargs["suffix"]
+            pool, model, _, effort, _ = kwargs["selected"]
+            _, _, _, raw = approve(**kwargs)
+            reply = json.loads(raw)
+            if label == "_part-3":
+                old_receipt = reply["receipt"]
+            if (attempt == 1 and label.startswith("_part-3")) or (attempt == 2 and label == "_part-5"):
+                raw = f"Here is my review.\n```json\n{raw}\n```"
+            elif attempt == 2 and label == "_part-5-json-retry":
+                raw = json.dumps({**reply, "receipt": old_receipt})
+            elif attempt == 3 and label == "_full-spec":
+                raw = json.dumps({**reply, "full_spec_verified": False})
+            return pool, model, effort, raw
+
+        def pending():
+            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+            self.assertEqual(self.store.get_item(PARENT).park_reason, COMPLETION_HOLD)
+            self.assertNotIn("successor", self.eligible())
+            self.store.set_flag(retry_flag, "0")
+            return [label for label, _ in self.call_log]
+
+        with patch("factory.split_review.REVIEW_PART_CHARS", 20_000):
+            attempt = 1
+            self.run_split_review(self.dispatcher, head, reviewer)
+            self.assertEqual(pending(), ["_part-1", "_part-2", "_part-3", "_part-3-json-retry", "_part-3-json-fallback"])
+
+            attempt = 2
+            with closing(FactoryStore(self.cfg.state_db_path)) as reopened:
+                self.run_split_review(Dispatcher(self.cfg, reopened), head, reviewer)
+            self.assertEqual(pending(), ["_part-3", "_part-4", "_part-5", "_part-5-json-retry"])
+
+            attempt = 3
+            self.cargo_receipt("new-evidence", head, _capture_fingerprint(self.repo), ["check", "--workspace"])
+            self.run_split_review(self.dispatcher, head, reviewer)
+            labels = pending()
+            self.assertEqual(labels, [*(f"_part-{n}" for n in range(1, len(labels))), "_full-spec"])
+            self.assertGreater(len(labels), 5)
+
+            # A saved reply with altered reviewer identity or notes must be reviewed again.
+            run_name = f"split-review-{self.spec.spec_sha256}-{head}"
+            for label, field, value in (("part-1", "reviewer", "agy:other:high"),
+                                        ("part-2", "notes", "Different evidence for these changes.")):
+                key = f"{STAGE}:part:{PARENT}:{run_name}:{label}"
+                checksum, saved = json.loads(self.store.get_flag(key))
+                self.store.set_flag(key, json.dumps([checksum, {**saved, field: value}]))
+
+            attempt = 4
+            self.run_split_review(self.dispatcher, head, reviewer)
+        self.assertEqual([label for label, _ in self.call_log], ["_part-1", "_part-2", "_full-spec"])
+        self.assertIn("successor", self.eligible())
+
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)
