@@ -23,6 +23,7 @@ MAX_EXACT_TESTS_PER_BATCH = 32
 MAX_SUITE_REQUIREMENTS = 16
 MAX_LIBRARY_SUITE_TESTS = 128
 MAX_LISTED_HARNESSES = 24
+MAX_FAILURE_EXCERPT_CHARS = 1500
 _EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
 _BATCH_THREADS = "--test-threads=3"
 _STACK_CONFIG = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
@@ -50,6 +51,10 @@ _LIST_ENTRY = re.compile(r"(.+): (test|benchmark)")
 _LIST_SUMMARY = re.compile(r"([0-9]+) tests?, ([0-9]+) benchmarks?")
 _RUN_SUMMARY = re.compile(
     r"test result: ok\. ([0-9]+) passed; 0 failed; ([0-9]+) ignored; 0 measured; [0-9]+ filtered out(?:; .*)?"
+)
+_FAILED_SUMMARY = re.compile(
+    r"test result: FAILED\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; 0 measured; "
+    r"[0-9]+ filtered out(?:; .*)?"
 )
 _SPEC_TARGET_OPTION = (
     rf"(?:-p[ \t]+|--package(?:[ \t]+|=)){_CARGO_NAME}"
@@ -136,6 +141,15 @@ class CargoRunnerGateBlocked(ValueError):
 
 class CargoRunnerOvertime(CargoRunnerGateBlocked):
     """The first submission to time out needs a runner gate check."""
+
+
+class CargoSuiteFailed(ValueError):
+    """Required suites ran to completion against the pinned source and named failing tests."""
+
+    def __init__(self, failures: list[dict], results: list[dict]):
+        names = [name for failure in failures for name in failure["failed_tests"]]
+        super().__init__(f"Required Cargo suites reported failing tests: {', '.join(names)}")
+        self.failures, self.results = failures, results
 
 
 def _recover_overtime(runner, checkout, failure, refusal, context, verify_pins):
@@ -371,6 +385,37 @@ def _test_output(stream):
     if len(counts) == 1 and counts[0] is not None:
         result["suite_counts"] = counts[0]
     return result or None
+
+
+def _suite_failures(log: Path, selected: frozenset[str]) -> dict[str, str] | None:
+    """Map failing names to excerpts, only when libtest's closing report accounts for the whole suite."""
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        lines = [line.rstrip() for line in stream]
+    # Captured output can hold a child harness's report, so only the closing one counts.
+    end = next((index for index in range(len(lines) - 1, 0, -1) if lines[index].startswith("test result:")), 0)
+    summary = _FAILED_SUMMARY.fullmatch(lines[end]) if end else None
+    if not summary or lines[end - 1]:
+        return None
+    passed, failed, ignored = map(int, summary.groups())
+    start = end - 1 - failed
+    if (not failed or passed + failed + ignored != len(selected) or start < 1 or lines[start - 1] != "failures:"
+            or not all(line.startswith("    ") for line in lines[start:end - 1])):
+        return None
+    names = [line[4:] for line in lines[start:end - 1]]
+    if len(set(names)) != failed or not selected.issuperset(names):
+        return None
+    headers = {f"---- {name} stdout ----": name for name in names}
+    marks = [index for index in range(start - 1) if lines[index] in headers]
+    excerpts = dict.fromkeys(names, "")
+    for index, stop in zip(marks, [*marks[1:], start - 1]):
+        section = lines[index + 1:stop]
+        # The assertion that ended the test follows whatever the test printed first.
+        panic = next((at for at in range(len(section) - 1, -1, -1) if " panicked at " in section[at]), None)
+        excerpts[headers[lines[index]]] = (
+            "\n".join(section).strip()[-MAX_FAILURE_EXCERPT_CHARS:] if panic is None
+            else "\n".join(section[panic:]).strip()[:MAX_FAILURE_EXCERPT_CHARS]
+        )
+    return excerpts
 
 
 def _local_output(root: Path, relative: Path, parse):
@@ -631,10 +676,11 @@ def historical_suite_hints(receipts):
     return sorted(hints)
 
 
-def suite_candidates(required, declared, sealed_specs, historical):
+def suite_candidates(required, declared, sealed_specs, historical, pinned=()):
     targets = {exact[0] for args in required if (exact := _exact_test_selection(args)) and exact[0]}
-    if declared is not None:
-        targets.update(_test_target(args) for args in suite_commands(declared))
+    for requirements in (declared, list(pinned) or None):
+        if requirements is not None:
+            targets.update(_test_target(args) for args in suite_commands(requirements))
     for spec in sealed_specs:
         for line in spec.splitlines():
             if match := _SPEC_TEST_LINE.fullmatch(line.strip()):
@@ -646,6 +692,10 @@ def suite_candidates(required, declared, sealed_specs, historical):
     return sorted(targets)
 
 
+def _suite_tests(inventory, filters):
+    return [name for name in inventory if filters[0] in name] if filters else inventory
+
+
 def suite_execution(requirements, cases, listings):
     """Check suite boundaries against pinned inventories and bind Chair cases to a harness."""
     suites = []
@@ -653,13 +703,9 @@ def suite_execution(requirements, cases, listings):
         target, filters = _suite_test_selection(args)
         if target not in listings:
             raise ValueError(f"Suite has no approved Cargo listing: {shlex.join(args)}")
-        inventory = listings[target]
-        selected = inventory
-        if filters:
-            prefix = filters[0]
-            selected = [name for name in inventory if prefix in name]
-            if any(not name.startswith(prefix) for name in selected):
-                raise ValueError(f"Library suite filter exceeds its module or test budget: {shlex.join(args)}")
+        selected = _suite_tests(listings[target], filters)
+        if filters and any(not name.startswith(filters[0]) for name in selected):
+            raise ValueError(f"Library suite filter exceeds its module or test budget: {shlex.join(args)}")
         if target[-1] == "--lib" and len(selected) > MAX_LIBRARY_SUITE_TESTS:
             raise ValueError(f"Library suite exceeds the {MAX_LIBRARY_SUITE_TESTS}-test budget: {shlex.join(args)}")
         if not selected:
@@ -844,7 +890,7 @@ def ensure_required_cargo_checks(
 
     step = steps[0][0] if steps else 0
 
-    def submit(args):
+    def submit(args, suite_tests=None):
         nonlocal runner, receipts, step
         step += 1
         if (selection := _exact_test_selection(args)) and len(selection[1]) > 1:
@@ -871,8 +917,12 @@ def ensure_required_cargo_checks(
                 time.sleep(10)
                 continue
             break
-        if rc:
-            raise ValueError(f"Cargo runner failed {command} (exit {rc}); log: {output}")
+        # Only a completed suite that names its failing tests is a source defect. Cargo exits 101 for a
+        # broken build too, which leaves no complete test report.
+        excerpts = _suite_failures(output, suite_tests) if rc == 101 and suite_tests else None
+        runner_failed = f"Cargo runner failed {command} (exit {rc}); log: {output}"
+        if rc and excerpts is None:
+            raise ValueError(runner_failed)
         if _capture_fingerprint(checkout) != fingerprint:
             raise ValueError(f"Cargo runner changed the pinned source during {command}; log: {output}")
         refreshed = matching()
@@ -880,12 +930,15 @@ def ensure_required_cargo_checks(
         submitted = [receipt for path, receipt in refreshed.items() if path not in receipts
                      and receipt.checkout and Path(receipt.checkout).resolve() == resolved_checkout
                      and fresh(receipt)
-                     and _matches_cargo_args(receipt.args, args) and receipt.exit_code == 0]
+                     and _matches_cargo_args(receipt.args, args) and receipt.exit_code == rc]
         if len(submitted) != 1:
-            raise ValueError(f"Cargo runner did not produce a unique source-matched receipt for {command}; log: {output}")
+            raise ValueError(runner_failed if rc else
+                             f"Cargo runner did not produce a unique source-matched receipt for {command}; log: {output}")
         receipt = submitted[0]
         bound_log = output.rename(logs / f"{receipt.job}.log")
         evidence = _result(config, receipt, head, logs, suites=bool(select_suites))
+        if excerpts is not None:
+            evidence["excerpts"] = excerpts
         receipts = refreshed
         return evidence, bound_log
 
@@ -908,12 +961,20 @@ def ensure_required_cargo_checks(
                 listings[target] = evidence["listing"]
         execution = select_suites(listings)
         run_checks(missing_cargo_checks(required, results))
+        failures = []
         for suite in missing_suite_checks(execution["suites"], results):
             args = tuple(suite["args"])
-            evidence, bound_log = submit(args)
-            if missing_suite_checks([suite], [evidence]):
+            target, filters = _suite_test_selection(args)
+            evidence, bound_log = submit(args, frozenset(_suite_tests(listings[target], filters)))
+            if excerpts := evidence.pop("excerpts", None):
+                evidence["failed_tests"] = list(excerpts)
+                failures.append({**evidence, "excerpts": excerpts})
+            elif missing_suite_checks([suite], [evidence]):
                 raise ValueError(f"Cargo runner did not complete the nonempty listed suite {shlex.join(args)}; log: {bound_log}")
             results.append(evidence)
+        if failures:
+            # A repair changes the source, so the Chair case batches wait for the full rerun at its head.
+            raise CargoSuiteFailed(failures, sorted(results, key=lambda result: result["job"]))
         run_checks(missing_cargo_checks(tuple(map(tuple, execution["case_checks"])), results))
     else:
         run_checks(missing_cargo_checks(required, results))

@@ -214,10 +214,19 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
     if not chain or chain[-1][1] != head:
         return None
 
-    if evidence_cases(store, review["id"]) or store._conn.execute(
-        "SELECT 1 FROM flat_split_plans WHERE item=?", (parent_id,),
-    ).fetchone():
+    if evidence_cases(store, review["id"]):
         return head
+    if store._conn.execute("SELECT 1 FROM flat_split_plans WHERE item=?", (parent_id,)).fetchone():
+        from .flat_split import seals_current
+
+        findings = store._conn.execute(
+            "SELECT findings_json FROM split_review_findings WHERE review_id=?", (review["id"],),
+        ).fetchone()
+        # An unclassified historical rejection stays on its open inbox event.
+        if not findings or not json.loads(findings[0]):
+            return head
+        if not seals_current(store, parent_id):
+            return None
 
     suffix = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:16]
     item = f"{parent_id}-repair-{suffix}"
@@ -250,7 +259,7 @@ def queue_completion_repair_tx(store, repo, review, event_id, *, now):
     )
     store._conn.execute(
         "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
-        (item, parent_id, _next_slice_position(store, parent_id), spec.spec_sha256, deps_json),
+        (item, parent_id, _repair_position(store, parent_id), spec.spec_sha256, deps_json),
     )
     store._conn.execute(
         "INSERT INTO split_completion_repairs(parent,spec_sha,rejected_head,item,review_id,event_id) VALUES (?,?,?,?,?,?)",
@@ -330,6 +339,14 @@ def _next_slice_position(store, parent):
     return store._conn.execute(
         "SELECT coalesce(max(position) + 1, 0) FROM retrospective_slices WHERE parent=?", (parent,),
     ).fetchone()[0]
+
+
+def _repair_position(store, parent):
+    # Flat patches are stored under the outer item, so the parent's own rows do not show where its chain ends.
+    last = store._conn.execute(
+        "SELECT coalesce(max(position) + 1, 0) FROM split_completion_slices WHERE parent=?", (parent,),
+    ).fetchone()[0]
+    return max(last, _next_slice_position(store, parent))
 
 
 def insert_slice(store, parent, physical_parent, position, sl, spec, deps_json, hours, ts):

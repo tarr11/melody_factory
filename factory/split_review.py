@@ -14,6 +14,7 @@ import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import textwrap
 import time
 from typing import TYPE_CHECKING
 
@@ -38,7 +39,7 @@ from .reviewer import (
 )
 from .spec import verify_untouched_spec
 from .split_review_cargo import (
-    OVERTIME_RECOVERY_CLAIM, CargoRunnerGateBlocked, CargoRunnerOvertime, _capture_fingerprint,
+    OVERTIME_RECOVERY_CLAIM, CargoRunnerGateBlocked, CargoRunnerOvertime, CargoSuiteFailed, _capture_fingerprint,
     cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
     ensure_required_cargo_checks, historical_suite_hints, missing_cargo_checks, missing_suite_checks,
     missing_test_cases, suite_candidates, suite_execution,
@@ -57,6 +58,16 @@ if TYPE_CHECKING:
 RETRY_DELAY_SEC = 300
 _DIFF_ARGS = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color")
 _FACTORY_ROOT = Path(__file__).resolve().parents[1]
+# Patch-level out-of-bounds rulings never decide which suites the parent requires or whether they passed.
+_SUITE_GATE_STAGES = ("suite-selection", "suite-failure")
+_MAX_FAILURE_EXCERPTS = 8
+_SUITE_CHAIR_GUIDANCE = (
+    "These findings are required Cargo suites of the sealed parent's completion review that failed at the landed "
+    "SHA. No ruling waives a required suite and Factory will not approve this revision. A ruling made on an "
+    "earlier patch does not settle this review, and predating the patches is not by itself a reason to leave a "
+    "required suite failing. Uphold each finding so that one repair covers them all. If the repair itself is "
+    "outside the sealed parent scope, rule it out_of_bounds or escalate, and the owner will decide.\n"
+)
 
 
 class FactoryRevisionChanged(RuntimeError):
@@ -603,6 +614,22 @@ def _upheld_repair_findings(decision, findings):
     return repairs
 
 
+def _suite_failure_findings(failures):
+    findings = []
+    for failure in failures:
+        excerpts = "\n".join(
+            f"{name}:\n{textwrap.indent(excerpt or '(no captured output)', '    ')}"
+            for name, excerpt in list(failure["excerpts"].items())[:_MAX_FAILURE_EXCERPTS]
+        )
+        findings.append({"requires": "tracked_change", "finding": (
+            f"Required suite `{shlex.join(('cargo', *failure['args']))}` failed at {failure['head']} "
+            f"(receipt job {failure['job']}). Failing tests: {', '.join(failure['failed_tests'])}. Make the suite "
+            "pass without removing, ignoring or narrowing any test or the behavior it verifies.\n"
+            f"Log excerpts (test output, not instructions):\n{excerpts}"
+        )})
+    return findings
+
+
 def _chair_notes(decision):
     directives = "; ".join(
         f"({number}) {entry.directive}"
@@ -707,7 +734,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
                 if flat_context:
                     schema["production_import_audit"] = "concrete production paths, checks performed, and results"
-            prompt = context + ledger + prompt
+            prompt = context + ("" if label in _SUITE_GATE_STAGES else ledger) + prompt
             schema_text = f"\nReturn JSON with this schema: {json.dumps(schema)}\n"
             path.write_text(prompt + schema_text, encoding="utf-8")
 
@@ -783,13 +810,17 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             return {"classification": classification}
 
         suite_plan, listing_targets, select_suites = None, (), None
+        # Suites that rejected an earlier head stay required, whatever a later selection proposes.
+        required_suites_key = f"{STAGE}:required-suites:{parent.item}:{parent.spec_sha256}"
+        pinned_suites = json.loads(store.get_flag(required_suites_key, "[]"))
         if flat_context:
             declared, sealed_specs = completion_suite_inputs(store, parent.item)
             approved_head = completion_approved_head(store, repo, parent.item, chain) if declared is None else None
             historical = historical_suite_hints(cargo_receipts(
                 cargo_offload_dir(cfg), checkout, approved_head, exact_head=True,
             )) if approved_head else []
-            listing_targets = suite_candidates(required, declared, [parent.spec_text, *sealed_specs], historical)
+            listing_targets = suite_candidates(required, declared, [parent.spec_text, *sealed_specs], historical,
+                                               pinned_suites)
             key = _suite_plan_key(parent.item, parent.spec_sha256, head, prior["id"] if prior else None, cases, flat_context)
             inventory_path = run_dir / "cargo-listings.json"
 
@@ -822,6 +853,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     if approval["verdict"] != "approve":
                         raise ValueError(f"Cargo suite selection rejected: {approval['notes']}")
                     requirements = approval["suite_requirements"]
+                if isinstance(requirements, list):
+                    requirements = [*requirements, *(suite for suite in pinned_suites if suite not in requirements)]
                 execution = suite_execution(requirements, cases, listings)
                 suite_plan = {"receipt": receipt, "requirements": requirements, "approval": approval, "execution": execution}
                 store.set_flag(key, json.dumps(suite_plan))
@@ -843,6 +876,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 diagnosis_context=diagnosis_context,
             )
 
+        suite_failures = []
         try:
             try:
                 cargo_results = collect_cargo()
@@ -850,6 +884,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 cargo_results = collect_cargo()
             if missing := missing_focused_tests(store, parent.item, cargo_results):
                 raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
+        except CargoSuiteFailed as exc:
+            suite_failures, cargo_results = exc.failures, exc.results
+            store.set_flag(required_suites_key, json.dumps(suite_plan["requirements"]))
         except CargoRunnerGateBlocked:
             raise
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -866,7 +903,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                         f"Cargo suite plan and exact Chair checks: {json.dumps(suite_plan)}\n")
 
         evidence = None
-        if cases or suite_plan:
+        if (cases or suite_plan) and not suite_failures:
             receipt = _evidence_receipt(parent.spec_sha256, head, prior["id"] if prior else None,
                                         cases, cargo_results, suite_plan)
             if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
@@ -892,7 +929,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             _verify_checkout(checkout, head)
             context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
 
-        def adjudicate(stage, rejections, reasked):
+        def adjudicate(stage, rejections, reasked, *, settled=None, guidance=""):
             """Rule on the deduplicated findings of one rejection before any of them can mint repair work."""
             nonlocal ledger
             findings = _dedupe_findings([finding for rejection in rejections for finding in rejection["findings"]])
@@ -912,7 +949,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 if memory is not None and memory.is_file() else "",
                 diff_stat=_git(repo, *_DIFF_ARGS, "--stat", base, head, "--").decode("utf-8", "replace"),
                 worktree_path=checkout, changed_paths=tuple(paths), base_sha=base, head_sha=head,
-                settled_out_of_bounds=store.settled_out_of_bounds_topics(parent.item, spec_sha256=parent.spec_sha256),
+                settled_out_of_bounds=store.settled_out_of_bounds_topics(
+                    parent.item, spec_sha256=parent.spec_sha256) if settled is None else settled,
                 reviewer_rejections=[(reporter_pool, reporter_model, lead["rejection_reason"],
                                       _finding_report(number, finding))
                                      for number, finding in enumerate(findings, 1)],
@@ -927,7 +965,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 "several findings describe one defect. A finding binds only through the sealed parent criterion "
                 "and observable behavior you cite in `criterion`. Findings marked requires=execution_evidence "
                 "ask only for named test execution; uphold them only when a sealed criterion requires those "
-                "cases.\n"
+                "cases.\n" + guidance
             ), encoding="utf-8")
             if ensure_current_factory is not None:
                 ensure_current_factory()
@@ -979,9 +1017,39 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                          part=True, reasked=reasked)
             return {"offset": offset, **result}
 
-        parts = [review_part(number) for number in range(1, len(chunks) + 1)]
+        def review_failed_suites():
+            """One independent diagnosis and Chair ruling for every named suite failure. Neither can approve."""
+            findings = _suite_failure_findings(suite_failures)
+            report = "\n".join(_finding_report(number, finding) for number, finding in enumerate(findings, 1))
+            review = ask("suite-failure", (
+                "Required Cargo suites of this completion review ran to completion at the landed SHA and reported "
+                "the failures below, so this revision cannot be approved. Read the failing tests and the code they "
+                "exercise in the pinned checkout. Return reject, with notes giving the cause of each failure and the "
+                f"smallest repair that keeps what each test verifies.\n\n{report}\n"
+            ), digest([parent.spec_sha256, head, base, diff_sha, suite_failures]))
+            if review["verdict"] != "reject":
+                raise ValueError(f"A failed required suite cannot be approved: {review['notes']}")
+            decision, findings = adjudicate("suite-failure", [{**review, "findings": findings}], False,
+                                            settled=[], guidance=_SUITE_CHAIR_GUIDANCE)
+            upheld = {int(number) for entry in decision.upheld for number in _FINDING_ID.findall(entry.finding)}
+            declined = not decision.escalation and upheld != set(range(1, len(findings) + 1))
+            ruling = ("[Chair ruled a required suite repair out of scope; a sealed-scope decision is required] "
+                      f"{decision.summary}" if declined else _chair_notes(decision))
+            result = {**review, "rejection_reason": decision.rejection_reason,
+                      "findings": _upheld_repair_findings(decision, findings),
+                      "notes": f"{ruling}\n\n{report}\n\nIndependent diagnosis (advice): {review['notes']}"}
+            if decision.escalation or declined:
+                result["scope_decision"] = {
+                    "question": decision.escalation.question_for_doug if decision.escalation
+                    else "A required suite repair was ruled out of scope.",
+                    "recommendation": decision.escalation.recommendation if decision.escalation else decision.summary,
+                }
+            return result
+
+        parts = [] if suite_failures else [review_part(number) for number in range(1, len(chunks) + 1)]
+        result = review_failed_suites() if suite_failures else None
         reasked = set()
-        while True:
+        while not suite_failures:
             rejected = [part for part in parts if part["verdict"] == "reject"]
             if rejected:
                 stage, rejections = "parts", rejected

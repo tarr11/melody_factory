@@ -45,7 +45,7 @@ from factory.patch_recovery import (
 from factory.retrospective import execute_split_item, needs_retrospective, run_retrospective_for_run
 from factory.retrospective_split import (
     COMPLETION_HOLD, COMPLETION_REPAIR, COMPLETION_SCOPE_DECISION, admission_allowed, complete_split, dispatch_base,
-    get_slice, get_split, landed_chain, split_depth,
+    get_slice, get_split, landed_chain, slice_scope_context, split_depth,
 )
 from factory.reviewer import _review_parts, build_cold_review_prompt, review_completed_run, review_diff_sha256
 from factory.reviewed_handoffs import digest
@@ -67,6 +67,28 @@ PARENT = "compiler-layer-extraction"
 RETROSPECTIVE = "retro-fixture-parent"
 REJECTED_HEAD = "4328c84ca"
 EVENT_588_PARENT = "compiler-layer-extraction-s2"
+
+LIB_SUITE = ("test", "-p", "compiler", "--lib")
+CHECKS_SUITE = ("test", "-p", "compiler", "--test", "checks")
+SUITE_TESTS = {LIB_SUITE: ("unit::focused", "unit::other", "unit::witness"),
+               CHECKS_SUITE: ("admitted::focused", "admitted::witness")}
+SUITE_REQUIREMENTS = [{"package": "compiler", "harness": "lib"}, {"package": "compiler", "harness": "checks"}]
+SUITE_RUN = ("--no-fail-fast", "--", "--test-threads=3")
+
+
+def libtest_report(names, failed=()):
+    """A libtest report. Each failure captured a child harness that ran nothing and printed its own summary."""
+    lines = [f"test {name} ... {'FAILED' if name in failed else 'ok'}" for name in names]
+    if failed:
+        lines += ["", "failures:", ""]
+        for name in failed:
+            lines += [f"---- {name} stdout ----", "running 0 tests", "",
+                      "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out", "",
+                      f"thread '{name}' panicked at src/witness.rs:7:5:", f"{name} witness must execute", ""]
+        lines += ["", "failures:", *(f"    {name}" for name in failed)]
+    lines += ["", f"test result: {'FAILED' if failed else 'ok'}. {len(names) - len(failed)} passed; "
+              f"{len(failed)} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"]
+    return "\n".join(lines) + "\n"
 
 _FIXTURE_SLICES = (
     ("Separate symbolic work from closure drivers", "Separate symbolic work from closure drivers",
@@ -3533,6 +3555,224 @@ class RetrospectiveSplitTests(unittest.TestCase):
                          {(head, landed_capture)})
         self.assertEqual(set(verdict["reviewed_files"]), {*extra_paths, "ids.rs", "upstream.rs", "facade.rs"})
         self.assertIn(successor, self.eligible())
+
+    def build_and_land(self, item, path, prior):
+        head = self.commit(path, f"// {item}\n")
+        self.store.record_run_start(run_id=item, item=item, worktree_slug=item, round_number=1,
+                                    arm_key="standard:terra:high:codex", pool="codex", pid=123, pgid=123,
+                                    base_sha=prior)
+        self.store.finish_run_record(item, status="succeeded", exit_code=0, head_sha=head)
+        self.land(item, prior, head)
+        return head
+
+    def landed_flat_parent(self):
+        """Land both patches of a flat plan, leaving only the parent completion review."""
+        children, base, _, *pins = self.prepare_flat_replacement()
+        parent = children[1]
+        patches = [dict(self.proposed_slice(item, 2, 3000), findings=[i])
+                   for i, item in enumerate(("first-checkpoint", "final-checkpoint"), 1)]
+        tests = [{"package": "compiler", "harness": harness, "name": name}
+                 for harness, name in (("lib", "unit::focused"), ("checks", "admitted::focused"))]
+
+        def plan(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            reply = ({"patches": patches, "final_tests": tests} if kwargs["suffix"] == "_draft" else
+                     {"verdict": "approve", "notes": "Verified scoped checkpoints.",
+                      "receipt": re.search(r"exact receipt ([a-f0-9]{64})", prompt)[1]})
+            return kwargs["selected"][0], "planner", "high", json.dumps(reply)
+
+        with patch("factory.flat_split._invoke_one_cli_reviewer", side_effect=plan):
+            first, final = route(self.dispatcher, parent, *pins, quotas=self.quotas)
+        head = self.build_and_land(first, "ids.rs", base)
+        head = self.build_and_land(final, "facade.rs", head)
+        self.cfg = replace(self.cfg, cargo_runner=self.repo.parent / "bounded-cargo")
+        self.dispatcher = Dispatcher(self.cfg, self.store)
+        return parent, base, head
+
+    def suite_runner(self, commands, outcomes):
+        """Stand in for the gate-owning runner. `outcomes` maps a suite to failing names or a broken run."""
+        run = subprocess.run
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(self.cfg.cargo_runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            if args == ("--gate-check",):
+                kwargs["stdout"].write(b"pc-cargo: FAILURE GATE CLOSED for review. A long run failed:\n")
+                return subprocess.CompletedProcess(argv, 4)
+            commands.append(args)
+            checkout = kwargs["cwd"]
+            code, receipt, incomplete, output = 0, True, False, ""
+            if args != WORKSPACE_CHECK:
+                target = next(target for target in SUITE_TESTS if args[:len(target)] == target)
+                names = SUITE_TESTS[target]
+                if args[-1] == "--list":
+                    output = "".join(f"{name}: test\n" for name in names) + f"{len(names)} tests, 0 benchmarks\n"
+                elif "--exact" in args:
+                    output = libtest_report(args[args.index("--exact") + 1:])
+                else:
+                    outcome = outcomes.get(target, ())
+                    if isinstance(outcome, tuple):
+                        code, output = 101 if outcome else 0, libtest_report(names, outcome)
+                    else:
+                        report = libtest_report(names, names[-1:])
+                        code, output, receipt, incomplete = {
+                            "build": (101, "error: could not compile `compiler` (lib test)\n", True, False),
+                            "crash": (101, "test unit::other ... ok\nerror: test failed (signal: 6)\n", True, False),
+                            "child": (101, libtest_report(names[:1], names[:1]), True, False),
+                            "truncated": (101, report.rsplit("test result:", 1)[0], True, False),
+                            "runner": (5, report, True, False),
+                            "unreceipted": (101, report, False, False),
+                            "incomplete": (101, report, True, True),
+                            "timeout": (124, report, True, True),
+                        }[outcome]
+            if receipt:
+                self.cargo_receipt(f"job-{self.submissions}", self.git("-C", str(checkout), "rev-parse", "HEAD"),
+                                   _capture_fingerprint(checkout), args, checkout=checkout,
+                                   incomplete=incomplete, exit_code=code)
+            self.submissions += 1
+            kwargs["stdout"].write(output.encode())
+            return subprocess.CompletedProcess(argv, code)
+
+        self.submissions = 0
+        return submit
+
+    def suite_reviewer(self, requirements=SUITE_REQUIREMENTS):
+        approve = self.completion_reviewer({})
+
+        def reviewer(**kwargs):
+            pool, model, effort, raw = approve(**kwargs)
+            reply = json.loads(raw)
+            if kwargs["suffix"] == "_suite-selection":
+                reply["suite_requirements"] = requirements
+            elif kwargs["suffix"] == "_suite-failure":
+                reply.update(verdict="reject", rejection_reason="bug", notes="The named witness no longer exists.")
+            return pool, model, effort, json.dumps(reply)
+
+        return reviewer
+
+    def repair_rows(self):
+        return self.store._conn.execute("SELECT * FROM split_completion_repairs").fetchall()
+
+    def completion_reviews(self, parent):
+        return [review for review in self.store.list_reviews(item=parent) if review["stage"] == STAGE]
+
+    def assert_no_scheduled_review(self):
+        with patch("factory.split_review.launch_claimed_role") as launch:
+            self.assertFalse(schedule_split_review(self.dispatcher, config_path=None, now=time.time() + 86_400))
+            launch.assert_not_called()
+
+    def test_failed_flat_parent_suites_queue_one_repair_and_rerun_everything_at_its_head(self):
+        parent, base, head = self.landed_flat_parent()
+        spec = self.store.get_item(parent).spec_sha256
+        self.store.record_chair_ruling(
+            run_id="earlier", item=parent, stage=STAGE, spec_sha256=spec, chair_pool="codex", chair_model="sol",
+            final_verdict="approve", rejection_reason="none", upheld=[], escalate_question=None,
+            escalate_recommendation=None, chair_summary="Predates the patch.", duration_sec=1,
+            out_of_bounds=[{"topic": "missing-witness", "finding": "Witness.", "why_out_of_bounds": "Predates."}],
+        )
+        plan_tables = ("flat_split_plans", "flat_split_patches")
+        installed = [[tuple(row) for row in self.store._conn.execute(f"SELECT * FROM {table}")]
+                     for table in plan_tables]
+        commands = []
+        failing = {LIB_SUITE: ("unit::witness",), CHECKS_SUITE: ("admitted::witness",)}
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner(commands, failing)):
+            self.run_split_review(self.dispatcher, head, self.suite_reviewer(), parent=parent)
+        # Both required suites finish before the single diagnosis and ruling. No approval path runs.
+        self.assertEqual([args for args in commands if args[-1] == "--test-threads=3"],
+                         [(*LIB_SUITE, *SUITE_RUN), (*CHECKS_SUITE, *SUITE_RUN)])
+        self.assertEqual([label for label, _ in self.call_log],
+                         ["_suite-selection", "_suite-failure", "_chair-suite-failure"])
+        for _, prompt in self.call_log:
+            self.assertNotIn("Settled Out-of-Bounds Topics", prompt)
+
+        repair, = self.repair_rows()
+        item = repair["item"]
+        pin = get_slice(self.store, item)
+        self.assertEqual((repair["parent"], repair["rejected_head"], pin["parent"], pin["position"]),
+                         (parent, head, parent, 2))
+        self.assertEqual(dispatch_base(self.store, self.repo, pin), head)
+        self.assertEqual(self.eligible(), [item])
+        self.assertTrue(seals_current(self.store, parent))
+        self.assertEqual(installed, [[tuple(row) for row in self.store._conn.execute(f"SELECT * FROM {table}")]
+                                     for table in plan_tables])
+        review, = self.completion_reviews(parent)
+        self.assertEqual((review["id"], review["verdict"], review["review_base_sha"], review["review_head_sha"]),
+                         (repair["review_id"], "reject", base, head))
+        brief = slice_scope_context(self.store, item)
+        for text in ("unit::witness", "admitted::witness", "unit::witness witness must execute",
+                     "admitted::witness witness must execute", "panicked at src/witness.rs:7:5", head):
+            self.assertIn(text, brief)
+        self.assert_no_scheduled_review()
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+
+        repaired = self.build_and_land(item, "witness.rs", head)
+        self.assertEqual(landed_chain(self.store, self.repo, parent)[-1], (item, repaired))
+        commands.clear()
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner(commands, {})):
+            # A narrower selection at the new head cannot drop a suite that rejected the old one.
+            self.run_split_review(self.dispatcher, repaired, self.suite_reviewer(SUITE_REQUIREMENTS[:1]),
+                                  parent=parent)
+        self.assertCountEqual(commands, [
+            WORKSPACE_CHECK,
+            *((*suite, "--no-fail-fast", "--", "--list") for suite in SUITE_TESTS),
+            *((*suite, "--no-fail-fast", "--", "--exact", names[0]) for suite, names in SUITE_TESTS.items()),
+            *((*suite, *SUITE_RUN) for suite in SUITE_TESTS),
+        ])
+        labels = [label for label, _ in self.call_log]
+        self.assertEqual((labels[:2], labels[-1]), (["_suite-selection", "_execution-evidence"], "_full-spec"))
+        self.assertIn("_part-1", labels)
+        verdict = json.loads(get_split(self.store, parent)["completion_review_json"])
+        self.assertEqual({result["head"] for result in verdict["cargo_results"]}, {repaired})
+        self.assertEqual(self.store.get_item(parent).status, "landed")
+
+    def check_suite_repair_needs_owner(self, ruling):
+        parent, _, head = self.landed_flat_parent()
+        failing = {LIB_SUITE: ("unit::witness",), CHECKS_SUITE: ("admitted::witness",)}
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], failing)):
+            self.run_split_review(self.dispatcher, head, self.suite_reviewer(), ruling, parent=parent)
+        self.assertEqual([call["suffix"] for call in self.chair_calls], ["_chair-suite-failure"])
+        self.assertEqual(self.repair_rows(), [])
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+        event, = self.scope_events(head)
+        self.assertEqual((event["category"], event["push_notify"], event["resolved"]), ("needs_you", 1, 0))
+        self.assertIn("admitted::witness", event["detail"])
+        self.assert_no_scheduled_review()
+
+    def test_out_of_scope_suite_repair_asks_the_owner_instead_of_waiving_the_suite(self):
+        self.check_suite_repair_needs_owner(self.oob_ruling)
+
+    def test_partly_out_of_scope_suite_repair_asks_the_owner(self):
+        def partial(reports, _call):
+            (first, text), (second, _) = reports
+            return {"upheld": [{"finding": f"[F{first}] {text}", "directive": "Restore it."}], "escalate": None,
+                    "out_of_bounds": [{"topic": "witness", "finding": f"[F{second}]", "why_out_of_bounds": "Old."}],
+                    "rejection_reason": "bug", "summary": "Only one is in scope."}
+
+        self.check_suite_repair_needs_owner(partial)
+
+    def test_runner_build_and_timeout_failures_never_queue_a_suite_repair(self):
+        parent, _, head = self.landed_flat_parent()
+        spec = self.store.get_item(parent).spec_sha256
+        commands, outcomes, labels = [], {}, []
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner(commands, outcomes)):
+            # A named failure does not excuse a later broken suite. The overtime case closes the gate, so it is last.
+            for lib, checks in (("build", ()), ("crash", ()), ("child", ()), ("truncated", ()), ("runner", ()),
+                                ("unreceipted", ()), ("incomplete", ()), (("unit::witness",), "build"),
+                                ("timeout", ())):
+                with self.subTest(lib=lib, checks=checks):
+                    outcomes.update({LIB_SUITE: lib, CHECKS_SUITE: checks})
+                    commands.clear()
+                    self.store.set_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
+                    self.run_split_review(self.dispatcher, head, self.suite_reviewer(), parent=parent)
+                    labels += [label for label, _ in self.call_log]
+                    self.assertIn((*(CHECKS_SUITE if checks else LIB_SUITE), *SUITE_RUN), commands)
+                    self.assertEqual(self.repair_rows(), [])
+                    self.assertEqual(self.completion_reviews(parent), [])
+                    self.assertGreater(float(self.store.get_flag(f"{STAGE}:{parent}:{spec}:{head}")), time.time())
+        self.assertEqual(labels, ["_suite-selection"])
+        self.assertIn(f"Split review Cargo runner requires recovery at {head}",
+                      [event["summary"] for event in self.store.list_inbox_events(unresolved_only=True)])
 
     def test_execution_only_review_seeds_exact_batch_from_sealed_spec(self):
         self.spec = validate_acceptance_spec(
