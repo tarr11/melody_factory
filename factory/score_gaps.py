@@ -1,14 +1,25 @@
 """Verified gap resolutions and restart-safe prerequisite reconciliation."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
+from pathlib import Path
+import subprocess
 import time
+from typing import TYPE_CHECKING
 
+from .spec import compute_spec_sha256
 from .state import FactoryStore, WorkItemRow
+
+if TYPE_CHECKING:
+    from .config import FactoryConfig
 
 _SUPERSEDED_RUN_FLAG = "gap_superseded_run:"
 # Steward actions that route a failed run's remaining defect through a score gap.
 _GAP_ROUTING_ACTIONS = ("park", "request_gap_spec", "wait_for_prerequisites")
+# A completion verdict has its own stage, so it can never serve as a landing approval.
+COMPLETION_STAGE = "gap_completion_review"
+COMPLETION_NOTE = "[Gap completion review #"
 
 
 def gap_context(store: FactoryStore, item: str, kind: str, dependencies=()) -> str:
@@ -129,6 +140,14 @@ def _landed_wait(store: FactoryStore, row: WorkItemRow) -> tuple[dict, dict, lis
     return gap, resolution, deps
 
 
+def _landing_receipt(store: FactoryStore, item: str, sha: str | None, *, after: float = 0.0):
+    """The newest successful landing recorded for `item` at exactly `sha`."""
+    return store._conn.execute(
+        "SELECT id, created_at FROM landings WHERE gate_exit_code=0 AND landed_sha=? AND created_at>=? "
+        "AND EXISTS (SELECT 1 FROM json_each(landings.items_json) WHERE value=?) ORDER BY id DESC LIMIT 1",
+        (sha, after, item)).fetchone()
+
+
 def prerequisite_supersession(store: FactoryStore, run: dict) -> str | None:
     """Current evidence that a verified, landed prerequisite resolved this exact failed run, or None.
 
@@ -154,10 +173,7 @@ def prerequisite_supersession(store: FactoryStore, run: dict) -> str | None:
         return None
     for dep in deps:
         sha = query("SELECT head_sha FROM work_items WHERE item=?", (dep,)).fetchone()["head_sha"]
-        landing = query(
-            "SELECT id FROM landings WHERE gate_exit_code=0 AND landed_sha=? AND created_at>=? "
-            "AND EXISTS (SELECT 1 FROM json_each(landings.items_json) WHERE value=?) ORDER BY id DESC LIMIT 1",
-            (sha, ended, dep)).fetchone()
+        landing = _landing_receipt(store, dep, sha, after=ended)
         if landing:
             return (f"superseded_by_landed_prerequisite: run {run_id}, score gap #{gap['id']}, "
                     f"resolution #{resolution['id']}, prerequisite {dep}@{sha}, landing #{landing['id']}")
@@ -193,6 +209,142 @@ def superseded_run_awaiting_worker(store: FactoryStore, item: str) -> dict | Non
         "AND COALESCE(failure_class,'') NOT IN ('worker_quota_429','worker_infra')",
         (item, run["started_at"])).fetchone()
     return None if concluded else run
+
+
+@dataclass(frozen=True)
+class LandedPrerequisite:
+    item: str
+    spec_sha256: str
+    head_sha: str
+    landing_id: int | None  # None when only another waited-on prerequisite has its own landing receipt
+
+    def __str__(self) -> str:
+        landing = f"landing #{self.landing_id}" if self.landing_id else "no landing receipt of its own"
+        return f"{self.item}@{self.head_sha} ({landing})"
+
+
+@dataclass(frozen=True)
+class GapCompletion:
+    """Pinned facts: this parent's no-change run began at a commit that already held its landed gap repair."""
+
+    item: str
+    spec_sha256: str
+    run_id: str
+    head_sha: str
+    gap_id: int
+    resolution_id: int
+    prerequisites: tuple[LandedPrerequisite, ...]
+
+
+def _git(repo: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _latest_run(store: FactoryStore, item: str) -> dict | None:
+    row = store._conn.execute(
+        "SELECT * FROM runs WHERE item=? ORDER BY started_at DESC, rowid DESC LIMIT 1", (item,)).fetchone()
+    return dict(row) if row else None
+
+
+def _completion_blocked(store: FactoryStore, row: WorkItemRow, run_id: str) -> bool:
+    """Any hold, stop, owner question, other attempt or separate completion path that owns this parent."""
+    from .retrospective_split import get_slice
+    from .reviewed_handoffs import admission_allowed
+
+    query = store._conn.execute
+    chair = next((r for r in store.list_chair_rulings(item=row.item)
+                  if r["stage"] == "diff_review" and r["spec_sha256"] == row.spec_sha256), None)
+    return bool(
+        row.hold_landing
+        or get_slice(store, row.item)  # split slices and flat-plan patches
+        or not admission_allowed(store, row.item, landing=True)  # split parents and undecided handoffs
+        or store.recovery_stop(row.item)
+        or (chair and chair["final_verdict"] == "hold")
+        or query("SELECT 1 FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0",
+                 (row.item,)).fetchone()
+        or query("SELECT 1 FROM runs WHERE item=? AND run_id<>? AND status IN ('running','reviewing')",
+                 (row.item, run_id)).fetchone()
+        or query("SELECT 1 FROM worktree_locks WHERE item=? AND run_id<>?", (row.item, run_id)).fetchone()
+    )
+
+
+def _worker_exited_cleanly(config: FactoryConfig, run: dict) -> bool:
+    """The recorded worker exit was 0 and its checkout still holds exactly the run's commit."""
+    try:
+        exit_record = json.loads((config.effective_runs_dir / run["run_id"] / "exit.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    worktree = config.worktrees_root / run["worktree_slug"]
+    return (isinstance(exit_record, dict) and exit_record.get("exit_code") == 0
+            and _git(worktree, "rev-parse", "HEAD^{commit}") == run["head_sha"]
+            and _git(worktree, "status", "--porcelain", "--untracked-files=all") == "")
+
+
+def gap_completion_evidence(store: FactoryStore, config: FactoryConfig, run_id: str) -> GapCompletion | None:
+    """Read-only proof that a landed gap prerequisite may already satisfy this run's parent, or None.
+
+    It makes the parent eligible for one independent completion review. It never shows that the spec is met.
+    """
+    run = store.get_run(run_id)
+    row = store.get_item(run["item"]) if run else None
+    if (row is None or row.status not in {"running", "reviewing", "paused_diagnosis"}
+            or (_latest_run(store, row.item) or {}).get("run_id") != run_id
+            or (run["stage"], row.pipeline_stage) != ("build", "build")
+            or not run["head_sha"] or run["base_sha"] != run["head_sha"]
+            or not row.spec_text or not row.spec_approved_by or compute_spec_sha256(row.spec_text) != row.spec_sha256
+            or (row.spec_changed_at or 0.0) > run["started_at"]
+            or _completion_blocked(store, row, run_id)):
+        return None
+    waited = _landed_wait(store, row)
+    if waited is None or waited[1]["created_at"] > run["started_at"]:
+        return None
+    gap, resolution, deps = waited
+    head, prerequisites = run["head_sha"], []
+    for dep in sorted(set(deps)):
+        target = store.get_item(dep)
+        landing = _landing_receipt(store, dep, target.head_sha)
+        if (not target.head_sha or (landing and landing["created_at"] >= run["started_at"])
+                or _git(config.repo_root, "merge-base", "--is-ancestor", target.head_sha, head) is None):
+            return None
+        prerequisites.append(LandedPrerequisite(dep, target.spec_sha256, target.head_sha,
+                                                landing["id"] if landing else None))
+    if (not any(p.landing_id for p in prerequisites)
+            or _git(config.repo_root, "merge-base", "--is-ancestor", head, "refs/remotes/origin/master") is None
+            or not _worker_exited_cleanly(config, run)):
+        return None
+    return GapCompletion(row.item, row.spec_sha256, run_id, head, gap["id"], resolution["id"], tuple(prerequisites))
+
+
+def recorded_completion_review(store: FactoryStore, completion: GapCompletion) -> dict | None:
+    """The verdict already given for this exact item, spec and commit. There is only ever one."""
+    row = store._conn.execute(
+        "SELECT * FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id DESC LIMIT 1",
+        (completion.item, COMPLETION_STAGE, completion.spec_sha256, completion.head_sha)).fetchone()
+    return dict(row) if row else None
+
+
+def paused_gap_completion(store: FactoryStore, config: FactoryConfig, item: str) -> GapCompletion | None:
+    """Evidence for an unreviewed parent that only the empty-diff gate, or the Steward's report of it, paused."""
+    row, run = store.get_item(item), _latest_run(store, item)
+    if (row is None or run is None or row.status != "paused_diagnosis"
+            or (run["status"], run["failure_class"]) != ("failed", "review_reject:stub_or_mock")):
+        return None
+    reviews = store._conn.execute("SELECT * FROM reviews WHERE run_id=?", (run["run_id"],)).fetchall()
+    if not reviews or any((r["reviewer_pool"], r["reviewer_model"], r["verdict"])
+                          != ("mechanical", "sealed-diff-gate", "reject") for r in reviews):
+        return None
+    if row.park_reason or row.diagnosis_note:
+        flagged = store._conn.execute(
+            "SELECT 1 FROM steward_actions WHERE item=? AND run_id=? AND action='flag_factory_bug' "
+            "AND '[Factory Plumbing] ' || diagnosis = ?", (item, run["run_id"], row.park_reason)).fetchone()
+        if not flagged or not (row.diagnosis_note or "").startswith("[Steward] "):
+            return None
+    completion = gap_completion_evidence(store, config, run["run_id"])
+    return completion if completion and not recorded_completion_review(store, completion) else None
 
 
 def reconcile_gap_prerequisites(store: FactoryStore, *, now: float | None = None) -> list[str]:

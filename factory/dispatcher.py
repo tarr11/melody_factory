@@ -56,6 +56,7 @@ from .worker import (
     poll_and_advance_runs,
     prepare_git_worktree,
     prune_disallowed_paths_in_worktree,
+    recover_paused_completions,
     resolve_base_sha,
     write_worker_brief,
 )
@@ -1181,6 +1182,9 @@ class Dispatcher:
             config_path=config_path,
             now=now,
         )
+        reaped.extend(recover_paused_completions(
+            self, quotas=effective_quotas, reviewer_fn=reviewer_fn, background_reviews=background_reviews,
+            config_path=config_path, now=now))
 
         from .steward import run_steward_sweep
 

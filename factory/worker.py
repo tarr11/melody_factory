@@ -42,6 +42,7 @@ from .reviewer import (
     ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256, review_waits_for_capacity,
     sealed_review_spec_identity,
 )
+from .score_gaps import COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
 from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
@@ -706,6 +707,7 @@ class ReviewClaim:
     wall_minutes: float
     score_loc: int
     rust_loc: int
+    gap_completion: bool = False  # Re-review of a paused parent, whose run has already ended.
 
     @property
     def review_stage(self) -> str:
@@ -1203,8 +1205,9 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             actual = tuple(final_review.get(key) for key in
                            ("run_id", "item", "spec_sha256", "diff_sha256", "verdict", "rejection_reason"))
             mechanical_rejection = rev_opt.reviewer_pool == "mechanical" and not rev_opt.approved
+            stage = COMPLETION_STAGE if rev_opt.completion else claim.review_stage
             exact_patch = (final_review.get("review_base_sha"), final_review.get("review_head_sha"),
-                           final_review.get("stage")) == (base_sha, head_sha, claim.review_stage)
+                           final_review.get("stage")) == (base_sha, head_sha, stage)
             if actual != expected or not (exact_patch or mechanical_rejection):
                 state = _pause_changed_candidate(store, run, "verdict does not match the claimed patch", now=now)
                 return {"run_id": run_id, "item": item_id, "state": state}
@@ -1231,6 +1234,10 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
                 state = _pause_changed_candidate(store, run,
                     "worktree or branch changed before review application", now=now)
                 return {"run_id": run_id, "item": item_id, "state": state}
+            if rev_opt.completion and gap_completion_evidence(store, cfg, run_id) != rev_opt.completion:
+                state = _pause_changed_candidate(store, run,
+                    "gap completion evidence changed before review application", now=now)
+                return {"run_id": run_id, "item": item_id, "state": state}
         # Parts and cost are visible during review. Verdict and Chair guidance
         # become authoritative only after the claim has been revalidated.
         approval = rev_opt is not None and rev_opt.approved and not rev_opt.plumbing_failure
@@ -1246,8 +1253,9 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
         if blocked:
             state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage, rev_opt.diff_sha256, now=now)
             return {"run_id": run_id, "item": item_id, "state": state}
-        if final_review:
-            store.record_review(**final_review)
+        review_id = store.record_review(**final_review) if final_review else None
+        if approval and rev_opt.completion:
+            return _complete_satisfied_parent(dispatcher, run, rev_opt, review_id, now=now)
         w_usage = UsageMetrics(
             uncached_input_tokens=int(run.get("input_tokens") or 0),
             cached_tokens=int(run.get("cached_tokens") or 0),
@@ -1375,6 +1383,9 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
                 changed_crates_count=crates_cnt,
                 now=now,
             )
+            if rev.completion and new_state in {"queued", "paused_diagnosis"}:
+                # Another worker would start from the same satisfied-looking commit; the findings need a diagnosis.
+                new_state = _pause_rejected_completion(store, rev, review_id, now=now)
             return {
                 "run_id": run_id, "item": item_id, "state": new_state,
                 "review_verdict": rev.verdict, "rejection_reason": rev.rejection_reason,
@@ -1429,6 +1440,128 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
         return {"run_id": run_id, "item": item_id, "state": new_state, "review_verdict": "approve"}
 
 
+GAP_COMPLETION_RETRY_SECONDS = 300.0
+
+
+def _pause_rejected_completion(store: FactoryStore, rev: ReviewOutcome, review_id: int, *, now=None) -> str:
+    note = f"{COMPLETION_NOTE}{review_id}: {rev.rejection_reason}] {rev.notes}"
+    store.update_item_state(rev.completion.item, status="paused_diagnosis", park_reason=None,
+                            diagnosis_note=note[:4000], now=now)
+    return "paused_diagnosis"
+
+
+def _complete_satisfied_parent(
+    dispatcher, run: dict[str, Any], rev: ReviewOutcome, review_id: int, *, now=None,
+) -> dict[str, Any]:
+    """Mark a parent landed at the commit an independent review just verified. The caller holds the transaction.
+
+    Nothing is queued to land and no landing receipt is written: the commit is already on master. The worker
+    changed nothing, so its run counts neither as a clean landing nor as a failure.
+    """
+    store, facts = dispatcher.store, rev.completion
+    ts = time.time() if now is None else now
+    store._conn.execute(
+        """UPDATE runs SET status='stopped', exit_code=0, failure_class='gap_prerequisite_satisfied',
+           current_phase='done', last_heartbeat_at=?, ended_at=COALESCE(ended_at, ?) WHERE run_id=?""",
+        (ts, ts, facts.run_id))
+    store.release_worktree_lock(run["worktree_slug"], run_id=facts.run_id)
+    # Live arm statistics skip a stopped run, which also withdraws any penalty the empty-diff gate had recorded.
+    dispatcher.router.hydrate_from_live_rows(store.query_live_arm_stats())
+    if post := dispatcher.router.posteriors.get(run["arm_key"]):
+        store.save_bandit_posterior(post, now=ts)
+    verified = f"Full spec verified at {facts.head_sha} by gap completion review #{review_id}"
+    store.update_item_state(facts.item, status="landed", head_sha=facts.head_sha, consecutive_failures=0,
+                            last_failure_sig=None, park_reason=None, diagnosis_note=verified, now=ts)
+    store._mark_plan_items_done_tx([facts.item], landed_sha=facts.head_sha, now=ts)
+    store._conn.execute(
+        """UPDATE inbox_events SET resolved=1, resolution=?, resolved_at=?
+           WHERE item=? AND category='factory_plumbing' AND resolved=0 AND summary IN (
+               SELECT 'Factory plumbing issue: ' || diagnosis FROM steward_actions
+               WHERE item=? AND run_id=? AND action='flag_factory_bug')""",
+        (verified, ts, facts.item, facts.item, facts.run_id))
+    store.add_inbox_event(
+        category="audit", item=facts.item, summary=f"Reviewed gap completion at {facts.head_sha}",
+        detail=(f"run={facts.run_id} score gap #{facts.gap_id}, resolution #{facts.resolution_id}, "
+                f"prerequisites {', '.join(map(str, facts.prerequisites))}, review #{review_id} by {rev.reviewer_pool}:{rev.reviewer_model}\n{rev.notes}"),
+        now=ts)
+    return {"run_id": facts.run_id, "item": facts.item, "state": "landed", "review_verdict": "approve"}
+
+
+def _paused_completion_claim(dispatcher, item: str) -> ReviewClaim | None:
+    """A claim on a paused parent that is still due its one completion review."""
+    store = dispatcher.store
+    completion = paused_gap_completion(store, dispatcher.config, item)
+    if completion is None:
+        return None
+    run = store.get_run(completion.run_id)
+    slug = str(run["worktree_slug"])
+    return ReviewClaim(completion.run_id, item, slug, str(run["stage"]), int(run["round_number"]),
+                       sealed_review_spec_identity(store.get_item(item)), completion.head_sha, completion.head_sha,
+                       f"refs/heads/factory/{slug}", 0.0, 0, 0, gap_completion=True)
+
+
+def _apply_paused_completion(dispatcher, claim: ReviewClaim, result: ReviewResult, *, now=None) -> dict[str, Any]:
+    """Publish the one completion verdict for a paused parent, or change nothing if its facts moved."""
+    store, rev, record = dispatcher.store, result.outcome, result.final_review
+    outcome = {"run_id": claim.run_id, "item": claim.item, "state": "paused_diagnosis"}
+    if rev is None:
+        return {**outcome, "reviewer_error": str(result.error)[:200]}
+    with store.review_application():
+        completion = paused_gap_completion(store, dispatcher.config, claim.item)
+        expected = dict(run_id=claim.run_id, item=claim.item, stage=COMPLETION_STAGE, review_base_sha=claim.head_sha,
+                        review_head_sha=claim.head_sha, diff_sha256=rev.diff_sha256, verdict=rev.verdict,
+                        rejection_reason=rev.rejection_reason)
+        if (completion is None or completion != rev.completion or record != {**record, **expected}
+                or record.get("spec_sha256") != completion.spec_sha256
+                or _paused_completion_claim(dispatcher, claim.item) != claim):
+            return {**outcome, "reviewer_error": "gap completion evidence changed during review"}
+        review_id = store.record_review(**record)
+        if rev.approved:
+            return _complete_satisfied_parent(dispatcher, store.get_run(claim.run_id), rev, review_id, now=now)
+        _pause_rejected_completion(store, rev, review_id, now=now)
+        return {**outcome, "review_verdict": rev.verdict, "rejection_reason": rev.rejection_reason}
+
+
+def recover_paused_completions(
+    dispatcher, *, quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None, background_reviews: bool = False,
+    config_path: Path | None = None, now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Give parents that the empty-diff gate paused their one completion review, without another worker or round.
+
+    One review runs at a time. Its file claim ends with its process and the retry time is stored before it
+    starts, so a crash or restart only delays the next try. A recorded verdict ends eligibility for good.
+    """
+    cfg, store = dispatcher.config, dispatcher.store
+    if dispatcher.is_global_hold() or dispatcher.is_sleep_active() or not (reviewer_fn or cfg.reviewer_commands):
+        return []
+    ts = time.time() if now is None else now
+    due = []
+    for (item,) in store._conn.execute(
+        "SELECT item FROM work_items WHERE status='paused_diagnosis' AND item IN (SELECT app_item FROM score_gaps) "
+        "ORDER BY updated_at, item").fetchall():
+        claim = _paused_completion_claim(dispatcher, item)
+        if claim is None:
+            continue
+        if file_claim_held(claim.lock_path(cfg)):
+            return []
+        if float(store.get_flag(f"gap_completion_retry:{claim.run_id}", "0")) <= ts:
+            due.append(claim)
+    if not due:
+        return []
+    claim = due[0]
+    store.set_flag(f"gap_completion_retry:{claim.run_id}", str(ts + GAP_COMPLETION_RETRY_SECONDS), now=now)
+    if background_reviews and reviewer_fn is None:
+        outcome = {"run_id": claim.run_id, "item": claim.item, "state": "paused_diagnosis"}
+        try:
+            return [{**outcome, "completion_review": "started"}] if _launch_review(cfg, claim, config_path) else []
+        except OSError as exc:
+            return [{**outcome, "reviewer_error": str(exc)[:200]}]
+    result = _execute_review(dispatcher, store, claim, store.get_item(claim.item), quotas=quotas,
+                             reviewer_fn=reviewer_fn, now=now)
+    return [_apply_paused_completion(dispatcher, claim, result, now=now)]
+
+
 def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
     """Run a detached claim, waiting for the launching tick before starting cold review."""
     from .quota import collect_live_quotas, load_persisted_quotas
@@ -1442,7 +1575,8 @@ def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.set_inheritable(claim_fd, False)
         with dispatch_lock(cfg.state_db_path, legacy_tick=True), store.review_application():
-            if _review_is_stale(dispatcher, claim) is not None:
+            if (_paused_completion_claim(dispatcher, claim.item) != claim if claim.gap_completion
+                    else _review_is_stale(dispatcher, claim) is not None):
                 return
             row = store.get_item(claim.item)
         quotas = {pool: PoolQuotaSnapshot(**snapshot) for pool, snapshot in load_persisted_quotas(store).items()}
@@ -1451,7 +1585,8 @@ def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
         result = _execute_review(dispatcher, store, claim, row, quotas=quotas)
         with dispatch_lock(cfg.state_db_path, legacy_tick=True):
             dispatcher.router.hydrate_from_live_rows(store.query_live_arm_stats())
-            outcome = _apply_review_result(dispatcher, claim, result)
+            apply = _apply_paused_completion if claim.gap_completion else _apply_review_result
+            outcome = apply(dispatcher, claim, result)
         print(json.dumps(outcome), flush=True)
 
 

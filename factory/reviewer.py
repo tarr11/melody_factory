@@ -38,6 +38,7 @@ from .chair import (
     format_atomic_group_context,
     format_downstream_dag_context,
     format_out_of_bounds_ledger,
+    format_prior_chair_rulings_context,
     format_proxy_decisions_context,
     format_superseded_rulings_ledger,
     parse_chair_json,
@@ -54,6 +55,7 @@ from .pool_slots import (
     saturated_pools,
 )
 from .prompts import MAX_REVIEW_DIFF_CHARS, REVIEW_PART_CHARS, render_prompt, review_diff_context
+from .score_gaps import COMPLETION_STAGE, GapCompletion, _git, gap_completion_evidence, recorded_completion_review
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 from .spec import (
     DESIGN_MAX_BYTES,
@@ -138,6 +140,8 @@ class ReviewOutcome:
     escalated_recommendation: str | None = None
     # Set when the gate refused only because review plumbing failed; not a candidate finding.
     plumbing_failure: str | None = None
+    # Set when this verdict judged whether a landed gap prerequisite already meets the parent's full spec.
+    completion: GapCompletion | None = None
 
     @property
     def approved(self) -> bool:
@@ -1537,6 +1541,191 @@ def review_waits_for_capacity(
     return landing_capacity_blocked(config, store)
 
 
+_COMPLETION_LOG_CHARS = 16_000
+_COMPLETION_JOB_LOG_LINES = 120
+_MAX_COMPLETION_JOBS = 12
+
+
+def _tail(path: Path, limit: int = _COMPLETION_LOG_CHARS) -> str:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return f"(no readable file at {path})"
+    return f"File: {path} ({len(text)} chars, last {min(limit, len(text))} shown)\n{text[-limit:]}"
+
+
+def _completion_test_logs(config: FactoryConfig, run: dict[str, Any], worktree_path: Path) -> str:
+    """Finished Cargo jobs for the pinned tree since this run began, those that captured exactly this checkout first."""
+    from .split_review_cargo import _capture_fingerprint, cargo_offload_dir, cargo_receipts, receipt_output
+
+    receipts = list(cargo_receipts(cargo_offload_dir(config), worktree_path, run["head_sha"], after=run["started_at"]))
+    if not receipts:
+        return "(no Cargo job finished for this commit since the worker started; see the worker report and log)"
+    clean = _capture_fingerprint(worktree_path)
+    receipts.sort(key=lambda r: (r.fingerprint != clean, -(r.retained_at or 0.0)))
+    blocks = []
+    for receipt in receipts[:_MAX_COMPLETION_JOBS]:
+        log = receipt_output(config, receipt, lambda stream: "".join(deque(stream, _COMPLETION_JOB_LOG_LINES)))
+        blocks.append(
+            f"Job {receipt.job}: cargo {' '.join(receipt.args)}\nexit_code={receipt.exit_code} checkout={receipt.checkout} "
+            f"captured_source_is_this_exact_commit={receipt.fingerprint == clean}\n"
+            f"{(log or '(log not readable)')[-_COMPLETION_LOG_CHARS:]}")
+    if len(receipts) > len(blocks):
+        blocks.append(f"({len(receipts) - len(blocks)} further jobs are not shown)")
+    return "\n\n".join(blocks)
+
+
+def _landed_prerequisite_context(store: FactoryStore, completion: GapCompletion, worktree_path: Path) -> str:
+    """Each waited-on prerequisite's sealed spec, approving review and landed diff."""
+    blocks = []
+    for landed in completion.prerequisites:
+        target = store.get_item(landed.item)
+        receipt = store._conn.execute(
+            "SELECT base_sha FROM factory_landing_receipts WHERE candidate_sha=?", (landed.head_sha,)).fetchone()
+        base = receipt["base_sha"] if receipt else subprocess.check_output(
+            ["git", "-C", str(worktree_path), "rev-parse", f"{landed.head_sha}^"], text=True).strip()
+        paths = subprocess.check_output(
+            ["git", "-C", str(worktree_path), "diff", "--name-only", "--no-renames", base, landed.head_sha], text=True)
+        header, diff = review_diff_context(
+            _review_unified_diff(worktree_path, base, landed.head_sha), worktree_path=worktree_path,
+            changed_paths=tuple(paths.splitlines()), base_sha=base, head_sha=landed.head_sha,
+            max_diff_chars=MAX_REVIEW_DIFF_CHARS // len(completion.prerequisites))
+        review = store._conn.execute(
+            "SELECT * FROM reviews WHERE item=? AND verdict='approve' AND stage NOT GLOB '*_coverage' "
+            "ORDER BY id DESC LIMIT 1", (landed.item,)).fetchone()
+        verdict = (f"Review #{review['id']} ({review['stage']}, {review['reviewer_pool']}:{review['reviewer_model']}): "
+                   f"{review['notes']}" if review else "(no recorded approval)")
+        blocks.append(
+            f"--- BEGIN LANDED PREREQUISITE {landed} ---\n"
+            f"Sealed spec {landed.spec_sha256}:\n{(target.spec_text or '').strip()}\n\nApproving review:\n{verdict}\n\n"
+            f"Landed diff (a batch landing can include other items' work):\n{header}{diff}\n"
+            f"--- END LANDED PREREQUISITE {landed.item} ---\n")
+    return "\n".join(blocks)
+
+
+def _completion_verdict(reply: str, receipt: str) -> tuple[str, str, str]:
+    """Accept an approval only with an explicit full-spec confirmation and evidence for every listed point."""
+    parsed = decode_reviewer_json(reply)
+    verdict, reason, notes = validate_reviewer_verdict(parsed)
+    missing = []
+    if parsed.get("reviewed_completion") != receipt:
+        missing.append("completion token missing or wrong")
+    if parsed.get("full_spec_verified") is not True:
+        missing.append("full spec not confirmed")
+    evidence = {}
+    for field, required in (("acceptance", ("met",)), ("non_goals", ("met",)), ("required_tests", ("ran", "met"))):
+        entries = evidence[field] = parsed.get(field)
+        if not isinstance(entries, list) or not entries:
+            missing.append(f"no {field} evidence")
+            continue
+        for entry in entries:
+            if (not isinstance(entry, dict) or any(entry.get(key) is not True for key in required)
+                    or any(not isinstance(entry.get(key), str) or not entry[key].strip()
+                           for key in ("criterion", "evidence"))):
+                missing.append(f"{field} entry unmet or without evidence: {json.dumps(entry)[:300]}")
+    recorded = json.dumps(evidence, ensure_ascii=False)
+    if _SPOT_CHECK_RE.search(notes) or _SPOT_CHECK_RE.search(recorded):
+        missing.append("a sampled check is not full verification")
+    if verdict == "approve" and missing:
+        verdict, reason = "reject", "unverified_claim"
+        notes = f"Incomplete completion review: {'; '.join(missing)}. Reviewer notes: {notes}"
+    return verdict, reason, f"{notes}\nChecked evidence: {recorded}"
+
+
+def _review_gap_completion(
+    *, config: FactoryConfig, store: FactoryStore, completion: GapCompletion, run: dict[str, Any], item: WorkItemRow,
+    worktree_path: Path, worker_pool: str | None, router: BanditRouter | None,
+    quotas: dict[str, PoolQuotaSnapshot] | None, reviewer_fn: Callable[[str, WorkItemRow, str], str] | None,
+    finish_review: Callable[..., Any], diff_sha256: str, deadline: float | None, now: float | None,
+) -> ReviewOutcome:
+    """One independent cold review of a parent's full sealed spec at a commit that already holds its gap repair.
+
+    A reviewer that cannot run or answer raises, exactly as for a patch review, and is never a verdict.
+    """
+    from .development_plans import get_plan, review_context as development_review_context
+
+    started = time.time()
+    run_id, head_sha, spec_sha = completion.run_id, completion.head_sha, completion.spec_sha256
+    pool, model, effort, usage = "injected", "injected-cold-reviewer", "high", UsageMetrics()
+    try:
+        development_context = development_review_context(store, config, run_id)
+    except ValueError as error:
+        # A pause rewrites the diagnosis note this plan was pinned to, which says nothing about the landed commit.
+        plan = get_plan(store, run_id) or {}
+        development_context = (
+            f"\nDEVELOPMENT PLAN NOT CURRENT (advisory only, not a finding about the pinned commit): {error}\n"
+            f"Plan: {plan.get('plan_json')}\nReported progress: {plan.get('progress_json')}\n")
+    run_dir = config.effective_runs_dir / run_id
+    gap, resolution = store.latest_score_gap(item.item), store.score_gap_resolution(completion.gap_id)
+    supersessions = store.active_supersessions(item.item, spec_sha256=spec_sha)
+    values = dict(
+        item=item.item, spec_sha256=spec_sha, head_sha=head_sha, worktree_path=worktree_path,
+        spec_block=item.spec_text.strip(),
+        design_section=(f"--- BEGIN APPROVED DESIGN ---\n{design}\n--- END APPROVED DESIGN ---\n\n"
+                        if (design := (item.design_text or "").strip()) else ""),
+        binding_rulings=(
+            format_proxy_decisions_context(store.effective_proxy_decisions(item.item))
+            + format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(item.item, spec_sha256=spec_sha))
+            + format_superseded_rulings_ledger(supersessions)
+            + format_prior_chair_rulings_context(
+                [r for r in store.list_chair_rulings(item=item.item) if r["spec_sha256"] == spec_sha], supersessions)),
+        gap_block=(f"Gap #{gap['id']}: {gap['construct']}\n{gap['why']}\nRepro: {gap['repro']}\n"
+                   f"Resolution #{resolution['id']}: {resolution['evidence']}"),
+        prerequisites=_landed_prerequisite_context(store, completion, worktree_path),
+        worker_report=(f"{_tail(run_dir / 'worker_result.txt')}\n\n{_tail(run_dir / 'worker.log')}\n"
+                       f"{development_context}"),
+        test_logs=_completion_test_logs(config, run, worktree_path),
+    )
+    receipt = hashlib.sha256(render_prompt("gap_completion_review", receipt="", **values).encode()).hexdigest()
+    prompt = render_prompt("gap_completion_review", receipt=receipt, **values)
+    if reviewer_fn is not None:
+        reply = reviewer_fn(prompt, item, "")
+    else:
+        selected = select_cross_vendor_reviewer(
+            config, worker_pool, router=router, quotas=quotas, review_stage="diff_review", level=item.routing_level)
+        if selected is None:
+            raise NoPoolSlot("no independent reviewer is available for this gap completion")
+        pool, model, _, effort, _ = selected
+        run_dir.mkdir(parents=True, exist_ok=True)
+        prompt_path = run_dir / "gap_completion_prompt.md"
+        prompt_path.write_text(prompt, encoding="utf-8")
+        codex_log: list[str] = []
+        try:
+            pool, model, effort, raw = _invoke_one_cli_reviewer(
+                selected=selected, run_dir=run_dir, prompt_path=prompt_path, worktree_path=worktree_path,
+                git_common=subprocess.check_output(
+                    ["git", "-C", str(worktree_path), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                    text=True).strip(),
+                run_id=run_id, item_id=item.item, suffix=f"_gap_completion_{uuid4().hex}", config=config, store=store,
+                router=router, quotas=quotas, worker_pool=worker_pool, review_stage="diff_review",
+                level=item.routing_level, now=now, require_success=True, retry_on_timeout=True, deadline=deadline,
+                codex_log=codex_log)
+            reply, usage = unwrap_cli_output_and_usage(
+                raw, log_text="".join(codex_log), pool=pool, model=model, cards=config.model_cards,
+                codex_session_dir=config.pools["codex"].session_dir if "codex" in config.pools else None,
+                started_at=started)
+            decode_reviewer_json(reply)
+        except (subprocess.SubprocessError, RuntimeError, ValueError, OSError) as exc:
+            store.record_role_arm_outcome(
+                run_id=run_id, item=item.item, melody_class="diff_review", pool=pool, model=model, effort=effort,
+                succeeded=False, duration_sec=time.time() - started, detail=f"error:{type(exc).__name__}", now=now)
+            raise
+    verdict, reason, notes = _completion_verdict(reply, receipt)
+    if _git(worktree_path, "rev-parse", "HEAD") != head_sha or _git(worktree_path, "status", "--porcelain") != "":
+        raise RuntimeError("cold reviewer unexpectedly mutated worker worktree; aborting review")
+    ended = time.time()
+    store.record_phase_span(run_id=run_id, item=item.item, phase="adversarial_review", started_at=started, ended_at=ended,
+                            detail=f"{COMPLETION_STAGE}:{pool}:{model}:{verdict}:{reason}")
+    finish_review(
+        run_id=run_id, item=item.item, stage=COMPLETION_STAGE, reviewer_pool=pool, reviewer_model=model,
+        reviewer_effort=effort, spec_sha256=spec_sha, diff_sha256=diff_sha256, review_base_sha=head_sha,
+        review_head_sha=head_sha, verdict=verdict, rejection_reason=reason, notes=notes, duration_sec=ended - started,
+        input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens, output_tokens=usage.output_tokens,
+        est_cost_usd=usage.est_cost_usd, cost_reliable=usage.cost_reliable, now=now)
+    return ReviewOutcome(verdict=verdict, rejection_reason=reason, notes=notes, reviewer_pool=pool, reviewer_model=model,
+                         diff_sha256=diff_sha256, changed_paths=(), duration_sec=ended - started, completion=completion)
+
+
 def review_completed_run(
     *,
     config: FactoryConfig,
@@ -1648,6 +1837,12 @@ def review_completed_run(
 
     # Layer 1: Non-empty diff + Sealed SQLite allowed_languages + docs/plan-reviews tamper check
     if not changed_paths or not unified_diff:
+        # Only a landed gap prerequisite can make "nothing left to change" a claim worth one independent review.
+        completion = (
+            gap_completion_evidence(store, config, run_id)
+            if run and review_stage == "diff_review" and recovery_identity is None else None
+        )
+        prior = recorded_completion_review(store, completion) if completion else None
         t1 = time.time()
         store.record_phase_span(
             run_id=run_id,
@@ -1655,9 +1850,17 @@ def review_completed_run(
             phase="sealed_diff_check",
             started_at=t0,
             ended_at=t1,
-            detail="rejected:empty_diff",
+            detail="empty_diff:gap_completion" if completion and not prior else "rejected:empty_diff",
         )
+        if completion and not prior:
+            return _review_gap_completion(
+                config=config, store=store, completion=completion, run=run, item=item, worktree_path=worktree_path,
+                worker_pool=worker_pool, router=router, quotas=quotas, reviewer_fn=reviewer_fn,
+                finish_review=finish_review, diff_sha256=diff_sha256, deadline=deadline, now=now)
         notes = "Worker produced zero file changes between base_sha and head_sha."
+        if prior:
+            notes += (f" Completion review #{prior['id']} already judged this spec at this commit "
+                      f"({prior['verdict']}): {prior['notes']}")
         finish_review(
             run_id=run_id,
             item=item.item,

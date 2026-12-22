@@ -1,7 +1,10 @@
 """A landed score-gap prerequisite supersedes the failed run it resolved, and its leftover edits survive."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -9,21 +12,26 @@ import time
 import unittest
 from unittest.mock import patch
 
-from factory import recovery_material, retrospective as retro
+from factory import development_plans, recovery_material, retrospective as retro, score_gaps
 from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.recovery_material import RecoveryMaterialError
-from factory.reviewer import review_completed_run
+from factory.reviewer import _completion_verdict, review_completed_run
 from factory.score_gaps import (
+    COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion,
     prerequisite_supersession, reconcile_gap_prerequisites, resolve_gap, run_superseded,
     superseded_run_awaiting_worker,
 )
 from factory.spec import validate_acceptance_spec
+from factory.split_review_cargo import _capture_fingerprint
 from factory.state import FactoryStore
+from factory.steward import detect_steward_incidents, run_steward_sweep
+from factory.tests import retrospective_split_test
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
 from factory.tests.retrospective_test import _sample_retro_json
-from factory.worker import prepare_git_worktree
+from factory.tests.review_coverage_test import PATCH_RE
+from factory.worker import file_claim_held, poll_and_advance_runs, prepare_git_worktree, recover_paused_completions
 
 T = time.time() + 86_400.0  # after the real-time spec seals the fixtures write
 QUOTAS = {p: PoolQuotaSnapshot(p, 90, 4) for p in ("codex", "agy")}
@@ -51,7 +59,7 @@ class Incident:
         self.cfg = FactoryConfig(
             state_db_path=self.root / "state" / "factory.sqlite3", repo_root=self.repo,
             worktrees_root=self.root / "wts", score_gaps_dir=self.root / "gaps", runs_dir=self.root / "runs",
-            pools={p: PoolConfig(p) for p in QUOTAS}, worker_commands=commands,
+            pools={p: PoolConfig(p) for p in QUOTAS}, worker_commands=commands, cargo_offload_dir=self.root / "offload",
             reviewer_commands={p: ("unused",) for p in QUOTAS}, fetch_origin_on_worktree_setup=False)
         self.store = FactoryStore(self.cfg.state_db_path)
         case.addCleanup(self.store.close)
@@ -371,6 +379,431 @@ class RecoveryDispatchTests(unittest.TestCase):
                     "INSERT INTO runs (run_id,item,worktree_slug,round_number,arm_key,pid,pgid,status,started_at) "
                     "VALUES ('later','app','app',2,'a',1,1,?,?)", (status, T + 90))
                 self.assertEqual(superseded_run_awaiting_worker(i.store, "app") is not None, expected)
+
+
+TOKEN_RE = re.compile(r"Completion token for this exact evidence: ([0-9a-f]{64})")
+
+
+ENTRY = {"criterion": "greeting()", "met": True, "evidence": "repair.py:1"}
+
+
+def completion_reply(prompt, **changes) -> str:
+    return json.dumps({
+        "verdict": "approve", "rejection_reason": "none", "full_spec_verified": True,
+        "reviewed_completion": TOKEN_RE.search(prompt)[1], "acceptance": [ENTRY], "non_goals": [ENTRY],
+        "required_tests": [{**ENTRY, "ran": True}], "notes": "Every point holds at the pinned commit.", **changes})
+
+
+class GapCompletionTests(unittest.TestCase):
+    """A parent whose landed gap repair may have left nothing to change."""
+
+    def incident(self, *, landed=True) -> Incident:
+        i = Incident(self, real_git=True)
+        if landed:
+            i.route_through_gap()
+            (i.repo / "repair.py").write_text("def greeting(name):\n    return f'hello {name}'\n")
+            git(i.repo, "add", ".")
+            git(i.repo, "commit", "-m", "repair")
+            git(i.repo, "push", "origin", "master")
+            i.landed_sha = git(i.repo, "rev-parse", "HEAD").strip()
+            i.land_repair()
+            self.assertEqual(i.reconcile(), ["app"])
+        else:
+            i.landed_sha = i.base
+        return i
+
+    def attempt(self, i, *, edit=False, at=T + 100) -> str:
+        """The next worker starts from the landed commit, reports success and exits."""
+        run = i.disp.dispatch_one("app", base_sha=i.landed_sha, quotas=QUOTAS,
+                                  launcher=lambda *_: (900003, 900003), now=at)
+        i.wt = i.cfg.worktrees_root / i.run(run.run_id)["worktree_slug"]
+        prepare_git_worktree(repo_root=i.repo, worktree_path=i.wt, branch_name="factory/app", base_sha=i.landed_sha)
+        if edit:
+            (i.wt / "remaining.py").write_text("REMAINING = 1\n")
+            git(i.wt, "add", ".")
+            git(i.wt, "commit", "-m", "remaining work")
+        run_dir = i.cfg.effective_runs_dir / run.run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "exit.json").write_text(json.dumps({"exit_code": 0, "ended_at": at + 10}))
+        (run_dir / "worker_result.txt").write_text("Worker report: the landed repair left nothing to change.")
+        return run.run_id
+
+    def poll(self, i, reviewer):
+        (outcome,) = poll_and_advance_runs(i.disp, quotas=QUOTAS, reviewer_fn=reviewer, now=T + 200)
+        return outcome
+
+    def no_review(self, *_):
+        self.fail("a cold reviewer ran")
+
+    def stalled(self, *, flagged=True, capped=False):
+        """What Factory did before this path existed: the empty-diff gate paused the parent, then the Steward."""
+        i = self.incident()
+        run_id = self.attempt(i)
+        with patch("factory.reviewer.gap_completion_evidence", return_value=None):
+            self.assertEqual(self.poll(i, self.no_review)["state"], "paused_diagnosis")
+        if flagged:
+            self.flag(i)
+        if capped:
+            i.store._conn.execute("UPDATE work_items SET max_rounds=round_count WHERE item='app'")
+            i.store._conn.commit()
+        return i, run_id
+
+    def flag(self, i):
+        with patch("factory.steward.paused_gap_completion", return_value=None):
+            run_steward_sweep(i.disp, quotas=QUOTAS, now=T + 210, steward_fn=lambda *_: json.dumps(
+                {"action": "flag_factory_bug", "diagnosis": "no completion path", "fix_scope": "add one"}))
+        self.assertEqual(i.store.get_item("app").park_reason, "[Factory Plumbing] no completion path")
+
+    def plan(self, i, run_id):
+        """Give the run an independently reviewed development plan, pinned to the item's context now."""
+        context = development_plans.context(i.store, "app")
+        with i.store._conn:
+            i.store._conn.execute(
+                "INSERT INTO development_plans (run_id,item,spec_sha,context_sha,context_json,inspected_head,plan_json,"
+                "state,reviewer_pool,created_at,updated_at) VALUES (?,'app',?,?,?,'h','reuse greeting()','approved','agy',1,1)",
+                (run_id, context["spec_sha"], development_plans.digest(context), development_plans.canonical(context)))
+        self.assertIn("REVIEWED DEVELOPMENT PLAN", development_plans.review_context(i.store, i.cfg, run_id))
+
+    def recover(self, i, reviewer, *, at=T + 300):
+        return recover_paused_completions(i.disp, quotas=QUOTAS, reviewer_fn=reviewer, now=at)
+
+    def assert_completed(self, i, run_id):
+        row, run = i.store.get_item("app"), i.run(run_id)
+        self.assertEqual((row.status, row.head_sha, row.park_reason, row.round_count, row.consecutive_failures),
+                         ("landed", i.landed_sha, None, 2, 0))
+        self.assertEqual((run["status"], run["exit_code"], run["failure_class"]),
+                         ("stopped", 0, "gap_prerequisite_satisfied"))
+        (review,) = i.store._conn.execute("SELECT * FROM reviews WHERE stage=?", (COMPLETION_STAGE,)).fetchall()
+        self.assertEqual((review["verdict"], review["review_head_sha"]), ("approve", i.landed_sha))
+        # The only landing is still the repair's own, and nothing is waiting to land.
+        self.assertEqual([json.loads(r["items_json"]) for r in i.store._conn.execute("SELECT * FROM landings")],
+                         [[i.repair]])
+        self.assertEqual(i.store.list_items(status="ready_to_land"), [])
+        self.assertIsNone(i.store.landing_review(row))
+        self.assertEqual(i.store._conn.execute(
+            "SELECT COUNT(*) FROM inbox_events WHERE category='landed'").fetchone()[0], 0)
+        # Only the first attempt counts for or against the worker model.
+        passes, failures = (sum(stat[key] for stat in i.store.query_live_arm_stats()
+                                if stat["melody_class"] == row.task_class) for key in ("passes", "failures"))
+        self.assertEqual((passes, failures), (0, 1))
+        self.assertEqual(i.store._conn.execute("SELECT COUNT(*) FROM worktree_locks").fetchone()[0], 0)
+        (event,) = i.store._conn.execute("SELECT * FROM inbox_events WHERE category='audit'").fetchall()
+        for part in (i.landed_sha, "score gap #1", "resolution #1", "landing #1", f"review #{review['id']}", i.repair):
+            self.assertIn(part, event["summary"] + event["detail"])
+
+    def test_satisfied_parent_is_completed_by_an_independent_review_without_a_landing(self):
+        i = self.incident()
+        run_id = self.attempt(i)
+        prompts = []
+        outcome = self.poll(i, lambda prompt, *_: prompts.append(prompt) or completion_reply(prompt))
+        self.assertEqual(outcome["state"], "landed")
+        self.assert_completed(i, run_id)
+        (prompt,) = prompts
+        for part in (i.store.get_item("app").spec_text.strip(), i.store.get_item(i.repair).spec_text.strip(),
+                     "+def greeting(name):", "the landed repair left nothing to change", i.landed_sha):
+            self.assertIn(part, prompt)
+
+    def test_test_logs_reach_the_reviewer_and_name_the_source_they_ran_against(self):
+        i = self.incident()
+        self.attempt(i)
+        jobs = {"job-exact": _capture_fingerprint(i.wt), "job-edited": "0" * 64}
+        for job, fingerprint in jobs.items():
+            with patch("time.time", return_value=T + 105):  # after the worker started
+                retrospective_split_test.RetrospectiveSplitTests.cargo_receipt(
+                    i, job, i.landed_sha, fingerprint, ["test", "greeting"], checkout=i.wt)
+            log = i.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+            log.parent.mkdir(parents=True)
+            log.write_text(f"test {job}::greeting ... ok\n")
+        prompts = []
+        self.poll(i, lambda prompt, *_: prompts.append(prompt) or completion_reply(prompt))
+        exact, edited = (prompts[0].index(f"test {job}::greeting ... ok") for job in jobs)
+        self.assertLess(exact, edited)
+        self.assertIn("captured_source_is_this_exact_commit=True", prompts[0][:exact])
+        self.assertIn("captured_source_is_this_exact_commit=False", prompts[0][exact:edited])
+
+    def test_partly_satisfied_parent_is_requeued_and_its_patch_gets_the_normal_review(self):
+        i = self.incident()
+        self.assertEqual(i.store.get_item("app").status, "queued")
+        run_id = self.attempt(i, edit=True)
+        diffs = []
+
+        def approve(prompt, _item, diff):
+            diffs.append(diff)
+            return json.dumps({"verdict": "approve", "rejection_reason": "none", "notes": "Checked",
+                               "reviewed_patch": PATCH_RE.search(prompt)[1]})
+
+        self.assertEqual(self.poll(i, approve)["state"], "ready_to_land")
+        self.assertIn("+REMAINING = 1", diffs[0])
+        self.assertEqual({r["stage"] for r in i.store.list_reviews(item="app")}, {"diff_review"})
+        self.assertEqual(i.run(run_id)["status"], "succeeded")
+
+    def test_empty_diff_without_a_landed_prerequisite_is_still_a_stub(self):
+        i = self.incident(landed=False)
+        self.attempt(i)
+        outcome = self.poll(i, self.no_review)
+        self.assertEqual((outcome["state"], outcome["rejection_reason"]), ("paused_diagnosis", "stub_or_mock"))
+        (review,) = i.store.list_reviews(item="app")
+        self.assertEqual((review["reviewer_model"], review["stage"]), ("sealed-diff-gate", "diff_review"))
+        self.assertEqual(self.recover(i, self.no_review), [])
+
+    def test_only_an_explicit_full_spec_confirmation_with_evidence_approves(self):
+        token = "a" * 64
+        prompt = f"Completion token for this exact evidence: {token}"
+        self.assertEqual(_completion_verdict(completion_reply(prompt), token)[0], "approve")
+        incomplete = {
+            "no confirmation": {"full_spec_verified": False}, "confirmation as text": {"full_spec_verified": "true"},
+            "other evidence": {"reviewed_completion": "b" * 64}, "no acceptance points": {"acceptance": []},
+            "no non-goals": {"non_goals": None}, "no required tests": {"required_tests": []},
+            "unmet point": {"acceptance": [ENTRY, {**ENTRY, "met": False}]},
+            "point without evidence": {"non_goals": [{**ENTRY, "evidence": " "}]},
+            "test that never ran": {"required_tests": [{**ENTRY, "ran": False}]},
+            "test with no run recorded": {"required_tests": [ENTRY]},
+            "sampled check": {"notes": "Spot-checked the main points."},
+        }
+        for name, changes in incomplete.items():
+            with self.subTest(name):
+                verdict, reason, notes = _completion_verdict(completion_reply(prompt, **changes), token)
+                self.assertEqual((verdict, reason), ("reject", "unverified_claim"))
+                self.assertIn("Incomplete completion review", notes)
+        with self.assertRaises(ValueError):
+            _completion_verdict("the reviewer CLI crashed", token)
+
+    def test_rejected_or_incomplete_review_leaves_the_parent_paused_with_its_findings(self):
+        replies = {"rejected": {"verdict": "reject", "rejection_reason": "bug"}, "incomplete": {"required_tests": []}}
+        for name, changes in replies.items():
+            for paused in (False, True):
+                with self.subTest(name, already_paused=paused):
+                    if paused:
+                        i, _ = self.stalled()
+                    else:
+                        i = self.incident()
+                        self.attempt(i)
+                        # A first failure would normally requeue; findings on a satisfied-looking parent must not.
+                        i.store.update_item_state("app", status="running", consecutive_failures=0)
+                    act = self.recover if paused else self.poll
+                    act(i, lambda prompt, *_: completion_reply(prompt, notes="greeting() is missing", **changes))
+                    row = i.store.get_item("app")
+                    self.assertEqual((row.status, row.park_reason), ("paused_diagnosis", None))
+                    self.assertTrue(row.diagnosis_note.startswith(COMPLETION_NOTE))
+                    self.assertIn("greeting() is missing", row.diagnosis_note)
+                    # One verdict per item, spec and commit. The Steward now owns the findings.
+                    self.assertEqual(self.recover(i, self.no_review, at=T + 9_000), [])
+                    self.assertEqual([x.item for x in detect_steward_incidents(i.cfg, i.store, now=T + 9_000)], ["app"])
+        i.store.update_item_state("app", status="queued")
+        self.attempt(i, at=T + 10_000)
+        self.assertEqual(self.poll(i, self.no_review)["rejection_reason"], "stub_or_mock")
+        self.assertIn("greeting() is missing", i.store.latest_review_for_item("app")["notes"])
+
+    def test_changed_or_missing_facts_block_completion(self):
+        i, run_id = self.stalled()
+        sql = lambda text, *args: lambda: i.store._conn.execute(text, args)
+        stop = "Prohibit further incremental repair of this item until an approved amendment lands."
+        other_run = ("INSERT INTO runs (run_id,item,worktree_slug,round_number,arm_key,pid,pgid,status,started_at) "
+                     "VALUES ('other','app',?,3,'a',1,1,?,?)")
+        item = lambda name, change, *args: sql(f"UPDATE work_items SET {change} WHERE item='{name}'", *args)
+        split = "INSERT INTO retrospective_splits (parent,retro_id,spec_sha) VALUES (?,'r','s')"
+        blocked = {
+            "changed spec text": item("app", "spec_text=spec_text||' more'"),
+            "amended spec": lambda: i.store.attach_spec(validate_acceptance_spec(
+                _python_spec_text("app") + "\n# amended", approved_by="Doug")),
+            "unapproved spec": item("app", "spec_approved_by=NULL"),
+            "spec changed after the run began": item("app", "spec_changed_at=?", T + 101),
+            "newer score gap": lambda: i.store.record_score_gap(
+                app_item="app", compiler_item=i.repair, construct="c", why="w", repro="r", head_sha="h", now=T + 60),
+            "stale resolution": item(i.repair, "spec_sha256='amended'"),
+            "resolution after the run began": sql("UPDATE score_gap_resolutions SET created_at=?", T + 101),
+            "prerequisite reopened": item(i.repair, "status='queued'"),
+            "no landing receipt": sql("DELETE FROM landings"),
+            "receipt for another commit": sql("UPDATE landings SET landed_sha=?", "d" * 40),
+            "gate refused the landing": sql("UPDATE landings SET gate_exit_code=1"),
+            "landed after the run began": sql("UPDATE landings SET created_at=?", T + 101),
+            "landing hold": item("app", "hold_landing=1"),
+            "recovery stop": lambda: i.store.record_proxy_decision(
+                item="app", run_id=run_id, source_role="chair", question="q", decision_made=stop, why="w", undo_how="u"),
+            "owner question": lambda: i.store.add_inbox_event(
+                category="needs_you", item="app", summary="Owner question", detail="d"),
+            "another active run": sql(other_run, "app-2", "running", T + 50),
+            "newer run": sql(other_run, "app", "stopped", T + 150),
+            "design run": sql("UPDATE runs SET stage='design' WHERE run_id=?", run_id),
+            "split parent": sql(split, "app"),
+            "split slice": lambda: (
+                sql(split, i.repair)(),
+                sql("INSERT INTO retrospective_slices VALUES ('app',?,1,'s','[]')", i.repair)()),
+        }
+        self.assertIsNotNone(gap_completion_evidence(i.store, i.cfg, run_id))
+        for name, change in blocked.items():
+            with self.subTest(name), i.store.review_application(), i.store.provisional_writes() as discard:
+                change()
+                self.assertIsNone(gap_completion_evidence(i.store, i.cfg, run_id))
+                self.assertIsNone(paused_gap_completion(i.store, i.cfg, "app"))
+                discard()
+        exit_file = i.cfg.effective_runs_dir / run_id / "exit.json"
+        for name, change, undo in (
+            ("failed worker", lambda: exit_file.write_text('{"exit_code": 1}'),
+             lambda: exit_file.write_text('{"exit_code": 0}')),
+            ("dirty worktree", lambda: (i.wt / "left.py").write_text(""), lambda: (i.wt / "left.py").unlink()),
+            ("moved worktree", lambda: git(i.wt, "commit", "--allow-empty", "-m", "later"),
+             lambda: git(i.wt, "reset", "--hard", i.landed_sha)),
+            ("commit not on master", lambda: git(i.repo, "update-ref", "refs/remotes/origin/master", i.base),
+             lambda: git(i.repo, "update-ref", "refs/remotes/origin/master", i.landed_sha)),
+        ):
+            with self.subTest(name):
+                change()
+                self.assertIsNone(gap_completion_evidence(i.store, i.cfg, run_id))
+                undo()
+        self.assertIsNotNone(paused_gap_completion(i.store, i.cfg, "app"))
+
+    def test_facts_that_change_during_the_review_discard_its_verdict(self):
+        def hold_then_approve(i):
+            def review(prompt, *_):
+                i.store._conn.execute("UPDATE work_items SET hold_landing=1 WHERE item='app'")
+                i.store._conn.commit()
+                return completion_reply(prompt)
+            return review
+
+        i = self.incident()
+        self.attempt(i)
+        self.assertEqual(self.poll(i, hold_then_approve(i))["state"], "paused_diagnosis")
+        self.assertEqual(i.store.list_reviews(item="app"), [])
+        i, _ = self.stalled()
+        before = i.store.get_item("app")
+        (outcome,) = self.recover(i, hold_then_approve(i))
+        self.assertIn("changed during review", outcome["reviewer_error"])
+        self.assertEqual(replace(i.store.get_item("app"), hold_landing=False), before)
+
+    def test_paused_parent_at_its_round_cap_is_reviewed_once_without_a_worker_and_only_then_can_expire(self):
+        for ending, flagged in (("approve", True), ("approve", False), ("reject", True), ("lost eligibility", True)):
+            with self.subTest(ending, steward_flagged=flagged):
+                i, run_id = self.stalled(flagged=flagged, capped=True)
+                i.store.add_inbox_event(category="factory_plumbing", item="app", summary="Unrelated alert", detail="d")
+                calls = []
+
+                def review(prompt, *_):
+                    calls.append(prompt)
+                    if len(calls) == 1:
+                        raise RuntimeError("reviewer outage")
+                    return completion_reply(prompt, verdict=ending)
+
+                def tick(at):
+                    i.disp.tick(quotas=QUOTAS, host_overloaded=False, base_sha=i.landed_sha, reviewer_fn=review, now=at)
+                    return i.store.get_item("app"), [e["summary"] for e in i.store.list_open_needs_you()], len(calls)
+
+                before = i.store.get_item("app")
+                self.assertEqual(before.round_count, before.max_rounds)
+                self.assertGreater(T + 1_200 - before.updated_at, 900)
+                # The outage, then a tick too soon to retry it: neither parks the parent nor alerts the owner.
+                self.assertEqual([tick(T + 1_200), tick(T + 1_210)], [(before, [], 1)] * 2)
+                self.assertEqual(detect_steward_incidents(i.cfg, i.store, now=T + 9_000), [])
+                if ending == "lost eligibility":
+                    i.store._conn.execute("UPDATE work_items SET hold_landing=1 WHERE item='app'")
+                    i.store._conn.commit()
+                else:
+                    row, *rest = tick(T + 1_600)
+                    self.assertEqual(rest, [[], 2])
+                    self.assertEqual(row.status, "landed" if ending == "approve" else "paused_diagnosis")
+                row, alerts, count = tick(T + 2_600)
+                self.assertEqual((count, len(i.store.list_runs(item="app"))), (1 if "lost" in ending else 2, 2))
+                if ending == "approve":
+                    self.assert_completed(i, run_id)
+                    self.assertEqual([e["summary"] for e in i.store._conn.execute(
+                        "SELECT summary FROM inbox_events WHERE category='factory_plumbing' AND resolved=0")],
+                        ["Unrelated alert"])
+                else:
+                    self.assertEqual((row.status, len(alerts)), ("parked", 1))
+                    self.assertIn("Attempt limit reached", alerts[0])
+
+    def test_a_plan_gone_stale_after_the_run_is_advice_and_only_the_cold_reviewer_decides(self):
+        for verdict in ("approve", "reject"):
+            with self.subTest(verdict):
+                i, run_id = self.stalled(flagged=False)
+                self.plan(i, run_id)
+                self.flag(i)  # rewrites diagnosis_note, which the plan's context pins
+                with self.assertRaises(ValueError):
+                    development_plans.review_context(i.store, i.cfg, run_id)
+                prompts = []
+                self.recover(i, lambda prompt, *_: prompts.append(prompt) or completion_reply(prompt, verdict=verdict))
+                self.assertEqual(self.recover(i, self.no_review, at=T + 9_000), [])
+                (prompt,) = prompts
+                self.assertRegex(prompt, r"PLAN NOT CURRENT \(advisory only[^\n]*\nPlan: .*reuse greeting\(\)")
+                (review,) = [r for r in i.store.list_reviews(item="app") if r["stage"] == COMPLETION_STAGE]
+                self.assertEqual((review["reviewer_pool"], review["verdict"]), ("injected", verdict))
+        # A patch is still refused by the unchanged plan gate before any cold review.
+        i = self.incident()
+        self.plan(i, self.attempt(i, edit=True))
+        i.store.update_item_state("app", status="running", diagnosis_note="[Steward] changed")
+        self.assertEqual(self.poll(i, self.no_review)["rejection_reason"], "unverified_claim")
+        self.assertEqual(i.store.latest_review_for_item("app")["reviewer_model"], "development-plan-gate")
+
+    def test_only_the_gate_or_stewards_own_plumbing_pause_is_released(self):
+        i, run_id = self.stalled()
+        state = lambda **kw: lambda: i.store.update_item_state("app", status="paused_diagnosis", **kw)
+        holds = {
+            "Duty Officer hold": state(diagnosis_note="[Duty Officer] holding"),
+            "other park reason": state(park_reason="Owner hold"),
+            "plumbing park from another failure": state(park_reason="[Factory Plumbing] something else"),
+            "not paused for diagnosis": lambda: i.store.update_item_state("app", status="parked"),
+            "a review other than the gate's": lambda: i.store.record_review(
+                run_id=run_id, item="app", reviewer_pool="codex", reviewer_model="m", spec_sha256="s",
+                diff_sha256="d", verdict="reject", rejection_reason="bug", notes="n", duration_sec=1),
+        }
+        for name, hold in holds.items():
+            with self.subTest(name), i.store.review_application(), i.store.provisional_writes() as discard:
+                hold()
+                self.assertIsNone(paused_gap_completion(i.store, i.cfg, "app"))
+                discard()
+        i.disp.set_global_hold(True)
+        self.assertEqual(self.recover(i, self.no_review), [])
+
+    def test_background_review_survives_an_interrupted_process(self):
+        i, run_id = self.stalled(capped=True)
+        script, started, release = (i.root / name for name in ("reviewer.py", "started", "release"))
+        script.write_text(
+            "import os, re, sys, time\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {str(Path(score_gaps.__file__).parents[1])!r})\n"
+            "from factory.tests.superseded_gap_recovery_test import completion_reply\n"
+            f"started, release = Path({str(started)!r}), Path({str(release)!r})\n"
+            "with started.open('a') as log:\n    print(os.getpid(), os.getppid(), file=log)\n"
+            "while started.exists() and not release.exists():\n    time.sleep(0.02)\n"
+            "print(completion_reply(Path(sys.argv[1]).read_text()))\n")
+        config = i.root / "config.json"
+        command = [sys.executable, "-B", str(script), "{prompt_path}"]
+        config.write_text(json.dumps({
+            "state_db_path": str(i.cfg.state_db_path), "repo_root": str(i.repo),
+            "worktrees_root": str(i.cfg.worktrees_root), "runs_dir": str(i.cfg.runs_dir),
+            "score_gaps_dir": str(i.cfg.score_gaps_dir), "cargo_offload_dir": str(i.cfg.cargo_offload_dir),
+            "pools": {pool: {} for pool in QUOTAS}, "reviewer_commands": {pool: command for pool in QUOTAS}}))
+        i.store.set_flag("live_pool_quotas", json.dumps(
+            {pool: {"pool_id": pool, "remaining_pct": 90, "hours_until_reset": 4} for pool in QUOTAS}))
+        lock = i.cfg.effective_runs_dir / run_id / "review.lock"
+
+        def launch(at):
+            return recover_paused_completions(i.disp, quotas=QUOTAS, background_reviews=True, config_path=config, now=at)
+
+        def wait(done):
+            deadline = time.monotonic() + 20
+            while not done():
+                if time.monotonic() > deadline:
+                    self.fail((lock.with_name("review-session.log")).read_text())
+                time.sleep(0.02)
+
+        self.addCleanup(release.touch)
+        before = i.store.get_item("app")
+        self.assertEqual(launch(T + 300)[0]["completion_review"], "started")
+        wait(lambda: started.exists() and started.read_text().endswith("\n"))
+        self.assertEqual(launch(T + 9_000), [])  # the running review keeps its claim
+        run_steward_sweep(i.disp, quotas=QUOTAS, now=T + 9_000)  # and holds off the round cap
+        self.assertEqual(i.store.get_item("app"), before)
+        for pid in reversed(started.read_text().split()):
+            os.kill(int(pid), signal.SIGKILL)
+        wait(lambda: not file_claim_held(lock))
+        self.assertEqual(i.store.get_item("app"), before)
+        self.assertEqual(launch(T + 310), [])  # a restarted Factory waits for the recorded retry time
+        release.touch()
+        self.assertEqual(launch(T + 700)[0]["completion_review"], "started")
+        wait(lambda: i.store.get_item("app").status == "landed")
+        wait(lambda: not file_claim_held(lock))
+        self.assert_completed(i, run_id)
+        self.assertEqual(launch(T + 9_000), [])
 
 
 if __name__ == "__main__":

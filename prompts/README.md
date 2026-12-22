@@ -23,6 +23,7 @@ Workers, Stewards, and Facilitators can challenge a derived obligation with evid
 | [`gap_repair_draft.md`](gap_repair_draft.md) | Gap repair draft | `factory/gap_recovery.py` | Exact repair spec and quoted approved authority |
 | [`gap_repair_proxy.md`](gap_repair_proxy.md) | Gap repair proxy | `factory/gap_recovery.py` | Explicit delegated authorization bound to exact hashes |
 | [`gap_repair_review.md`](gap_repair_review.md) | Gap repair review | `factory/gap_recovery.py` | Independent verdict bound to exact hashes |
+| [`gap_completion_review.md`](gap_completion_review.md) | Independent full-spec check of a parent its landed gap repair left nothing to change | `factory/reviewer.py` (`_review_gap_completion`) | Strict JSON (`verdict`, `full_spec_verified`, evidence for every criterion) |
 
 | [development_plan.md](development_plan.md) | Read-only development planner | factory/development_plans.py | Bounded steps, dependencies, acceptance checks and remaining estimates |
 | [development_plan_review.md](development_plan_review.md) | Independent approach review | factory/development_plans.py | Verdict bound to exact plan, spec and captured revision |

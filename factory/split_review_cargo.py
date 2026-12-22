@@ -459,6 +459,21 @@ def _remote_output(offload_dir: Path, receipt: CargoReceipt, parse):
     return None
 
 
+def receipt_output(config: FactoryConfig, receipt: CargoReceipt, parse, logs: Path | None = None):
+    """Parse the job's log wherever it was kept, or return None when no copy is readable."""
+    output = _local_output(logs, Path(f"{receipt.job}.log"), parse) if logs is not None else None
+    if output is not None:
+        return output
+    offload_dir = cargo_offload_dir(config)
+    if receipt.host not in (None, "codex", "local"):
+        return _remote_output(offload_dir, receipt, parse)
+    relative = Path(receipt.path.parent.parent.name, receipt.job, "evidence.log")
+    output = _local_output(offload_dir / "jobs", relative, parse)
+    if output is None and config.cargo_log_archive_dir:
+        output = _local_output(config.cargo_log_archive_dir, relative, parse)
+    return output
+
+
 def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path | None, *, suites=False) -> dict:
     result = {"job": receipt.job, "head": head, "args": list(receipt.args),
               "exit_code": receipt.exit_code, "source_fingerprint": receipt.fingerprint}
@@ -472,17 +487,7 @@ def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path 
             names = _parse_results(stream)
             return {"tests": names} if names else None
 
-        relative = Path(receipt.path.parent.parent.name, receipt.job)
-        output = _local_output(logs, Path(f"{receipt.job}.log"), parse) if logs is not None else None
-        offload_dir = cargo_offload_dir(config)
-        if output is None:
-            if receipt.host in (None, "codex", "local"):
-                relative /= "evidence.log"
-                output = _local_output(offload_dir / "jobs", relative, parse)
-                if output is None and config.cargo_log_archive_dir:
-                    output = _local_output(config.cargo_log_archive_dir, relative, parse)
-            else:
-                output = _remote_output(offload_dir, receipt, parse)
+        output = receipt_output(config, receipt, parse, logs)
         if output is not None:
             result.update(output)
     return result

@@ -249,7 +249,7 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
     def test_all_extracted_prompt_templates_render_cleanly(self) -> None:
         from factory.prompts import list_prompt_files, render_prompt
         files = list_prompt_files()
-        self.assertEqual(len(files), 17)
+        self.assertEqual(len(files), 18)
         sample_vars = {
             "scope_context": "{}",
             "recent_retros_text": "(none)",
@@ -327,6 +327,9 @@ class PlanRegistryAndR2BackupTests(unittest.TestCase):
             "trigger_reason": "periodic_90m_audit",
             "base_sha": "deadbeef",
             "recurrence_rule_text": "Recurrence rule generated from validator.",
+            "item": "R5-90.01", "head_sha": "e" * 40, "binding_rulings": "", "gap_block": "gap",
+            "prerequisites": "repair", "worker_report": "nothing left to change", "test_logs": "(none)",
+            "receipt": "f" * 64,
         }
         for p in files:
             rendered = render_prompt(p.stem, **sample_vars)

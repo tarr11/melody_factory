@@ -28,6 +28,7 @@ from .cargo_placement import find_local_cargo_bypass
 from .config import FactoryConfig
 from .prompts import render_prompt
 from .reviewer import _invoke_one_cli_reviewer
+from .score_gaps import COMPLETION_NOTE, paused_gap_completion
 from .state import FactoryStore, WorkItemRow
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
@@ -349,8 +350,10 @@ def detect_steward_incidents(
             latest_runs = store.list_runs_for_item(row.item, limit=1)
             last_rid = str(latest_runs[0]["run_id"]) if latest_runs else None
             if (last_rid and last_rid in already_diagnosed_paused_runs
-                    and not (row.diagnosis_note or "").startswith("[Duty Officer]")):
+                    and not (row.diagnosis_note or "").startswith(("[Duty Officer]", COMPLETION_NOTE))):
                 continue
+            if paused_gap_completion(store, config, row.item) is not None:
+                continue  # An independent completion review is due and will decide this pause.
             incidents.append(
                 StewardIncident(
                     kind="paused_diagnosis",
@@ -828,7 +831,9 @@ def run_steward_sweep(
         if (pending.status == "paused_diagnosis" and not pending.on_milestone
                 and pending.round_count >= pending.max_rounds
                 and checkpoint_now - pending.updated_at >= PROGRESS_CHECKPOINT_SECONDS
-                and store.recovery_stop(pending.item) is None):
+                and store.recovery_stop(pending.item) is None
+                # A due, running or retrying completion review decides this pause; its rejection restarts the deadline.
+                and paused_gap_completion(store, cfg, pending.item) is None):
             store.expire_progress_checkpoint(pending, now=checkpoint_now)
 
     if steward_fn is None and not cfg.reviewer_commands:
