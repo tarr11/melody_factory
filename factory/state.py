@@ -232,6 +232,20 @@ CREATE TABLE IF NOT EXISTS runs (
     ended_at REAL
 );
 
+-- runs.base_sha is the comparison base for all downstream accounting. Preserve
+-- the assignment and the exact review input separately, including across restarts.
+CREATE TABLE IF NOT EXISTS review_handoffs (
+    run_id TEXT PRIMARY KEY,
+    dispatch_base_sha TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    branch_ref TEXT NOT NULL,
+    spec_identity TEXT NOT NULL,
+    diff_sha256 TEXT NOT NULL,
+    source_review_id INTEGER,
+    landing_spec_identity TEXT
+);
+
 CREATE TABLE IF NOT EXISTS phase_spans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -1896,6 +1910,25 @@ class FactoryStore:
                  output_tokens, est_cost_usd, cost_reliable, ts, run_id),
             )
 
+    def review_handoff(self, run_id: str) -> sqlite3.Row | None:
+        return self._conn.execute("SELECT * FROM review_handoffs WHERE run_id=?", (run_id,)).fetchone()
+
+    def bind_review_range_tx(
+        self, run_id: str, *, dispatch_base_sha: str, base_sha: str, head_sha: str,
+        branch_ref: str, spec_identity: str, diff_sha256: str, source_review_id: int | None = None,
+    ) -> None:
+        """Bind once, in the transaction pinning the worker exit or restoring a failed run."""
+        updated = self._conn.execute(
+            """UPDATE runs SET base_sha=? WHERE run_id=? AND status='running' AND base_sha=? AND head_sha=?""",
+            (base_sha, run_id, dispatch_base_sha, head_sha))
+        if not updated.rowcount:
+            raise ValueError("review handoff lost ownership of the worker exit")
+        self._conn.execute(
+            """INSERT INTO review_handoffs
+               (run_id,dispatch_base_sha,base_sha,head_sha,branch_ref,spec_identity,diff_sha256,source_review_id)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (run_id, dispatch_base_sha, base_sha, head_sha, branch_ref, spec_identity, diff_sha256, source_review_id))
+
     def get_run(self, run_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
             "SELECT * FROM runs WHERE run_id = ?",
@@ -2152,6 +2185,7 @@ class FactoryStore:
     def check_landing_review(self, item: WorkItemRow) -> LandingReviewCheck:
         """Classify only the winning run's last row. Never search past a refusal."""
         from .chair import chair_spec_identity
+        from .reviewer import sealed_review_spec_identity
 
         row = self._conn.execute("""
             WITH winner AS (
@@ -2174,6 +2208,7 @@ class FactoryStore:
         missing = tuple(k for k in pins if row[k] is None)
         mismatched = [k for k, value in pins.items() if row[k] is not None and row[k] != value]
         stage = "design_review" if row["run_stage"] == "design" else "diff_review"
+        handoff = self.review_handoff(row["winner_id"])
         reason = ""
         if row["item"] != item.item or row["stage"] != stage:
             reason = "final review item or stage mismatch"
@@ -2185,6 +2220,13 @@ class FactoryStore:
             reason = "winning run missing base_sha"
         elif mismatched:
             reason = "final review mismatch " + ", ".join(mismatched)
+        elif handoff and (
+            (handoff["base_sha"], handoff["head_sha"], handoff["branch_ref"], handoff["diff_sha256"])
+            != (row["base_sha"], item.head_sha, item.branch_ref, row["diff_sha256"])
+            or (handoff["landing_spec_identity"] or handoff["spec_identity"]) != sealed_review_spec_identity(item)
+            or missing
+        ):
+            reason = "final review does not match the pinned handoff"
         else:
             chair = self._conn.execute(
                 """SELECT id, final_verdict FROM chair_rulings WHERE item=? AND stage=? AND spec_sha256=?

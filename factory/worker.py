@@ -42,6 +42,7 @@ from .reviewer import (
     ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256, review_waits_for_capacity,
     sealed_review_spec_identity,
 )
+from .review_range import verified_review_base
 from .score_gaps import COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
@@ -710,6 +711,8 @@ class ReviewClaim:
     gap_completion: bool = False  # Re-review of a paused parent, whose run has already ended.
     source_review_id: int | None = None  # Re-review of an unbound approval on a successful run.
     source_diff_sha256: str | None = None
+    diff_sha256: str | None = None
+    dispatch_base_sha: str | None = None
 
     @property
     def review_stage(self) -> str:
@@ -851,12 +854,40 @@ def _review_is_stale(dispatcher, claim: ReviewClaim, *, now=None) -> str | None:
     if retired is not None:
         return retired
     row = store.get_item(claim.item)
+    handoff = store.review_handoff(claim.run_id)
     if (row is None or sealed_review_spec_identity(row) != claim.spec_identity
+            or not handoff or any(handoff[key] != getattr(claim, key) for key in (
+                "base_sha", "head_sha", "branch_ref", "spec_identity", "diff_sha256", "dispatch_base_sha"))
             or (run["item"], run["worktree_slug"], run["stage"], run["round_number"],
                 run["base_sha"], run["head_sha"]) != (claim.item, claim.slug, claim.stage,
                 claim.round_number, claim.base_sha, claim.head_sha)):
         return _pause_changed_candidate(store, run, "sealed spec or run revisions changed", now=now)
+    if handoff["source_review_id"]:
+        from .reviewed_handoffs import admission_allowed
+        if store.recovery_stop(row.item) or not admission_allowed(store, row.item, landing=False):
+            return _pause_changed_candidate(store, run, "recovery authorization changed", now=now)
     return None
+
+
+def _pause_unverified_range(store, run, head_sha, error, *, now):
+    """Keep the candidate for reconciliation without counting an engineering failure."""
+    item, run_id = run["item"], run["run_id"]
+    note = f"Reconcile worker ancestry before review: {error}"
+    with store.review_application():
+        current, row = store.get_run(run_id), store.get_item(item)
+        if current != run or current["status"] != "running":
+            return row.status
+        store.finish_run_record(run_id, status="reviewer_error", exit_code=-2, head_sha=head_sha,
+                                failure_class="review_ancestry_unverified", now=now)
+        store.release_worktree_lock(run["worktree_slug"], run_id=run_id)
+        store.add_inbox_event(category="factory_plumbing", item=item, summary=note,
+                              detail=f"run={run_id} base={run['base_sha']} head={head_sha}", now=now)
+        if (row.status in {"running", "reviewing"} and row.round_count == run["round_number"]
+                and row.pipeline_stage == run["stage"] and not any(r["item"] == item for r in store.list_active_runs())):
+            store.update_item_state(item, status="paused_diagnosis", round_count=max(0, row.round_count - 1),
+                                    park_reason=row.park_reason or f"[Factory Plumbing] {note}",
+                                    diagnosis_note=note, now=now)
+        return store.get_item(item).status
 
 
 def poll_and_advance_runs(
@@ -1013,12 +1044,6 @@ def poll_and_advance_runs(
                 else 0.0
             )
 
-        score_loc, rust_loc = (
-            compute_diff_loc_deltas(wt_path, base_sha, head_sha)
-            if (base_sha and head_sha and (wt_path / ".git").exists())
-            else (0, 0)
-        )
-
         # A CLI that could not sign in did none of the item's work. A zero exit counts only without a commit.
         sign_in_error = None
         if not run.get("head_sha") and pool_id and exit_code != 42 and (exit_code != 0 or head_sha == base_sha):
@@ -1032,6 +1057,16 @@ def poll_and_advance_runs(
         if not run.get("head_sha") and pool_id and exit_code == 0:
             resolve_sign_in_notice(cfg, pool_id, started_at=started_at)
 
+        if exit_code == 0 and (not base_sha or not head_sha):
+            state = _pause_unverified_range(store, run, head_sha, "missing base or head", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state})
+            continue
+        if exit_code != 0:
+            score_loc, rust_loc = (
+                compute_diff_loc_deltas(wt_path, base_sha, head_sha)
+                if (base_sha and head_sha and (wt_path / ".git").exists())
+                else (0, 0)
+            )
         if exit_code == 42:
             new_state = dispatcher.complete_run(
                 run_id,
@@ -1053,7 +1088,7 @@ def poll_and_advance_runs(
             outcomes.append({"run_id": run_id, "item": item_id, "state": new_state})
             continue
 
-        if exit_code != 0 or not head_sha or not base_sha:
+        if exit_code != 0:
             from .bandit import parse_429_cooldown_seconds
 
             probe_q = f"{w_res_txt}\n{w_log_txt}"
@@ -1070,7 +1105,7 @@ def poll_and_advance_runs(
                 continue
             new_state = dispatcher.complete_run(
                 run_id,
-                exit_code=exit_code if exit_code != 0 else 1,
+                exit_code=exit_code,
                 failure_signature=f"worker_exit:{exit_code}",
                 quota_delta_pct=quota_delta,
                 wall_minutes=wall_minutes,
@@ -1089,15 +1124,45 @@ def poll_and_advance_runs(
 
         row = store.get_item(item_id)
         assert row is not None
-        store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
-            input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,
-            cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
-            est_cost_usd=w_usage.est_cost_usd, cost_reliable=w_usage.cost_reliable, now=now)
+        seal = sealed_review_spec_identity(row)
+        dispatch_base = base_sha
+        handoff = store.review_handoff(run_id)
+        if not handoff:
+            try:
+                base_sha = verified_review_base(store, cfg.repo_root, wt_path, item_id, dispatch_base, head_sha)
+                if run["head_sha"] and base_sha != dispatch_base:
+                    raise ValueError("cannot narrow a previously pinned review")
+                diff_sha = review_diff_sha256(wt_path, base_sha, head_sha)
+                if not diff_sha:
+                    raise ValueError("candidate diff unavailable")
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                state = _pause_unverified_range(store, run, head_sha, exc, now=now)
+                outcomes.append({"run_id": run_id, "item": item_id, "state": state})
+                continue
+            with store.review_application():
+                current = store.get_run(run_id)
+                if current != run or store.get_item(item_id) != row:
+                    continue
+                store.record_review_handoff(run_id, head_sha=head_sha, quota_delta_pct=quota_delta,
+                    input_tokens=w_usage.uncached_input_tokens, cached_tokens=w_usage.cached_tokens,
+                    cache_write_tokens=w_usage.cache_write_tokens, output_tokens=w_usage.output_tokens,
+                    est_cost_usd=w_usage.est_cost_usd, cost_reliable=w_usage.cost_reliable, now=now)
+                store.bind_review_range_tx(run_id, dispatch_base_sha=dispatch_base, base_sha=base_sha,
+                    head_sha=head_sha, branch_ref=branch_ref, spec_identity=seal, diff_sha256=diff_sha)
+        else:
+            # Never resolve another comparison base from a later master on review retry.
+            dispatch_base = handoff["dispatch_base_sha"]
+            diff_sha = review_diff_sha256(wt_path, base_sha, head_sha)
+        score_loc, rust_loc = compute_diff_loc_deltas(wt_path, base_sha, head_sha)
         claim = ReviewClaim(run_id, item_id, slug, str(run["stage"]), int(run["round_number"]),
-                            sealed_review_spec_identity(row), base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc)
+                            seal, base_sha, head_sha, branch_ref, wall_minutes, score_loc, rust_loc,
+                            diff_sha256=diff_sha, dispatch_base_sha=dispatch_base)
+        state = _review_is_stale(dispatcher, claim, now=now)
+        if state is not None:
+            outcomes.append({"run_id": run_id, "item": item_id, "state": state})
+            continue
         # A successful exit does not make a restored, already-rejected patch a new candidate.
-        state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage,
-                                                review_diff_sha256(wt_path, base_sha, head_sha), now=now)
+        state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage, diff_sha, now=now)
         if state is not None:
             outcomes.append({"run_id": run_id, "item": item_id, "state": state})
             continue
@@ -1210,7 +1275,10 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             stage = COMPLETION_STAGE if rev_opt.completion else claim.review_stage
             exact_patch = (final_review.get("review_base_sha"), final_review.get("review_head_sha"),
                            final_review.get("stage")) == (base_sha, head_sha, stage)
-            if actual != expected or not (exact_patch or mechanical_rejection):
+            dirty_gate = mechanical_rejection and rev_opt.reviewer_model == "clean-worktree-gate"
+            if (actual != expected or not (exact_patch or mechanical_rejection)
+                    or (not dirty_gate and rev_opt.diff_sha256 != claim.diff_sha256)
+                    or review_diff_sha256(wt_path, base_sha, head_sha) != claim.diff_sha256):
                 state = _pause_changed_candidate(store, run, "verdict does not match the claimed patch", now=now)
                 return {"run_id": run_id, "item": item_id, "state": state}
             if final_chair:
@@ -1227,10 +1295,9 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             branch = subprocess.run(["git", "-C", str(wt_path), "symbolic-ref", "-q", "HEAD"],
                                     capture_output=True, text=True, check=False)
             observed_branch = branch.stdout.strip() if branch.returncode == 0 else f"refs/heads/factory/{slug}"
-            expected_dirty = mechanical_rejection and rev_opt.reviewer_model == "clean-worktree-gate"
             observed_dirty_matches = (
                 hashlib.sha256(status.stdout.encode()).hexdigest() == rev_opt.diff_sha256
-                if expected_dirty else not status.stdout.strip()
+                if dirty_gate else not status.stdout.strip()
             )
             if status.returncode or not observed_dirty_matches or observed_branch != branch_ref:
                 state = _pause_changed_candidate(store, run,
@@ -1243,6 +1310,9 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
         # Parts and cost are visible during review. Verdict and Chair guidance
         # become authoritative only after the claim has been revalidated.
         approval = rev_opt is not None and rev_opt.approved and not rev_opt.plumbing_failure
+        if approval and _active_chair_hold(store, row, claim.review_stage):
+            state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage, claim.diff_sha256, now=now)
+            return {"run_id": run_id, "item": item_id, "state": state}
         with store.provisional_writes() as discard:
             if final_chair:
                 store.record_chair_ruling(**final_chair)
@@ -1439,6 +1509,10 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             design_approved_by=design_approver,
             now=now,
         )
+        if new_state == "ready_to_land" and claim.stage == "design":
+            # Design approval itself attaches the reviewed document to the sealed item.
+            store._conn.execute("UPDATE review_handoffs SET landing_spec_identity=? WHERE run_id=?",
+                                (sealed_review_spec_identity(store.get_item(item_id)), run_id))
         return {"run_id": run_id, "item": item_id, "state": new_state, "review_verdict": "approve"}
 
 
@@ -1885,8 +1959,11 @@ def build_real_merge_and_gate_fn(
             # Preserve the start-on-predecessor ancestry fence. If master already
             # contains part of this patch, a narrower delta needs its own review.
             git = ["git", "-C", str(src_git_dir)]
-            shared = subprocess.run(git + ["merge-base", base_sha, row.head_sha], capture_output=True, text=True)
-            if shared.returncode or (diff_base != shared.stdout.strip() and (
+            shared = subprocess.run(git + ["merge-base", "--all", base_sha, row.head_sha], capture_output=True, text=True)
+            handoff = store.review_handoff(review["run_id"])
+            rebased = handoff and handoff["dispatch_base_sha"] != diff_base
+            if shared.returncode or len(shared.stdout.splitlines()) != 1 or (diff_base != shared.stdout.strip() and (
+                rebased or
                 subprocess.run(git + ["merge-base", "--is-ancestor", shared.stdout.strip(), diff_base]).returncode
                 or subprocess.run(git + ["merge-base", "--is-ancestor", diff_base, row.head_sha]).returncode
             )):

@@ -833,6 +833,8 @@ class Dispatcher:
         restore_superseded_recoveries(self.store, self.config.repo_root, now=now)
         from .retrospective import restore_gap_superseded_pauses
         restore_gap_superseded_pauses(self.store, now=now)
+        from .review_range import restore_rebased_reviews
+        restore_rebased_reviews(self, now=now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,

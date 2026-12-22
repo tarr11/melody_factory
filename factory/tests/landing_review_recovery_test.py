@@ -12,12 +12,14 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.landing_recovery import recover_landing_reviews
+from factory.retrospective import run_retrospective_for_run
 from factory.reviewed_handoffs import decide, digest, reconcile, register
-from factory.reviewer import review_diff_sha256
+from factory.reviewer import review_completed_run, review_diff_sha256
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.chair_test import _spec_text
-from factory.tests.factory_live_test import _init_git_repo_with_origin
+from factory.tests.factory_live_test import _init_git_repo_with_origin, _rebased_worker
+from factory.tests.retrospective_test import _sample_retro_json
 from factory.tests.review_coverage_test import PATCH_RE
 from factory.worker import LandingReviewRefusal, build_real_merge_and_gate_fn
 
@@ -74,6 +76,76 @@ class LandingReviewRecoveryTests(unittest.TestCase):
     def gate(self, rc=0):
         return build_real_merge_and_gate_fn(self.cfg, self.store,
             gate_cmd=(sys.executable, "-B", str(self.script), str(self.log), str(rc)))
+
+    def rejected_rebase(self):
+        wt, base, upstream, head = _rebased_worker(self.cfg, self.store)
+        # Reproduce the old mechanical rejection, including its unbound review row.
+        old = review_completed_run(config=self.cfg, store=self.store, run_id="run",
+            item=self.store.get_item("target"), base_sha=base, head_sha=head,
+            worktree_path=wt, worker_pool="codex", reviewer_fn=self.fail)
+        self.assertEqual(old.rejection_reason, "language_violation")
+        with self.store._conn:
+            self.store._conn.execute("UPDATE reviews SET review_base_sha=NULL, review_head_sha=NULL")
+        self.disp.complete_run("run", exit_code=1, head_sha=head, failure_signature="review_reject:language_violation",
+                               input_tokens=123, changed_files_count=len(old.changed_paths))
+        diagnosis = json.loads(_sample_retro_json(pattern_key="stale_dispatch_base_after_worker_rebase",
+                                                  disposition="factory_or_harness_fix"))
+        diagnosis["root_cause_class"] = "factory_bug"
+
+        def promoted(*args, **kwargs):
+            with self.store._conn:
+                self.store._conn.execute(
+                    """INSERT INTO self_repairs(repair_id,retro_id,item,attempt,status,commit_sha,review_verdict,
+                       test_rc,created_at) VALUES ('repair','retro-run','target',1,'landed',?,'approve',0,1)""",
+                    ("b" * 40,))
+            return dict(status="landed", commit_sha="b" * 40)
+
+        run_retrospective_for_run(self.cfg, self.store, self.store.get_run("run"),
+            invoke=lambda *a, **kw: (json.dumps(diagnosis), "agy", "reviewer"), self_repair_fn=promoted)
+        return base, upstream, head, self.store.latest_review_for_item("target")
+
+    def test_promoted_repair_reopens_only_the_review_and_never_reuses_the_old_range(self):
+        base, upstream, head, source = self.rejected_rebase()
+        calls = []
+
+        def approve(prompt, row, diff):
+            calls.append(row.item)
+            self.assertIn("target.rs", diff)
+            self.assertIn("item registration", diff)
+            self.assertNotIn("release.md", diff)
+            return '{"verdict":"approve","notes":"Independent review of the entire candidate"}'
+
+        tick = self.disp.tick(quotas=self.quotas, reviewer_fn=approve, merge_and_gate_fn=self.fail)
+        self.assertEqual(tick.dispatched, ())
+        self.assertEqual(calls, ["target"])
+        fresh, original = self.store.list_reviews(item="target")
+        self.assertEqual(original, source)
+        self.assertEqual(self.store.review_handoff("run")["source_review_id"], source["id"])
+        self.assertEqual((fresh["review_base_sha"], fresh["review_head_sha"], fresh["diff_sha256"]),
+                         (upstream, head, review_diff_sha256(self.repo, upstream, head)))
+        run, = self.store.list_runs()
+        self.assertEqual((run["input_tokens"], run["changed_files_count"], run["status"]), (123, 2, "succeeded"))
+        row = self.store.get_item("target")
+        self.assertEqual((row.status, row.round_count, row.hold_landing), ("ready_to_land", 2, True))
+        self.store.set_item_hold_landing("target", False)
+        for key, value in (("review_base_sha", base), ("diff_sha256", original["diff_sha256"])):
+            with self.store._conn:
+                self.store._conn.execute(f"UPDATE reviews SET {key}=? WHERE id=?", (value, fresh["id"]))
+            self.assertFalse(self.disp.land_ready_batch(merge_and_gate_fn=self.fail).landed)
+            with self.store._conn:
+                self.store._conn.execute(f"UPDATE reviews SET {key}=? WHERE id=?", (fresh[key], fresh["id"]))
+        self.assertTrue(self.disp.land_ready_batch(merge_and_gate_fn=self.gate()).landed)
+
+    def test_repair_cannot_reopen_a_different_rejected_patch(self):
+        self.rejected_rebase()
+        with self.store._conn:
+            self.store._conn.execute("UPDATE reviews SET diff_sha256=?", ("f" * 64,))
+        tick = self.disp.tick(quotas=self.quotas, reviewer_fn=self.fail, merge_and_gate_fn=self.fail)
+        self.assertEqual(tick.dispatched, ())
+        row = self.store.get_item("target")
+        self.assertEqual((row.status, row.round_count), ("paused_diagnosis", 2))
+        self.assertEqual(self.store.get_run("run")["status"], "failed")
+        self.assertIsNone(self.store.review_handoff("run"))
 
     def test_migration_hold_release_and_fresh_design_review(self):
         source = self.candidate(held=True)

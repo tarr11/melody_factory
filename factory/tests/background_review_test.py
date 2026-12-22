@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from factory.config import load_config
+from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
 from factory.retrospective_split import COMPLETION_HOLD, execute_split_item
@@ -22,12 +22,72 @@ from factory.reviewer import (
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore, read_proc_start_ticks
 from factory.tests.chair_test import _init_repo, _spec_text
+from factory.tests.factory_live_test import _git, _init_git_repo_with_origin, _rebased_worker
 from factory.tests.review_coverage_test import RECEIPT_RE
 from factory.worker import poll_and_advance_runs
 from factory.tests.review_coverage_test import PATCH_RE
 
 
 class BackgroundReviewTest(unittest.TestCase):
+    def test_rebased_claim_survives_restart_and_refuses_dispatch_receipts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, _, _ = _init_git_repo_with_origin(root)
+            cfg = FactoryConfig.default_for_root(root, repo_root=repo)
+            with closing(FactoryStore(cfg.state_db_path)) as store:
+                wt, base, upstream, head = _rebased_worker(cfg, store)
+                old_diff = subprocess.check_output(["git", "-C", str(wt), "diff", "--no-renames", base, head])
+                old_digest = hashlib.sha256(old_diff).hexdigest()
+                old_token = _coverage_receipt(("run", "target", "diff_review",
+                    sealed_review_spec_identity(store.get_item("target")), base, head, old_digest),
+                    "patch", old_diff.decode())
+                with patch("factory.worker._launch_review", return_value=False) as launch:
+                    poll_and_advance_runs(Dispatcher(cfg, store), background_reviews=True)
+                claim = launch.call_args.args[1]
+                self.assertEqual((claim.dispatch_base_sha, claim.base_sha, claim.head_sha), (base, upstream, head))
+                self.assertEqual((claim.score_loc, claim.rust_loc), (1, 1))
+                self.assertNotEqual(claim.diff_sha256, old_digest)
+            script = root / "review.py"
+            script.write_text(
+                "import json, sys\nfrom pathlib import Path\n"
+                "prompt = Path(sys.argv[1]).read_text()\n"
+                f"assert {upstream!r} in prompt and 'release.md' not in prompt\n"
+                f"print(json.dumps(dict(verdict='approve', notes='Checked', reviewed_patch={old_token!r}, "
+                f"reviewed_part={old_token!r})))\n")
+            config = root / "config.json"
+            config.write_text(json.dumps(dict(state_db_path=str(cfg.state_db_path), repo_root=str(repo),
+                worktrees_root=str(cfg.worktrees_root), runs_dir=str(cfg.effective_runs_dir),
+                pools={"codex": {}, "agy": {}}, reviewer_commands={"agy": [sys.executable, str(script), "{prompt_path}"]})))
+            with closing(FactoryStore(cfg.state_db_path)) as store:
+                disp = Dispatcher(load_config(config), store)
+                children = []
+                popen = subprocess.Popen
+
+                def launch_child(*args, **kwargs):
+                    process = popen(*args, **kwargs)
+                    if kwargs.get("start_new_session"):
+                        children.append(process)
+                    return process
+
+                with patch("factory.worker.subprocess.Popen", side_effect=launch_child):
+                    result = poll_and_advance_runs(disp, background_reviews=True, config_path=config)
+                self.assertEqual(result[0]["state"], "reviewing")
+                log = cfg.effective_runs_dir / "run" / "review-session.log"
+                child, = children
+                self.assertEqual(child.wait(timeout=10), 0, log.read_text())
+                self.assertIn('"reviewer_error"', log.read_text())
+                self.assertIsNone(store.get_item("target").review_verdict)
+                self.assertIsNone(store.landing_review(store.get_item("target")))
+                review = store.list_reviews(item="target")[0]
+                self.assertEqual((review["verdict"], review["review_base_sha"], review["diff_sha256"]),
+                                 ("reject", upstream, claim.diff_sha256))
+                # A different branch at the same head cannot inherit the claim.
+                _git(wt, "checkout", "-b", "different")
+                with patch("factory.worker._launch_review") as retry:
+                    poll_and_advance_runs(disp, background_reviews=True)
+                    retry.assert_not_called()
+                self.assertEqual(store.get_run("run")["failure_class"], "review_candidate_changed")
+
     def _wait_for(self, predicate, log: Path) -> None:
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -188,7 +248,7 @@ class BackgroundReviewTest(unittest.TestCase):
                     store.close()
 
     def test_final_approval_cannot_cross_a_spec_or_revision_change(self):
-        for changed in ("spec", "base", "candidate", "run"):
+        for changed in ("spec", "base", "candidate", "run", "spec_identity", "diff_sha256"):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 repo, base, head = _init_repo(root)
@@ -213,6 +273,10 @@ class BackgroundReviewTest(unittest.TestCase):
                             revised = _spec_text().replace("Interface v0", "Interface v1")
                             self.assertNotEqual(revised, _spec_text())
                             store.attach_spec(validate_acceptance_spec(revised, approved_by="Doug"))
+                        elif changed in ("spec_identity", "diff_sha256"):
+                            with store._conn:
+                                store._conn.execute(f"UPDATE review_handoffs SET {changed}=? WHERE run_id='run'",
+                                                    ("f" * 64,))
                         elif changed == "base":
                             with store._conn:
                                 store._conn.execute("UPDATE runs SET base_sha=? WHERE run_id='run'", (head,))

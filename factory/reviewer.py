@@ -1838,6 +1838,12 @@ def review_completed_run(
     changed_paths = tuple(p.strip() for p in names_proc.stdout.splitlines() if p.strip())
     unified_diff = _review_unified_diff(worktree_path, base_sha, head_sha)
     diff_sha256 = hashlib.sha256(unified_diff.encode("utf-8")).hexdigest()
+    handoff = store.review_handoff(run_id)
+    if handoff and (
+        (handoff["base_sha"], handoff["head_sha"], handoff["spec_identity"], handoff["diff_sha256"])
+        != (base_sha, head_sha, sealed_review_spec_identity(item), diff_sha256)
+    ):
+        raise RuntimeError("requested review does not match the pinned handoff")
 
     # Re-verify SQLite spec integrity if present
     if item.requires_spec and item.spec_text:
@@ -1931,6 +1937,9 @@ def review_completed_run(
             reviewer_model="sealed-language-gate",
             spec_sha256=spec_sha,
             diff_sha256=diff_sha256,
+            review_base_sha=base_sha,
+            review_head_sha=head_sha,
+            stage=review_stage,
             verdict="reject",
             rejection_reason=lang_reason,
             notes=notes,
@@ -2227,6 +2236,8 @@ def review_completed_run(
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
     coverage_stage = f"{review_stage}_coverage"
     identity = (run_id, item.item, review_stage, sealed_review_spec_identity(item), base_sha, head_sha, diff_sha256)
+    if handoff and handoff["source_review_id"]:
+        identity += (f"reconciled:{handoff['source_review_id']}",)
     if active_sups:
         identity += (json.dumps(active_sups, sort_keys=True),)
     if recovering:

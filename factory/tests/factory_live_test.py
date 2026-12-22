@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+from contextlib import closing
 import json
 from pathlib import Path
 import re
@@ -25,12 +26,15 @@ from factory.reviewer import (
     _is_python_macro_diagnostic_entry,
     is_test_or_doc_path,
     review_completed_run,
+    review_diff_sha256,
     scan_diff_for_production_stubs,
 )
 from factory.spec import SpecValidationError, classify_repo_path_languages, validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.web import create_web_server, validate_bind_host
-from factory.worker import _ensure_delivery_plan_citation, build_real_merge_and_gate_fn, review_stem_for_item
+from factory.worker import (
+    _ensure_delivery_plan_citation, build_real_merge_and_gate_fn, poll_and_advance_runs, review_stem_for_item,
+)
 from factory.tests.review_coverage_test import PATCH_RE
 
 
@@ -95,6 +99,150 @@ def _init_git_repo_with_origin(root: Path) -> tuple[Path, Path, str]:
         text=True,
     ).stdout.strip()
     return repo, origin, sha
+
+
+def _git(path, *args):
+    return subprocess.check_output(["git", "-C", str(path), *args], text=True, stderr=subprocess.PIPE).strip()
+
+
+def _rebased_worker(cfg, store, *, transition="rebase"):
+    repo, wt = cfg.repo_root, cfg.worktrees_root / "target"
+    shared = "".join(f"entry {i}\n" for i in range(20))
+    (repo / "shared.score").write_text(shared)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "shared file")
+    _git(repo, "push", "origin", "master")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "worktree", "add", "-b", "factory/target", str(wt), base)
+    store.upsert_item("target", "Build target", hold_landing=True)
+    store.attach_spec(validate_acceptance_spec(
+        "item: target\nallowed_languages: rust, score\nOutcome: Add target\n"
+        "Non-goals: Other targets\nSketch: Add to shared registry\nAcceptance: Both files checked\n",
+        approved_by="owner"))
+    store.record_run_start(run_id="run", item="target", worktree_slug="target", round_number=2,
+        arm_key="standard:terra:high:codex", pool="codex", pid=999999, pgid=999999, proc_start_ticks=1,
+        base_sha=base)
+    store.acquire_worktree_lock("target", item="target", run_id="run", pid=999999, pgid=999999)
+    (wt / "target.rs").write_text("pub const TARGET: u32 = 1;\n")
+    _git(wt, "add", ".")
+    _git(wt, "commit", "-m", "first item change")
+    first = _git(wt, "rev-parse", "HEAD")
+    (wt / "shared.score").write_text(shared + "item registration\n")
+    _git(wt, "commit", "-am", "second item change")
+    if transition == "partial":
+        _git(repo, "merge", "--ff-only", first)
+    else:
+        (repo / "release.md").write_text("# Independently landed\n")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "upstream docs")
+        (repo / "sibling.rs").write_text("pub const SIBLING: u32 = 2;\n")
+        (repo / "shared.score").write_text("sibling registration\n" + shared)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "upstream sibling")
+    _git(repo, "push", "origin", "master")
+    upstream = _git(repo, "rev-parse", "HEAD")
+    if transition in ("rebase", "merge"):
+        _git(wt, transition, "origin/master")
+    elif transition == "drop":
+        _git(wt, "rebase", "--onto", "origin/master", first)
+    head = _git(wt, "rev-parse", "HEAD")
+    run_dir = cfg.effective_runs_dir / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "exit.json").write_text('{"exit_code":0}')
+    return wt, base, upstream, head
+
+
+class RebasedWorkerTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.repo, self.remote, _ = _init_git_repo_with_origin(root)
+        self.cfg = FactoryConfig.default_for_root(root, repo_root=self.repo)
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.addCleanup(self.store.close)
+        self.disp = Dispatcher(self.cfg, self.store)
+
+    def test_two_worker_commits_reviewed_and_landed_on_advanced_master(self):
+        wt, base, upstream, head = _rebased_worker(self.cfg, self.store)
+        (self.repo / "later.md").write_text("# After rebase\n")
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "another upstream move")
+        _git(self.repo, "push", "origin", "master")
+        diffs = []
+
+        def approve(prompt, row, diff):
+            self.assertIn(f"Review base: {upstream}", prompt)
+            diffs.append(diff)
+            return '{"verdict":"approve","notes":"Checked both files"}'
+
+        result = poll_and_advance_runs(self.disp, reviewer_fn=approve)
+        self.assertEqual(result[0]["state"], "ready_to_land", result)
+        self.assertEqual(diffs[0].strip(), _git(wt, "diff", "--no-renames", upstream, head))
+        self.assertIn("+pub const TARGET", diffs[0])
+        self.assertIn("+item registration", diffs[0])
+        self.assertNotIn("sibling", diffs[0])
+        self.assertNotIn("release.md", diffs[0])
+        run = self.store.get_run("run")
+        self.assertEqual((run["base_sha"], run["head_sha"], run["changed_files_count"]), (upstream, head, 2))
+        self.assertEqual(self.store.review_handoff("run")["dispatch_base_sha"], base)
+        review = self.store.landing_review(self.store.get_item("target"))
+        self.assertEqual((review["review_base_sha"], review["review_head_sha"], review["diff_sha256"]),
+                         (upstream, head, review_diff_sha256(wt, upstream, head)))
+        self.assertFalse(self.disp.land_ready_batch(merge_and_gate_fn=self.fail).landed)
+        self.store.set_item_hold_landing("target", False)
+        gate = build_real_merge_and_gate_fn(self.cfg, self.store, gate_cmd=(sys.executable, "-c",
+            "from pathlib import Path; assert Path('target.rs').exists() and Path('later.md').exists()"))
+        landed = self.disp.land_ready_batch(merge_and_gate_fn=gate)
+        self.assertTrue(landed.landed, landed)
+        self.assertEqual(_git(self.remote, "show", "master:shared.score"),
+                         _git(self.repo, "show", f"{head}:shared.score"))
+        self.assertIn("SIBLING", _git(self.remote, "show", "master:sibling.rs"))
+        self.assertNotIn("sibling.rs", _git(self.remote, "diff", "--name-only", "master~1", "master"))
+
+    def test_worker_markdown_is_still_a_language_violation(self):
+        wt, _, upstream, _ = _rebased_worker(self.cfg, self.store)
+        (wt / "release.md").write_text("# Worker edited upstream documentation\n")
+        _git(wt, "commit", "-am", "worker docs")
+        result = poll_and_advance_runs(self.disp, reviewer_fn=self.fail)
+        self.assertEqual(result[0]["rejection_reason"], "language_violation")
+        review = self.store.latest_review_for_item("target")
+        self.assertIn("release.md", review["notes"])
+        self.assertEqual(review["review_base_sha"], upstream)
+        self.assertEqual(review["diff_sha256"], review_diff_sha256(wt, upstream, "HEAD"))
+
+    def test_advanced_master_outside_the_branch_preserves_dispatch_base(self):
+        _, base, _, head = _rebased_worker(self.cfg, self.store, transition="unchanged")
+        poll_and_advance_runs(self.disp, reviewer_fn=lambda *_: '{"verdict":"approve","notes":"Checked"}')
+        review = self.store.landing_review(self.store.get_item("target"))
+        self.assertEqual((review["review_base_sha"], review["review_head_sha"]), (base, head))
+
+    def test_pinned_predecessor_cannot_be_advanced_at_handoff(self):
+        _, base, _, _ = _rebased_worker(self.cfg, self.store)
+        self.store.upsert_item("predecessor", "Predecessor")
+        self.store.update_item_state("predecessor", status="ready_to_land", head_sha=base)
+        self.store.set_item_edges("target", depends_on=["predecessor"])
+        poll_and_advance_runs(self.disp, reviewer_fn=self.fail)
+        self.assertEqual(self.store.get_run("run")["base_sha"], base)
+        self.assertIn("predecessor", self.store.get_item("target").diagnosis_note)
+        self.assertFalse(self.store.list_reviews())
+
+    def test_ambiguous_ancestry_needs_uncharged_reconciliation(self):
+        for transition in ("merge", "partial", "drop"):
+            with self.subTest(transition=transition), tempfile.TemporaryDirectory() as tmp:
+                repo, _, _ = _init_git_repo_with_origin(Path(tmp))
+                cfg = FactoryConfig.default_for_root(Path(tmp), repo_root=repo)
+                with closing(FactoryStore(cfg.state_db_path)) as store:
+                    _, base, _, head = _rebased_worker(cfg, store, transition=transition)
+                    result = poll_and_advance_runs(Dispatcher(cfg, store), reviewer_fn=self.fail)
+                    self.assertEqual(result[0]["state"], "paused_diagnosis")
+                    row, run = store.get_item("target"), store.get_run("run")
+                    self.assertEqual((row.round_count, row.consecutive_failures, row.hold_landing), (1, 0, True))
+                    self.assertTrue(row.park_reason.startswith("[Factory Plumbing]"))
+                    self.assertEqual((run["base_sha"], run["head_sha"]), (base, head))
+                    self.assertFalse(store.list_reviews())
+                    self.assertFalse(store.list_active_runs())
+                    self.assertIsNone(store.review_handoff("run"))
 
 
 class AntiWorkaroundAndObservabilityTests(unittest.TestCase):
