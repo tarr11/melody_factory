@@ -42,7 +42,10 @@ from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, sele
 from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_slot, saturated_pools
 from .quota import collect_live_quotas
 from .recovery_material import RecoveryMaterialError, capture_uncommitted, recovery_note, restore_uncommitted
-from .retrospective_split import dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, slice_scope_context
+from .retrospective_split import (
+    dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, reconcile_unrecorded_splits,
+    slice_scope_context,
+)
 from .score_gaps import record_supersession, run_superseded, superseded_run_awaiting_worker
 from .spec import render_role_packet, validate_acceptance_spec
 from .state import FactoryStore, WorkItemRow, read_proc_start_ticks
@@ -1132,6 +1135,7 @@ class Dispatcher:
         from .completion_handoffs import reconcile as reconcile_completions
         reconcile_completions(self.store, now=now)
         reconcile_gap_prerequisites(self.store, now=now)
+        reconcile_unrecorded_splits(self.store, self.config.repo_root, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
         self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))

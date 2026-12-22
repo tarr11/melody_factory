@@ -373,6 +373,25 @@ def insert_slice(store, parent, physical_parent, position, sl, spec, deps_json, 
     )
 
 
+def _hold_parent_tx(store, parent, retro_id, ids, ts):
+    store._conn.execute(
+        """UPDATE work_items SET status='paused_escalated', park_reason=?, diagnosis_note=?,
+           depends_on_json=?, updated_at=? WHERE item=?""",
+        (COMPLETION_HOLD, f"[Retrospective split {retro_id}] Ordered slices: {', '.join(ids)}.",
+         json.dumps(list(dict.fromkeys([*parent.depends_on, *ids]))), ts, parent.item),
+    )
+
+
+def _add_hold_event_tx(store, parent, retro_id, ids, ts, *, origin="", scope_detail=""):
+    store._add_inbox_event_tx(
+        category="needs_you", item=parent.item, summary=COMPLETION_HOLD,
+        detail=f"{origin}Retrospective {retro_id}. Factory will schedule independent review of the entire sealed "
+               f"parent spec ({parent.spec_sha256}) after {ids[-1]} lands."
+               + scope_detail,
+        push_notify=False, now=ts,
+    )
+
+
 MIN_FLAT_REPLACEMENT_PATCHES = 2
 
 
@@ -500,12 +519,7 @@ def execute_split_item(
                 store._conn.execute("INSERT INTO flat_split_patches VALUES (?,?,?)",
                                     (spec.item, parent_item_id, position))
 
-        store._conn.execute(
-            """UPDATE work_items SET status='paused_escalated', park_reason=?, diagnosis_note=?,
-               depends_on_json=?, updated_at=? WHERE item=?""",
-            (COMPLETION_HOLD, f"[Retrospective split {retro_id}] Ordered slices: {', '.join(ids)}.",
-             json.dumps(list(dict.fromkeys([*parent.depends_on, *ids]))), ts, parent_item_id),
-        )
+        _hold_parent_tx(store, parent, retro_id, ids, ts)
         store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
         if flat_pins:
             store.resolve_inbox_event(source_event, f"Reviewed flat replacement scheduled: {', '.join(ids)}", now=ts)
@@ -517,13 +531,7 @@ def execute_split_item(
             )
         scope_detail = "\n\nPlanned slice footprints:\n" + "\n".join(scope_notes) if scope_notes else ""
         origin = f"Reviewed flat replacement for inbox #{source_event}. " if flat_pins else ""
-        store._add_inbox_event_tx(
-            category="needs_you", item=parent_item_id, summary=COMPLETION_HOLD,
-            detail=f"{origin}Retrospective {retro_id}. Factory will schedule independent review of the entire sealed "
-                   f"parent spec ({parent.spec_sha256}) after {ids[-1]} lands."
-                   + scope_detail,
-            push_notify=False, now=ts,
-        )
+        _add_hold_event_tx(store, parent, retro_id, ids, ts, origin=origin, scope_detail=scope_detail)
     return ids
 
 
@@ -633,6 +641,137 @@ def landed_chain(store: FactoryStore, repo: Path, parent_id: str) -> tuple[tuple
             or any(a == b or not _is_ancestor(repo, a, b) for a, b in zip(shas, shas[1:]))):
         return ()
     return tuple(chain)
+
+
+# Idle queued items whose newest retrospective chose split_item and that have no split record.
+_UNRECORDED_SPLITS = """
+SELECT w.item, t.retro_id, t.run_id, t.status, u.head_sha AS run_head
+FROM work_items w JOIN retrospectives t ON t.rowid=(
+    SELECT n.rowid FROM retrospectives n WHERE n.item=w.item ORDER BY n.created_at DESC, n.rowid DESC LIMIT 1)
+LEFT JOIN runs u ON u.run_id=t.run_id
+WHERE w.status='queued' AND t.disposition='split_item'
+  AND NOT EXISTS (SELECT 1 FROM retrospective_splits s WHERE s.parent=w.item)
+  AND NOT EXISTS (SELECT 1 FROM worktree_locks l WHERE l.item=w.item)
+  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.item=w.item AND r.status IN ('running','reviewing'))
+ORDER BY w.rowid
+"""
+
+
+def _single_chain(slices: list[WorkItemRow]) -> list[WorkItemRow]:
+    """Order slices that each depend directly on the one before, or return [] if any other order is possible."""
+    order, left = [], {row.item: row for row in slices}
+    while left:
+        ready = [item for item, row in left.items() if left.keys().isdisjoint(row.depends_on)]
+        if len(ready) != 1:
+            return []
+        order.append(left.pop(ready[0]))
+    return order
+
+
+def _register_split_tx(store, repo, parent, slices, retro, ts) -> str | None:
+    """Record a split made before split records existed, or return why it is unclear and write nothing."""
+    from .reviewed_handoffs import admission_allowed as handoff_allows
+
+    retro_id = retro["retro_id"]
+    if (parent.pipeline_stage != "build" or parent.atomic_group
+            or not handoff_allows(store, parent.item, landing=False)):
+        return "the parent is not a build item outside atomic groups and reviewed handoffs"
+    review_rows = store._conn.execute(
+        "SELECT spec_sha256, review_head_sha FROM reviews WHERE run_id=? AND item=? AND stage='diff_review'",
+        (retro["run_id"], parent.item),
+    ).fetchall()
+    reviewed = {row["spec_sha256"] for row in review_rows}
+    if not parent.spec_approved_by or reviewed != {parent.spec_sha256}:
+        return "the approved parent seal is not the one reviewed in the retrospective's run"
+    review_heads = {
+        str(row["review_head_sha"]).strip()
+        for row in review_rows
+        if str(row["review_head_sha"] or "").strip()
+    }
+    run_head = str(retro["run_head"] or "").strip()
+    proven_heads = review_heads | ({run_head} if run_head else set())
+    if len(proven_heads) != 1:
+        return "the retrospective run and review do not identify one rejected head"
+    rejected_head = next(iter(proven_heads))
+    for row in (parent, *slices):
+        try:
+            verify_untouched_spec(row.spec_sha256 or "", row.spec_text or "")
+        except ValueError:
+            return f"the stored spec of {row.item} does not match its seal"
+    # A slice approved again under another name would otherwise be missing from the reviewed chain.
+    for event in store._conn.execute(
+        "SELECT summary FROM inbox_events WHERE item=? AND category='audit' AND instr(detail, ?)=1",
+        (parent.item, f"Retrospective {retro_id} automatically decomposed"),
+    ):
+        if set(event["summary"].partition("bounded slices: ")[2].split(", ")) != {row.item for row in slices}:
+            return "its slices differ from the ones recorded when it was split"
+    chain = _single_chain(slices)
+    if len(chain) < 2:
+        return "its slices do not form a single dependency chain"
+    with store.provisional_writes() as discard:
+        store._conn.execute(
+            "INSERT INTO retrospective_splits(parent, retro_id, spec_sha, rejected_head, rejected_branch) "
+            "VALUES (?,?,?,?,?)",
+            (parent.item, retro_id, parent.spec_sha256, rejected_head, parent.branch_ref),
+        )
+        store._conn.executemany(
+            "INSERT INTO retrospective_slices(item,parent,position,spec_sha,depends_on_json) VALUES (?,?,?,?,?)",
+            [(row.item, parent.item, position, row.spec_sha256, json.dumps(row.depends_on))
+             for position, row in enumerate(chain)],
+        )
+        if not landed_chain(store, repo, parent.item):
+            discard()
+            return "its slices have no verified chain of landings on master"
+        ids = [row.item for row in chain]
+        _hold_parent_tx(store, parent, retro_id, ids, ts)
+        _add_hold_event_tx(store, parent, retro_id, ids, ts)
+    return None
+
+
+def reconcile_unrecorded_splits(store: FactoryStore, repo: Path, *, now: float | None = None) -> None:
+    """Send parents split before split records existed to completion review, and report any other stopped item once.
+
+    Dispatch skips these queued items and the completion review cannot see them, so neither would act or say so.
+    """
+    if not store._conn.execute(_UNRECORDED_SPLITS).fetchone():
+        return
+    ts = time.time() if now is None else now
+    with store.review_application():
+        for retro in store._conn.execute(_UNRECORDED_SPLITS).fetchall():
+            parent = store.get_item(retro["item"])
+            deps = [store.get_item(dep) for dep in dict.fromkeys(parent.depends_on)]
+            if any(dep is None or dep.status != "landed" for dep in deps):
+                continue
+            retro_id = retro["retro_id"]
+            slices = [dep for dep in deps if dep.spec_approved_by == f"retro-split:{retro_id}"]
+            refused = f"Split {retro_id} was not registered for completion review: "
+            if (retro["status"] == "concluded" and len(slices) >= 2
+                    and not any(get_slice(store, row.item) for row in slices)):
+                reason = _register_split_tx(store, repo, parent, slices, retro, ts)
+                if reason is None:
+                    store._conn.execute(
+                        "UPDATE inbox_events SET resolved=1, resolution='Split registered', resolved_at=? "
+                        "WHERE item=? AND category='factory_plumbing' AND resolved=0 AND instr(summary, ?)=1",
+                        (ts, parent.item, refused),
+                    )
+                    continue
+                summary = refused + reason
+            else:
+                stop = store.recovery_stop(parent.item)
+                if stop is None or stop.kind != "retrospective":
+                    continue
+                summary = f"Queued item cannot run: {retro_id} stopped it with split_item and no split is recorded"
+            if store._conn.execute(
+                "SELECT 1 FROM inbox_events WHERE item=? AND category='factory_plumbing' AND summary=?",
+                (parent.item, summary),
+            ).fetchone():
+                continue
+            store._add_inbox_event_tx(
+                category="factory_plumbing", item=parent.item, summary=summary,
+                detail=f"All dependencies of {parent.item} have landed. Its status and recovery stop are unchanged. "
+                       f"Dependencies approved by this split: {', '.join(row.item for row in slices) or 'none'}.",
+                push_notify=False, now=ts,
+            )
 
 
 def complete_split(
