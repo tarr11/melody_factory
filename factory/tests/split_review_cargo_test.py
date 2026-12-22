@@ -1,15 +1,19 @@
 from io import StringIO
+import json
 from pathlib import Path
+import subprocess
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
 from factory.config import FactoryConfig
 from factory.split_review_cargo import (
-    CargoRunnerGateBlocked, MAX_SUITE_REQUIREMENTS, WORKSPACE_CHECK, _matches_cargo_args, _named_checks, _parse_results,
+    CargoRunnerGateBlocked, MAX_LISTED_HARNESSES, MAX_SUITE_REQUIREMENTS, WORKSPACE_CHECK, _capture_fingerprint,
+    _matches_cargo_args, _named_checks, _parse_results,
     _parse_listing, _test_output, ensure_required_cargo_checks, missing_cargo_checks, missing_suite_checks,
-    suite_commands, suite_execution,
+    missing_test_cases, sealed_test_profile, spec_harnesses, suite_candidates, suite_commands, suite_execution,
 )
 
 
@@ -260,6 +264,187 @@ class SplitReviewCargoResultTests(unittest.TestCase):
         self.assertEqual(missing_cargo_checks((args,), [evidence(args, split)]), [])
         for log in ("ok\n", f"test {name} ...\nok\n", f"test {name} ...\n\nok\n"):
             self.assertEqual(missing_cargo_checks((args,), [evidence(args, log)]), [args])
+
+
+class SplitReviewHarnessOwnershipTests(unittest.TestCase):
+    """An ordinary split whose sealed spec names its package, filters and profile only in prose."""
+
+    SPEC = "Acceptance: Focused validation in compiler (checked, roles --profile test-opt) and scorefmt pass.\n"
+    CASES = ("roles::accept", "roles::refuse")
+    LIB = ("--profile", "test-opt", "-p", "compiler", "--lib")
+    PROBES = ("--profile", "test-opt", "-p", "compiler", "--test", "probes")
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.checkout, self.logs = root / "checkout", root / "logs"
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\n')
+        self.write("crates/compiler/Cargo.toml", '[package]\nname = "compiler"\n'
+                   '[[test]]\nname = "custom"\npath = "tests/custom.rs"\nharness = false\n')
+        self.write("crates/compiler/tests/custom.rs", "fn main() {}\n")
+        self.write("crates/compiler/tests/probes.rs", "\n")
+        self.write("crates/unnamed/Cargo.toml", '[package]\nname = "compiler-unnamed"\n')
+        for crate in ("compiler", "unnamed"):
+            self.write(f"crates/{crate}/src/lib.rs", "\n")
+        for args in (("init", "-q"), ("add", "."), ("-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                                  "commit", "-qm", "workspace")):
+            self.git(*args)
+        self.head = self.git("rev-parse", "HEAD")
+        self.config = FactoryConfig(state_db_path=root / "state.db", worktrees_root=root / "worktrees",
+                                    score_gaps_dir=root / "gaps", repo_root=self.checkout,
+                                    cargo_runner=root / "pc-cargo.sh", cargo_offload_dir=root / "offload")
+        self.tests = {self.LIB: [*self.CASES, "checked::roles"], self.PROBES: ["probe::case"]}
+        self.commands, self.recorded = [], []
+
+    def write(self, name, text):
+        path = self.checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.checkout), *args], text=True).strip()
+
+    def receipt(self, job, args):
+        path = self.config.cargo_offload_dir / "requests" / "caller" / job / "request.json"
+        path.parent.mkdir(parents=True)
+        fingerprint = _capture_fingerprint(self.checkout)
+        path.write_text(json.dumps({
+            "phase": "terminal", "job": job, "head": self.head, "args": list(args), "result": 0,
+            "fingerprint": fingerprint, "repo": str(self.checkout),
+            "receipt": {"cleanup": "finished", "status_code": 0, "evidence": {"retained_at": time.time()},
+                        "result": {"code": 0, "outcome": "completed", "incomplete": False},
+                        "submission": {"capture": job, "head": self.head, "args": list(args),
+                                       "fingerprint": fingerprint}},
+        }))
+
+    def collect(self, spec=SPEC, **options):
+        run = subprocess.run
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(self.config.cargo_runner):
+                return run(argv, **kwargs)
+            args = tuple(argv[1:])
+            self.commands.append(args)
+            self.receipt(f"job-{len(self.commands)}", args)
+            names = self.tests[args[1:args.index("--no-fail-fast")]]
+            if args[-1] == "--list":
+                log = "".join(f"{name}: test\n" for name in names) + f"\n{len(names)} tests, 0 benchmarks\n"
+            else:
+                names = args[args.index("--exact") + 1:] if "--exact" in args else names
+                log = ("".join(f"test {name} ... ok\n" for name in names)
+                       + f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n")
+            kwargs["stdout"].write(log.encode())
+            return CompletedProcess(argv, 0)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            return ensure_required_cargo_checks(self.config, self.checkout, self.head, (), self.logs, cases=self.CASES,
+                                                spec_text=spec, record_listings=self.recorded.append, **options)
+
+    def listings(self):
+        return [("test", *target, "--no-fail-fast", "--", "--list") for target in (self.LIB, self.PROBES)]
+
+    def test_prose_only_spec_runs_the_cases_in_the_one_library_harness_that_lists_them(self):
+        results = self.collect()
+        batch = ("test", *self.LIB, "--no-fail-fast", "--", "--test-threads=3", "--exact", *self.CASES)
+        self.assertEqual(self.commands, [*self.listings(), batch])
+        self.assertEqual([tuple(result["args"]) for result in results], [batch])
+        self.assertEqual(missing_test_cases(self.CASES, results, "test-opt"), [])
+        # A restarted review reuses every receipt and still hands its reviewers the listings.
+        self.assertEqual(self.collect(), results)
+        self.assertEqual(self.commands, [*self.listings(), batch])
+        self.assertEqual(self.recorded, [{target: sorted(names) for target, names in self.tests.items()}] * 2)
+
+    def assert_refused_after_listing(self):
+        with self.assertRaisesRegex(ValueError, "exactly one approved Cargo harness: roles::refuse"):
+            self.collect()
+        self.assertEqual(self.commands, self.listings())
+        self.assertEqual(self.recorded, [])
+
+    def test_a_case_listed_in_two_harnesses_is_refused_before_any_test_runs(self):
+        self.tests[self.PROBES].append("roles::refuse")
+        self.assert_refused_after_listing()
+
+    def test_a_case_listed_in_no_harness_is_refused_before_any_test_runs(self):
+        self.tests[self.LIB].remove("roles::refuse")
+        self.assert_refused_after_listing()
+
+    def test_harnesses_follow_the_pinned_manifest(self):
+        self.write("crates/compiler/tests/nested/main.rs", "\n")
+        library, nested, probes = (("-p", "compiler", *target) for target in
+                                   (("--lib",), ("--test", "nested"), ("--test", "probes")))
+        self.assertEqual(spec_harnesses(self.checkout, self.SPEC), [library, nested, probes])
+        manifest = ('[package]\nname = "compiler"\nautotests = false\n[[test]]\nname = "probes"\n'
+                    '[[test]]\nname = "gated"\nrequired-features = ["slow"]\n')
+        self.write("crates/compiler/Cargo.toml", manifest)
+        self.assertEqual(spec_harnesses(self.checkout, self.SPEC), [library, probes])
+        self.write("Cargo.toml", '[workspace]\nmembers = ["crates/*"]\nexclude = ["crates/compiler"]\n')
+        self.assertEqual(spec_harnesses(self.checkout, self.SPEC), [])
+
+    def test_only_plainly_named_workspace_packages_within_the_limit_are_listed(self):
+        for spec in ("Verify the compilers.\n", "Edit crates/compiler/src/lib.rs.\n", "Edit compiler.rs.\n",
+                     "Verify absent-package.\n"):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "single Cargo test target"):
+                self.collect(spec)
+        self.assertEqual(spec_harnesses(self.checkout, self.SPEC),
+                         [("-p", "compiler", "--lib"), ("-p", "compiler", "--test", "probes")])
+        for index in range(MAX_LISTED_HARNESSES):
+            self.write(f"crates/compiler/tests/extra_{index}.rs", "\n")
+        with self.assertRaisesRegex(ValueError, f"over the limit of {MAX_LISTED_HARNESSES}"):
+            self.collect()
+        self.assertEqual(self.commands, [])
+
+    def test_malformed_or_conflicting_cargo_test_lines_are_not_replaced_by_listings(self):
+        for line in ("Run cargo test -p compiler", "Run cargo test -p compiler --lib\nRun cargo test -p other --lib",
+                     "Run cargo test -p compiler --lib --profile release --profile test-opt"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                self.collect(self.SPEC + line)
+        self.assertEqual(self.commands, [])
+
+    def test_a_default_profile_receipt_cannot_satisfy_a_required_profile(self):
+        self.logs.mkdir()
+        for job, target in (("default", TARGET), ("optimized", self.LIB)):
+            args = command(*self.CASES, target=target)
+            self.receipt(job, args)
+            (self.logs / f"{job}.log").write_text("".join(f"test {name} ... ok\n" for name in self.CASES))
+            result = evidence(args, (self.logs / f"{job}.log").read_text())
+            self.assertEqual(missing_test_cases(self.CASES, [result]), [])
+            self.assertEqual(missing_test_cases(self.CASES, [result], "test-opt"),
+                             list(self.CASES) if job == "default" else [])
+            self.assertEqual(missing_cargo_checks((command(*self.CASES, target=self.LIB),), [result]),
+                             [command(*self.CASES, target=self.LIB)] if job == "default" else [])
+            if job == "default":
+                # The default run still shows which harness owns the cases. Only their results must be fresh.
+                self.assertEqual(_named_checks(self.CASES, [result], spec_text=self.SPEC, profile="test-opt"),
+                                 [command(*self.CASES, target=self.LIB)])
+        self.collect()
+        self.assertEqual(self.commands, [])
+
+    def test_only_allowlisted_profiles_are_carried_from_the_spec(self):
+        for spec, profile in (
+            ("", ""), (self.SPEC, "test-opt"), ("Use --profile=test-opt.", "test-opt"), ("--profile\ntest-opt", "test-opt"),
+            ("Build with `cargo build --profile wasm-artifact`; bench --profile-time 5", ""),
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(sealed_test_profile(spec), profile)
+        for value in ("release", "$PROFILE", "<name>", "--config", "test-opt or --profile dev", "test-opt-custom"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "one supported Cargo test profile"):
+                self.collect(f"Validate compiler with --profile {value}")
+        self.assertEqual(self.commands, [])
+        line = "Run `cargo test -p compiler --lib --profile test-opt -- roles`"
+        self.assertEqual(_named_checks(self.CASES, [], spec_text=line, profile=sealed_test_profile(line)),
+                         [command(*self.CASES, target=self.LIB)])
+
+    def test_flat_plans_keep_their_own_harnesses_and_profile(self):
+        self.assertEqual(suite_candidates((command("roles::accept"),), None,
+                                          [self.SPEC, "Run cargo test -p other --lib --profile test-opt"], []), [TARGET])
+        self.tests = {TARGET: list(self.CASES)}
+        self.collect("Validate compiler with --profile release", listing_targets=[TARGET], select_suites=lambda listings:
+                     suite_execution([{"package": "compiler", "harness": "lib"}], self.CASES, listings))
+        self.assertEqual(self.commands, [("test", *TARGET, "--no-fail-fast", "--", *tail)
+                                         for tail in (("--list",), ("--test-threads=3",),
+                                                      ("--test-threads=3", "--exact", *self.CASES))])
+        self.assertEqual(self.recorded, [])
 
 
 class SplitReviewCargoGateTests(unittest.TestCase):

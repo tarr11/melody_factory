@@ -4039,6 +4039,61 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(set(review["reviewed_files"]), set(self.git("diff", "--name-only", self.master, head).splitlines()))
         self.assertIn("successor", self.eligible())
 
+    def test_prose_only_split_lists_its_harness_and_shows_the_gate_records_to_the_full_spec_reviewer(self):
+        self.master = self.commit("Cargo.toml", '[package]\nname = "compiler"\n[lib]\npath = "compiler.rs"\n')
+        self.git("update-ref", "refs/remotes/origin/master", self.master)
+        self.spec = validate_acceptance_spec(
+            self.spec.raw_text + "Focused validation in compiler (closure --profile test-opt) and check-code-quality.py pass.\n",
+            approved_by="Doug",
+        )
+        self.store.attach_spec(self.spec)
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        with self.store._conn:
+            self.store._conn.execute("UPDATE landings SET step_timings_json=? WHERE landed_sha=?",
+                                     (json.dumps({"code-quality": 12.5}), head))
+        cases = ("closure::accept", "closure::refuse")
+        self.reject_for_execution(head, cases=cases)
+        fingerprint = _capture_fingerprint(self.repo)
+        runner = self.repo.parent / "cargo-client"
+        dispatcher = Dispatcher(replace(self.cfg, cargo_runner=runner), self.store)
+        target = ("test", "--profile", "test-opt", "-p", "compiler", "--lib", "--no-fail-fast", "--")
+        commands, run = [], subprocess.run
+
+        def submit(argv, **kwargs):
+            if argv[0] != str(runner):
+                return run(argv, **kwargs)
+            commands.append(tuple(argv[1:]))
+            self.cargo_receipt(f"job-{len(commands)}", head, fingerprint, argv[1:], checkout=kwargs["cwd"])
+            lines = ([f"{case}: test" for case in cases] + ["", "2 tests, 0 benchmarks"] if argv[-1] == "--list"
+                     else [f"test {case} ... ok" for case in cases])
+            kwargs["stdout"].write(("\n".join(lines) + "\n").encode())
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=submit):
+            self.run_split_review(dispatcher, head, self.completion_reviewer({}))
+        self.assertEqual(commands, [(*target, "--list"), (*target, "--test-threads=3", "--exact", *cases)])
+
+        prompts = dict(self.call_log)
+        self.assertIn("Tests listed per harness: " + json.dumps({"--profile test-opt -p compiler --lib": 2}),
+                      prompts["_execution-evidence"])
+        gates = json.loads(re.search(r"they name no tests:\n(.*)\n", prompts["_full-spec"])[1])
+        chain = landed_chain(self.store, self.repo, PARENT)
+        self.assertEqual([(gate["item"], gate["candidate_sha"], gate["gate_exit_code"]) for gate in gates],
+                         [(item, sha, 0) for item, sha in chain])
+        self.assertEqual([gate["base_sha"] for gate in gates], [self.master, *(sha for _, sha in chain[:-1])])
+        self.assertEqual([gate["check-code-quality.py"] for gate in gates],
+                         ["not recorded: this record does not show that the check ran"] * 2 + ["ran for 12.5s in this gate"])
+        self.assertIn("do not claim that it passed", prompts["_full-spec"])
+
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual([result["job"] for result in review["cargo_results"]], ["job-2"])
+        default = [{**result, "args": [arg for arg in result["args"] if arg not in ("--profile", "test-opt")]}
+                   for result in review["cargo_results"]]
+        with self.assertRaisesRegex(ValueError, "Missing named test evidence"):
+            validate_split_approval(self.store, self.cfg, PARENT, self.spec.spec_sha256, chain,
+                                    {**review, "cargo_results": default})
+
     def test_overtime_recovery_resumes_review_1201_with_fresh_passing_probes(self):
         self.check_overtime_recovery("success")
 

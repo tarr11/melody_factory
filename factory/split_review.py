@@ -42,7 +42,7 @@ from .split_review_cargo import (
     OVERTIME_RECOVERY_CLAIM, CargoRunnerGateBlocked, CargoRunnerOvertime, CargoSuiteFailed, _capture_fingerprint,
     cargo_check_overlaps, cargo_offload_dir, cargo_receipts,
     ensure_required_cargo_checks, historical_suite_hints, missing_cargo_checks, missing_suite_checks,
-    missing_test_cases, suite_candidates, suite_execution,
+    missing_test_cases, sealed_test_profile, suite_candidates, suite_execution,
 )
 from .split_review_handoff import (
     STAGE, ReviewTarget, claim_path as _claim_path, drain_in_progress, drain_legacy_cargo, find_holder,
@@ -61,6 +61,8 @@ _FACTORY_ROOT = Path(__file__).resolve().parents[1]
 # Patch-level out-of-bounds rulings never decide which suites the parent requires or whether they passed.
 _SUITE_GATE_STAGES = ("suite-selection", "suite-failure")
 _MAX_FAILURE_EXCERPTS = 8
+_QUALITY_CHECK = "check-code-quality.py"
+_QUALITY_STEPS = (_QUALITY_CHECK, "check-code-quality", "code-quality")
 _SUITE_CHAIR_GUIDANCE = (
     "These findings are required Cargo suites of the sealed parent's completion review that failed at the landed "
     "SHA. No ruling waives a required suite and Factory will not approve this revision. A ruling made on an "
@@ -314,6 +316,26 @@ def _gate_ranges(store, repo, chain):
                "batch_items": json.loads(receipt["items_json"])}
 
 
+def _gate_records(store, gates):
+    """What Factory recorded about the landing gate of each slice. The caller must not read these as test receipts."""
+    records = []
+    for gate in gates:
+        landing = store._conn.execute(
+            """SELECT l.gate_exit_code, l.step_timings_json FROM landings l JOIN json_each(l.items_json) i
+               WHERE l.landed_sha=? AND i.value=? ORDER BY l.id DESC LIMIT 1""", (gate["landing"], gate["item"]),
+        ).fetchone()
+        timings = json.loads(landing["step_timings_json"]) if landing else {}
+        # A skipped step can still print a zero duration.
+        seconds = max((timings.get(step, 0) for step in _QUALITY_STEPS), default=0)
+        records.append({
+            "item": gate["item"], "base_sha": gate["base"], "candidate_sha": gate["landing"],
+            "gate_exit_code": landing["gate_exit_code"] if landing else "not recorded",
+            _QUALITY_CHECK: f"ran for {seconds}s in this gate" if seconds > 0
+            else "not recorded: this record does not show that the check ran",
+        })
+    return records
+
+
 def _slice_excluded_pools(store, gate):
     item = gate["item"]
     pools = {run["pool"] for run in store._conn.execute(
@@ -516,7 +538,8 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
             raise ValueError("Completion review requires explicit coverage of every changed file")
     if cases:
         fingerprints = {r["source_fingerprint"] for r in cargo_results}
-        if missing_test_cases(cases, cargo_results) or fingerprints != {_landed_fingerprint(repo, head)}:
+        profile = "" if already_recorded or flat_context else sealed_test_profile(store.get_item(parent).spec_text)
+        if missing_test_cases(cases, cargo_results, profile) or fingerprints != {_landed_fingerprint(repo, head)}:
             raise ValueError("Missing named test evidence for the rejected head")
     if cases or suite_plan:
         receipt = _evidence_receipt(spec, head, prior["id"] if prior else None, cases, cargo_results, suite_plan)
@@ -821,6 +844,19 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         # Suites that rejected an earlier head stay required, whatever a later selection proposes.
         required_suites_key = f"{STAGE}:required-suites:{parent.item}:{parent.spec_sha256}"
         pinned_suites = json.loads(store.get_flag(required_suites_key, "[]"))
+        inventory_path, case_listings = run_dir / "cargo-listings.json", {}
+
+        def write_inventory(listings):
+            inventory = [{"target": target, "tests": names} for target, names in listings.items()]
+            inventory.sort(key=lambda entry: entry["target"])
+            text = json.dumps(inventory, indent=2)
+            inventory_path.write_text(text, encoding="utf-8")
+            return inventory, text
+
+        def record_case_listings(listings):
+            case_listings.update(listings)
+            write_inventory(listings)
+
         if flat_context:
             declared, sealed_specs = completion_suite_inputs(store, parent.item)
             approved_head = completion_approved_head(store, repo, parent.item, chain) if declared is None else None
@@ -830,14 +866,6 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             listing_targets = suite_candidates(required, declared, [parent.spec_text, *sealed_specs], historical,
                                                pinned_suites)
             key = _suite_plan_key(parent.item, parent.spec_sha256, head, prior["id"] if prior else None, cases, flat_context)
-            inventory_path = run_dir / "cargo-listings.json"
-
-            def write_inventory(listings):
-                inventory = [{"target": target, "tests": names} for target, names in listings.items()]
-                inventory.sort(key=lambda entry: entry["target"])
-                text = json.dumps(inventory, indent=2)
-                inventory_path.write_text(text, encoding="utf-8")
-                return inventory, text
 
             def restore_suites(listings):
                 """The plan this head was already running when overtime stopped it."""
@@ -897,7 +925,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 cfg, checkout, head, required, cargo_logs, cases=cases, spec_text=parent.spec_text,
                 before_submit=check_part_pins, listing_targets=listing_targets, select_suites=select_suites,
                 diagnosis_context=diagnosis_context, saved_suites=restore_suites,
-                on_suite_timeout=remember_slow_suite,
+                on_suite_timeout=remember_slow_suite, record_listings=record_case_listings,
             )
 
         suite_failures, unfinished_suites = [], []
@@ -925,6 +953,12 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             store.set_flag(key, json.dumps(suite_plan))
             context += (f"Pinned Cargo listings: {inventory_path}\n"
                         f"Cargo suite plan and exact Chair checks: {json.dumps(suite_plan)}\n")
+        elif case_listings:
+            counts = {shlex.join(target): len(names) for target, names in sorted(case_listings.items())}
+            context += ("Pinned Cargo listings of the library and integration harnesses in each package the sealed spec "
+                        f"names: {inventory_path}\n"
+                        f"Tests listed per harness: {json.dumps(counts)}\n"
+                        "Use the listings to see which tests each filter in the sealed spec selects.\n")
 
         evidence = None
         if (cases or suite_plan) and not suite_failures:
@@ -1097,6 +1131,11 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     "Compare prior implementations in the base checkout with their landed counterparts.\n"
                     "Check the exact Cargo arguments and exit status against each outstanding check. "
                     "If the required result is missing, do not attest that the check ran.\n"
+                    + ("" if flat_context else (
+                        "Landing gate records from Factory state, one per gated slice. These are gate results, separate "
+                        f"from the Cargo receipts, and they name no tests:\n{json.dumps(_gate_records(store, gates))}\n"
+                        "Exit code 0 covers only what the gate script ran at that candidate. Where a record does not "
+                        f"show that {_QUALITY_CHECK} ran, say so and do not claim that it passed.\n"))
                     + ("Check that the suite plan covers every required integration harness, complete library, or library module, "
                        "including suites without individually cited tests.\n" if suite_plan else "")
                     + f"\nIndependent patch coverage evidence:\n{json.dumps(parts)}\n"

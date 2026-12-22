@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import time
+import tomllib
 
 from .config import FactoryConfig
 from .hosts import offload_job_ssh
@@ -24,6 +25,9 @@ MAX_SUITE_REQUIREMENTS = 16
 MAX_LIBRARY_SUITE_TESTS = 128
 MAX_SPLIT_JOB_TESTS = 4
 MAX_LISTED_HARNESSES = 24
+# The only Cargo profiles a sealed spec can require for its named tests.
+TEST_PROFILES = ("test-opt",)
+_PROFILE_ARGS = tuple(("--profile", profile) for profile in TEST_PROFILES)
 MAX_FAILURE_EXCERPT_CHARS = 1500
 _EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
 _BATCH_THREADS = "--test-threads=3"
@@ -62,11 +66,23 @@ _SPEC_TARGET_OPTION = (
     rf"|--lib|--test(?:[ \t]+|=){_CARGO_NAME}|--no-fail-fast"
 )
 _SPEC_TEST_MENTION = re.compile(r"\bcargo[ \t]+test\b")
-_SPEC_TEST_LINE = re.compile(
-    r"(?:[-*][ \t]+)?(?:Acceptance:[ \t]*)?(?:Run[ \t]+)?(?P<quote>`?)cargo[ \t]+test"
-    rf"(?P<options>(?:[ \t]+(?:{_SPEC_TARGET_OPTION}))+)"
-    rf"(?:[ \t]+--(?:[ \t]+--exact(?=[ \t]+{_EXACT_TEST_NAME.pattern}))?(?:[ \t]+{_EXACT_TEST_NAME.pattern})*)?"
-    r"(?P=quote)"
+_SPEC_PROFILE = re.compile(r"(?<![\w-])--profile(?![\w-])(?:\s+|=)?([\w-]*)")
+# A quoted command for another subcommand says how to build or check, not how to run the named tests.
+_QUOTED_OTHER_COMMAND = re.compile(r"`cargo[ \t]+(?![^`\n]*\btest\b)[^`\n]*`")
+
+
+def _spec_test_line(option):
+    return re.compile(
+        r"(?:[-*][ \t]+)?(?:Acceptance:[ \t]*)?(?:Run[ \t]+)?(?P<quote>`?)cargo[ \t]+test"
+        rf"(?P<options>(?:[ \t]+(?:{option}))+)"
+        rf"(?:[ \t]+--(?:[ \t]+--exact(?=[ \t]+{_EXACT_TEST_NAME.pattern}))?(?:[ \t]+{_EXACT_TEST_NAME.pattern})*)?"
+        r"(?P=quote)"
+    )
+
+
+_SPEC_TEST_LINE = _spec_test_line(_SPEC_TARGET_OPTION)
+_PROFILED_SPEC_TEST_LINE = _spec_test_line(
+    rf"{_SPEC_TARGET_OPTION}|--profile(?:[ \t]+|=)(?:{'|'.join(map(re.escape, TEST_PROFILES))})"
 )
 _SUITE_CARGO_ARGS = re.compile(
     rf"(?:{_SPEC_TARGET_OPTION}|--locked|--offline)(?: (?:{_SPEC_TARGET_OPTION}|--locked|--offline))*"
@@ -144,6 +160,10 @@ class CargoRunnerGateBlocked(ValueError):
 
 class CargoRunnerOvertime(CargoRunnerGateBlocked):
     """The first submission to time out needs a runner gate check."""
+
+
+class CargoOwnerUnresolved(ValueError):
+    """Neither receipts nor the sealed spec identify the harness that owns a named case."""
 
 
 class CargoSuiteFailed(ValueError):
@@ -545,7 +565,9 @@ def _exact_test_selection(args):
         return None
     if target[:len(_STACK_CONFIG)] == _STACK_CONFIG:
         target = target[len(_STACK_CONFIG):]
-    if target and (not all(isinstance(arg, str) for arg in target) or _test_target(("test", *target)) != target):
+    # The profile stays in the target, so a run under one profile never covers a check that needs another.
+    harness = target[2:] if target[:2] in _PROFILE_ARGS else target
+    if harness and (not all(isinstance(arg, str) for arg in harness) or _test_target(("test", *harness)) != harness):
         return None
     return target, names
 
@@ -594,9 +616,73 @@ def missing_cargo_checks(required: tuple[tuple[str, ...], ...], results: list[di
     return checks + exact_test_batches(tests)
 
 
-def missing_test_cases(cases, results):
-    passed = {name for result in results for name in _passing_test_names(result)}
+def _uses_profile(args, profile):
+    cargo = tuple(args[:args.index("--")] if "--" in args else args)
+    return f"--profile={profile}" in cargo or ("--profile", profile) in zip(cargo, cargo[1:])
+
+
+def missing_test_cases(cases, results, profile=""):
+    """Named cases without a passing receipt, counting only runs under `profile` when the sealed spec requires one."""
+    passed = set()
+    for result in results:
+        if (names := _passing_test_names(result)) and (not profile or _uses_profile(result["args"], profile)):
+            passed |= names
     return sorted(set(cases) - passed)
+
+
+def sealed_test_profile(spec_text: str) -> str:
+    """The Cargo profile the sealed spec requires for its tests, or an empty string for Cargo's default."""
+    profiles = set(_SPEC_PROFILE.findall(_QUOTED_OTHER_COMMAND.sub("", spec_text or "")))
+    if len(profiles) > 1 or not profiles.issubset(TEST_PROFILES):
+        raise ValueError(f"The sealed spec must name one supported Cargo test profile ({', '.join(TEST_PROFILES)}), "
+                         f"not {sorted(profiles)}")
+    return profiles.pop() if profiles else ""
+
+
+def _with_profile(target, profile):
+    return ("--profile", profile, *target) if profile else target
+
+
+def spec_harnesses(checkout: Path, spec_text: str) -> list[tuple[str, ...]]:
+    """List the library and integration harnesses of every workspace package the sealed spec names.
+
+    Names and targets come from the pinned manifests. The spec only selects among them, so none of its text
+    reaches a command. A name inside a path or file name does not select a package.
+    """
+    def manifest(directory):
+        return tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
+
+    def listable(target):
+        # A custom harness has no libtest listing, and Factory passes no feature arguments.
+        return target.get("harness", True) and not target.get("required-features")
+
+    targets = set()
+    try:
+        workspace = manifest(checkout).get("workspace", {})
+        excluded = {checkout / path for path in workspace.get("exclude", ())}
+        members = {path for member in workspace.get("members", ()) for path in checkout.glob(member)
+                   if path not in excluded and (path / "Cargo.toml").is_file()}
+        for directory in {checkout, *members}:
+            crate = manifest(directory)
+            package = crate.get("package", {})
+            name = package.get("name", "")
+            if not name or not re.search(rf"(?<![\w./-]){re.escape(name)}(?![\w/-]|\.\w)", spec_text):
+                continue
+            library, declared = crate.get("lib", {}), crate.get("test", [])
+            if ("lib" in crate or (directory / "src" / "lib.rs").is_file()) and listable(library):
+                targets.add(("-p", name, "--lib"))
+            harnesses = {target["name"] for target in declared if listable(target)}
+            if package.get("autotests", True):
+                claimed = {target["name"] for target in declared}
+                paths = {directory / target["path"] for target in declared if "path" in target}
+                found = {path: path.stem for path in directory.glob("tests/*.rs")}
+                found |= {path: path.parent.name for path in directory.glob("tests/*/main.rs")}
+                harnesses |= {harness for path, harness in found.items()
+                              if path not in paths and harness not in claimed and not harness.startswith(".")}
+            targets.update(("-p", name, "--test", harness) for harness in harnesses)
+    except (OSError, ValueError, NotImplementedError):
+        return []  # Without readable manifests no harness is a candidate, and the caller keeps refusing.
+    return sorted(target for target in targets if all(re.fullmatch(_CARGO_NAME, name) for name in target[1::2]))
 
 
 def _test_targets(args):
@@ -716,6 +802,18 @@ def _suite_jobs(target, names):
                           for start in range(0, len(names), MAX_SPLIT_JOB_TESTS))]
 
 
+def _listed_case_batches(cases, listings):
+    """Batch the Chair cases by the single listed harness that owns each one."""
+    cases_by_target = {}
+    for case in sorted(set(cases)):
+        owners = [target for target, names in listings.items() if case in names]
+        if not _MODULE_NAME.fullmatch(case) or len(owners) != 1:
+            raise ValueError(f"Chair case must belong to exactly one approved Cargo harness: {case}")
+        target, = owners
+        cases_by_target.setdefault(target, []).append(case)
+    return exact_test_batches(cases_by_target)
+
+
 def suite_execution(requirements, cases, listings, slow=()):
     """Check suite boundaries against pinned inventories and bind Chair cases to a harness.
 
@@ -740,14 +838,7 @@ def suite_execution(requirements, cases, listings, slow=()):
         if any(other == target and (inner[0] if inner else "").startswith(module) for other, inner in slow):
             suite["jobs"] = _suite_jobs(target, selected)
         suites.append(suite)
-    cases_by_target = {}
-    for case in sorted(set(cases)):
-        owners = [target for target, names in listings.items() if case in names]
-        if not _MODULE_NAME.fullmatch(case) or len(owners) != 1:
-            raise ValueError(f"Chair case must belong to exactly one approved Cargo harness: {case}")
-        target, = owners
-        cases_by_target.setdefault(target, []).append(case)
-    return {"suites": suites, "case_checks": [list(args) for args in exact_test_batches(cases_by_target)]}
+    return {"suites": suites, "case_checks": [list(args) for args in _listed_case_batches(cases, listings)]}
 
 
 def _passed_count(check, results):
@@ -783,7 +874,7 @@ def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     for line in spec_text.split("\n"):
         if not _SPEC_TEST_MENTION.search(line):
             continue
-        match = _SPEC_TEST_LINE.fullmatch(line.removesuffix("\r").strip(" \t"))
+        match = _PROFILED_SPEC_TEST_LINE.fullmatch(line.removesuffix("\r").strip(" \t"))
         if match is None:
             return None
         options = tuple(match["options"].split())
@@ -796,8 +887,8 @@ def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     return None
 
 
-def _named_checks(cases, results, *, spec_text="", earlier_results=()):
-    missing = missing_test_cases(cases, results)
+def _named_checks(cases, results, *, spec_text="", earlier_results=(), profile=""):
+    missing = missing_test_cases(cases, results, profile)
     if not missing:
         return []
     if not all(_EXACT_TEST_NAME.fullmatch(case) for case in missing):
@@ -813,7 +904,7 @@ def _named_checks(cases, results, *, spec_text="", earlier_results=()):
             legacy_filter = True
     if not targets and not legacy_filter and (target := _sealed_test_target(spec_text)):
         # Carry forward only the selectors. The Chair's recorded names determine the batch.
-        return exact_test_batches({target: missing})
+        return exact_test_batches({_with_profile(target, profile): missing})
     batches = {}
     for case in missing:
         owners = [target for target, modules in targets.items() if case.rpartition("::")[0] in modules]
@@ -824,9 +915,10 @@ def _named_checks(cases, results, *, spec_text="", earlier_results=()):
             elif len(targets) == 1:
                 owners = list(targets)
         if len(owners) != 1:
-            raise ValueError(f"Cannot identify a single Cargo test target for {case} from completed receipts "
-                             "or an explicit package-and-harness command in the sealed spec")
-        batches.setdefault(owners[0], []).append(case)
+            raise CargoOwnerUnresolved(
+                f"Cannot identify a single Cargo test target for {case} from completed receipts "
+                "or an explicit package-and-harness command in the sealed spec")
+        batches.setdefault(_with_profile(owners[0], profile), []).append(case)
     return exact_test_batches(dict(sorted(batches.items())))
 
 
@@ -850,13 +942,20 @@ def ensure_required_cargo_checks(
     logs: Path,
     *, cases=(), spec_text: str = "", before_submit: Callable[[], None] | None = None,
     listing_targets=(), select_suites=None, diagnosis_context: str = "",
-    saved_suites=None, on_suite_timeout=None,
+    saved_suites=None, on_suite_timeout=None, record_listings=None,
 ) -> list[dict]:
     """Collect source-bound results and run missing checks through the configured wrapper.
 
     After an overtime stop, `saved_suites(listings)` returns the suite execution planned at this head, or None.
     `on_suite_timeout(args)` records a library suite that could not finish as one job.
+    `record_listings(listings)` receives the pinned listings of the harnesses a prose-only sealed spec names.
     """
+    profile = ""
+    if cases and not select_suites:
+        profile = sealed_test_profile(spec_text)
+        # A `cargo test` line is the spec's own selector. If it is malformed or conflicting, it stays refused.
+        if not _SPEC_TEST_MENTION.search(spec_text):
+            listing_targets = [_with_profile(target, profile) for target in spec_harnesses(checkout, spec_text)]
     offload_dir = cargo_offload_dir(config)
     fingerprint = _capture_fingerprint(checkout)
     steps = sorted(((int(match[1]), bool(match[2]), path) for path in logs.glob("step-*.log")
@@ -1086,13 +1185,16 @@ def ensure_required_cargo_checks(
                                  f"{shlex.join(args)}; log: {bound_log}")
             results.append(evidence)
 
-    if select_suites:
+    def collect_listings():
         for args, target in listing_commands.items():
             if target not in listings:
                 evidence, bound_log = submit(args)
                 if "listing" not in evidence:
                     raise ValueError(f"Cargo runner produced no complete listing for {shlex.join(target)}; log: {bound_log}")
                 listings[target] = evidence["listing"]
+
+    if select_suites:
+        collect_listings()
         execution = select_suites(listings)
         run_checks(missing_cargo_checks(required, results))
         failures = []
@@ -1135,7 +1237,19 @@ def ensure_required_cargo_checks(
         run_checks(missing_cargo_checks(tuple(map(tuple, execution["case_checks"])), results))
     else:
         run_checks(missing_cargo_checks(required, results))
-        run_checks(_named_checks(cases, results, spec_text=spec_text, earlier_results=earlier_results))
-    if missing := missing_test_cases(cases, results):
+        try:
+            named = _named_checks(cases, results, spec_text=spec_text, earlier_results=earlier_results, profile=profile)
+        except CargoOwnerUnresolved as exc:
+            if not listing_commands:
+                raise
+            if len(listing_commands) > MAX_LISTED_HARNESSES:
+                raise ValueError(f"{exc}. The packages it names have {len(listing_commands)} harnesses, "
+                                 f"over the limit of {MAX_LISTED_HARNESSES} listings") from exc
+            collect_listings()
+            named = _listed_case_batches(missing_test_cases(cases, results, profile), listings)
+        run_checks(named)
+        if record_listings is not None and listings and len(listings) == len(listing_commands):
+            record_listings(listings)
+    if missing := missing_test_cases(cases, results, profile):
         raise ValueError(f"Missing named passing tests: {missing}")
     return sorted(results, key=lambda result: result["job"])
