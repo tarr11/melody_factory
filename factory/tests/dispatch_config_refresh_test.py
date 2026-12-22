@@ -116,3 +116,33 @@ class DispatchConfigRefreshTests(unittest.TestCase):
                 main([*options, "daemon", "--max-ticks", "2"])
             tick.assert_called_once()
             self.assertEqual(restart.call_args.args[1][-2:], ["--max-ticks", "1"])
+
+    def test_pool_disabled_models_excludes_arms_while_preserving_model_cards(self):
+        from factory.bandit import BanditRouter, PoolQuotaSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "factory.json"
+            path.write_text(json.dumps({
+                "repo_root": str(root),
+                "state_db_path": str(root / "state.db"),
+                "pools": {
+                    "claude": {"cancelling": True, "disabled_models": ["sonnet"]},
+                    "codex": {},
+                    "agy": {},
+                },
+            }))
+            cfg = load_config(path)
+            self.assertFalse(any(a.pool == "claude" and a.model == "sonnet" for a in cfg.arms))
+            self.assertTrue(any(c.pool == "claude" and c.model == "sonnet" for c in cfg.model_cards))
+            router = BanditRouter(cfg.arms)
+            quotas = {
+                "claude": PoolQuotaSnapshot("claude", 100.0, 5.0, cancelling=True, weekly_remaining_pct=80.0),
+                "codex": PoolQuotaSnapshot("codex", 60.0, 5.0, weekly_remaining_pct=60.0),
+                "agy": PoolQuotaSnapshot("agy", 90.0, 5.0, weekly_remaining_pct=50.0),
+            }
+            for cls in ("single_module_rust", "cross_crate_plumbing", "score_workflow", "compiler_k3_core"):
+                choice = router.select_arm(cls, quotas)
+                self.assertEqual((choice.arm.pool, choice.arm.model, choice.arm.effort), ("claude", "opus", "xhigh"))
+            rev = router.select_arm("diff_review", quotas, avoid_pools=({"codex", "agy"},))
+            self.assertEqual((rev.arm.pool, rev.arm.model, rev.arm.effort), ("claude", "opus", "xhigh"))

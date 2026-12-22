@@ -50,6 +50,7 @@ class PoolConfig:
     session_dir: Path | None = None
     usage_tsv_key: str | None = None
     quota_command: tuple[str, ...] = ()
+    disabled_models: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,10 +117,19 @@ class FactoryConfig:
         for k, v in self.model_cli_ids.items():
             _reject_forbidden_model(k.split(":")[0], "model_cli_ids")
             _reject_forbidden_model(v, "model_cli_ids")
+        disabled = {f"{pid}:{m}" for pid, p in self.pools.items() for m in p.disabled_models}
         if not self.arms:
             compiled = build_arms_from_model_cards(self.model_cards, allowed_pools=set(self.pools) or None)
+            if disabled:
+                compiled = tuple(a for a in compiled if f"{a.pool}:{a.model}" not in disabled)
             object.__setattr__(self, "arms", compiled)
         else:
+            if disabled:
+                object.__setattr__(
+                    self,
+                    "arms",
+                    tuple(a for a in self.arms if f"{a.pool}:{a.model}" not in disabled),
+                )
             validate_arms_against_model_cards(self.arms, self.model_cards)
 
     def runner_pools(self, *, review: bool) -> set[str]:
@@ -335,6 +345,11 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
     for pool_id, entry in raw_pools.items():
         if not isinstance(entry, dict):
             raise ValueError(f"pool {pool_id!r} entry must be a mapping")
+        raw_disabled = entry.get("disabled_models", [])
+        if not isinstance(raw_disabled, (list, tuple)) or any(
+            not isinstance(x, str) or not x.strip() for x in raw_disabled
+        ):
+            raise ValueError(f"pool {pool_id!r} disabled_models must be a list of non-empty strings")
         pools[str(pool_id)] = PoolConfig(
             pool_id=str(pool_id),
             cancelling=bool(entry.get("cancelling", False)),
@@ -349,6 +364,7 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
             ),
             usage_tsv_key=str(entry["usage_tsv_key"]) if entry.get("usage_tsv_key") else None,
             quota_command=tuple(str(x) for x in entry.get("quota_command", [])),
+            disabled_models=tuple(x.strip() for x in raw_disabled),
         )
     if not pools:
         pools = FactoryConfig.default_for_root(base_dir).pools
@@ -382,6 +398,9 @@ def load_config(config_path: Path | str | None = None, *, fallback_dir: Path | N
     # Treat legacy pins as restrictions until the host configuration is migrated.
     class_routing = _parse_class_routing(data.get("class_routing"), model_cards)
     arms = _parse_arms(data.get("arms"), model_cards, class_routing, set(pools))
+    disabled_models = {f"{pid}:{m}" for pid, p in pools.items() for m in p.disabled_models}
+    if disabled_models:
+        arms = tuple(arm for arm in arms if f"{arm.pool}:{arm.model}" not in disabled_models)
     if not arms:
         raise ValueError("no qualified routes for the configured pools and model cards")
     if any(arm.pool not in pools for arm in arms):
