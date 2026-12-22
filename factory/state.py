@@ -66,6 +66,7 @@ def dispatch_lock(db_path: Path, *, legacy_tick: bool = False, blocking: bool = 
 VALID_REVIEW_VERDICTS: frozenset[str] = frozenset({"approve", "reject"})
 # Review-plumbing failure class; also tags (as "[...]") the review rows it produced.
 REVIEW_RECEIPT_MISSING = "review_receipt_missing"
+MISSING_REVIEW_IDENTITY = "missing review identity"
 # A rejection reached without reading every patch part leads its notes with one line saying so.
 PARTIAL_COVERAGE = "[partial part coverage]"
 
@@ -263,6 +264,13 @@ CREATE TABLE IF NOT EXISTS reviews (
     output_tokens INTEGER NOT NULL DEFAULT 0,
     est_cost_usd REAL NOT NULL DEFAULT 0.0,
     created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS landing_review_recoveries (
+    source_review_id INTEGER PRIMARY KEY,
+    attempts INTEGER NOT NULL,
+    retry_at REAL NOT NULL,
+    final_review_id INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS proxy_decisions (
@@ -800,6 +808,23 @@ _ITEM_ANCESTOR_SCOPES = """WITH RECURSIVE scopes(name) AS (
 
 
 @dataclass(frozen=True)
+class LandingReviewCheck:
+    run_id: str | None
+    review: dict[str, Any] | None
+    refusal: str = ""
+    missing: tuple[str, ...] = ()
+
+    @property
+    def recoverable(self) -> bool:
+        return self.refusal == MISSING_REVIEW_IDENTITY
+
+    def detail(self) -> str:
+        review_id = self.review["id"] if self.review else None
+        fields = ", ".join(self.missing) or "none"
+        return f"{self.refusal}, run={self.run_id}, review_id={review_id}, missing={fields}"
+
+
+@dataclass(frozen=True)
 class WorkItemRow:
     item: str
     title: str
@@ -1063,6 +1088,9 @@ class FactoryStore:
                      AND e.created_at=inbox_events.created_at AND e.category='needs_you')=1
         """)
         self._record_gap_directions()
+        # Also cover installations that already have the nullable columns.
+        for item in self.list_items(status="ready_to_land"):
+            self.audit_landing_review_tx(item, now=time.time())
 
     def _record_gap_directions(self, *, now: float | None = None) -> None:
         """Copy each Doug override of a gap-recovery Proxy decision into that gap's append-only
@@ -1230,7 +1258,11 @@ class FactoryStore:
             if pipeline_stage != "build" and task_class == "standard"
             else task_class
         )
-        with self._conn:
+        with self._immediate_tx():
+            if hold_landing is False:
+                current = self.get_item(item)
+                if current and current.hold_landing:
+                    self.audit_landing_review_tx(current, now=ts)
             self._conn.execute(
                 """
                 INSERT INTO work_items (
@@ -2117,29 +2149,77 @@ class FactoryStore:
                         "upheld": [upheld[i] for i in remaining]}
         return None
 
-    def landing_review(self, item: WorkItemRow) -> dict[str, Any] | None:
-        """Use the final review of the successful run that owns this exact patch.
+    def check_landing_review(self, item: WorkItemRow) -> LandingReviewCheck:
+        """Classify only the winning run's last row. Never search past a refusal."""
+        from .chair import chair_spec_identity
 
-        An approval of a patch that an unresolved Chair ruling from another run rejected is not landable.
-        """
         row = self._conn.execute("""
             WITH winner AS (
                 SELECT * FROM runs WHERE item = ? AND head_sha = ? AND status IN ('succeeded', 'plumbing_ready')
                 ORDER BY ended_at DESC, rowid DESC LIMIT 1
             )
-            SELECT v.*, r.worktree_slug FROM winner r JOIN reviews v ON v.run_id = r.run_id
-            WHERE v.item = r.item AND v.review_base_sha = r.base_sha AND v.review_head_sha = r.head_sha
-              AND v.verdict = 'approve' AND (v.spec_sha256 = ? OR ? IS NULL)
-              AND v.stage = CASE r.stage WHEN 'design' THEN 'design_review' ELSE 'diff_review' END
-              AND v.id = (SELECT MAX(last.id) FROM reviews last WHERE last.run_id = r.run_id)
-            ORDER BY v.id DESC LIMIT 1
-        """, (item.item, item.head_sha, item.spec_sha256, item.spec_sha256)).fetchone()
-        if row is None or self.unresolved_chair_rejection(
-            item.item, stage=row["stage"], spec_sha256=row["spec_sha256"], diff_sha256=row["diff_sha256"],
-            exclude_run_id=row["run_id"],
-        ):
+            SELECT v.*, r.worktree_slug, r.run_id AS winner_id, r.base_sha AS base_sha, r.stage AS run_stage
+            FROM winner r LEFT JOIN reviews v ON v.id = (
+                SELECT MAX(last.id) FROM reviews last WHERE last.run_id = r.run_id
+            )
+        """, (item.item, item.head_sha)).fetchone()
+        if not row or not item.head_sha:
+            return LandingReviewCheck(None, None, "no successful run for candidate head")
+        if not row["id"]:
+            return LandingReviewCheck(row["winner_id"], None, "no final review")
+        review = dict(row)
+        for key in ("winner_id", "base_sha", "run_stage"):
+            del review[key]
+        pins = {"review_base_sha": row["base_sha"], "review_head_sha": item.head_sha}
+        missing = tuple(k for k in pins if row[k] is None)
+        mismatched = [k for k, value in pins.items() if row[k] is not None and row[k] != value]
+        stage = "design_review" if row["run_stage"] == "design" else "diff_review"
+        reason = ""
+        if row["item"] != item.item or row["stage"] != stage:
+            reason = "final review item or stage mismatch"
+        elif row["verdict"] != "approve":
+            reason = "final review did not approve"
+        elif row["spec_sha256"] != chair_spec_identity(item):
+            reason = "final review seal mismatch"
+        elif not row["base_sha"]:
+            reason = "winning run missing base_sha"
+        elif mismatched:
+            reason = "final review mismatch " + ", ".join(mismatched)
+        else:
+            chair = self._conn.execute(
+                """SELECT id, final_verdict FROM chair_rulings WHERE item=? AND stage=? AND spec_sha256=?
+                   ORDER BY id DESC LIMIT 1""", (item.item, stage, row["spec_sha256"]),
+            ).fetchone()
+            rejection = self.unresolved_chair_rejection(
+                item.item, stage=stage, spec_sha256=row["spec_sha256"], diff_sha256=row["diff_sha256"],
+                exclude_run_id=None if missing else row["run_id"])
+            if chair and chair["final_verdict"] == "hold":
+                reason = f"active Chair hold #{chair['id']}"
+            elif rejection:
+                reason = f"unresolved Chair rejection #{rejection['ruling_id']}"
+            elif missing:
+                reason = MISSING_REVIEW_IDENTITY
+        return LandingReviewCheck(row["run_id"], review, reason, missing)
+
+    def landing_review(self, item: WorkItemRow) -> dict[str, Any] | None:
+        check = self.check_landing_review(item)
+        return None if check.refusal else check.review
+
+    def audit_landing_review_tx(self, item: WorkItemRow, *, now: float) -> LandingReviewCheck | None:
+        """Report held candidates too, without changing holds, runs or review evidence."""
+        if item.status != "ready_to_land":
             return None
-        return dict(row)
+        check = self.check_landing_review(item)
+        if check.refusal:
+            self.record_landing_refusal_tx(item.item, check.detail(), now=now)
+        return check
+
+    def record_landing_refusal_tx(self, item: str, detail: str, *, now: float) -> None:
+        self._conn.execute(
+            """INSERT INTO inbox_events(category,item,summary,detail,push_notify,resolved,created_at)
+               SELECT 'factory_plumbing',?,'Landing review refused',?,0,0,?
+               WHERE NOT EXISTS (SELECT 1 FROM inbox_events WHERE item=? AND summary='Landing review refused'
+                                 AND detail=? AND resolved=0)""", (item, detail, now, item, detail))
 
     def list_reviews(self, *, item: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
         if item is not None:
@@ -2676,9 +2756,12 @@ class FactoryStore:
 
     def set_item_hold_landing(self, item: str, hold: bool, *, now: float | None = None) -> None:
         ts = time.time() if now is None else now
-        if self.get_item(item) is None:
-            raise KeyError(f"unknown item {item!r}")
-        with self._conn:
+        with self._immediate_tx():
+            current = self.get_item(item)
+            if current is None:
+                raise KeyError(f"unknown item {item!r}")
+            if not hold and current.hold_landing:
+                self.audit_landing_review_tx(current, now=ts)
             self._conn.execute(
                 "UPDATE work_items SET hold_landing = ?, updated_at = ? WHERE item = ?",
                 (1 if hold else 0, ts, item),

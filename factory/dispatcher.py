@@ -53,6 +53,7 @@ from .worker import (
     REBASE_CONFLICT_RC,
     LandingDiskRefusal,
     LandingEligibilityRefusal,
+    LandingReviewRefusal,
     build_configured_worker_command,
     build_real_merge_and_gate_fn,
     landing_capacity_blocked,
@@ -1189,6 +1190,10 @@ class Dispatcher:
         reaped.extend(recover_paused_completions(
             self, quotas=effective_quotas, reviewer_fn=reviewer_fn, background_reviews=background_reviews,
             config_path=config_path, now=now))
+        from .landing_recovery import recover_landing_reviews
+        reaped.extend(recover_landing_reviews(
+            self, quotas=effective_quotas, reviewer_fn=reviewer_fn, background_reviews=background_reviews,
+            config_path=config_path, now=now))
 
         from .steward import run_steward_sweep
 
@@ -1939,11 +1944,13 @@ class Dispatcher:
             _visit(r.item)
         return ordered
 
-    def _select_ready_to_land_batch(self) -> list[WorkItemRow]:
+    def _select_ready_to_land_batch(self, *, subset: set[str] | None = None,
+                                    refusals: dict[str, str] | None = None) -> list[WorkItemRow]:
         all_items = self.store.list_items()
         by_id = {m.item: m for m in all_items}
         from .reviewed_handoffs import admission_allowed
         ready_candidates = [r for r in all_items if r.status == "ready_to_land" and not r.hold_landing
+                            and (subset is None or r.item in subset)
                             and admission_allowed(self.store, r.item, landing=True)]
         if not self.is_master_green():
             ready_candidates = [
@@ -1951,7 +1958,19 @@ class Dispatcher:
                 if r.tier == 1 and (r.item.upper().startswith("MASTER-") or not r.on_milestone)
             ]
 
-        eligible = list(ready_candidates)
+        # Keep known review refusals out of both synchronous and detached
+        # batches. The real lander independently requires evidence for every row.
+        eligible: list[WorkItemRow] = []
+        for row in ready_candidates:
+            check = self.store.check_landing_review(row)
+            if check.refusal and (check.review or row.review_verdict):
+                detail = check.detail()
+                if refusals is not None:
+                    refusals[row.item] = detail
+                with self.store._conn:
+                    self.store.record_landing_refusal_tx(row.item, detail, now=time.time())
+            else:
+                eligible.append(row)
         # Fixed-point prune so transitive depends_on / atomic_group constraints hold cleanly.
         while True:
             ready_ids = {r.item for r in eligible}
@@ -2038,8 +2057,11 @@ class Dispatcher:
     ) -> BatchLandOutcome:
         """Batch-merge ready items onto one candidate, run push-gate once, and record metrics."""
         ts = time.time() if now is None else now
-        ready = self._select_ready_to_land_batch()
+        refusals = {}
+        ready = self._select_ready_to_land_batch(refusals=refusals)
         if not ready:
+            if refusals:
+                return BatchLandOutcome(False, tuple(refusals), None, 0, str(LandingReviewRefusal(refusals)))
             return BatchLandOutcome(
                 landed=False,
                 items=(),
@@ -2052,14 +2074,24 @@ class Dispatcher:
         if landing_capacity_blocked(self.config, self.store):
             return BatchLandOutcome(False, names, None, 0, "landing waits for disk capacity")
 
-        t0 = time.monotonic()
-        try:
-            gate_rc, pushed_sha, changed_paths, score_loc, rust_loc = merge_and_gate_fn(ready)
-        except LandingDiskRefusal as exc:
-            return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
-        except LandingEligibilityRefusal as exc:
-            # No item is penalized; the next tick selects again from current state.
-            return BatchLandOutcome(False, names, None, 1, str(exc))
+        while True:
+            t0 = time.monotonic()
+            try:
+                gate_rc, pushed_sha, changed_paths, score_loc, rust_loc = merge_and_gate_fn(ready)
+                break
+            except LandingReviewRefusal as exc:
+                # No gate ran. Recompute the dependency closure and atomic groups
+                # over a strictly smaller set, without retrying the refused items.
+                remaining = set(names).difference(exc.refusals)
+                ready = self._select_ready_to_land_batch(subset=remaining)
+                if not ready or len(ready) >= len(names):
+                    return BatchLandOutcome(False, names, None, 0, str(exc))
+                names = tuple(r.item for r in ready)
+            except LandingDiskRefusal as exc:
+                return BatchLandOutcome(False, names, None, exc.gate_exit_code, str(exc))
+            except LandingEligibilityRefusal as exc:
+                # No item is penalized; the next tick selects again from current state.
+                return BatchLandOutcome(False, names, None, 1, str(exc))
         gate_wait_min = max(0.01, (time.monotonic() - t0) / 60.0)
 
         if gate_rc == 75:

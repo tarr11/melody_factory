@@ -10,6 +10,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import replace
 
 from .spec import compute_spec_sha256, validate_acceptance_spec
 
@@ -44,7 +45,7 @@ def _pin(store, pin, *, landed=False):
     review = store._conn.execute("SELECT * FROM reviews WHERE id=?", (pin['review_id'],)).fetchone()
     run = store._conn.execute("SELECT * FROM runs WHERE run_id=?", (pin['run_id'],)).fetchone()
     latest = store._conn.execute("SELECT id FROM reviews WHERE item=? ORDER BY id DESC LIMIT 1", (pin['item'],)).fetchone()
-    if (not row or not review or not run or not latest or latest['id'] != pin['review_id']
+    if (not row or not review or not run or not latest
             or review['run_id'] != pin['run_id'] or review['item'] != row.item
             or review['verdict'] != 'approve' or review['spec_sha256'] != pin['spec_sha256']
             or run['item'] != row.item or run['head_sha'] != pin['head_sha']
@@ -52,6 +53,19 @@ def _pin(store, pin, *, landed=False):
             or row.spec_sha256 != pin['spec_sha256'] or not row.spec_approved_by
             or list(row.depends_on) != pin['depends_on'] or _active(store, row.item)):
         raise ValueError(f"Reviewed candidate changed: {pin['item']}")
+    if latest['id'] != pin['review_id']:
+        # Only Factory's recorded re-review of this very approval can extend
+        # the immutable manifest. The pushed squash has a different head.
+        link = store._conn.execute(
+            "SELECT 1 FROM landing_review_recoveries WHERE source_review_id=? AND final_review_id=?",
+            (pin['review_id'], latest['id'])).fetchone()
+        fresh = link and store.landing_review(replace(row, head_sha=pin['head_sha']))
+        if (not fresh or fresh['id'] != latest['id'] or fresh['run_id'] != pin['run_id']
+                or None not in (review['review_base_sha'], review['review_head_sha'])
+                or review['review_base_sha'] not in (None, fresh['review_base_sha'])
+                or review['review_head_sha'] not in (None, fresh['review_head_sha'])
+                or fresh['diff_sha256'] != review['diff_sha256'] or fresh['stage'] != review['stage']):
+            raise ValueError(f"Reviewed candidate changed: {pin['item']}")
     if landed:
         receipt = _landing(store, row.item)
         if (row.status != 'landed' or not receipt or receipt['landed_sha'] != row.head_sha
@@ -312,6 +326,7 @@ def _advance(store, row, ts):
             _pin(store, pin)
             _old_amendments(store, payload)
             if item.hold_landing:
+                store.audit_landing_review_tx(item, now=ts)
                 store._conn.execute('UPDATE work_items SET hold_landing=0,park_reason=NULL,updated_at=? WHERE item=?', (ts, item.item))
                 _record(store, row['id'], 'release_candidate', pin, ts)
         return
@@ -332,6 +347,7 @@ def _advance(store, row, ts):
                 waiting = True
                 continue
             if current.hold_landing:
+                store.audit_landing_review_tx(current, now=ts)
                 store._conn.execute('UPDATE work_items SET hold_landing=0,park_reason=NULL,updated_at=? WHERE item=?', (ts, current.item))
                 _record(store, row['id'], 'release_amended_candidate', {'item': current.item, 'review_id': review['id']}, ts)
     if not waiting:

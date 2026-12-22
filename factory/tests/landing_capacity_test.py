@@ -17,7 +17,7 @@ from factory.bandit import PoolQuotaSnapshot
 from factory.config import FactoryConfig, load_config
 from factory.dispatcher import Dispatcher
 from factory.duty_officer import run_duty_audit
-from factory.reviewer import review_completed_run
+from factory.reviewer import review_completed_run, review_diff_sha256
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.tests.factory_live_test import _init_git_repo_with_origin, _python_spec_text
@@ -85,7 +85,8 @@ class LandingCapacityTests(unittest.TestCase):
                                    arm_key="test", pid=0, pgid=0, base_sha=base)
             store.finish_run_record(item, status="succeeded", exit_code=0, head_sha=head)
             store.record_review(run_id=item, item=item, reviewer_pool="agy", reviewer_model="test",
-                                spec_sha256=spec.spec_sha256, diff_sha256="test", verdict="approve",
+                                spec_sha256=spec.spec_sha256, diff_sha256=review_diff_sha256(repo, base, head),
+                                verdict="approve",
                                 rejection_reason="none", notes="approved", duration_sec=0,
                                 review_base_sha=base, review_head_sha=head)
             store.update_item_state(item, status="ready_to_land", head_sha=head)

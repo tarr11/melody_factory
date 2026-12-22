@@ -1745,6 +1745,7 @@ def review_completed_run(
     now: float | None = None,
     record_final_review: Callable[..., None] | None = None,
     record_final_chair: Callable[..., None] | None = None,
+    fresh_review_parts: list[dict[str, Any]] | None = None,
     recovery_identity: str | None = None,
     deadline: float | None = None,
     prior_findings: tuple[tuple[str, str, str, str], ...] = (),
@@ -1766,6 +1767,15 @@ def review_completed_run(
             "Never invoke review_completed_run from ad-hoc scripts outside Dispatcher."
         )
     finish_review = record_final_review or store.record_review
+
+    # A re-review of an already successful run must start from scratch.
+    # Publishing even one arm early would supersede its pinned final review.
+    def record_part(**record):
+        if fresh_review_parts is None:
+            store.record_review(**record)
+        else:
+            fresh_review_parts.append(record)
+
     t0 = time.time()
     spec_sha = chair_spec_identity(item)
 
@@ -2227,11 +2237,12 @@ def review_completed_run(
         unified_diff=review_diff, require_split_rationale=large_review, patch_token=patch_token, **prompt_args,
     ) + development_context + slice_context
     saved: dict[str, list[_ReviewEntry]] = {}
-    for row in store._conn.execute(
+    saved_rows = () if fresh_review_parts is not None else store._conn.execute(
         """SELECT * FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
            AND review_base_sha=? AND review_head_sha=? ORDER BY id""",
         (run_id, item.item, coverage_stage, spec_sha, base_sha, head_sha),
-    ):
+    )
+    for row in saved_rows:
         usage = UsageMetrics(
             uncached_input_tokens=row["input_tokens"], cached_tokens=row["cached_tokens"],
             output_tokens=row["output_tokens"], est_cost_usd=row["est_cost_usd"],
@@ -2244,7 +2255,7 @@ def review_completed_run(
 
     def _save_coverage(receipt: str, entry: _ReviewEntry) -> None:
         pool, model, effort, verdict, reason, notes, usage, duration = entry
-        store.record_review(
+        record_part(
             run_id=run_id, item=item.item, stage=coverage_stage, spec_sha256=spec_sha,
             review_base_sha=base_sha, review_head_sha=head_sha, diff_sha256=receipt,
             reviewer_pool=pool, reviewer_model=model, reviewer_effort=effort,
@@ -2468,7 +2479,7 @@ def review_completed_run(
             tot_out += u_i.output_tokens
             tot_usd += u_i.est_cost_usd
             # Persist individual per-arm review rows (without clobbering final item verdict) for live SQLite stats
-            store.record_review(
+            record_part(
                 run_id=run_id,
                 item=item.item,
                 stage=review_stage,

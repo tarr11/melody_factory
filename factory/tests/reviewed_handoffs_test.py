@@ -57,11 +57,12 @@ class ReviewedHandoffTests(unittest.TestCase):
         count=self.store._conn.execute('SELECT COUNT(*) FROM runs WHERE item=?',(item,)).fetchone()[0]
         run=f'{item}-{row.spec_sha256}-{count}'
         self.store.record_run_start(run_id=run,item=item,worktree_slug=item,round_number=1,
-            arm_key='test',pid=0,pgid=0)
+            arm_key='test',pid=0,pgid=0,base_sha='base')
         with self.store._conn:
             self.store._conn.execute("UPDATE runs SET status='succeeded',head_sha=?,ended_at=1 WHERE run_id=?",(run,run))
         self.store.record_review(run_id=run,item=item,reviewer_pool='independent',reviewer_model='test',
-            spec_sha256=row.spec_sha256,diff_sha256='diff',verdict='approve',rejection_reason='none',notes='review',duration_sec=1)
+            spec_sha256=row.spec_sha256,diff_sha256='diff',verdict='approve',rejection_reason='none',notes='review',
+            review_base_sha='base',review_head_sha=run,duration_sec=1)
         self.store.update_item_state(item,status='ready_to_land',head_sha=run)
 
     def land(self,item):

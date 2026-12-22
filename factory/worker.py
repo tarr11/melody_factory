@@ -708,6 +708,8 @@ class ReviewClaim:
     score_loc: int
     rust_loc: int
     gap_completion: bool = False  # Re-review of a paused parent, whose run has already ended.
+    source_review_id: int | None = None  # Re-review of an unbound approval on a successful run.
+    source_diff_sha256: str | None = None
 
     @property
     def review_stage(self) -> str:
@@ -1575,13 +1577,22 @@ def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.set_inheritable(claim_fd, False)
         with dispatch_lock(cfg.state_db_path, legacy_tick=True), store.review_application():
-            if (_paused_completion_claim(dispatcher, claim.item) != claim if claim.gap_completion
+            if claim.source_review_id is not None:
+                from .landing_recovery import current_claim
+                if current_claim(dispatcher, claim.item) != claim:
+                    return
+            elif (_paused_completion_claim(dispatcher, claim.item) != claim if claim.gap_completion
                     else _review_is_stale(dispatcher, claim) is not None):
                 return
             row = store.get_item(claim.item)
         quotas = {pool: PoolQuotaSnapshot(**snapshot) for pool, snapshot in load_persisted_quotas(store).items()}
         if not quotas:
             quotas = collect_live_quotas(cfg)
+        if claim.source_review_id is not None:
+            from .landing_recovery import review_candidate
+            outcome = review_candidate(dispatcher, claim, quotas=quotas, detached=True)
+            print(json.dumps(outcome), flush=True)
+            return
         result = _execute_review(dispatcher, store, claim, row, quotas=quotas)
         with dispatch_lock(cfg.state_db_path, legacy_tick=True):
             dispatcher.router.hydrate_from_live_rows(store.query_live_arm_stats())
@@ -1726,7 +1737,15 @@ class LandingDiskRefusal(Exception):
 
 
 class LandingEligibilityRefusal(Exception):
-    """An item stopped being landable during the gate, so no receipt was recorded."""
+    """Admission or receipt failed without a failing push gate."""
+
+
+class LandingReviewRefusal(LandingEligibilityRefusal):
+    """Pre-gate refusals that can be removed before recomputing the batch."""
+
+    def __init__(self, refusals: dict[str, str]) -> None:
+        self.refusals = refusals
+        super().__init__("landing review refused: " + "; ".join(f"{k}: {v}" for k, v in refusals.items()))
 
 
 def _report_capacity_shortfall(store: FactoryStore, path: Path, floor_gib: int, free_bytes: int) -> None:
@@ -1823,6 +1842,29 @@ def build_real_merge_and_gate_fn(
 
     def _merge_and_gate(ready_rows: list[WorkItemRow]) -> tuple[int, str | None, list[str], int, int]:
         t0 = time.time()
+        reviews = {}
+        refusals = {}
+        for row in ready_rows:
+            current = store.get_item(row.item)
+            if not current or current != row or current.hold_landing or current.status != "ready_to_land":
+                refusals[row.item] = "candidate changed or held"
+                continue
+            check = store.check_landing_review(row)
+            if check.refusal:
+                refusals[row.item] = check.detail()
+                continue
+            review = check.review
+            item_wt = config.worktrees_root / review["worktree_slug"]
+            src = item_wt if (item_wt / ".git").exists() else config.repo_root
+            if review_diff_sha256(src, review["review_base_sha"], row.head_sha) != review["diff_sha256"]:
+                refusals[row.item] = f"diff_sha256 mismatch, run={check.run_id}, review_id={review['id']}"
+                continue
+            reviews[row.item] = review
+        if refusals:
+            with store._conn:
+                for item, detail in refusals.items():
+                    store.record_landing_refusal_tx(item, detail, now=t0)
+            raise LandingReviewRefusal(refusals)
         base_sha = resolve_base_sha(config.repo_root, fetch_origin=config.fetch_origin_on_worktree_setup)
         cand_wt = config.worktrees_root / LANDING_WORKTREE
         prepare_git_worktree(
@@ -1834,15 +1876,9 @@ def build_real_merge_and_gate_fn(
         )
 
         # Apply exactly the patch covered by the winning run's final approval.
-        reviews = {}
         item_diffs: dict[str, tuple[str, bytes, list[str]]] = {}
         for row in ready_rows:
-            if not row.head_sha:
-                return (1, None, [], 0, 0)
-            review = store.landing_review(row)
-            if review is None:
-                return (1, None, [], 0, 0)
-            reviews[row.item] = review
+            review = reviews[row.item]
             item_wt = config.worktrees_root / review["worktree_slug"]
             src_git_dir = item_wt if (item_wt / ".git").exists() else config.repo_root
             diff_base = review["review_base_sha"]
