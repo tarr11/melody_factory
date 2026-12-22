@@ -149,6 +149,34 @@ class SplitReviewCargoResultTests(unittest.TestCase):
         suite, = suite_execution([{**library, "module": "tests"}], (), {TARGET: oversized})["suites"]
         self.assertEqual(suite, {"args": [*command, "tests::"], "tests": 128})
 
+    def test_slow_library_suite_passes_only_when_every_disjoint_job_passes(self):
+        module = {"package": "compiler", "harness": "lib", "module": "codec"}
+        names = [f"codec::case_{i}" for i in range(10)]
+        slow = suite_commands([module])
+        suite, = suite_execution([module], (), {TARGET: names}, slow)["suites"]
+        jobs = suite["jobs"]
+        self.assertEqual([job["tests"] for job in jobs], [4, 4, 2])
+        self.assertEqual([name for job in jobs for name in job["args"][job["args"].index("--exact") + 1:]], names)
+        results = [{"args": job["args"], "exit_code": 0, "suite_counts": [job["tests"], 0]} for job in jobs]
+        self.assertEqual(missing_suite_checks([suite], results), [])
+        # An all-ignored job is complete, but a suite in which nothing passed is not.
+        ignored = [{**result, "suite_counts": [0, job["tests"]]} for job, result in zip(jobs, results)]
+        self.assertEqual(missing_suite_checks([suite], [results[0], *ignored[1:]]), [])
+        self.assertEqual(missing_suite_checks([suite], ignored), [suite])
+        for bad in (results[1:], [{**results[0], "exit_code": 101}, *results[1:]],
+                    [{**results[0], "suite_counts": [3, 0]}, *results[1:]],
+                    [{**results[0], "suite_counts": None}, *results[1:]]):
+            with self.subTest(bad=bad[0]):
+                self.assertEqual(missing_suite_checks([suite], bad), [suite])
+        overlapping = {**suite, "jobs": [jobs[0], jobs[0], jobs[2]]}
+        self.assertEqual(missing_suite_checks([overlapping], results), [overlapping])
+
+        inventory = {TARGET: [*names, "other::case"]}
+        complete, = suite_execution([{"package": "compiler", "harness": "lib"}], (), inventory, slow)["suites"]
+        self.assertEqual(sum(job["tests"] for job in complete["jobs"]), 11)
+        other, = suite_execution([{**module, "module": "other"}], (), inventory, slow)["suites"]
+        self.assertNotIn("jobs", other)
+
     def test_sibling_harnesses_count_toward_the_same_suite_limit(self):
         requirements = [{"package": "compiler", "harness": f"check_{i}"} for i in range(MAX_SUITE_REQUIREMENTS)]
         listings = {("-p", "compiler", "--test", suite["harness"]): ["tests::case"] for suite in requirements}

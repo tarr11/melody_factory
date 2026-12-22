@@ -809,7 +809,15 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             _verify_checkout(checkout, head)
             return {"classification": classification}
 
-        suite_plan, listing_targets, select_suites = None, (), None
+        suite_plan, listing_targets, select_suites, restore_suites = None, (), None, None
+        # Library suites that overran stay recorded for this sealed parent, so later heads run them in smaller jobs.
+        slow_suites_key = f"{STAGE}:slow-suites:{parent.item}:{parent.spec_sha256}"
+
+        def remember_slow_suite(args):
+            slow = json.loads(store.get_flag(slow_suites_key, "[]"))
+            if all(entry["args"] != list(args) for entry in slow):
+                store.set_flag(slow_suites_key, json.dumps([*slow, {"args": list(args), "head": head}]))
+
         # Suites that rejected an earlier head stay required, whatever a later selection proposes.
         required_suites_key = f"{STAGE}:required-suites:{parent.item}:{parent.spec_sha256}"
         pinned_suites = json.loads(store.get_flag(required_suites_key, "[]"))
@@ -824,13 +832,26 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             key = _suite_plan_key(parent.item, parent.spec_sha256, head, prior["id"] if prior else None, cases, flat_context)
             inventory_path = run_dir / "cargo-listings.json"
 
+            def write_inventory(listings):
+                inventory = [{"target": target, "tests": names} for target, names in listings.items()]
+                inventory.sort(key=lambda entry: entry["target"])
+                text = json.dumps(inventory, indent=2)
+                inventory_path.write_text(text, encoding="utf-8")
+                return inventory, text
+
+            def restore_suites(listings):
+                """The plan this head was already running when overtime stopped it."""
+                nonlocal suite_plan
+                suite_plan = json.loads(store.get_flag(key, "null"))
+                if not suite_plan:
+                    return None
+                write_inventory(listings)
+                return suite_plan["execution"]
+
             def select_suites(listings):
                 nonlocal suite_plan
                 check_part_pins()
-                inventory = [{"target": target, "tests": names} for target, names in listings.items()]
-                inventory.sort(key=lambda entry: entry["target"])
-                inventory_text = json.dumps(inventory, indent=2)
-                inventory_path.write_text(inventory_text, encoding="utf-8")
+                inventory, inventory_text = write_inventory(listings)
                 receipt = digest([key, required, sealed_specs, historical, inventory])
                 requirements, approval = declared, None
                 if requirements is None:
@@ -855,7 +876,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     requirements = approval["suite_requirements"]
                 if isinstance(requirements, list):
                     requirements = [*requirements, *(suite for suite in pinned_suites if suite not in requirements)]
-                execution = suite_execution(requirements, cases, listings)
+                slow = [entry["args"] for entry in json.loads(store.get_flag(slow_suites_key, "[]"))
+                        if entry["head"] != head]
+                execution = suite_execution(requirements, cases, listings, slow)
                 suite_plan = {"receipt": receipt, "requirements": requirements, "approval": approval, "execution": execution}
                 store.set_flag(key, json.dumps(suite_plan))
                 return execution
@@ -873,10 +896,11 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             return ensure_required_cargo_checks(
                 cfg, checkout, head, required, cargo_logs, cases=cases, spec_text=parent.spec_text,
                 before_submit=check_part_pins, listing_targets=listing_targets, select_suites=select_suites,
-                diagnosis_context=diagnosis_context,
+                diagnosis_context=diagnosis_context, saved_suites=restore_suites,
+                on_suite_timeout=remember_slow_suite,
             )
 
-        suite_failures = []
+        suite_failures, unfinished_suites = [], []
         try:
             try:
                 cargo_results = collect_cargo()
@@ -885,7 +909,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             if missing := missing_focused_tests(store, parent.item, cargo_results):
                 raise ValueError(f"Missing passing focused tests in their expected harnesses: {missing}")
         except CargoSuiteFailed as exc:
-            suite_failures, cargo_results = exc.failures, exc.results
+            suite_failures, cargo_results, unfinished_suites = exc.failures, exc.results, exc.unfinished
             store.set_flag(required_suites_key, json.dumps(suite_plan["requirements"]))
         except CargoRunnerGateBlocked:
             raise
@@ -915,6 +939,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 "Verify the source-matched execution receipts and each named pass in its correct harness.\n"
                 + ("Check every required suite against the pinned inventory and verify nonempty completion.\n"
                    if suite_plan else "")
+                + ("A suite that lists jobs passes only when every job has its own complete passing receipt and the "
+                   "jobs cover its pinned listing exactly once.\n"
+                   if suite_plan and any("jobs" in suite for suite in suite_plan["execution"]["suites"]) else "")
                 + findings
             ), receipt)
             if evidence["verdict"] != "approve":
@@ -1021,12 +1048,15 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             """One independent diagnosis and Chair ruling for every named suite failure. Neither can approve."""
             findings = _suite_failure_findings(suite_failures)
             report = "\n".join(_finding_report(number, finding) for number, finding in enumerate(findings, 1))
+            if unfinished_suites:
+                listed = "\n".join(f"- {shlex.join(('cargo', *args))}" for args in unfinished_suites)
+                report += f"\n\nRequired suites that did not finish, so they have no result at this revision:\n{listed}"
             review = ask("suite-failure", (
                 "Required Cargo suites of this completion review ran to completion at the landed SHA and reported "
                 "the failures below, so this revision cannot be approved. Read the failing tests and the code they "
                 "exercise in the pinned checkout. Return reject, with notes giving the cause of each failure and the "
                 f"smallest repair that keeps what each test verifies.\n\n{report}\n"
-            ), digest([parent.spec_sha256, head, base, diff_sha, suite_failures]))
+            ), digest([parent.spec_sha256, head, base, diff_sha, suite_failures, unfinished_suites]))
             if review["verdict"] != "reject":
                 raise ValueError(f"A failed required suite cannot be approved: {review['notes']}")
             decision, findings = adjudicate("suite-failure", [{**review, "findings": findings}], False,

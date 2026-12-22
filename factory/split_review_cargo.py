@@ -22,16 +22,17 @@ WORKSPACE_CHECK = ("check", "--workspace", "--tests")
 MAX_EXACT_TESTS_PER_BATCH = 32
 MAX_SUITE_REQUIREMENTS = 16
 MAX_LIBRARY_SUITE_TESTS = 128
+MAX_SPLIT_JOB_TESTS = 4
 MAX_LISTED_HARNESSES = 24
 MAX_FAILURE_EXCERPT_CHARS = 1500
 _EXACT_TEST_ARGS = ("--no-fail-fast", "--", "--exact")
 _BATCH_THREADS = "--test-threads=3"
 _STACK_CONFIG = ("--config", 'env.RUST_MIN_STACK.value="16777216"')
 _STEP_LOG = re.compile(r"step-([0-9]+)(-gate)?\.log")
-_GATE_MESSAGE = re.compile(
-    r"^pc-cargo: (?:FAILURE GATE CLOSED|.*\bclosed the failure gate\b)"
-    r"|^\[pc-cargo\] Test execution exceeded \d+s post-compile cap"
-)
+_CAP_MESSAGE = r"\[pc-cargo\] Test execution exceeded \d+s post-compile cap"
+_GATE_MESSAGE = re.compile(rf"^pc-cargo: (?:FAILURE GATE CLOSED|.*\bclosed the failure gate\b)|^{_CAP_MESSAGE}")
+# The wrapper's cap line in a transcript, or the runner naming overtime as why its gate is closed.
+_OVERTIME_STOP = re.compile(rf"{_CAP_MESSAGE}|  kind: overtime$")
 _GATE_REFUSAL = re.compile(r"^pc-cargo: FAILURE GATE CLOSED")
 _OVERTIME_HEADINGS = (
     "Why the passing tests missed it", "Same cause elsewhere", "Class fix", "Fast test at the failing entry point",
@@ -138,6 +139,8 @@ class CargoReceipt:
 class CargoRunnerGateBlocked(ValueError):
     """The configured runner must authorize recovery before more Cargo work."""
 
+    overtime = False  # Set when the submission that raised this ran out of test time.
+
 
 class CargoRunnerOvertime(CargoRunnerGateBlocked):
     """The first submission to time out needs a runner gate check."""
@@ -146,10 +149,11 @@ class CargoRunnerOvertime(CargoRunnerGateBlocked):
 class CargoSuiteFailed(ValueError):
     """Required suites ran to completion against the pinned source and named failing tests."""
 
-    def __init__(self, failures: list[dict], results: list[dict]):
+    def __init__(self, failures: list[dict], results: list[dict], unfinished=()):
         names = [name for failure in failures for name in failure["failed_tests"]]
         super().__init__(f"Required Cargo suites reported failing tests: {', '.join(names)}")
         self.failures, self.results = failures, results
+        self.unfinished = [list(args) for args in unfinished]
 
 
 def _recover_overtime(runner, checkout, failure, refusal, context, verify_pins):
@@ -462,7 +466,8 @@ def _result(config: FactoryConfig, receipt: CargoReceipt, head: str, logs: Path 
         def parse(stream):
             if receipt.args[-2:] == _LIST_ARGS:
                 return _parse_listing(stream)
-            if suites and _BATCH_THREADS in receipt.args and _suite_test_selection(receipt.args):
+            if (suites and _BATCH_THREADS in receipt.args
+                    and (_suite_test_selection(receipt.args) or _exact_test_selection(receipt.args))):
                 return _test_output(stream)
             names = _parse_results(stream)
             return {"tests": names} if names else None
@@ -696,9 +701,23 @@ def _suite_tests(inventory, filters):
     return [name for name in inventory if filters[0] in name] if filters else inventory
 
 
-def suite_execution(requirements, cases, listings):
-    """Check suite boundaries against pinned inventories and bind Chair cases to a harness."""
+def _suite_jobs(target, names):
+    """Disjoint exact-name runs that together cover a library suite too slow to finish as one job."""
+    names = sorted(names)
+    if not all(_EXACT_TEST_NAME.fullmatch(name) for name in names):
+        raise ValueError(f"Cannot split a suite with inexact test names: {shlex.join(target)}")
+    return [{"args": ["test", *target, "--no-fail-fast", "--", _BATCH_THREADS, "--exact", *chunk], "tests": len(chunk)}
+            for chunk in (names[start:start + MAX_SPLIT_JOB_TESTS]
+                          for start in range(0, len(names), MAX_SPLIT_JOB_TESTS))]
+
+
+def suite_execution(requirements, cases, listings, slow=()):
+    """Check suite boundaries against pinned inventories and bind Chair cases to a harness.
+
+    `slow` holds the arguments of library suites that overran at an earlier head.
+    """
     suites = []
+    slow = [_suite_test_selection(args) for args in slow]
     for args in suite_commands(requirements):
         target, filters = _suite_test_selection(args)
         if target not in listings:
@@ -710,7 +729,12 @@ def suite_execution(requirements, cases, listings):
             raise ValueError(f"Library suite exceeds the {MAX_LIBRARY_SUITE_TESTS}-test budget: {shlex.join(args)}")
         if not selected:
             raise ValueError(f"Empty Cargo suite: {shlex.join(args)}")
-        suites.append({"args": list(args), "tests": len(selected)})
+        suite = {"args": list(args), "tests": len(selected)}
+        # A suite that contains a module which overran would overrun again as one job.
+        module = filters[0] if filters else ""
+        if any(other == target and (inner[0] if inner else "").startswith(module) for other, inner in slow):
+            suite["jobs"] = _suite_jobs(target, selected)
+        suites.append(suite)
     cases_by_target = {}
     for case in sorted(set(cases)):
         owners = [target for target, names in listings.items() if case in names]
@@ -721,16 +745,31 @@ def suite_execution(requirements, cases, listings):
     return {"suites": suites, "case_checks": [list(args) for args in exact_test_batches(cases_by_target)]}
 
 
-def missing_suite_checks(suites, results):
-    def passed(suite, result):
+def _passed_count(check, results):
+    """Tests passed by a complete, successful receipt for exactly this run, or None without one."""
+    passed = []
+    for result in results:
         counts = result.get("suite_counts")
-        return (_matches_cargo_args(result.get("args"), tuple(suite["args"]))
+        if (_matches_cargo_args(result.get("args"), tuple(check["args"]))
                 and type(result.get("exit_code")) is int and result["exit_code"] == 0
                 and isinstance(counts, list) and len(counts) == 2
                 and all(type(count) is int and count >= 0 for count in counts)
-                and counts[0] > 0 and sum(counts) == suite["tests"])
+                and sum(counts) == check["tests"]):
+            passed.append(counts[0])
+    return max(passed, default=None)
 
-    return [suite for suite in suites if not any(passed(suite, result) for result in results)]
+
+def missing_suite_checks(suites, results):
+    def passed(suite):
+        jobs = suite.get("jobs", [suite])
+        if "jobs" in suite:
+            names = [name for job in jobs for name in _exact_test_selection(job["args"])[1]]
+            if not len(names) == len(set(names)) == suite["tests"] == sum(job["tests"] for job in jobs):
+                return False
+        counts = [_passed_count(job, results) for job in jobs]
+        return None not in counts and sum(counts) > 0
+
+    return [suite for suite in suites if not passed(suite)]
 
 
 def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
@@ -791,6 +830,13 @@ def _gate_message(log: Path) -> str:
         return next((match[0] for line in stream if (match := _GATE_MESSAGE.match(line))), "")
 
 
+def _reports_overtime(log: Path | None) -> bool:
+    if log is None or not log.is_file():
+        return False
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        return any(_OVERTIME_STOP.match(line.rstrip()) for line in stream)
+
+
 def ensure_required_cargo_checks(
     config: FactoryConfig,
     checkout: Path,
@@ -799,8 +845,13 @@ def ensure_required_cargo_checks(
     logs: Path,
     *, cases=(), spec_text: str = "", before_submit: Callable[[], None] | None = None,
     listing_targets=(), select_suites=None, diagnosis_context: str = "",
+    saved_suites=None, on_suite_timeout=None,
 ) -> list[dict]:
-    """Collect source-bound results and run missing checks through the configured wrapper."""
+    """Collect source-bound results and run missing checks through the configured wrapper.
+
+    After an overtime stop, `saved_suites(listings)` returns the suite execution planned at this head, or None.
+    `on_suite_timeout(args)` records a library suite that could not finish as one job.
+    """
     offload_dir = cargo_offload_dir(config)
     fingerprint = _capture_fingerprint(checkout)
     steps = sorted(((int(match[1]), bool(match[2]), path) for path in logs.glob("step-*.log")
@@ -852,21 +903,6 @@ def ensure_required_cargo_checks(
         verify_pins()
         return rc
 
-    if blocked:
-        if runner is None:
-            raise CargoRunnerGateBlocked(f"Configure the gate-owning Cargo runner for recovery; failure log: {blocked}")
-        try:
-            rc = check_gate()
-            if rc == 4 and diagnosis_context:
-                _recover_overtime(runner, checkout, failure, refusal, diagnosis_context, verify_pins)
-                rc = check_gate()
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            raise CargoRunnerGateBlocked(f"Automatic Cargo recovery unavailable: {exc}; "
-                                         f"runner refusal: {refusal}") from exc
-        if rc:
-            raise CargoRunnerGateBlocked(f"Cargo runner gate check refused recovery (exit {rc}); "
-                                         f"gate requirements: {refusal}")
-
     def matching():
         return {receipt.path: receipt for receipt in cargo_receipts(offload_dir, checkout, head, fingerprint=fingerprint,
                                                                   exact_head=bool(cases or blocked or select_suites))}
@@ -874,17 +910,106 @@ def ensure_required_cargo_checks(
     def fresh(receipt):
         return after is None or (receipt.retained_at is not None and receipt.retained_at > after)
 
+    listing_commands = {("test", *target, "--no-fail-fast", *_LIST_ARGS): target for target in listing_targets}
+
+    def read_listing(receipt, listings):
+        target = next((target for args, target in listing_commands.items()
+                       if _matches_cargo_args(receipt.args, args)), None)
+        if target and receipt.exit_code == 0:
+            names = _result(config, receipt, head, logs).get("listing")
+            if names is not None and listings.setdefault(target, names) != names:
+                raise ValueError(f"Conflicting pinned Cargo listings for {shlex.join(target)}")
+
+    def recorded_failures() -> CargoSuiteFailed | None:
+        """Rebuild the named failures an overtime stop left at this source, without submitting anything.
+
+        A receipt older than the gate refusal proves a failure here, never a pass.
+        """
+        if saved_suites is None or not (_reports_overtime(failure) or _reports_overtime(refusal)):
+            return None
+        recorded = sorted(matching().values(), key=lambda receipt: receipt.retained_at or 0)
+        listings = {}
+        try:
+            for receipt in recorded:
+                if receipt.args[-2:] == _LIST_ARGS:
+                    read_listing(receipt, listings)
+        except ValueError:
+            return None
+        execution = saved_suites(listings)
+        if execution is None:
+            return None
+        stopped = set()
+        if failure is not None:
+            with failure.open(encoding="utf-8", errors="replace") as stream:
+                stopped = {test["name"] for test in _parse_results(stream)}
+        failures, evidence, unfinished = [], [], []
+        resolved_checkout = checkout.resolve()
+        for suite in execution["suites"]:
+            target, filters = _suite_test_selection(suite["args"])
+            selected = frozenset(_suite_tests(listings.get(target, ()), filters))
+            if len(selected) != suite["tests"]:
+                return None
+            # The tests a stopped transcript reported identify the library suite that was running.
+            if (on_suite_timeout is not None and "jobs" not in suite and target[-1] == "--lib"
+                    and stopped and stopped <= selected):
+                on_suite_timeout(suite["args"])
+            complete = True
+            for job in suite.get("jobs", [suite]):
+                names = frozenset(_exact_test_selection(job["args"])[1]) if "jobs" in suite else selected
+                finished, named = False, None
+                for receipt in recorded:  # Oldest first, so the newest run that counts decides.
+                    if not _matches_cargo_args(receipt.args, tuple(job["args"])):
+                        continue
+                    if receipt.exit_code == 0:
+                        finished = True
+                        if fresh(receipt):
+                            named = None
+                    elif (receipt.exit_code == 101 and receipt.checkout
+                          and Path(receipt.checkout).resolve() == resolved_checkout
+                          and (log := logs / f"{receipt.job}.log").is_file()
+                          and (excerpts := _suite_failures(log, names))):
+                        finished, named = True, (receipt, excerpts)
+                complete = complete and finished
+                if named:
+                    receipt, excerpts = named
+                    evidence.append({**_result(config, receipt, head, logs), "failed_tests": list(excerpts)})
+                    failures.append({**evidence[-1], "excerpts": excerpts})
+            if not complete:
+                unfinished.append(suite["args"])
+        if not failures:
+            return None
+        return CargoSuiteFailed(failures, sorted(evidence, key=lambda result: result["job"]), unfinished)
+
+    if blocked:
+        saved = None
+        try:
+            if runner is None:
+                raise CargoRunnerGateBlocked(
+                    f"Configure the gate-owning Cargo runner for recovery; failure log: {blocked}")
+            try:
+                rc = check_gate()
+                # Failures already on record need no rerun, so no note is written and the gate stays closed.
+                if rc == 4 and diagnosis_context and not (saved := recorded_failures()):
+                    _recover_overtime(runner, checkout, failure, refusal, diagnosis_context, verify_pins)
+                    rc = check_gate()
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise CargoRunnerGateBlocked(f"Automatic Cargo recovery unavailable: {exc}; "
+                                             f"runner refusal: {refusal}") from exc
+            if rc:
+                raise CargoRunnerGateBlocked(f"Cargo runner gate check refused recovery (exit {rc}); "
+                                             f"gate requirements: {refusal}")
+        except CargoRunnerGateBlocked as exc:
+            if saved := saved or recorded_failures():
+                verify_pins()
+                raise saved from exc
+            raise
+
     receipts = matching()
     results, earlier_results, listings = [], [], {}
-    listing_commands = {("test", *target, "--no-fail-fast", *_LIST_ARGS): target for target in listing_targets}
     for receipt in receipts.values():
         if receipt.args[-2:] == _LIST_ARGS:
-            target = next((target for args, target in listing_commands.items()
-                           if _matches_cargo_args(receipt.args, args)), None)
-            if target and receipt.exit_code == 0 and fresh(receipt):
-                names = _result(config, receipt, head, logs).get("listing")
-                if names is not None and listings.setdefault(target, names) != names:
-                    raise ValueError(f"Conflicting pinned Cargo listings for {shlex.join(target)}")
+            if fresh(receipt):
+                read_listing(receipt, listings)
             continue
         (results if fresh(receipt) else earlier_results).append(_result(config, receipt, head, logs, suites=bool(select_suites)))
 
@@ -893,7 +1018,7 @@ def ensure_required_cargo_checks(
     def submit(args, suite_tests=None):
         nonlocal runner, receipts, step
         step += 1
-        if (selection := _exact_test_selection(args)) and len(selection[1]) > 1:
+        if (selection := _exact_test_selection(args)) and len(selection[1]) > 1 and _BATCH_THREADS not in args:
             separator = args.index("--")
             args = (*args[:separator + 1], _BATCH_THREADS, *args[separator + 1:])
         command = shlex.join(("cargo", *args))
@@ -912,7 +1037,11 @@ def ensure_required_cargo_checks(
                 output = output.rename(logs / f"step-{step}-gate.log")
                 failure = "overtime" if rc == 124 else "failure gate closed"
                 error = CargoRunnerOvertime if rc == 124 and not blocked else CargoRunnerGateBlocked
-                raise error(f"Cargo runner {failure} during {command} (exit {rc}); log: {output}")
+                stop = error(f"Cargo runner {failure} during {command} (exit {rc}); log: {output}")
+                # A refusal to start can quote an earlier overtime. It is not this submission's timeout.
+                stop.overtime = rc == 124 or (
+                    not _GATE_REFUSAL.match(_gate_message(output)) and _reports_overtime(output))
+                raise stop
             if rc == 70 and attempt < 2:
                 time.sleep(10)
                 continue
@@ -962,16 +1091,39 @@ def ensure_required_cargo_checks(
         execution = select_suites(listings)
         run_checks(missing_cargo_checks(required, results))
         failures = []
-        for suite in missing_suite_checks(execution["suites"], results):
-            args = tuple(suite["args"])
-            target, filters = _suite_test_selection(args)
-            evidence, bound_log = submit(args, frozenset(_suite_tests(listings[target], filters)))
-            if excerpts := evidence.pop("excerpts", None):
-                evidence["failed_tests"] = list(excerpts)
-                failures.append({**evidence, "excerpts": excerpts})
-            elif missing_suite_checks([suite], [evidence]):
-                raise ValueError(f"Cargo runner did not complete the nonempty listed suite {shlex.join(args)}; log: {bound_log}")
-            results.append(evidence)
+        pending = missing_suite_checks(execution["suites"], results)
+        for index, suite in enumerate(pending):
+            target, filters = _suite_test_selection(suite["args"])
+            reported = len(failures)
+            for job in suite.get("jobs", [suite]):
+                args = tuple(job["args"])
+                if "jobs" in suite:
+                    if _passed_count(job, results) is not None:
+                        continue
+                    names = _exact_test_selection(args)[1]
+                else:
+                    names = _suite_tests(listings[target], filters)
+                try:
+                    evidence, bound_log = submit(args, frozenset(names))
+                except CargoRunnerGateBlocked as exc:
+                    if not exc.overtime:
+                        raise
+                    if on_suite_timeout is not None and "jobs" not in suite and target[-1] == "--lib":
+                        on_suite_timeout(suite["args"])
+                    if not failures:
+                        raise
+                    # The named failures already call for a repair. This checkout gets no more Cargo work.
+                    raise CargoSuiteFailed(failures, sorted(results, key=lambda result: result["job"]),
+                                           [left["args"] for left in pending[index:]]) from exc
+                if excerpts := evidence.pop("excerpts", None):
+                    evidence["failed_tests"] = list(excerpts)
+                    failures.append({**evidence, "excerpts": excerpts})
+                elif _passed_count(job, [evidence]) is None:
+                    raise ValueError(f"Cargo runner did not complete the listed suite run {shlex.join(args)}; "
+                                     f"log: {bound_log}")
+                results.append(evidence)
+            if len(failures) == reported and missing_suite_checks([suite], results):
+                raise ValueError(f"Cargo runner did not complete the nonempty listed suite {shlex.join(suite['args'])}")
         if failures:
             # A repair changes the source, so the Chair case batches wait for the full rerun at its head.
             raise CargoSuiteFailed(failures, sorted(results, key=lambda result: result["job"]))
