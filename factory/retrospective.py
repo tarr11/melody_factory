@@ -20,7 +20,7 @@ from .prompts import render_prompt
 from .retrospective_split import execute_split_item
 from .reviewer import LARGE_REVIEW_FLAG_CHARS, LARGE_REVIEW_FLAG_FILES
 from .score_gaps import prerequisite_supersession, record_supersession, run_superseded
-from .state import FactoryStore
+from .state import FactoryStore, WorkItemRow
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS retrospectives (
@@ -128,6 +128,29 @@ def is_pause_summary(summary: str, disposition: str, pattern_key: str) -> bool:
     )
 
 
+def open_pause_alert(store: FactoryStore, retro: Any) -> int | None:
+    """The one open owner alert raised by this retrospective's own pause, or None when absent or ambiguous.
+
+    An alert raised since the item's next retrospective belongs to that later failure, even for the same pattern.
+    """
+    matches = [event for event in store._conn.execute(
+        "SELECT id, summary, created_at FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0 "
+        "AND created_at>=?", (retro["item"], retro["created_at"])).fetchall()
+        if is_pause_summary(event["summary"], retro["disposition"], retro["pattern_key"])]
+    if len(matches) != 1 or store._conn.execute(
+            "SELECT 1 FROM retrospectives WHERE item=? AND retro_id<>? AND created_at>? AND created_at<=?",
+            (retro["item"], retro["retro_id"], retro["created_at"], matches[0]["created_at"])).fetchone():
+        return None
+    return matches[0]["id"]
+
+
+def pause_in_force(row: WorkItemRow, retro: Any) -> bool:
+    """The item still has the pause this retrospective wrote: same status, note not rewritten by another role."""
+    note = retrospective_note(retro["retro_id"], retro["root_cause_class"], retro["pattern_key"],
+                              retro["disposition"], retro["disposition_note"])
+    return row.status == "paused_diagnosis" and (row.diagnosis_note or "").startswith(note[:4000])
+
+
 def needs_retrospective(store: FactoryStore, item_id: str, *, repo: Path | None = None) -> dict[str, Any] | None:
     """Return the latest real failed run for `item_id` lacking a recovery disposition, or None.
 
@@ -203,21 +226,18 @@ def _restore_gap_superseded_pause(store: FactoryStore, item: str, now: float) ->
     retro = query("SELECT * FROM retrospectives WHERE run_id=? AND status='concluded'", (run["run_id"],)).fetchone()
     if not evidence or not retro:
         return False
-    note = retrospective_note(retro["retro_id"], retro["root_cause_class"], retro["pattern_key"],
-                              retro["disposition"], retro["disposition_note"])
-    questions = query(
-        "SELECT id, summary FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0 AND created_at>=?",
-        (item, retro["created_at"])).fetchall()
+    alert = open_pause_alert(store, retro)
     # An answered alert, a second alert or a rewritten note means someone else now holds the item.
-    if (not (row.diagnosis_note or "").startswith(note[:4000]) or len(questions) != 1
-            or not is_pause_summary(questions[0]["summary"], retro["disposition"], retro["pattern_key"])):
+    if not pause_in_force(row, retro) or alert is None or query(
+            "SELECT 1 FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0 AND created_at>=? "
+            "AND id<>?", (item, retro["created_at"], alert)).fetchone():
         return False
     if not store.update_item_state(item, status="queued", now=now, diagnosis_note=(
             f"Restored after {retro['retro_id']} paused an already resolved failure "
-            f"(inbox #{questions[0]['id']}). {evidence}")):
+            f"(inbox #{alert}). {evidence}")):
         return False
     record_supersession(store, run["run_id"], evidence, now=now)
-    store.resolve_inbox_event(questions[0]["id"], evidence, now=now)
+    store.resolve_inbox_event(alert, evidence, now=now)
     return True
 
 

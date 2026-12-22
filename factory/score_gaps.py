@@ -347,8 +347,32 @@ def paused_gap_completion(store: FactoryStore, config: FactoryConfig, item: str)
     return completion if completion and not recorded_completion_review(store, completion) else None
 
 
+def _close_superseded_pause_alerts(store: FactoryStore, now: float) -> None:
+    """Close the alert a retrospective raised over a run whose recorded supersession has since answered it.
+
+    Only the alert changes. `restore_gap_superseded_pauses` owns a pause that is still in force, and needs its
+    alert open to undo it.
+    """
+    from .retrospective import open_pause_alert, pause_in_force
+
+    for retro in store._conn.execute(
+        "SELECT t.*, f.value AS evidence FROM retrospectives t JOIN runs r ON r.run_id=t.run_id AND r.item=t.item "
+        "JOIN factory_flags f ON f.key=?||t.run_id AND f.value<>'' WHERE t.status='concluded' AND t.item IN "
+        "(SELECT item FROM inbox_events WHERE category='needs_you' AND resolved=0) ORDER BY t.created_at DESC",
+        (_SUPERSEDED_RUN_FLAG,)).fetchall():
+        row = store.get_item(retro["item"])
+        if row is None or pause_in_force(row, retro) or store.recovery_stop(row.item) is not None:
+            continue
+        alert = open_pause_alert(store, retro)
+        if alert is not None:
+            store.resolve_inbox_event(alert, retro["evidence"], now=now)
+
+
 def reconcile_gap_prerequisites(store: FactoryStore, *, now: float | None = None) -> list[str]:
-    """Only recorded, unchanged resolutions whose prerequisites landed can wake."""
+    """Only recorded, unchanged resolutions whose prerequisites landed can wake.
+
+    Every call also closes the pause alerts that a supersession recorded now or earlier has answered.
+    """
     ts = time.time() if now is None else now
     resumed = []
     with store.review_application():
@@ -363,4 +387,5 @@ def reconcile_gap_prerequisites(store: FactoryStore, *, now: float | None = None
             if evidence:
                 record_supersession(store, failed["run_id"], evidence, now=ts)
             resumed.append(row.item)
+        _close_superseded_pause_alerts(store, ts)
     return resumed

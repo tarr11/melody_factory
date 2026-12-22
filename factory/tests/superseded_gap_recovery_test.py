@@ -116,13 +116,23 @@ class Incident:
     def run(self, run_id=None):
         return self.store.get_run(run_id or self.failed)
 
+    def diagnose(self, run_id=None, *, disposition="spec_conflict", at=None):
+        """A failed run's retrospective pauses the item and alerts the owner."""
+        reply = _sample_retro_json(pattern_key="resolved_spec_conflict", disposition=disposition)
+        with patch("time.time", return_value=at or time.time()):
+            retro.run_retrospective_for_run(self.cfg, self.store, self.run(run_id),
+                                            invoke=lambda *a, **k: (reply, "codex", "m"))
+        return self.store.get_item("app")
+
     def retrospective_pauses(self, disposition="spec_conflict"):
         """What the dispatcher did before this fix: diagnose the original failure after its repair landed."""
-        payload = json.loads(_sample_retro_json(pattern_key="resolved_spec_conflict", disposition=disposition))
         with patch("factory.retrospective.run_superseded", return_value=None):
-            retro.run_retrospective_for_run(self.cfg, self.store, self.run(), invoke=lambda *a, **k: (
-                json.dumps(payload), "codex", "m"))
-        return self.store.get_item("app")
+            return self.diagnose(disposition=disposition)
+
+    def alerts(self, *, resolved=0):
+        return [dict(e) for e in self.store._conn.execute(
+            "SELECT * FROM inbox_events WHERE item='app' AND category='needs_you' AND resolved=? ORDER BY id",
+            (resolved,))]
 
 
 class SupersessionTests(unittest.TestCase):
@@ -218,6 +228,15 @@ class StalePauseTests(unittest.TestCase):
         self.assertIn(incident.repair, resolved["resolution"])
         self.assertIsNone(retro.needs_retrospective(incident.store, "app"))
         self.assertEqual(retro.restore_gap_superseded_pauses(incident.store, now=T + 80), [])
+
+    def test_reconcile_leaves_the_alert_of_a_pause_still_in_force_to_the_restore(self):
+        incident = Incident.resolved(self)
+        incident.retrospective_pauses()
+        (alert,) = incident.alerts()
+        self.assertEqual(incident.reconcile(), [])
+        self.assertEqual(incident.alerts(), [alert])
+        self.assertEqual(retro.restore_gap_superseded_pauses(incident.store, now=T + 70), ["app"])
+        self.assertEqual((incident.alerts(), incident.store.get_item("app").status), ([], "queued"))
 
     def test_restore_leaves_every_other_hold_alone(self):
         def answered(i):
@@ -397,8 +416,14 @@ def completion_reply(prompt, **changes) -> str:
 class GapCompletionTests(unittest.TestCase):
     """A parent whose landed gap repair may have left nothing to change."""
 
-    def incident(self, *, landed=True) -> Incident:
+    def incident(self, *, landed=True, diagnosed=None) -> Incident:
         i = Incident(self, real_git=True)
+        if diagnosed:  # the first failure's retrospective pauses the item before the Steward routes it
+            self.assertEqual(i.diagnose(disposition=diagnosed, at=T + 12).status, "paused_diagnosis")
+            self.assertEqual([e["summary"] for e in i.alerts()],
+                             [f"Retrospective stopped retries ({diagnosed}): resolved_spec_conflict"])
+            for category, item in (("needs_you", "other"), ("factory_plumbing", "app")):
+                i.store.add_inbox_event(category=category, item=item, summary="Unrelated", detail="d", now=T + 13)
         if landed:
             i.route_through_gap()
             (i.repo / "repair.py").write_text("def greeting(name):\n    return f'hello {name}'\n")
@@ -502,6 +527,111 @@ class GapCompletionTests(unittest.TestCase):
         for part in (i.store.get_item("app").spec_text.strip(), i.store.get_item(i.repair).spec_text.strip(),
                      "+def greeting(name):", "the landed repair left nothing to change", i.landed_sha):
             self.assertIn(part, prompt)
+
+    def stuck(self):
+        """What Factory left before reconcile closed answered alerts: the open alert blocked the completion review."""
+        i = self.incident(diagnosed="spec_conflict")
+        with i.store._conn:
+            i.store._conn.execute("UPDATE inbox_events SET resolved=0, resolution=NULL, resolved_at=NULL "
+                                  "WHERE item='app' AND category='needs_you'")
+        run_id = self.attempt(i)
+        self.assertEqual(self.poll(i, self.no_review)["state"], "paused_diagnosis")
+        self.flag(i)
+        self.assertTrue(run_superseded(i.store, i.run()))
+        self.assertIsNone(paused_gap_completion(i.store, i.cfg, "app"))
+        return i, run_id, i.alerts()[0]
+
+    def tick(self, i, reviewer, *, at=T + 1_200):
+        i.disp.tick(quotas=QUOTAS, host_overloaded=False, base_sha=i.landed_sha, reviewer_fn=reviewer, now=at)
+        return i.store.get_item("app")
+
+    def closed(self, i, alert, *, at):
+        return {**alert, "resolved": 1, "resolution": i.store.get_flag(f"gap_superseded_run:{i.failed}"),
+                "resolved_at": at}
+
+    def test_recorded_supersession_closes_the_first_failures_alert_and_the_parent_completes(self):
+        i = self.incident(diagnosed="spec_conflict")
+        self.assertEqual((i.store.get_item("app").status, i.alerts()), ("queued", []))
+        (alert,) = i.alerts(resolved=1)
+        self.assertEqual(alert, self.closed(i, alert, at=T + 50))
+        self.assertIn("superseded_by_landed_prerequisite: ", alert["resolution"])
+        self.assertEqual([e["item"] for e in i.store.list_inbox_events(unresolved_only=True)
+                          if e["summary"] == "Unrelated"], ["other", "app"])
+        run_id, prompts = self.attempt(i), []
+        self.assertEqual(self.poll(i, lambda prompt, *_: prompts.append(prompt) or completion_reply(prompt))["state"],
+                         "landed")
+        self.assertEqual(len(prompts), 1)
+        self.assert_completed(i, run_id)
+
+    def test_reconcile_changes_only_the_alert_of_a_stuck_parent(self):
+        i, _, alert = self.stuck()
+        tables = ("work_items", "runs", "reviews", "retrospectives", "score_gap_resolutions", "factory_flags")
+        rows = lambda: [[tuple(r) for r in i.store._conn.execute(f"SELECT * FROM {table}")] for table in tables]
+        events = lambda: {e["id"]: e for e in i.store.list_inbox_events()}
+        before, expected = rows(), {**events(), alert["id"]: self.closed(i, alert, at=T + 50)}
+        for _ in range(2):
+            self.assertEqual(i.reconcile(), [])
+            self.assertEqual((rows(), events()), (before, expected))
+
+    def test_stuck_parent_is_recovered_by_one_tick_and_later_ticks_change_nothing(self):
+        (i, run_id, alert), prompts = self.stuck(), []
+        self.tick(i, lambda prompt, *_: prompts.append(prompt) or completion_reply(prompt))
+        self.assertEqual((len(prompts), len(i.store.list_runs(item="app"))), (1, 2))
+        self.assertEqual((i.alerts(), i.alerts(resolved=1)), ([], [self.closed(i, alert, at=T + 1_200)]))
+        self.assert_completed(i, run_id)
+
+        def state():
+            return [[tuple(r) for r in i.store._conn.execute(f"SELECT * FROM {table}")]
+                    for table in ("work_items", "inbox_events", "runs", "reviews", "landings", "score_gap_resolutions")]
+
+        after = state()
+        self.tick(i, self.no_review, at=T + 2_600)
+        self.assertEqual(state(), after)
+        i.store.close()
+        i.store = FactoryStore(i.cfg.state_db_path)
+        self.addCleanup(i.store.close)
+        i.disp = Dispatcher(i.cfg, i.store)
+        self.tick(i, self.no_review, at=T + 4_000)
+        self.assertEqual(state(), after)
+
+    def test_separate_owner_question_stays_open_and_blocks_completion_until_answered(self):
+        i, run_id, alert = self.stuck()
+        before = i.store.get_item("app")
+        question = i.store.add_inbox_event(category="needs_you", item="app", summary="Owner question", detail="d",
+                                           now=T + 220)
+        self.assertEqual(self.tick(i, self.no_review), before)
+        self.assertEqual([e["id"] for e in i.alerts()], [question])
+        self.assertEqual([e["id"] for e in i.alerts(resolved=1)], [alert["id"]])
+        self.assertIsNone(gap_completion_evidence(i.store, i.cfg, run_id))
+        i.store.resolve_inbox_event(question, "answered", now=T + 1_300)
+        self.assertEqual(self.tick(i, lambda prompt, *_: completion_reply(prompt), at=T + 1_400).status, "landed")
+
+    def test_two_matching_alerts_are_both_left_open(self):
+        i, _, alert = self.stuck()
+        before = i.store.get_item("app")
+        i.store.add_inbox_event(category="needs_you", item="app", summary=alert["summary"], detail="d", now=T + 60)
+        self.assertEqual(self.tick(i, self.no_review), before)
+        self.assertEqual([e["summary"] for e in i.alerts()], [alert["summary"]] * 2)
+
+    def test_a_later_unsuperseded_runs_alert_stays_open_even_for_the_same_pattern(self):
+        i = self.incident(diagnosed="spec_conflict")
+        (answered,) = i.alerts(resolved=1)
+        later = i.disp.dispatch_one("app", base_sha=i.landed_sha, quotas=QUOTAS,
+                                    launcher=lambda *_: (900002, 900002), now=T + 100).run_id
+        i.disp.complete_run(later, exit_code=1, failure_signature="gate_rc:1", now=T + 110)
+        i.diagnose(later, at=T + 112)
+        (alert,) = i.alerts()
+        self.assertEqual(alert["summary"], answered["summary"])
+        i.reconcile()
+        self.assertEqual((i.alerts(), i.alerts(resolved=1)), ([alert], [answered]))
+
+    def test_a_split_stop_keeps_its_alert_and_stays_in_force(self):
+        i = self.incident(diagnosed="split_item")
+        self.assertTrue(run_superseded(i.store, i.run()))
+        (alert,) = i.alerts()
+        self.tick(i, self.no_review)
+        self.assertEqual((i.alerts(), len(i.store.list_runs(item="app"))), ([alert], 1))
+        self.assertIsNotNone(i.store.recovery_stop("app"))
 
     def test_test_logs_reach_the_reviewer_and_name_the_source_they_ran_against(self):
         i = self.incident()
