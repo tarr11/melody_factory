@@ -5230,6 +5230,83 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertFalse(self.store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE parent=?", (parent,)).fetchone())
         self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
 
+    def check_execution_reask_receipt_refusal(self, *, named):
+        from factory.split_review import _execution_key, _pending
+        parent, base, head = self.landed_flat_parent()
+        if named:
+            _record_rejection(self.store, self.repo, self.store.get_item(parent), "prior-evidence", head=head, base=base,
+                diff_sha=_patch_parts(self.repo, base, head)[0], result={
+                    "reviewer": "agy:reviewer:high", "rejection_reason": "bug", "notes": "Verify named evidence.",
+                    "findings": [{"requires": "execution_evidence", "finding": "Verify named evidence.",
+                                  "cases": ["admitted::witness"]}]})
+        prior_reviews = self.store._conn.execute("SELECT count(*) FROM reviews WHERE item=? AND stage=?", (parent, STAGE)).fetchone()[0]
+        code = [{"requires": "tracked_change", "finding": "An additional unsealed guarantee."}]
+        receipt = [{"requires": "execution_evidence", "finding": "Missing receipt.", "cases": ["admitted::witness"]}] if named else None
+        first, second = self.execution_rejection_reviewer(code), self.execution_rejection_reviewer(receipt)
+        seen = 0
+        def reviewer(**kwargs):
+            nonlocal seen
+            if kwargs["suffix"] == "_execution-evidence":
+                seen += 1
+            return (second if seen > 1 else first)(**kwargs)
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.retry_execution_review(parent, head, reviewer, self.oob_ruling)
+        self.assertEqual(seen, 2)
+        self.assertEqual(len(self.chair_calls), 1)
+        self.assertFalse(self.store.get_flag(_execution_key(parent, self.store.get_item(parent).spec_sha256, head)))
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM reviews WHERE item=? AND stage=?", (parent, STAGE)).fetchone()[0], prior_reviews)
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM split_evidence_rejections").fetchone()[0], int(named))
+        self.store.set_flag(f"{STAGE}:{parent}:{self.store.get_item(parent).spec_sha256}:{head}", "0")
+        self.assertIsNotNone(next(_pending(self.dispatcher, time.time(), parent_id=parent), None))
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+
+    def test_notes_only_execution_reask_returns_to_receipt_refusal(self):
+        self.check_execution_reask_receipt_refusal(named=False)
+
+    def test_named_execution_reask_does_not_mint_second_completion_rejection(self):
+        self.check_execution_reask_receipt_refusal(named=True)
+
+    def check_hold_preserves_execution_rejection(self, *, reask):
+        from factory.split_review import _execution_key
+        parent, _, head = self.landed_flat_parent()
+        first = self.execution_rejection_reviewer([{"requires": "tracked_change", "finding": "First defect."}])
+        second = self.execution_rejection_reviewer([{"requires": "tracked_change", "finding": "New defect."}])
+        seen = 0
+        def reviewer(**kwargs):
+            nonlocal seen
+            if kwargs["suffix"] == "_execution-evidence":
+                seen += 1
+                if seen == (2 if reask else 1):
+                    self.dispatcher.set_global_hold(True)
+            return (second if seen > 1 else first)(**kwargs)
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, reviewer, self.oob_ruling if reask else None, parent=parent)
+        saved = json.loads(self.store.get_flag(_execution_key(parent, self.store.get_item(parent).spec_sha256, head)))
+        self.assertEqual(saved["review"]["findings"][0]["finding"], "New defect." if reask else "First defect.")
+        self.assertEqual(len(self.chair_calls), int(reask))
+        self.assertFalse(self.store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE parent=?", (parent,)).fetchone())
+        self.dispatcher.set_global_hold(False)
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Recollected rejected evidence")):
+            self.retry_execution_review(parent, head, lambda **kw: self.fail("Lost returned rejection"))
+        self.assertEqual([label for label, _ in self.call_log], ["_chair-execution-evidence-reasked" if reask else "_chair-execution-evidence"])
+        self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_hold_preserves_first_execution_rejection_before_chair(self):
+        self.check_hold_preserves_execution_rejection(reask=False)
+
+    def test_hold_preserves_reasked_execution_rejection_before_chair(self):
+        self.check_hold_preserves_execution_rejection(reask=True)
+
+    def test_chair_grouped_prefix_ids_exclude_prose_cross_references(self):
+        from factory.split_review import _disposition_ids, _require_every_finding
+        findings = [{"requires": "tracked_change", "finding": "Defect"}] * 2
+        decision = parse_chair_json(json.dumps({
+            "upheld": [{"finding": "[F1], [F2] Both are one defect", "directive": "Fix it.", "criterion": "Acceptance"}],
+            "out_of_bounds": [], "escalate": None, "rejection_reason": "bug", "summary": "Upheld."}),
+            chair_pool="codex", chair_model="chair", chair_effort="high", fallback_reason="bug")
+        _require_every_finding(decision, findings)
+        self.assertEqual(_disposition_ids(SimpleNamespace(finding="[F2] This is independent of [F1].")), {2})
+
     def test_stack_config_receipt_matches_only_the_requested_filter(self):
         case = ("canonical::accepted_context::source_closure::hook_bindings::tests::"
                 "hook_bindings_cannot_construct_source_occurrence_issuer")

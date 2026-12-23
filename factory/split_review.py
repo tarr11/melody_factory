@@ -627,7 +627,7 @@ def _disposition_ids(entry):
             raise ValueError("Chair disposition has invalid source finding IDs")
         return {int(re.search(r"\d+", value).group()) for value in explicit}
     # References in explanatory prose do not change another finding's disposition.
-    prefix = re.match(r"\s*((?:\[F\d+\]\s*)+)", entry.finding)
+    prefix = re.match(r"\s*((?:\[F\d+\](?:\s*,\s*|\s*))+)", entry.finding)
     return {int(n) for n in _FINDING_ID.findall(prefix.group(1))} if prefix else set()
 
 
@@ -767,7 +767,7 @@ def _adjudicate_split_findings(dispatcher, parent, run_dir, checkout, base, head
     return decision, findings
 
 
-def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pin, key, saved, ask, adjudicate, check_claim):
+def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pin, key, saved, ask, adjudicate, check_claim, check_capture):
     if saved["pin"] != pin:
         raise ValueError("Pending execution rejection does not match the sealed comparison")
     base, diff_sha, gates = saved["base"], saved["diff"], saved["gates"]
@@ -794,6 +794,7 @@ def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pi
             store.set_flag(key, "")
         published = True
     while True:
+        check_claim()
         if saved["phase"] == "chair":
             if not saved["review"]["findings"]:
                 raise ValueError("Execution evidence rejected without actionable findings: " + saved["review"]["notes"])
@@ -808,10 +809,18 @@ def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pi
             f"Suite plan: {json.dumps(saved['plan'])}\n"
         ), saved["review"]["receipt"])
         with dispatch_lock(store.db_path, legacy_tick=True):
-            check_claim()
             if reply["verdict"] == "approve":
+                check_claim()
                 store.set_flag(key, "")
                 return {"evidence": reply, "results": saved["results"], "plan": saved["plan"]}
+            check_capture()
+            if not any(f["requires"] == "tracked_change" for f in reply["findings"]):
+                with store.review_application():
+                    if prior and evidence_cases(store, prior["id"]):
+                        store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
+                                            (reply["receipt"], prior["id"], json.dumps(reply)))
+                    store.set_flag(key, "")
+                raise ValueError(f"Execution evidence rejected: {reply['notes']}")
             saved = {**saved, "phase": "chair", "review": reply}
             store.set_flag(key, json.dumps(saved))
 
@@ -961,8 +970,20 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     store.set_flag(key, json.dumps([_part_checkpoint_receipt(inputs, result), result]))
                 return result
 
-        def check_claim():
+        def check_capture():
+            # A hold forbids further work, but must not erase a returned rejection.
             check_part_pins()
+            latest = store._conn.execute(
+                "SELECT id FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id DESC LIMIT 1",
+                (parent.item, STAGE, parent.spec_sha256, head),
+            ).fetchone()
+            if (store.get_item(parent.item) != parent or not seals_current(store, parent.item)
+                    or landed_chain(store, repo, parent.item) != chain
+                    or list(_gate_ranges(store, repo, chain)) != gates
+                    or (latest["id"] if latest else None) != (prior["id"] if prior else None)):
+                raise ValueError("Sealed split review pins changed before rejection capture")
+        def check_claim():
+            check_capture()
             if (next(_pending(dispatcher, time.time(), parent_id=parent.item), None) != (parent, chain, prior)
                     or list(_gate_ranges(store, repo, chain)) != gates):
                 raise ValueError("Sealed split review pins changed during adjudication")
@@ -978,7 +999,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         recovered = None
         if pending:
             recovered = _continue_execution_rejection(store, repo, parent, chain, prior, run_dir,
-                execution_pin, pending_key, pending, ask, adjudicate, check_claim)
+                execution_pin, pending_key, pending, ask, adjudicate, check_claim, check_capture)
             if recovered.get("execution_published"):
                 return recovered
 
@@ -1150,10 +1171,10 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                                "review": evidence, "results": cargo_results, "plan": suite_plan,
                                "phase": "chair", "reasked": False}
                     with dispatch_lock(store.db_path, legacy_tick=True):
-                        check_claim()
+                        check_capture()
                         store.set_flag(pending_key, json.dumps(pending))
                     outcome = _continue_execution_rejection(store, repo, parent, chain, prior, run_dir,
-                        execution_pin, pending_key, pending, ask, adjudicate, check_claim)
+                        execution_pin, pending_key, pending, ask, adjudicate, check_claim, check_capture)
                     if outcome.get("execution_published"):
                         return outcome
                     evidence = outcome["evidence"]
