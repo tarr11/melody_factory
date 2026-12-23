@@ -246,6 +246,35 @@ CREATE TABLE IF NOT EXISTS review_handoffs (
     landing_spec_identity TEXT
 );
 
+-- Landing can change both the predecessor's status and the head on its item.
+CREATE TABLE IF NOT EXISTS dispatch_predecessors (
+    run_id TEXT PRIMARY KEY,
+    item TEXT NOT NULL,
+    spec_identity TEXT NOT NULL,
+    dependency TEXT NOT NULL,
+    dependency_identity TEXT NOT NULL,
+    review_id INTEGER NOT NULL,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    diff_sha256 TEXT NOT NULL,
+    legacy INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS predecessor_reconciliations (
+    event_id INTEGER PRIMARY KEY,
+    item TEXT NOT NULL,
+    source_run_id TEXT NOT NULL UNIQUE,
+    base_sha TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    spec_identity TEXT NOT NULL,
+    worker_run_id TEXT UNIQUE,
+    target_sha TEXT,
+    reset_from_sha TEXT,
+    replay_base_sha TEXT,
+    replay_head_sha TEXT,
+    conflict_state TEXT
+);
+
 CREATE TABLE IF NOT EXISTS phase_spans (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -1775,7 +1804,8 @@ class FactoryStore:
             rec_ticks = existing["proc_start_ticks"]
             if rec_ticks is not None and read_proc_ticks is not None:
                 cur_ticks = read_proc_ticks(int(existing["pid"]))
-                if cur_ticks != int(rec_ticks):
+                # An unreadable start time alone cannot disprove a live process group.
+                if cur_ticks is not None and cur_ticks != int(rec_ticks):
                     alive = False
             if alive and read_proc_ticks is read_proc_start_ticks and is_proc_zombie(int(existing["pid"])):
                 alive = False
@@ -1823,6 +1853,7 @@ class FactoryStore:
         base_sha: str | None = None,
         log_path: str | None = None,
         quota_before_pct: float | None = None,
+        reconciliation_claim: tuple[int, str | None] | None = None,
         now: float | None = None,
     ) -> None:
         ts = time.time() if now is None else now
@@ -1861,6 +1892,11 @@ class FactoryStore:
                     cli_model,
                 ),
             )
+            from .review_range import record_dispatch_predecessor_tx
+            record_dispatch_predecessor_tx(self, run_id, item, base_sha)
+            if reconciliation_claim is not None:
+                from .predecessor_recovery import claim_reconciliation_tx
+                claim_reconciliation_tx(self, reconciliation_claim, item, run_id, base_sha, ts)
             self._conn.execute(
                 """
                 UPDATE work_items
@@ -2242,6 +2278,21 @@ class FactoryStore:
             elif missing:
                 reason = MISSING_REVIEW_IDENTITY
         return LandingReviewCheck(row["run_id"], review, reason, missing)
+
+    def reconciliation_for_run(self, run_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            "SELECT * FROM predecessor_reconciliations WHERE worker_run_id=?", (run_id,)).fetchone()
+
+    def check_batch_review(self, item: WorkItemRow, repo: Path, batch: set[str]) -> LandingReviewCheck:
+        """Admission, patch extraction and the post-gate transaction must agree on provenance."""
+        from .review_range import predecessor_refusal
+
+        check = self.check_landing_review(item)
+        if not check.refusal:
+            reason = predecessor_refusal(self, repo, check.run_id, batch=batch)
+            if reason:
+                return LandingReviewCheck(check.run_id, check.review, reason)
+        return check
 
     def landing_review(self, item: WorkItemRow) -> dict[str, Any] | None:
         check = self.check_landing_review(item)
@@ -2840,6 +2891,7 @@ class FactoryStore:
         tree_sha: str,
         base_sha: str,
         approvals: list[tuple[WorkItemRow, int]],
+        repo: Path,
         now: float | None = None,
     ) -> str | None:
         """Revalidate every item and record the receipt in one write transaction.
@@ -2848,7 +2900,9 @@ class FactoryStore:
         Returns why the receipt was refused, having written nothing, or None once it is recorded.
         """
         from .reviewed_handoffs import admission_allowed
+        from .review_range import predecessor_refusal
 
+        batch = {selected.item for selected, _ in approvals}
         with self.review_application():
             for selected, review_id in approvals:
                 current = self.get_item(selected.item)
@@ -2865,10 +2919,12 @@ class FactoryStore:
                     refusal = "dependencies changed"
                 elif not admission_allowed(self, current.item, landing=True):
                     refusal = "landing admission withdrawn"
-                elif (self.landing_review(current) or {}).get("id") != review_id:
+                elif (review := self.landing_review(current)) is None or review["id"] != review_id:
                     refusal = "winning approval changed or an unresolved Chair ruling rejects this patch"
                 else:
-                    continue
+                    refusal = predecessor_refusal(self, repo, review["run_id"], batch=batch)
+                    if not refusal:
+                        continue
                 return f"{selected.item}: {refusal}"
             self.record_landing_receipt(
                 candidate_sha=candidate_sha, tree_sha=tree_sha, base_sha=base_sha,

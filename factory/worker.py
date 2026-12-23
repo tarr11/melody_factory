@@ -42,7 +42,7 @@ from .reviewer import (
     ColdReviewExhausted, ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256,
     review_waits_for_capacity, sealed_review_spec_identity,
 )
-from .review_range import verified_review_base
+from .review_range import predecessor_refusal, verified_review_base
 from .score_gaps import COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
@@ -882,6 +882,8 @@ def _review_is_stale(dispatcher, claim: ReviewClaim, *, now=None) -> str | None:
         from .reviewed_handoffs import admission_allowed
         if store.recovery_stop(row.item) or not admission_allowed(store, row.item, landing=False):
             return _pause_changed_candidate(store, run, "recovery authorization changed", now=now)
+    if refusal := predecessor_refusal(store, dispatcher.config.repo_root, claim.run_id):
+        return _pause_changed_candidate(store, run, refusal, now=now)
     return None
 
 
@@ -1145,7 +1147,11 @@ def poll_and_advance_runs(
         handoff = store.review_handoff(run_id)
         if not handoff:
             try:
-                base_sha = verified_review_base(store, cfg.repo_root, wt_path, item_id, dispatch_base, head_sha)
+                base_sha = verified_review_base(store, cfg.repo_root, wt_path, item_id, dispatch_base, head_sha,
+                                                run_id=run_id)
+                recovery = store.reconciliation_for_run(run_id)
+                if recovery and (base_sha != dispatch_base or recovery["spec_identity"] != seal):
+                    raise ValueError("reconciliation must retain its full range and original seal")
                 if run["head_sha"] and base_sha != dispatch_base:
                     raise ValueError("cannot narrow a previously pinned review")
                 diff_sha = review_diff_sha256(wt_path, base_sha, head_sha)
@@ -1960,12 +1966,13 @@ def build_real_merge_and_gate_fn(
         t0 = time.time()
         reviews = {}
         refusals = {}
+        batch = {r.item for r in ready_rows}
         for row in ready_rows:
             current = store.get_item(row.item)
             if not current or current != row or current.hold_landing or current.status != "ready_to_land":
                 refusals[row.item] = "candidate changed or held"
                 continue
-            check = store.check_landing_review(row)
+            check = store.check_batch_review(row, config.repo_root, batch)
             if check.refusal:
                 refusals[row.item] = check.detail()
                 continue
@@ -2000,7 +2007,7 @@ def build_real_merge_and_gate_fn(
             diff_base = review["review_base_sha"]
             # Preserve the start-on-predecessor ancestry fence. If master already
             # contains part of this patch, a narrower delta needs its own review.
-            git = ["git", "-C", str(src_git_dir)]
+            git = ["git", "--no-replace-objects", "-C", str(src_git_dir)]
             shared = subprocess.run(git + ["merge-base", "--all", base_sha, row.head_sha], capture_output=True, text=True)
             handoff = store.review_handoff(review["run_id"])
             rebased = handoff and handoff["dispatch_base_sha"] != diff_base
@@ -2011,13 +2018,13 @@ def build_real_merge_and_gate_fn(
             )):
                 return (REBASE_CONFLICT_RC, None, [], 0, 0)
             names_out = subprocess.run(
-                ["git", "-C", str(src_git_dir), "diff", "--name-only", "--no-renames", diff_base, row.head_sha],
+                git + ["diff", "--name-only", "--no-renames", diff_base, row.head_sha, "--"],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout.splitlines()
             patch_bytes = subprocess.run(
-                ["git", "-C", str(src_git_dir), "diff", "--binary", diff_base, row.head_sha],
+                git + ["diff", "--binary", "--no-ext-diff", "--no-textconv", diff_base, row.head_sha, "--"],
                 capture_output=True,
                 check=True,
             ).stdout
@@ -2217,6 +2224,7 @@ def build_real_merge_and_gate_fn(
         ).stdout.strip()
         # The gate is long: a hold, spec change or Chair ruling may have arrived since selection.
         refusal = store.issue_landing_receipt(
+            repo=config.repo_root,
             candidate_sha=cand_sha,
             tree_sha=cand_tree_sha,
             base_sha=base_sha,

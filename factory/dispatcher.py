@@ -40,6 +40,7 @@ from .metrics import (
 )
 from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, select_offload_hosts_file
 from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_slot, saturated_pools
+from .predecessor_recovery import prepare_reconciliation, restore_predecessor_pauses
 from .quota import collect_live_quotas
 from .recovery_material import RecoveryMaterialError, capture_uncommitted, recovery_note, restore_uncommitted
 from .retrospective_split import (
@@ -598,6 +599,8 @@ class Dispatcher:
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
         selected_hosts = None
+        reconciliation, replay_note = prepare_reconciliation(self, row, slug, base_sha)
+        worker_packet += replay_note
 
         if launcher is not None:
             cmd = cmd_builder(row, routing, worktree_path) if cmd_builder else ["worker-launcher"]
@@ -684,15 +687,16 @@ class Dispatcher:
                     self.config.worktrees_root / str(superseded["worktree_slug"]),
                     superseded["run_id"],
                 )
-            prepare_git_worktree(
-                repo_root=self.config.repo_root,
-                worktree_path=worktree_path,
-                branch_name=branch_name,
-                base_sha=base_sha,
-                fetch_origin=self.config.fetch_origin_on_worktree_setup,
-                preserve_ahead_commits=preserve_commits,
-            )
-            if preserve_commits and row.allowed_languages:
+            if reconciliation is None:
+                prepare_git_worktree(
+                    repo_root=self.config.repo_root,
+                    worktree_path=worktree_path,
+                    branch_name=branch_name,
+                    base_sha=base_sha,
+                    fetch_origin=self.config.fetch_origin_on_worktree_setup,
+                    preserve_ahead_commits=preserve_commits,
+                )
+            if reconciliation is None and preserve_commits and row.allowed_languages:
                 prune_disallowed_paths_in_worktree(
                     worktree_path=worktree_path,
                     base_sha=base_sha,
@@ -798,6 +802,7 @@ class Dispatcher:
                 base_sha=base_sha,
                 log_path=str(log_path),
                 quota_before_pct=snap_q.remaining_pct if snap_q is not None else None,
+                reconciliation_claim=reconciliation,
                 now=now,
             )
         except Exception:
@@ -835,6 +840,7 @@ class Dispatcher:
         restore_gap_superseded_pauses(self.store, now=now)
         from .review_range import restore_rebased_reviews
         restore_rebased_reviews(self, now=now)
+        restore_predecessor_pauses(self, now=now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -980,6 +986,8 @@ class Dispatcher:
                 continue
             primary = item_runs[0]
             primary_run_id = str(primary.get("run_id") or "")
+            if self.store.reconciliation_for_run(primary_run_id):
+                continue
             if primary_run_id and (self.config.effective_runs_dir / primary_run_id / "exit.json").is_file():
                 continue  # Primary already exited and is in cold review; wait for verdict before racing.
             primary_round = int(primary.get("round_number") or row.round_count or 1)
@@ -1963,8 +1971,9 @@ class Dispatcher:
         # Keep known review refusals out of both synchronous and detached
         # batches. The real lander independently requires evidence for every row.
         eligible: list[WorkItemRow] = []
+        batch = {r.item for r in ready_candidates}
         for row in ready_candidates:
-            check = self.store.check_landing_review(row)
+            check = self.store.check_batch_review(row, self.config.repo_root, batch)
             if check.refusal and (check.review or row.review_verdict):
                 detail = check.detail()
                 if refusals is not None:

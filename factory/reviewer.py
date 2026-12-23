@@ -1538,7 +1538,7 @@ def build_cold_review_prompt(
 
 def _review_unified_diff(worktree_path: Path, base_sha: str, head_sha: str) -> str:
     return subprocess.run(
-        ["git", "-C", str(worktree_path), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
+        ["git", "--no-replace-objects", "-C", str(worktree_path), "diff", "--no-renames", "--no-ext-diff", "--no-textconv",
          "--no-color", base_sha, head_sha, "--"],
         capture_output=True,
         text=True,
@@ -1853,7 +1853,7 @@ def review_completed_run(
                 or run["head_sha"] not in (None, head_sha)):
         raise RuntimeError("requested review revisions do not match the recorded run")
     names_proc = subprocess.run(
-        ["git", "-C", str(worktree_path), "diff", "--name-only", "--no-renames", base_sha, head_sha],
+        ["git", "--no-replace-objects", "-C", str(worktree_path), "diff", "--name-only", "--no-renames", base_sha, head_sha],
         capture_output=True,
         text=True,
         check=True,
@@ -1930,7 +1930,8 @@ def review_completed_run(
         else item.allowed_languages
     )
     del_proc = subprocess.run(
-        ["git", "-C", str(worktree_path), "diff", "--name-only", "--diff-filter=D", "--no-renames", base_sha, head_sha],
+        ["git", "--no-replace-objects", "-C", str(worktree_path), "diff", "--name-only",
+         "--diff-filter=D", "--no-renames", base_sha, head_sha],
         capture_output=True,
         text=True,
         check=False,
@@ -2203,15 +2204,18 @@ def review_completed_run(
                 if len(downstream_slices) >= 10:
                     break
         frontier = next_frontier
-    chord_compacted = _compact_versioned_chord_diff(worktree_path, base_sha, head_sha, unified_diff)
+    reconciliation = store.reconciliation_for_run(run_id)
+    # Keep every line of a reconciled patch, including in multipart review.
+    chord_compacted = unified_diff if reconciliation else _compact_versioned_chord_diff(
+        worktree_path, base_sha, head_sha, unified_diff)
     rename_compacted = (
         _compact_exact_renames(worktree_path, base_sha, head_sha, chord_compacted)
-        if len(chord_compacted) > MAX_REVIEW_DIFF_CHARS
+        if not reconciliation and len(chord_compacted) > MAX_REVIEW_DIFF_CHARS
         else chord_compacted
     )
     review_diff = (
         _compact_whole_file_deletions(base_sha, rename_compacted)
-        if len(rename_compacted) > MAX_REVIEW_DIFF_CHARS
+        if not reconciliation and len(rename_compacted) > MAX_REVIEW_DIFF_CHARS
         else rename_compacted
     )
     distinct_paths = len(set(changed_paths))
@@ -2253,7 +2257,7 @@ def review_completed_run(
     from .retrospective_split import slice_scope_context
     slice_context = slice_scope_context(store, item.item)
     needs_part_review = recovering or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
-    large_review = _large_review(distinct_paths, len(unified_diff), len(review_diff))
+    large_review = bool(reconciliation) or _large_review(distinct_paths, len(unified_diff), len(review_diff))
 
     # Keep coverage in the existing review log, with a stage that cannot serve
     # as a landing verdict. The versioned digest excludes legacy, unbound rows.
