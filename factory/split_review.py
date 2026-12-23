@@ -1375,7 +1375,7 @@ def run_claimed_split_review(
                     "Runner operator: inspect cargo-logs/gate-refusal.log and any overtime-recovery.claim. "
                     "Use an independent, read-only whole-path diagnosis completed after the failed execution "
                     f"to reconcile why-missed-{run_dir.name}.md at the runner's stated path. Cite the diagnosis, "
-                    "answer the runner's required sections, and explain how overtime checks can finish within 900 seconds. "
+                    "answer the runner's required sections, and explain how the checks can complete under the current runner policy. "
                     "Factory will require runner authorization and fresh passing receipts at this landed SHA."
                 )
             with dispatch_lock(store.db_path, legacy_tick=True):

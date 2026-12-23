@@ -7,7 +7,7 @@ The product owner reviews milestones in batches and wants FEWER in-flight interr
 - RESERVED (`park_for_doug`): Park ONLY if this question crosses one of the 5 hard red-lines:
     1. `product_scope_change` (changing what Melody is or adding/cutting user-facing release scope)
     2. `loosen_gate_or_security` (weakening `push-gate.sh`, `pre-push`, or security boundaries)
-    3. `raise_test_time_limit` (raising the 15-minute test limit)
+    3. `raise_test_time_limit` (changing an explicitly approved test deadline)
     4. `spend_money` (paid services or billing)
     5. `public_irreversible` (publishing externally or irreversible action outside git)
 

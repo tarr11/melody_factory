@@ -34,7 +34,7 @@ flowchart LR
    - *What:* Concise specs (`Outcome`, `Non-goals`, `Sketch`, `allowed_languages`) are sealed by `SHA-256` in SQLite and passed verbatim to the implementor, cold reviewer, and Review Chair.
 2. **Deterministic Lifecycle, DAG Pipelining & Bounded Cargo Offload (`factory/dispatcher.py`, `factory/worker.py`, `factory/runner_shim.py`, `factory/pc_cargo.py`)**
    - *Why:* Ad-hoc `pkill` / wall-clock kills left orphan build processes and wiped multi-round WIP, while unfiltered whole-crate test runs crawled for hours on a single core.
-   - *What:* Launches workers in `setsid` process groups with `/proc` starttime-verified locks (auto-checkpointing WIP before stop), pipelines `depends_on` successors onto `ready_to_land` commits, runs `push-gate` asynchronously, backs off concurrency on host pressure, and enforces a 15-minute post-compile test cap while leaving compilation uncapped.
+   - *What:* Launches workers in `setsid` process groups with `/proc` starttime-verified locks (auto-checkpointing WIP before stop), pipelines `depends_on` successors onto `ready_to_land` commits, runs `push-gate` asynchronously, backs off concurrency on host pressure, and runs Cargo without a default execution deadline; callers may request an explicit post-compile test limit.
 3. **Optional serial racing (`factory/dispatcher.py`)**
    - A single blocking item can use a second isolated worktree when the queue has no other ready work, slots are open and quota is healthy. Both attempts use the same capability requirement. The second prefers a different eligible route. The first to pass review advances and the Factory stops its sibling.
 4. **Mechanical gates and independent review (`factory/reviewer.py`)**
@@ -82,7 +82,7 @@ Every agent prompt lives as a standalone Markdown template in [`prompts/`](promp
 | `factory/cli.py` | CLI entrypoint (`tick`, `land-batch`, `duty-audit`, `gap-recovery`, `start-learning-period`, `backup-state`, `serve-web`, ...) |
 | `factory/dispatcher.py` | Deterministic state machine, DAG pipelining, Best-of-2 serial racing, `setsid` launcher, and async batch lander |
 | `factory/worker.py` | Linked git worktree setup, disallowed-path pruning, brief generation, log reaper, parallel review runner, and `push-gate` |
-| `factory/pc_cargo.py` | Bounded Cargo offload wrapper enforcing the 15-minute post-compile test execution cap |
+| `factory/pc_cargo.py` | Cargo offload wrapper with no default deadline and an optional explicit post-compile test limit |
 | `factory/reviewer.py` | Sub-second mechanical gates (languages, stubs, links, extended quality) + cold cross-vendor review |
 | `factory/chair.py` | Review Chair scope & altitude arbiter (`upheld` / `out_of_bounds` / `escalate`) |
 | `factory/bandit.py` | Model cards, eligibility, deterministic model selection and historical outcomes |

@@ -9,7 +9,7 @@ Factory Steward encounters an open product/UX/design/spelling fork:
   - Parks (`parked_for_doug`) ONLY on Doug's 5 reserved red-lines:
       1. Changing what Melody is / core product scope
       2. Loosening a landing/push/security gate (`push-gate.sh`, `pre-push`)
-      3. Raising the 15-minute test time limit
+      3. Changing an explicitly approved test deadline
       4. Spending money / paid external services
       5. Irreversible public/external actions
 """

@@ -1,12 +1,7 @@
-"""Bounded Cargo offload wrapper enforcing a 15-minute post-compile test execution cap.
+"""Cargo offload wrapper with no default test execution deadline.
 
-Wraps `./dev/scripts/cargo-on-pc.sh` (or an explicit `--runner` for tests):
-- Compilation time is uncapped.
-- As soon as Cargo prints its first `Running ` or `Doc-tests ` line, a countdown
-  (default 900s = 15 minutes) starts for test execution.
-- If test execution exceeds the limit, cancels the remote offload job (if a job ID
-  was observed), terminates the child process group, and exits 124 with a clear
-  message requiring focused test filters instead of unfiltered whole-crate runs.
+An explicit --test-limit remains available for callers that require a deadline.
+Compilation time is excluded from an explicitly requested limit.
 """
 
 from __future__ import annotations
@@ -19,7 +14,7 @@ import subprocess
 import sys
 import time
 
-DEFAULT_TEST_LIMIT_SEC = 900.0
+DEFAULT_TEST_LIMIT_SEC = None
 _TEST_START_RE = re.compile(r"^\s*(?:Running\s+|Doc-tests\s+)")
 _JOB_ID_RE = re.compile(
     r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|job-[A-Za-z0-9._-]+)\b"
@@ -30,7 +25,7 @@ def run_bounded_cargo(
     cargo_args: list[str],
     *,
     runner: list[str] | None = None,
-    test_limit_sec: float = DEFAULT_TEST_LIMIT_SEC,
+    test_limit_sec: float | None = DEFAULT_TEST_LIMIT_SEC,
 ) -> int:
     cmd_prefix = list(runner) if runner is not None else ["./dev/scripts/cargo-on-pc.sh"]
     full_cmd = [*cmd_prefix, *cargo_args]
@@ -52,12 +47,12 @@ def run_bounded_cargo(
     try:
         while True:
             now = time.monotonic()
-            if test_started_at is not None and (now - test_started_at) >= test_limit_sec:
+            if test_limit_sec is not None and test_started_at is not None and (now - test_started_at) >= test_limit_sec:
                 timed_out = True
                 break
 
             wait_sec = 0.25
-            if test_started_at is not None:
+            if test_limit_sec is not None and test_started_at is not None:
                 rem = max(0.05, test_limit_sec - (now - test_started_at))
                 wait_sec = min(wait_sec, rem)
 

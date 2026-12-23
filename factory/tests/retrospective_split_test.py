@@ -4198,7 +4198,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 _, name = argv
                 diagnoses.append(name)
                 task = runner.with_name(f"task-{name}.md").read_text()
-                for binding in (head, spec, "#1201", "900-second", "read-only", "--test-threads=3", *cases):
+                for binding in (head, spec, "#1201", "no blanket test execution deadline", "read-only", "--test-threads=3", *cases):
                     self.assertIn(binding, task)
                 failure = logs / "step-1-gate.log" if outcome == "repeat" else log_failure
                 self.assertIn(f"Failed execution transcript: {failure}\n", task)
@@ -4312,7 +4312,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 notice, = self.store.list_pending_decision_pushes(endpoint)
                 self.assertNotEqual(notice["id"], old_event)
                 self.assertEqual((notice["summary"], notice["push_notify"]), (summary, 1))
-                for binding in ("independent, read-only", "why-missed-", "900 seconds", head, "#1201"):
+                for binding in ("independent, read-only", "why-missed-", "current runner policy", head, "#1201"):
                     self.assertIn(binding, notice["detail"])
                 self.assertIn(expected, notice["detail"])
                 prior_note = note.read_text() if note.exists() else None
