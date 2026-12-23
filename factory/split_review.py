@@ -833,7 +833,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             return {"classification": classification}
 
         suite_plan, listing_targets, select_suites, restore_suites = None, (), None, None
-        # Library suites that overran stay recorded for this sealed parent, so later heads run them in smaller jobs.
+        # Library suites that overran stay recorded for this sealed parent, so authorized retries run them in smaller jobs.
         slow_suites_key = f"{STAGE}:slow-suites:{parent.item}:{parent.spec_sha256}"
 
         def remember_slow_suite(args):
@@ -904,8 +904,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     requirements = approval["suite_requirements"]
                 if isinstance(requirements, list):
                     requirements = [*requirements, *(suite for suite in pinned_suites if suite not in requirements)]
-                slow = [entry["args"] for entry in json.loads(store.get_flag(slow_suites_key, "[]"))
-                        if entry["head"] != head]
+                slow = [entry["args"] for entry in json.loads(store.get_flag(slow_suites_key, "[]"))]
                 execution = suite_execution(requirements, cases, listings, slow)
                 suite_plan = {"receipt": receipt, "requirements": requirements, "approval": approval, "execution": execution}
                 store.set_flag(key, json.dumps(suite_plan))

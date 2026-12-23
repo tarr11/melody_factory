@@ -817,7 +817,8 @@ def _listed_case_batches(cases, listings):
 def suite_execution(requirements, cases, listings, slow=()):
     """Check suite boundaries against pinned inventories and bind Chair cases to a harness.
 
-    `slow` holds the arguments of library suites that overran at an earlier head.
+    `slow` holds recorded library-suite overruns for this sealed parent.
+    The runner separately authorizes recovery before any retry is submitted.
     """
     suites = []
     slow = [_suite_test_selection(args) for args in slow]

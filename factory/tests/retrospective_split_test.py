@@ -3921,6 +3921,29 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertEqual(len(self.recovery_notices()), 1)
         self.assertEqual(self.slow_suites(parent), [{"args": list(WALK_RUN), "head": head}])
 
+    def test_authorized_same_head_timeout_recovery_covers_the_complete_suite(self):
+        parent, _, head = self.landed_flat_parent()
+        self.review_slow_suite(parent, head, {"walk::": "overtime"})
+        self.assertEqual(self.completion_reviews(parent), [])
+        commands = []
+        submit = self.suite_runner(commands, {}, SPLIT_TESTS, ignored=WALK_TESTS[-1:])
+
+        def authorized(argv, **kwargs):
+            if tuple(argv) == (str(self.cfg.cargo_runner), "--gate-check"):
+                return subprocess.CompletedProcess(argv, 0)
+            return submit(argv, **kwargs)
+
+        spec = self.store.get_item(parent).spec_sha256
+        self.store.set_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=authorized):
+            self.run_split_review(self.dispatcher, head, self.suite_reviewer(SPLIT_REQUIREMENTS), parent=parent)
+        jobs = [args for args in commands if "--exact" in args and args[-1].startswith("walk::")]
+        names = [name for args in jobs for name in args[args.index("--exact") + 1:]]
+        self.assertEqual(names, list(WALK_TESTS))
+        self.assertNotIn(WALK_RUN, commands)
+        self.assertEqual(self.store.get_item(parent).status, "landed")
+        self.assertEqual(self.recovery_notices(), [])
+
     def test_a_named_failure_before_a_build_failure_still_queues_no_repair(self):
         parent, _, head = self.landed_flat_parent()
         for attempt in range(2):
