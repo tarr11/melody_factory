@@ -340,6 +340,17 @@ CREATE TABLE IF NOT EXISTS proxy_decisions (
     created_at REAL NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS proxy_resumptions (
+    decision_id INTEGER NOT NULL REFERENCES proxy_decisions(id),
+    item TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    spec_sha256 TEXT,
+    alert_id INTEGER NOT NULL,
+    plumbing_id INTEGER,
+    applied_at REAL NOT NULL,
+    PRIMARY KEY (item, decision_id)
+);
+
 CREATE TABLE IF NOT EXISTS role_arm_outcomes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id TEXT NOT NULL,
@@ -766,6 +777,8 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ("work_items", "approved_spec_sha256", "TEXT"),
     ("proxy_decisions", "overridden_at", "REAL"),
     ("proxy_decisions", "target_items_json", "TEXT"),
+    # NULL identifies decisions recorded before explicit, generation-bound resume instructions.
+    ("proxy_decisions", "resume_pauses_json", "TEXT"),
 )
 
 # Every writer that seals or reseals a spec (attach_spec, approve_spec, reviewed handoffs, gap recovery and
@@ -828,6 +841,15 @@ def prohibits_recovery(text: str | None) -> bool:
 
 def _mentions_item(text: str | None, name: str) -> bool:
     return re.search(rf"(?<![\w.-])(?:{re.escape(name)})(?![\w-]|\.\w)", text or "", re.IGNORECASE) is not None
+
+
+def proxy_item_ids(value: Any) -> tuple[str, ...]:
+    """Normalize optional JSON lists without silently accepting a partial instruction."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(not isinstance(t, str) or t.strip() in {"", "_fleet"} for t in value):
+        raise ValueError("expected an array of exact work item IDs")
+    return tuple(t.strip() for t in value)
 
 
 @dataclass(frozen=True)
@@ -2706,29 +2728,30 @@ class FactoryStore:
         cached_tokens: int = 0,
         output_tokens: int = 0,
         est_cost_usd: float = 0.0,
-        target_items: Iterable[str] = (),
+        target_items: Iterable[str] | None = None,
         now: float | None = None,
     ) -> int:
         ts = time.time() if now is None else now
-        targets = sorted({target for target in target_items if target and target != "_fleet"})
+        targets = sorted({t.strip() for t in target_items or () if t and t.strip() not in {"", "_fleet"}})
         with self._conn:
             cur = self._conn.execute(
                 """
                 INSERT INTO proxy_decisions (
                     item, run_id, source_role, question, decision_made, why, undo_how,
                     reserved_reason, status, proxy_pool, proxy_model, proxy_effort,
-                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at, target_items_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    duration_sec, input_tokens, cached_tokens, output_tokens, est_cost_usd, created_at,
+                    target_items_json, resume_pauses_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}')
                 """,
                 (
-                    item,
+                    item.strip(),
                     run_id,
                     source_role,
                     question,
                     decision_made,
                     why,
                     undo_how,
-                    reserved_reason,
+                    (reserved_reason or "").strip() or None,
                     status,
                     proxy_pool,
                     proxy_model,
@@ -2758,21 +2781,28 @@ class FactoryStore:
         return [dict(r) for r in rows]
 
     def _applicable_proxy_decisions(
-        self, item: str, *, include_inactive: bool = False,
+        self, item: str, *, include_inactive: bool = False, include_parked: bool = False,
     ) -> Iterator[tuple[dict[str, Any], set[str]]]:
         """Yield each ruling with the ancestor scopes it matches."""
         # Flat patches are physical siblings of their targets. Follow both links and deduplicate shared ancestors.
         scopes = {r[0] for r in self._conn.execute(_ITEM_ANCESTOR_SCOPES + "SELECT name FROM scopes", (item,))}
         placeholders = ",".join("?" for _ in scopes)
-        status_filter = "" if include_inactive else "AND status IN ('proxy_decided','overridden_by_doug')"
+        if include_inactive:
+            status_filter = ""
+        elif include_parked:
+            status_filter = "AND status IN ('proxy_decided','overridden_by_doug','parked_for_doug')"
+        else:
+            status_filter = "AND status IN ('proxy_decided','overridden_by_doug')"
         rows = self._conn.execute(
             f"""SELECT * FROM proxy_decisions
                 WHERE (item IN ({placeholders}, '_fleet') OR target_items_json IS NOT NULL)
                 {status_filter} ORDER BY id DESC""", tuple(scopes),
         )
         for row in rows:
-            targets = json.loads(row["target_items_json"] or "[]")
-            matched = scopes.intersection(targets or ())
+            # Keep valid historical scopes binding even if another entry is
+            # malformed. Granting a resumption separately validates the full list.
+            targets = json.loads(row["target_items_json"] or "[]") or ()
+            matched = scopes.intersection(t.strip() for t in targets if isinstance(t, str))
             if row["item"] in scopes:
                 matched.add(row["item"])
             if row["item"] == "_fleet" and not targets:
@@ -2828,7 +2858,9 @@ class FactoryStore:
                 detail="overridden_by_doug",
                 now=ts,
             )
-        if rec["source_role"] == "gap_recovery":
+        # A fleet override changes binding scope guidance and revokes pending resumptions.
+        # There is no single work item to requeue here.
+        if rec["source_role"] == "gap_recovery" or rec["item"] == "_fleet":
             return rec
         note = f"[Doug Override of Proxy #{decision_id}]: {doug_direction.strip()}"
         if not self.update_item_state(

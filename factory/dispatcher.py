@@ -30,6 +30,7 @@ from .exceptions import (
     parse_exception_decision,
     should_invoke_exception_agent,
 )
+from .fleet_resumption import ResumptionHeld, reconcile_fleet_resumptions, recovery_source
 from .metrics import (
     BudgetAllocation,
     MetricsLedger,
@@ -42,7 +43,9 @@ from .hosts import ensure_fresh_host_samples, is_any_build_host_overloaded, sele
 from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_slot, saturated_pools
 from .predecessor_recovery import prepare_reconciliation, restore_predecessor_pauses
 from .quota import collect_live_quotas
-from .recovery_material import RecoveryMaterialError, capture_uncommitted, recovery_note, restore_uncommitted
+from .recovery_material import (
+    RecoveryMaterialError, capture_uncommitted, pin_worktree_head, recovery_note, restore_uncommitted,
+)
 from .retrospective_split import (
     dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, reconcile_unrecorded_splits,
     slice_scope_context,
@@ -357,6 +360,10 @@ class Dispatcher:
                 continue
             if self.store.recovery_stop(row.item) is not None:
                 continue
+            try:
+                recovery_source(self.store, row, row.item.lower().replace(".", "-"))
+            except ResumptionHeld:
+                continue
             if len(selected) >= available_slots:
                 break
             if row.depends_on:
@@ -599,6 +606,7 @@ class Dispatcher:
         log_path = self.config.effective_runs_dir / run_id / "worker.log"
         wt_setup_span: tuple[float, float] | None = None
         selected_hosts = None
+        fleet_source = recovery_source(self.store, row, slug)
         reconciliation, replay_note = prepare_reconciliation(self, row, slug, base_sha)
         worker_packet += replay_note
 
@@ -677,15 +685,23 @@ class Dispatcher:
                     subprocess.run(["git", "update-ref", ref, rejected_head], cwd=self.config.repo_root,
                                    capture_output=True, check=True)
                     clean_base_recovery_note += f"The rejected commit is preserved at `{ref}` for evidence.\n"
-            material, superseded = None, superseded_run_awaiting_worker(self.store, item_id)
-            if superseded:
-                # Pin leftover edits before the reset below discards them.
+            material = evidence = None
+            source = fleet_source
+            if source:
+                # Even a resumable checkout is hard-reset before rebase. A transient retry
+                # must use the same pin, including after an interrupted partial restore.
+                if (worktree_path / ".git").exists():
+                    head_ref = pin_worktree_head(worktree_path, source)
+                    worker_packet += f"\nPre-resumption worktree HEAD preserved at `{head_ref}`.\n"
+                material = capture_uncommitted(self.config.repo_root, worktree_path, source)
+            elif superseded := superseded_run_awaiting_worker(self.store, item_id):
+                source = superseded["run_id"]
                 evidence = run_superseded(self.store, superseded)
-                record_supersession(self.store, superseded["run_id"], evidence, now=now)
+                record_supersession(self.store, source, evidence, now=now)
                 material = capture_uncommitted(
                     self.config.repo_root,
                     self.config.worktrees_root / str(superseded["worktree_slug"]),
-                    superseded["run_id"],
+                    source,
                 )
             if reconciliation is None:
                 prepare_git_worktree(
@@ -703,11 +719,11 @@ class Dispatcher:
                     allowed_languages=row.allowed_languages,
                 )
             if material and clean_base:
-                clean_base_recovery_note += f"Uncommitted score-gap edits are preserved at `{material[0]}` for evidence.\n"
+                clean_base_recovery_note += f"Uncommitted edits are preserved at `{material[0]}` for evidence.\n"
             elif material:
                 ref, commit = material
                 outcome = restore_uncommitted(worktree_path, commit, allowed_languages=row.allowed_languages)
-                worker_packet += recovery_note(superseded["run_id"], ref, evidence, outcome)
+                worker_packet += recovery_note(source, ref, evidence, outcome)
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
             from .retrospective import format_active_guidance
@@ -741,6 +757,9 @@ class Dispatcher:
             worker_env = dict(os.environ)
             selected_hosts = self._apply_offload_host_env(worker_env, slug)
             self.config.ensure_current_source()
+            if fleet_source and (self.store.get_item(item_id) != row
+                                 or recovery_source(self.store, row, slug) != fleet_source):
+                raise ResumptionHeld(f"Fleet resumption of {item_id} changed during checkout")
             proc = launch_in_session(cmd, cwd=worktree_path, env=worker_env, log_path=log_path)
             pid = proc.pid
             pgid = pid
@@ -841,6 +860,8 @@ class Dispatcher:
         from .review_range import restore_rebased_reviews
         restore_rebased_reviews(self, now=now)
         restore_predecessor_pauses(self, now=now)
+        if not self.is_sleep_active():
+            reconcile_fleet_resumptions(self.store, now=now)
         eligible = self.select_dispatchable_items(
             quotas=quotas,
             host_overloaded=host_overloaded,
@@ -919,7 +940,7 @@ class Dispatcher:
                     quotas=quotas,
                     now=now,
                 )
-            except NoPoolSlot:
+            except (NoPoolSlot, ResumptionHeld):
                 continue
             except RecoveryMaterialError as exc:
                 summary = f"Dispatch held: uncommitted edits for {row.item} could not be preserved and reapplied"

@@ -119,6 +119,14 @@ def retrospective_note(
     return f"[Retrospective {retro_id} · {root_cause_class}/{pattern_key} -> {disposition}] {disposition_note}"
 
 
+def pause_detail(root_cause_class: str, disposition_note: str, whys: list[str]) -> str:
+    return "\n".join([
+        f"Root cause ({root_cause_class}): {disposition_note}",
+        "5 Whys:",
+        *[f"{i}. {w}" for i, w in enumerate(whys, 1)],
+    ])
+
+
 def is_pause_summary(summary: str, disposition: str, pattern_key: str) -> bool:
     """Match the owner alerts published by the three retrospective pause paths."""
     return (
@@ -828,11 +836,7 @@ def run_retrospective_for_run(
                 category="needs_you",
                 item=item_id,
                 summary=f"Retrospective stopped retries ({disp}): {parsed['pattern_key']}",
-                detail="\n".join([
-                    f"Root cause ({parsed['root_cause_class']}): {parsed['disposition_note']}",
-                    "5 Whys:",
-                    *[f"{i}. {w}" for i, w in enumerate(parsed["whys"], 1)],
-                ]),
+                detail=pause_detail(parsed["root_cause_class"], parsed["disposition_note"], parsed["whys"]),
                 push_notify=True,
             )
     if splitting and not superseded:

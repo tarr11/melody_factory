@@ -29,6 +29,14 @@ def _git(repo: Path, *args: str, env: dict[str, str] | None = None) -> bytes:
     return proc.stdout
 
 
+def pin_worktree_head(worktree: Path, run_id: str) -> str:
+    """A failed rebase can fall back to a clean base. Keep the original HEAD across relaunches."""
+    ref = f"refs/factory/recovery/{run_id}-head"
+    if subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=worktree).returncode:
+        _git(worktree, "update-ref", ref, "HEAD", "")
+    return ref
+
+
 def capture_uncommitted(repo_root: Path, worktree: Path, run_id: str) -> tuple[str, str] | None:
     """Pin the uncommitted edits as a commit on the worktree's HEAD and return (ref, sha).
 
@@ -53,7 +61,7 @@ def capture_uncommitted(repo_root: Path, worktree: Path, run_id: str) -> tuple[s
             return None
         commit = _git(worktree, "commit-tree", tree, "-p", "HEAD", "-m",
                       f"Unverified recovery material from {run_id}", env=env).decode().strip()
-    _git(repo_root, "update-ref", ref, commit)
+    _git(repo_root, "update-ref", ref, commit, "")
     return ref, commit
 
 
@@ -113,12 +121,14 @@ def restore_uncommitted(
     return outcome
 
 
-def recovery_note(run_id: str, ref: str, evidence: str, outcome: dict[str, list[str]]) -> str:
+def recovery_note(run_id: str, ref: str, evidence: str | None, outcome: dict[str, list[str]]) -> str:
     """Worker packet appendix: what was reapplied, and that none of it has been verified."""
     listed = {key: json.dumps(paths) if paths else "(none)" for key, paths in outcome.items()}
+    reason = (f"A landed prerequisite resolved the failure of run `{run_id}` ({evidence})."
+              if evidence else f"The Product Proxy authorized resumption after run `{run_id}`.")
     return (
         "\n--- BEGIN UNVERIFIED RECOVERY MATERIAL ---\n"
-        f"A landed prerequisite resolved the failure of run `{run_id}` ({evidence}).\n"
+        f"{reason}\n"
         "That run left uncommitted edits. Factory pinned them at "
         f"`{ref}` before resetting the worktree to the repaired base.\n"
         "Nothing in them has been committed, reviewed or gated. "
@@ -131,7 +141,7 @@ def recovery_note(run_id: str, ref: str, evidence: str, outcome: dict[str, list[
         "Before finishing:\n"
         "- Check every reapplied change against the sealed spec. Port a conflicted change by hand only "
         "where it is still needed.\n"
-        "- Keep the regression tests the prerequisite added. Never overwrite a base file with the pinned version.\n"
+        "- Keep the regression tests on the base. Never overwrite a base file with the pinned version.\n"
         "- Run every acceptance probe in the sealed spec. All of them must pass.\n"
         "- Commit the result so the worktree is clean. The committed candidate goes to independent review.\n"
         "--- END UNVERIFIED RECOVERY MATERIAL ---\n"

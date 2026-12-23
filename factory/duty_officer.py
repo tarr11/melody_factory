@@ -20,11 +20,12 @@ from typing import Any, Callable
 from .bandit import BanditRouter, PoolQuotaSnapshot
 from .config import FactoryConfig, StaleConfigurationError
 from . import duty_owner
+from .fleet_resumption import spec_pause
 from .flat_split import abandoned_route, duty_route_context, route_in_flight
 from .multipart_recovery import due_recovery, recover_multipart_review
 from .reviewer import _invoke_one_cli_reviewer
 from .spec import validate_acceptance_spec
-from .state import FactoryStore, _mentions_item, dispatch_lock
+from .state import FactoryStore, _mentions_item, dispatch_lock, proxy_item_ids
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
 
 PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "duty_officer.md"
@@ -71,6 +72,7 @@ class DutyDecision:
     duty_pool: str = "injected-duty"
     duty_model: str = "duty"
     duty_effort: str = "high"
+    target_items: tuple[str, ...] = ()
 
 
 def select_frontier_duty_arm(
@@ -236,6 +238,8 @@ def build_duty_prompt(config: FactoryConfig, *, trigger_reason: str) -> str:
         "Factory reviews the audit, ownership and diagnostics scopes in order and resumes that patch as one candidate. "
         "Include inbox decisions resolved by duty_self_repair_landed when recovery is still outstanding. "
         "Keep the existing pause if those pins are unavailable.\n"
+        "For a fleet escalate_to_doug, set item to _fleet and include target_items, a JSON array "
+        "of exact affected item IDs. The Product Proxy must separately authorize any resumption.\n"
     )
     deferred = str(config.deferred_failed_file) if config.deferred_failed_file else "(none)"
     return (
@@ -299,6 +303,9 @@ def parse_duty_json(
         raise ValueError("enqueue_master_fix requires 'item' and 'spec_text'")
     if action == "escalate_to_doug" and not q_doug:
         q_doug = diagnosis or "Factory Duty Officer escalation"
+    targets = ()
+    if action == "escalate_to_doug" and item in {"", "_fleet"}:
+        targets = proxy_item_ids(parsed.get("target_items"))
     flat_replacement = None
     if action == "route_flat_replacement":
         event_id, review_id, ruling_id = (parsed.get(key) for key in ("event_id", "review_id", "ruling_id"))
@@ -322,6 +329,7 @@ def parse_duty_json(
         duty_pool=duty_pool,
         duty_model=duty_model,
         duty_effort=duty_effort,
+        target_items=targets,
     )
 
 
@@ -354,24 +362,34 @@ def _pause_audited_item(dispatcher, decision, items_before, runs_before, *, now=
         return False, f"Deferred pause of {decision.item}: dispatcher tick is busy"
 
 
-def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *, now=None):
+def _apply_audited_escalation(dispatcher, decision, proxy, items_before, runs_before, *,
+                              pauses_before=None, audit_token=None, now=None):
     store = dispatcher.store
     continuing = proxy.action == "decide_and_continue"
 
-    def publish(targets: list[str]) -> None:
+    def publish(targets: list[str], instructions=None) -> None:
         if proxy.record_id is not None:
             store._conn.execute(
-                "UPDATE proxy_decisions SET status=?, target_items_json=? WHERE id=? AND status='deferred'",
+                "UPDATE proxy_decisions SET status=?, target_items_json=?, resume_pauses_json=? "
+                "WHERE id=? AND status='deferred'",
                 ("proxy_decided" if continuing else "parked_for_doug",
-                 json.dumps(targets) if targets else None, proxy.record_id),
+                 json.dumps(targets) if targets else None, json.dumps(instructions or {}), proxy.record_id),
             )
 
     if not decision.item or decision.item == "_fleet":
         text = " ".join((decision.question_for_doug, decision.diagnosis, decision.evidence, proxy.decision_made))
         with store._immediate_tx():
+            if audit_token and not duty_owner.is_current(store, audit_token):
+                return False, "Fleet escalation superseded during Proxy deliberation"
             targets = sorted(row.item for row in store.list_items() if row.item and row.item != "_fleet"
-                             and _mentions_item(text, row.item))
-            publish(targets)
+                             and (row.item in decision.target_items or _mentions_item(text, row.item)))
+            # Scope includes every affected item. Only explicit orders for pauses shown to
+            # the Proxy carry authority to requeue, bound to the snapshot before the audit.
+            instructions = {}
+            if continuing and not proxy.reserved_reason and pauses_before:
+                instructions = {item: pauses_before[item].fingerprint for item in proxy.resume_items
+                                if item in pauses_before and item in targets}
+            publish(targets, instructions)
         return True, f"Fleet Proxy decision: {proxy.decision_made}"
     try:
         with dispatch_lock(dispatcher.config.state_db_path, legacy_tick=True, blocking=False):
@@ -517,6 +535,8 @@ def _run_owned_audit(
     store.set_flag("last_duty_audit_started_at", str(ts))
     capacity_incident = store.open_landing_capacity_incident()
     items_before = {item.item: item for item in store.list_items()}
+    pauses_before = {row.item: pause for row in items_before.values()
+                     if (pause := spec_pause(store, row, as_of=ts)) is not None}
     runs_before: dict[str, set[str]] = {}
     for run in store.list_active_runs():
         runs_before.setdefault(run["item"], set()).add(run["run_id"])
@@ -888,6 +908,7 @@ def _run_owned_audit(
                 branch_ref=None,
                 head_sha=None,
             )
+        candidates = {item: pause for item, pause in pauses_before.items() if item in decision.target_items}
         p_dec = adjudicate_escalation_via_proxy(
             config=cfg,
             store=store,
@@ -897,12 +918,14 @@ def _run_owned_audit(
             run_id=None,
             source_role="duty_officer",
             defer_publication=True,
+            resume_candidates={item: pause.description for item, pause in candidates.items()},
             question=decision.question_for_doug,
             recommendation=decision.recommendation or decision.diagnosis,
             now=ts,
         )
         applied, applied_note = _apply_audited_escalation(
-            dispatcher, decision, p_dec, items_before, runs_before, now=now)
+            dispatcher, decision, p_dec, items_before, runs_before,
+            pauses_before=candidates, audit_token=token, now=now)
         if not applied:
             applied_action = "escalation_deferred"
 
