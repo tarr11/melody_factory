@@ -1,4 +1,4 @@
-"""Card-based routing. Historical outcomes are retained for reporting only."""
+"""Card-based routing. Historical posteriors are retained for reporting only."""
 
 from __future__ import annotations
 
@@ -745,6 +745,7 @@ class BanditRouter:
         exclude_pools: set[str] | frozenset[str] = frozenset(),
         allowed_pools: set[str] | frozenset[str] | None = None,
         avoid_arm_keys: set[str] | frozenset[str] | None = None,
+        avoid_models: set[str] | frozenset[str] = frozenset(),
         avoid_pools: tuple[set[str], ...] = (),
         tried: set[str] | frozenset[str] = frozenset(),
         saturated_pools: set[str] | frozenset[str] = frozenset(),
@@ -785,10 +786,10 @@ class BanditRouter:
                     if blockers is not None:
                         blockers.add(reason)
                     continue
-                # Cross-vendor review precedes cancelling-pool burn-down and model
-                # preference. Within equal tier/effort, prefer lower cost prior
-                # (e.g. opus over fable) before alphabetical arm_key tie-breaking.
+                # Recent role timeouts outrank vendor diversity, but leave
+                # every otherwise qualified fallback in the ranking.
                 rank = (
+                    model_key in avoid_models,
                     tuple(arm.pool in group for group in avoid_pools),
                     bool(avoid_arm_keys and arm.arm_key in avoid_arm_keys),
                     not (snap.cancelling if snap else False),

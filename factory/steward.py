@@ -590,12 +590,13 @@ def select_steward_arm(
     round_number: int = 2,
     exclude_pools: set[str] | None = None,
     tried: set[str] | frozenset[str] = frozenset(),
+    now: float | None = None,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     from .reviewer import select_cross_vendor_reviewer
 
     return select_cross_vendor_reviewer(
         config, None, router=router, quotas=quotas, review_stage="diagnosis",
-        avoid_pools=(exclude_pools or set(),), tried=tried,
+        avoid_pools=(exclude_pools or set(),), tried=tried, now=now, steward=True,
     )
 
 
@@ -815,7 +816,7 @@ def assess_flat_patch_checkpoint(dispatcher, row, run, worktree, *, review, ruli
     pool, model, effort, raw = _invoke_one_cli_reviewer(
         selected=selected, run_dir=run_dir, prompt_path=path, worktree_path=worktree,
         git_common=git_common, run_id=run["run_id"], item_id=row.item, config=cfg, store=store,
-        router=dispatcher.router, quotas=quotas, review_stage="diagnosis", avoid_pools=(avoid,),
+        router=dispatcher.router, quotas=quotas, review_stage="diagnosis", steward=True, avoid_pools=(avoid,),
         suffix=f"_flat_patch_checkpoint_{review['id']}", require_success=True,
         deadline=started + PROGRESS_CHECKPOINT_SECONDS,
         codex_log=codex_log,
@@ -982,6 +983,7 @@ def run_steward_sweep(
                     round_number=inc.severity_round,
                     exclude_pools=wedged_pool,
                     tried=tried,
+                    now=now,
                 )
                 if sel is None:
                     # Temporary quota or slot pressure must not spend the retry.
@@ -1010,7 +1012,7 @@ def run_steward_sweep(
                 exec_cwd = wt_path if wt_path.is_dir() else cfg.repo_root
                 codex_log: list[str] = []
                 s_pool, s_model, s_eff, raw_out = _invoke_one_cli_reviewer(
-                    review_stage="diagnosis", avoid_pools=(wedged_pool or set(),),
+                    review_stage="diagnosis", steward=True, avoid_pools=(wedged_pool or set(),),
                     selected=sel,
                     run_dir=s_dir,
                     prompt_path=p_path,

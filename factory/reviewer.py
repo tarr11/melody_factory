@@ -12,9 +12,9 @@ Enforces three independent layers before any worker branch can reach `ready_to_l
 from __future__ import annotations
 
 import ast
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
@@ -22,6 +22,7 @@ import io
 import json
 from pathlib import Path, PurePosixPath
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -775,6 +776,58 @@ def _vendor_family_pools(pool: str | None) -> set[str]:
     return {pool}
 
 
+_ROLE_TIMEOUT_WINDOW_SECONDS = 60 * 60
+
+
+def _recent_role_timeouts(config: FactoryConfig, role: str, now: float | None) -> set[str]:
+    """Routes with timeouts on two distinct runs in the last hour since their last success."""
+    if not config.state_db_path.is_file():
+        return set()
+    ts = time.time() if now is None else now
+    since = ts - _ROLE_TIMEOUT_WINDOW_SECONDS
+    timeout = "steward_error:TimeoutExpired" if role == "diagnosis" else "error:TimeoutExpired"
+    params = dict(role=role, since=since, now=ts, timeout=timeout)
+    # Detached reviews and concurrent part retries cannot share the owner's connection.
+    uri = config.state_db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as conn:
+        # Multiple parts, effort levels or retries on one run count only once.
+        failures = conn.execute("""
+            SELECT pool, model, MAX(created_at) FROM role_arm_outcomes
+            WHERE melody_class = :role AND succeeded = 0 AND run_id != ''
+              AND created_at > :since AND created_at <= :now
+              AND (detail = :timeout OR (:role = 'diff_review' AND detail GLOB 'error:TimeoutExpired:?*'))
+            GROUP BY pool, model, run_id
+        """, params).fetchall()
+        if len(failures) < 2:
+            return set()
+        if role == "diagnosis":
+            # Duty audits and retrospective calls also use diagnosis arms.
+            successes = conn.execute("""
+                SELECT steward_pool, steward_model, created_at FROM steward_actions
+                WHERE created_at > :since AND created_at <= :now AND incident_kind != 'duty_audit'
+                  AND action NOT IN ('steward_error', 'steward_exhausted')
+            """, params)
+        else:
+            # Pinned approvals and Chair-verified findings are recorded separately.
+            successes = conn.execute("""
+                SELECT reviewer_pool, reviewer_model, created_at FROM reviews
+                WHERE created_at > :since AND created_at <= :now AND stage = :role AND verdict = 'approve'
+                  AND review_base_sha IS NOT NULL AND review_head_sha IS NOT NULL
+                UNION ALL
+                SELECT pool, model, created_at FROM role_arm_outcomes
+                WHERE created_at > :since AND created_at <= :now AND melody_class = :role
+                  AND succeeded = 1 AND detail = 'chair_upheld'
+            """, params)
+        recovered: dict[tuple[str, str], float] = {}
+        for pools, models, at in successes:
+            # Dual design verdicts join the two pool and model lists in the same order.
+            routes = zip(pools.split("+"), models.split("+")) if role == "design_review" else [(pools, models)]
+            for route in routes:
+                recovered[route] = max(at, recovered.get(route, since))
+    counts = Counter((p, m) for p, m, at in failures if at > recovered.get((p, m), since))
+    return {f"{pool}:{model}" for (pool, model), count in counts.items() if count >= 2}
+
+
 def select_cross_vendor_reviewer(
     config: FactoryConfig,
     worker_pool: str | None,
@@ -787,16 +840,22 @@ def select_cross_vendor_reviewer(
     exclude_pools: set[str] | frozenset[str] = frozenset(),
     avoid_pools: tuple[set[str], ...] = (),
     tried: set[str] | frozenset[str] = frozenset(),
+    now: float | None = None,
+    steward: bool = False,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     """Select a qualified read-only runner. Diversity is a preference after eligibility."""
     if quotas is None:
         from .quota import collect_live_quotas
         quotas = collect_live_quotas(config)
     router = router or BanditRouter(config.arms)
+    avoid_models = set()
+    if review_stage in {"diff_review", "design_review"} or (review_stage == "diagnosis" and steward):
+        avoid_models = _recent_role_timeouts(config, review_stage, now)
     choice = router.choose(
         review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
         saturated_pools=saturated_pools(config),
         exclude_pools=exclude_pools | auth_excluded_pools(config), tried=tried,
+        avoid_models=avoid_models,
         avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
     )
     if choice is None:
@@ -814,12 +873,13 @@ def select_dual_red_team_reviewers(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     review_stage: str = "design_review",
     round_number: int = 1,
+    now: float | None = None,
 ) -> list[tuple[str, str, str, str, tuple[str, ...]]]:
     """Use two distinct pools when available, preferring independent vendors."""
     chosen = []
     for _ in range(2):
         selected = select_cross_vendor_reviewer(
-            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+            config, worker_pool, router=router, quotas=quotas, review_stage=review_stage, now=now,
             exclude_pools={r[0] for r in chosen},
             avoid_pools=tuple(_vendor_family_pools(r[0]) for r in chosen),
         )
@@ -920,6 +980,7 @@ def _invoke_one_cli_reviewer(
     worker_pool: str | None = None,
     now: float | None = None,
     review_stage: str = "diff_review",
+    steward: bool = False,
     level: int | None = None,
     avoid_pools: tuple[set[str], ...] = (),
     exclude_pools: set[str] | frozenset[str] = frozenset(),
@@ -947,6 +1008,7 @@ def _invoke_one_cli_reviewer(
         if selected is None:
             selected = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+                now=now, steward=steward,
                 level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=busy,
             ) if config is not None else None
             if selected is None:
@@ -1060,6 +1122,7 @@ def _invoke_one_cli_reviewer(
         result_path.unlink(missing_ok=True)
         nxt = select_cross_vendor_reviewer(
             config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
+            now=now, steward=steward,
             level=level, tried=tried, avoid_pools=avoid_pools, exclude_pools=exclude_pools,
         ) if config is not None else None
         if nxt is not None:
@@ -1078,7 +1141,7 @@ def _invoke_one_cli_reviewer(
                 quotas=quotas,
                 worker_pool=worker_pool,
                 now=now,
-                review_stage=review_stage, level=level, avoid_pools=avoid_pools,
+                review_stage=review_stage, steward=steward, level=level, avoid_pools=avoid_pools,
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success, retry_on_timeout=retry_on_timeout,
                 track_attempt=track_attempt, _timeout_error=timeout_error, deadline=deadline,
@@ -1705,7 +1768,7 @@ def _review_gap_completion(
         reply = reviewer_fn(prompt, item, "")
     else:
         selected = select_cross_vendor_reviewer(
-            config, worker_pool, router=router, quotas=quotas, review_stage="diff_review", level=item.routing_level)
+            config, worker_pool, router=router, quotas=quotas, review_stage="diff_review", level=item.routing_level, now=now)
         if selected is None:
             raise NoPoolSlot("no independent reviewer is available for this gap completion")
         pool, model, _, effort, _ = selected
@@ -2487,6 +2550,7 @@ def review_completed_run(
             quotas=quotas,
             review_stage=review_stage,
             round_number=round_number,
+            now=now,
         )
         if not dual:
             raise RuntimeError("no cold adversarial reviewer configured")
@@ -2607,6 +2671,7 @@ def review_completed_run(
             quotas=quotas,
             review_stage=review_stage, level=item.routing_level,
             round_number=round_number,
+            now=now,
             tried=_model_routes(config, timed_out_models),
         )
         if selected is None:
@@ -2725,7 +2790,7 @@ def review_completed_run(
         if pending and reviewer_fn is None:
             part_reviewer = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
-                round_number=round_number, level=item.routing_level,
+                round_number=round_number, level=item.routing_level, now=now,
                 tried=_model_routes(config, timed_out_models),
             )
             if part_reviewer is None:

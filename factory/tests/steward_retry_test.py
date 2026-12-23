@@ -10,8 +10,9 @@ from unittest.mock import patch
 from factory.bandit import ModelCardSpec, PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
+from factory.reviewer import select_cross_vendor_reviewer
 from factory.state import FactoryStore
-from factory.steward import detect_steward_incidents, run_steward_sweep
+from factory.steward import detect_steward_incidents, run_steward_sweep, select_steward_arm
 from factory.tests.recovery_stop_test import PROHIBITION
 
 
@@ -72,6 +73,40 @@ class StewardRetryTests(unittest.TestCase):
         self.store.record_steward_action(item=item or self.item, run_id=run_id or self.run_id,
             incident_kind="paused_diagnosis", steward_pool="first", steward_model="primary",
             steward_effort="high", action=action, diagnosis="Legacy action", now=now)
+
+    def test_steward_timeouts_persist_across_pauses_and_only_a_steward_success_resets_them(self):
+        self.cfg = replace(self.cfg, arms=tuple(a for a in self.cfg.arms if a.model != "alias"))
+        decision = '{"action":"park","diagnosis":"Wait for the prerequisite"}'
+        self.replies = ["timeout", "timeout", decision, decision]
+        for run, now in (("a", 10), ("b", 20)):
+            self.store.record_role_arm_outcome(run_id=run, item=run, melody_class="diff_review",
+                pool="first", model="primary", effort="high", succeeded=False, duration_sec=900,
+                detail="error:TimeoutExpired", now=now)
+        self.sweep(100)
+        self.pause("second", 150)
+        self.sweep(230)
+        self.assertEqual([c[0] for c in self.calls], ["primary", "primary"])
+        self.store.close()
+        self.store = FactoryStore(self.cfg.state_db_path)
+        self.store.record_role_arm_outcome(run_id="retro", item=self.item, melody_class="diagnosis",
+            pool="first", model="primary", effort="high", succeeded=True, duration_sec=1,
+            detail="retrospective_facilitator", now=240)
+        self.store.record_steward_action(item="_fleet", run_id=None, incident_kind="duty_audit",
+            steward_pool="first", steward_model="primary", steward_effort="high",
+            action="healthy", diagnosis="No action", now=245)
+        self.pause("third", 250)
+        self.sweep(360)
+        self.assertEqual(self.calls[-1][0], "fallback")
+        self.assertEqual(select_cross_vendor_reviewer(self.cfg, "other", quotas=self.quotas,
+            review_stage="diagnosis", now=370)[:2], ("first", "primary"))
+        self.pause("fourth", 400)
+        self.quotas["other"] = PoolQuotaSnapshot("other", 0, 4)
+        self.sweep(490)
+        self.assertEqual([c[0] for c in self.calls], ["primary", "primary", "fallback", "primary"])
+        self.quotas["other"] = PoolQuotaSnapshot("other", 90, 4)
+        self.assertEqual(select_steward_arm(self.cfg, quotas=self.quotas,
+            exclude_pools={"other"}, now=500)[:2], ("first", "primary"))
+        self.assertEqual(len(self.store.list_runs()), 4)
 
     def test_timeout_then_one_fresh_diagnosis_after_cooldown(self):
         self.store.record_review(run_id=self.run_id, item=self.item, reviewer_pool="other",

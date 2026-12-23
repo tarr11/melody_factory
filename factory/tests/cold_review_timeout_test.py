@@ -12,8 +12,8 @@ from unittest.mock import patch
 from factory.bandit import ModelCardSpec, PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
-from factory.pool_slots import pool_counts
-from factory.reviewer import sealed_review_spec_identity
+from factory.pool_slots import pool_counts, reserve_slot
+from factory.reviewer import sealed_review_spec_identity, select_cross_vendor_reviewer
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.steward import detect_steward_incidents
@@ -96,6 +96,89 @@ class ColdReviewTimeoutTest(unittest.TestCase):
     def restart(self):
         self.store.close()
         self.store = FactoryStore(self.cfg.state_db_path)
+
+    def prior_timeout(self, run, now, *, role="diff_review", detail="error:TimeoutExpired"):
+        self.store.record_role_arm_outcome(run_id=run, item=f"item-{run}", melody_class=role,
+            pool="agy", model="carbon", effort="medium", succeeded=False, duration_sec=900,
+            detail=detail, now=now)
+
+    def test_repeated_timeouts_across_runs_precede_vendor_preference_after_restart(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10)
+        self.prior_timeout("b", 20, detail="error:TimeoutExpired:" + "b" * 64)
+        self.restart()
+        self.responses = ["unattested", "part"]
+        self.assertEqual(self.poll(100)[0]["review_verdict"], "approve")
+        self.assertEqual([pool for pool, _ in self.calls], ["codex", "codex"])
+        review = self.store.landing_review(self.store.get_item("s1"))
+        self.assertIn("approved all 1 raw patch parts", review["notes"])
+        self.assertEqual((review["review_base_sha"], review["review_head_sha"]), (self.base, self.head))
+        self.assertEqual(len(self.store.list_runs()), 1)
+
+    def test_distinct_runs_expiry_and_role_and_route_isolation(self):
+        self.quotas.pop("pi")
+
+        def pick(now, **kwargs):
+            return select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas, level=3, now=now, **kwargs)
+
+        self.prior_timeout("a", 10)
+        self.prior_timeout("a", 11, detail="error:TimeoutExpired:" + "a" * 64)
+        self.prior_timeout("b", 12, role="review_chair")
+        self.prior_timeout("c", 13, role="diagnosis", detail="steward_error:TimeoutExpired")
+        self.prior_timeout("d", 14, detail="error:RuntimeError")
+        self.assertEqual(pick(20)[:2], ("agy", "carbon"))
+        self.prior_timeout("e", 30)
+        self.assertEqual(pick(30)[:2], ("codex", "astra"))
+        self.assertEqual(pick(30, review_stage="design_review")[:2], ("agy", "carbon"))
+        self.assertEqual(pick(30, tried={"codex:astra"})[:2], ("agy", "carbon"))
+        self.assertIsNone(pick(30, tried={"codex:astra", "agy:carbon"}))
+        self.assertEqual(pick(3610)[:2], ("codex", "astra"))
+        self.assertEqual(pick(3611)[:2], ("agy", "carbon"))
+        self.quotas["pi"] = PoolQuotaSnapshot("pi", 80, 4)
+        self.assertEqual(pick(30)[:2], ("pi", "carbon"))
+
+    def test_after_alternative_times_out_chair_can_verify_a_fallback_finding(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10)
+        self.prior_timeout("b", 20)
+        self.responses = ["timeout", "reject", "chair"]
+        self.assertEqual(self.poll(100)[0]["review_verdict"], "reject")
+        self.assertEqual([pool for pool, _ in self.calls], ["codex", "agy", "codex"])
+        ruling, = self.store.list_chair_rulings(run_id="run")
+        self.assertEqual(ruling["final_verdict"], "reject")
+        self.assertIsNone(self.store.landing_review(self.store.get_item("s1")))
+        self.assertEqual(select_cross_vendor_reviewer(
+            self.cfg, "codex", quotas=self.quotas, level=3, now=110)[:2], ("agy", "carbon"))
+
+    def test_only_the_published_dual_approval_clears_design_timeouts(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10, role="design_review")
+        self.prior_timeout("b", 20, role="design_review")
+        decision = dict(run_id="design", item="design", stage="design_review", verdict="approve",
+            rejection_reason="none", spec_sha256="s", diff_sha256="d", notes="Read the design",
+            duration_sec=1, update_item_verdict=False)
+        self.store.record_review(**decision, reviewer_pool="agy", reviewer_model="carbon", now=30)
+        self.assertEqual(select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas,
+            review_stage="design_review", now=35)[:2], ("codex", "astra"))
+        self.store.record_review(**decision, reviewer_pool="codex+agy", reviewer_model="astra+carbon",
+            review_base_sha=self.base, review_head_sha=self.head, now=40)
+        self.assertEqual(select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas,
+            review_stage="design_review", now=45)[:2], ("agy", "carbon"))
+
+    def test_busy_alternative_allows_fallback_and_published_success_resets_history(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10)
+        self.prior_timeout("b", 20)
+        self.responses = ["fresh"]
+        with reserve_slot(self.cfg, "codex") as acquired:
+            self.assertTrue(acquired)
+            self.assertEqual(self.poll(100)[0]["review_verdict"], "approve")
+        self.assertEqual(self.calls, [("agy", "gemini-4-carbon-high")])
+        self.restart()
+        self.prior_timeout("c", 110)
+        self.assertEqual(select_cross_vendor_reviewer(
+            self.cfg, "codex", quotas=self.quotas, level=3, now=120)[:2], ("agy", "carbon"))
+        self.assertFalse(self.store.active_model_cooldowns(now=120))
 
     def test_fresh_same_vendor_fallback_reviews_the_exact_diff(self):
         # Both the second carbon card and a local alias on that CLI must be excluded.
