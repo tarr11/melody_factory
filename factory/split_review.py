@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 from functools import lru_cache
 import hashlib
@@ -149,6 +149,10 @@ def _diverted_repair(store, parent):
     ).fetchone()
 
 
+def _execution_key(parent, spec, head):
+    return f"{STAGE}:pending-execution:{parent}:{spec}:{head}"
+
+
 def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None, replay: bool = False):
     if not _review_enabled(dispatcher):
         return
@@ -187,9 +191,10 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         if diverted and (not reviews or reviews[0]["id"] != diverted["review_id"]
                          or reviews[0]["verdict"] != "reject"):
             continue
-        if reviews and replay:
+        pending_execution = store.get_flag(_execution_key(parent, spec, head))
+        if replay and (reviews or pending_execution):
             continue
-        if not diverted and reviews and not cases and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
+        if not pending_execution and not diverted and reviews and not cases and _route_legacy_rejection(store, repo, parent, spec, head, reviews, now):
             continue
         retry_at = store.get_flag(f"{STAGE}:{parent}:{spec}:{head}", "0")
         if not replay and now < float(retry_at):
@@ -201,11 +206,11 @@ def _pending(dispatcher: Dispatcher, now: float, *, parent_id: str | None = None
         ).fetchone():
             continue
         item = store.get_item(parent)
-        if len(reviews) > 1 and (not diverted or store._conn.execute(
+        if not pending_execution and len(reviews) > 1 and (not diverted or store._conn.execute(
             "SELECT 1 FROM split_repair_followups WHERE review_id=?", (diverted["review_id"],),
         ).fetchone()):
             continue
-        if not diverted and reviews and not cases:
+        if not pending_execution and not diverted and reviews and not cases:
             if reviews[0]["verdict"] != "reject" or not _has_new_cargo_evidence(
                 store, dispatcher.config, item, head, reviews[0],
             ):
@@ -447,12 +452,12 @@ def _bound_reply(config, reviewer, raw, receipt, label, *, full=False, reviewed_
         if not isinstance(findings, list) or not findings:
             if label == "classify-findings":
                 raise ValueError("Legacy rejection needs explicit findings")
-            findings = [{"requires": "tracked_change", "finding": notes}]
+            findings = [] if label == "execution-evidence" else [{"requires": "tracked_change", "finding": notes}]
         for finding in findings:
             if not isinstance(finding, dict) or not isinstance(finding.get("finding"), str) or not finding["finding"].strip():
                 raise ValueError("Missing blocking finding")
             kind = finding.get("requires")
-            if kind == "execution_evidence":
+            if kind == "execution_evidence" or kind == "tracked_change" and finding.get("cases"):
                 cases = finding.get("cases")
                 if not isinstance(cases, list) or not cases or not all(
                     isinstance(case, str) and re.fullmatch(r"[\w:]+", case) for case in cases
@@ -470,6 +475,8 @@ def validate_split_approval(store, config, parent, spec, chain, review, *, requi
     repo = config.repo_root
     gates = list(_gate_ranges(store, repo, chain))
     base, head = gates[0]["base"], chain[-1][1]
+    if store.get_flag(_execution_key(parent, spec, head)):
+        raise ValueError("Execution rejection awaits Chair disposition")
     if review.get("base_sha") != base or review.get("gated_ranges") != gates:
         raise ValueError("Review must cover the gated base and slice ranges of the landed chain")
     diff_sha, chunks = _patch_parts(repo, base, head)
@@ -599,10 +606,11 @@ def _dedupe_findings(findings):
         key = (finding["requires"], " ".join(finding["finding"].split()).casefold())
         known = merged.get(key)
         if known is None:
-            merged[key] = {**finding, **({"cases": list(finding["cases"])} if "cases" in finding else {})}
+            merged[key] = {**finding, **({"cases": list(finding["cases"] or ())} if finding.get("cases") else {})}
             continue
-        for case in finding.get("cases", ()):
-            if case not in known.setdefault("cases", []):
+        known["cases"] = list(known.get("cases") or ())
+        for case in (finding.get("cases") or ()):
+            if case not in known["cases"]:
                 known["cases"].append(case)
     return list(merged.values())
 
@@ -612,16 +620,24 @@ def _finding_report(number, finding):
     return f"[F{number}] (requires={finding['requires']}) {finding['finding']}{cases}"
 
 
-def _cited_findings(text, findings):
-    numbers = dict.fromkeys(int(number) for number in _FINDING_ID.findall(text))
-    return [findings[number - 1] for number in numbers if 0 < number <= len(findings)]
+def _disposition_ids(entry):
+    explicit = getattr(entry, "source_finding_ids", ())
+    if explicit:
+        if any(not re.fullmatch(r"\[?F\d+\]?", value) for value in explicit):
+            raise ValueError("Chair disposition has invalid source finding IDs")
+        return {int(re.search(r"\d+", value).group()) for value in explicit}
+    # References in explanatory prose do not change another finding's disposition.
+    prefix = re.match(r"\s*((?:\[F\d+\]\s*)+)", entry.finding)
+    return {int(n) for n in _FINDING_ID.findall(prefix.group(1))} if prefix else set()
 
 
 def _require_every_finding(decision, findings):
-    ruled = [entry.finding for entry in (*decision.upheld, *decision.out_of_bounds)]
-    if decision.escalation:
-        ruled.extend([decision.escalation.question_for_doug, decision.escalation.recommendation])
-    if {int(number) for number in _FINDING_ID.findall("\n".join(ruled))} != set(range(1, len(findings) + 1)):
+    upheld = set().union(*(_disposition_ids(entry) for entry in decision.upheld))
+    declined = set().union(*(_disposition_ids(entry) for entry in decision.out_of_bounds))
+    escalated = ({int(n) for n in _FINDING_ID.findall(
+        decision.escalation.question_for_doug + " " + decision.escalation.recommendation)} if decision.escalation else set())
+    if (decision.hold or upheld & declined or any(not _disposition_ids(entry) for entry in (*decision.upheld, *decision.out_of_bounds))
+            or upheld | declined | escalated != set(range(1, len(findings) + 1))):
         raise ValueError("Chair must classify every split completion finding as upheld, out_of_bounds or escalate")
 
 
@@ -629,11 +645,12 @@ def _upheld_repair_findings(decision, findings):
     """The Chair's upheld entries as repair findings, keeping each cited finding's evidence kind and cases."""
     repairs = []
     for entry in decision.upheld:
-        cited = _cited_findings(entry.finding, findings)
-        cases = list(dict.fromkeys(case for finding in cited for case in finding.get("cases", ())))
-        executed = bool(cited) and all(finding["requires"] == "execution_evidence" for finding in cited)
-        repairs.append({**entry.to_dict(), "requires": "execution_evidence" if executed else "tracked_change",
-                        **({"cases": cases} if cases else {})})
+        cited = [findings[n - 1] for n in sorted(_disposition_ids(entry)) if 0 < n <= len(findings)]
+        for kind in dict.fromkeys(f["requires"] for f in cited):
+            group = [f for f in cited if f["requires"] == kind]
+            cases = list(dict.fromkeys(case for finding in group for case in (finding.get("cases") or ())))
+            repair = {**entry.to_dict(), "requires": kind}
+            repairs.append({**repair, **({"cases": cases} if cases else {})})
     return repairs
 
 
@@ -670,6 +687,133 @@ def _chair_notes(decision):
     topics = ", ".join(entry.topic for entry in decision.out_of_bounds)
     return (f"[Chair ruled every finding out of bounds again after re-review ({topics}); "
             f"a sealed-scope decision is required] {decision.summary}")
+
+
+def _adjudicate_split_findings(dispatcher, parent, run_dir, checkout, base, head, paths, quotas, excluded,
+                               stage, rejections, reasked, check_claim, ensure_current_factory,
+                               *, settled=None, guidance="", apply=None):
+    cfg, store = dispatcher.config, dispatcher.store
+    repo = cfg.repo_root
+    git_common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+    """Rule on the deduplicated findings of one rejection before any of them can mint repair work."""
+    findings = _dedupe_findings([finding for rejection in rejections for finding in rejection["findings"]])
+    lead = rejections[0]
+    reporter_pool, reporter_model, _ = lead["reviewer"].split(":", 2)
+    chair = select_chair_reviewer(cfg, router=dispatcher.router, quotas=quotas, exclude_pools=excluded)
+    if chair is None:
+        raise ValueError("No configured Chair with available quota is available")
+    claude_md = checkout / "CLAUDE.md"
+    memory = cfg.shared_memory_dir / "MEMORY.md" if cfg.shared_memory_dir is not None else None
+    label = f"chair-{stage}" + ("-reasked" if reasked else "")
+    path = run_dir / f"{label}.md"
+    prompt = build_chair_prompt(
+        item=parent, review_stage="diff_review",
+        claude_md_text=claude_md.read_text(encoding="utf-8") if claude_md.is_file() else "",
+        memory_index_text=memory.read_text(encoding="utf-8", errors="replace")
+        if memory is not None and memory.is_file() else "",
+        diff_stat=_git(repo, *_DIFF_ARGS, "--stat", base, head, "--").decode("utf-8", "replace"),
+        worktree_path=checkout, changed_paths=tuple(paths), base_sha=base, head_sha=head,
+        settled_out_of_bounds=store.settled_out_of_bounds_topics(
+            parent.item, spec_sha256=parent.spec_sha256) if settled is None else settled,
+        reviewer_rejections=[(reporter_pool, reporter_model, lead["rejection_reason"],
+                              _finding_report(number, finding))
+                             for number, finding in enumerate(findings, 1)],
+        proxy_decisions=store.effective_proxy_decisions(parent.item),
+    )
+    patch_command = shlex.join(["git", "-C", str(checkout), "diff", "--no-renames", base, head, "--"])
+    path.write_text(prompt + (
+        f"\nThe combined landed patch is not inlined; read it with `{patch_command}`.\n"
+        f"This is the independent completion review of retrospective split {parent.item} against its "
+        "sealed parent spec. Adjudicate every finding. Include each [F<number>] ID in the finding field "
+        "of every upheld or out_of_bounds entry (or in the escalation question); cite every ID when "
+        "several findings describe one defect. A finding binds only through the sealed parent criterion "
+        "and observable behavior you cite in `criterion`. Findings marked requires=execution_evidence "
+        "ask only for named test execution; uphold them only when a sealed criterion requires those "
+        "cases.\n" + guidance
+    ), encoding="utf-8")
+    if ensure_current_factory is not None:
+        ensure_current_factory()
+    started = time.time()
+    pool, model, effort, raw = _invoke_one_cli_reviewer(
+        selected=chair, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
+        review_stage="review_chair", exclude_pools=excluded, run_dir=run_dir, prompt_path=path,
+        worktree_path=checkout, git_common=git_common, run_id=run_dir.name, item_id=parent.item,
+        suffix=f"_{label}", require_success=True,
+    )
+    reply, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
+    decision = parse_chair_json(reply, chair_pool=pool, chair_model=model, chair_effort=effort,
+                                fallback_reason=lead["rejection_reason"])
+    _require_every_finding(decision, findings)
+    _verify_checkout(checkout, head)
+    with dispatch_lock(store.db_path, legacy_tick=True):
+        check_claim()
+        with store.review_application():
+            store.record_chair_ruling(
+                run_id=run_dir.name, item=parent.item, stage=STAGE, spec_sha256=parent.spec_sha256,
+                chair_pool=pool, chair_model=model, chair_effort=effort,
+                final_verdict=decision.final_verdict, rejection_reason=decision.rejection_reason,
+                upheld=[entry.to_dict() for entry in decision.upheld],
+                out_of_bounds=[{"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
+                               for o in decision.out_of_bounds],
+                escalate_question=decision.escalation.question_for_doug if decision.escalation else None,
+                escalate_recommendation=decision.escalation.recommendation if decision.escalation else None,
+                chair_summary=decision.summary, duration_sec=time.time() - started,
+                input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
+                output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
+                cost_reliable=usage.cost_reliable,
+            )
+            if apply is not None:
+                apply(decision, findings)
+    return decision, findings
+
+
+def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pin, key, saved, ask, adjudicate, check_claim):
+    if saved["pin"] != pin:
+        raise ValueError("Pending execution rejection does not match the sealed comparison")
+    base, diff_sha, gates = saved["base"], saved["diff"], saved["gates"]
+    head = chain[-1][1]
+    published = False
+    def apply(decision, findings):
+        nonlocal saved, published
+        if not decision.upheld and not decision.escalation and not saved["reasked"]:
+            saved = {**saved, "phase": "review", "reasked": True}
+            store.set_flag(key, json.dumps(saved))
+            return
+        result = {**saved["review"], "notes": _chair_notes(decision), "rejection_reason": decision.rejection_reason,
+                  "findings": _upheld_repair_findings(decision, findings), "suite_plan": saved["plan"]}
+        if decision.escalation or not decision.upheld:
+            result["scope_decision"] = {
+                "question": decision.escalation.question_for_doug if decision.escalation else "Repeated out-of-bounds execution dispute.",
+                "recommendation": decision.escalation.recommendation if decision.escalation else decision.summary}
+            saved = {**saved, "phase": "review", "reasked": True}
+            store.set_flag(key, json.dumps(saved))
+            _record_scope_decision(store, parent, head=head, result=result, in_transaction=True)
+        else:
+            _record_rejection(store, repo, parent, run_dir.name, head=head, base=base, diff_sha=diff_sha,
+                              result=result, cargo_evidence=json.dumps(saved["results"]), in_transaction=True)
+            store.set_flag(key, "")
+        published = True
+    while True:
+        if saved["phase"] == "chair":
+            if not saved["review"]["findings"]:
+                raise ValueError("Execution evidence rejected without actionable findings: " + saved["review"]["notes"])
+            adjudicate("execution-evidence", [saved["review"]], saved["reasked"], apply=apply,
+                       guidance=f"Candidate results: {json.dumps(saved['results'])}\nSuite plan: {json.dumps(saved['plan'])}\n")
+            if published:
+                return {"execution_published": True}
+        reply = ask("execution-evidence", (
+            "Reconsider the execution rejection under the Chair's settled scope rulings. Verify every required "
+            "candidate-matched receipt. Preserve any new code defect as tracked_change, distinct from missing receipts.\n"
+            f"Prior rejection: {json.dumps(saved['review'])}\nCandidate results: {json.dumps(saved['results'])}\n"
+            f"Suite plan: {json.dumps(saved['plan'])}\n"
+        ), saved["review"]["receipt"])
+        with dispatch_lock(store.db_path, legacy_tick=True):
+            check_claim()
+            if reply["verdict"] == "approve":
+                store.set_flag(key, "")
+                return {"evidence": reply, "results": saved["results"], "plan": saved["plan"]}
+            saved = {**saved, "phase": "chair", "review": reply}
+            store.set_flag(key, json.dumps(saved))
 
 
 def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=None, ensure_current_factory=None):
@@ -817,6 +961,27 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     store.set_flag(key, json.dumps([_part_checkpoint_receipt(inputs, result), result]))
                 return result
 
+        def check_claim():
+            check_part_pins()
+            if (next(_pending(dispatcher, time.time(), parent_id=parent.item), None) != (parent, chain, prior)
+                    or list(_gate_ranges(store, repo, chain)) != gates):
+                raise ValueError("Sealed split review pins changed during adjudication")
+        def adjudicate(stage, rejections, reasked, *, settled=None, guidance="", apply=None):
+            nonlocal ledger
+            result = _adjudicate_split_findings(dispatcher, parent, run_dir, checkout, base, head, paths, quotas, excluded,
+                stage, rejections, reasked, check_claim, ensure_current_factory, settled=settled, guidance=guidance, apply=apply)
+            ledger = format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(parent.item, spec_sha256=parent.spec_sha256))
+            return result
+        pending_key = _execution_key(parent.item, parent.spec_sha256, head)
+        execution_pin = digest([base, diff_sha, gates, prior["id"] if prior else None, cases, flat_context])
+        pending = json.loads(store.get_flag(pending_key) or "null")
+        recovered = None
+        if pending:
+            recovered = _continue_execution_rejection(store, repo, parent, chain, prior, run_dir,
+                execution_pin, pending_key, pending, ask, adjudicate, check_claim)
+            if recovered.get("execution_published"):
+                return recovered
+
         if classifying:
             receipt = hashlib.sha256(json.dumps([prior["id"], parent.spec_sha256, head, base, diff_sha,
                                                   prior["notes"]]).encode()).hexdigest()
@@ -930,7 +1095,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
         suite_failures, unfinished_suites = [], []
         try:
             try:
-                cargo_results = collect_cargo()
+                cargo_results = recovered["results"] if recovered else collect_cargo()
+                if recovered:
+                    suite_plan = recovered["plan"]
             except CargoRunnerOvertime:
                 cargo_results = collect_cargo()
             if missing := missing_focused_tests(store, parent.item, cargo_results):
@@ -959,8 +1126,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                         f"Tests listed per harness: {json.dumps(counts)}\n"
                         "Use the listings to see which tests each filter in the sealed spec selects.\n")
 
-        evidence = None
-        if (cases or suite_plan) and not suite_failures:
+        evidence = recovered["evidence"] if recovered else None
+        if not recovered and (cases or suite_plan) and not suite_failures:
             receipt = _evidence_receipt(parent.spec_sha256, head, prior["id"] if prior else None,
                                         cases, cargo_results, suite_plan)
             if store._conn.execute("SELECT 1 FROM split_evidence_rejections WHERE receipt=?", (receipt,)).fetchone():
@@ -978,89 +1145,32 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 + findings
             ), receipt)
             if evidence["verdict"] != "approve":
-                if cases:
+                if any(f["requires"] == "tracked_change" for f in evidence["findings"]):
+                    pending = {"pin": execution_pin, "base": base, "diff": diff_sha, "gates": gates,
+                               "review": evidence, "results": cargo_results, "plan": suite_plan,
+                               "phase": "chair", "reasked": False}
+                    with dispatch_lock(store.db_path, legacy_tick=True):
+                        check_claim()
+                        store.set_flag(pending_key, json.dumps(pending))
+                    outcome = _continue_execution_rejection(store, repo, parent, chain, prior, run_dir,
+                        execution_pin, pending_key, pending, ask, adjudicate, check_claim)
+                    if outcome.get("execution_published"):
+                        return outcome
+                    evidence = outcome["evidence"]
+                elif cases:
                     with dispatch_lock(store.db_path, legacy_tick=True):
                         if ensure_current_factory is not None:
                             ensure_current_factory()
                         with store._conn:
                             store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
                                                 (receipt, prior["id"], json.dumps(evidence)))
-                raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
+                if evidence["verdict"] != "approve":
+                    raise ValueError(f"Execution evidence rejected: {evidence['notes']}")
             _verify_checkout(checkout, head)
             context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
 
-        def adjudicate(stage, rejections, reasked, *, settled=None, guidance=""):
-            """Rule on the deduplicated findings of one rejection before any of them can mint repair work."""
-            nonlocal ledger
-            findings = _dedupe_findings([finding for rejection in rejections for finding in rejection["findings"]])
-            lead = rejections[0]
-            reporter_pool, reporter_model, _ = lead["reviewer"].split(":", 2)
-            chair = select_chair_reviewer(cfg, router=dispatcher.router, quotas=quotas, exclude_pools=excluded)
-            if chair is None:
-                raise ValueError("No configured Chair with available quota is available")
-            claude_md = checkout / "CLAUDE.md"
-            memory = cfg.shared_memory_dir / "MEMORY.md" if cfg.shared_memory_dir is not None else None
-            label = f"chair-{stage}" + ("-reasked" if reasked else "")
-            path = run_dir / f"{label}.md"
-            prompt = build_chair_prompt(
-                item=parent, review_stage="diff_review",
-                claude_md_text=claude_md.read_text(encoding="utf-8") if claude_md.is_file() else "",
-                memory_index_text=memory.read_text(encoding="utf-8", errors="replace")
-                if memory is not None and memory.is_file() else "",
-                diff_stat=_git(repo, *_DIFF_ARGS, "--stat", base, head, "--").decode("utf-8", "replace"),
-                worktree_path=checkout, changed_paths=tuple(paths), base_sha=base, head_sha=head,
-                settled_out_of_bounds=store.settled_out_of_bounds_topics(
-                    parent.item, spec_sha256=parent.spec_sha256) if settled is None else settled,
-                reviewer_rejections=[(reporter_pool, reporter_model, lead["rejection_reason"],
-                                      _finding_report(number, finding))
-                                     for number, finding in enumerate(findings, 1)],
-                proxy_decisions=store.effective_proxy_decisions(parent.item),
-            )
-            patch_command = shlex.join(["git", "-C", str(checkout), "diff", "--no-renames", base, head, "--"])
-            path.write_text(prompt + (
-                f"\nThe combined landed patch is not inlined; read it with `{patch_command}`.\n"
-                f"This is the independent completion review of retrospective split {parent.item} against its "
-                "sealed parent spec. Adjudicate every finding. Include each [F<number>] ID in the finding field "
-                "of every upheld or out_of_bounds entry (or in the escalation question); cite every ID when "
-                "several findings describe one defect. A finding binds only through the sealed parent criterion "
-                "and observable behavior you cite in `criterion`. Findings marked requires=execution_evidence "
-                "ask only for named test execution; uphold them only when a sealed criterion requires those "
-                "cases.\n" + guidance
-            ), encoding="utf-8")
-            if ensure_current_factory is not None:
-                ensure_current_factory()
-            started = time.time()
-            pool, model, effort, raw = _invoke_one_cli_reviewer(
-                selected=chair, config=cfg, store=store, router=dispatcher.router, quotas=quotas,
-                review_stage="review_chair", exclude_pools=excluded, run_dir=run_dir, prompt_path=path,
-                worktree_path=checkout, git_common=git_common, run_id=run_dir.name, item_id=parent.item,
-                suffix=f"_{label}", require_success=True,
-            )
-            reply, usage = unwrap_cli_output_and_usage(raw, pool=pool, model=model, cards=cfg.model_cards)
-            decision = parse_chair_json(reply, chair_pool=pool, chair_model=model, chair_effort=effort,
-                                        fallback_reason=lead["rejection_reason"])
-            _require_every_finding(decision, findings)
-            _verify_checkout(checkout, head)
-            with dispatch_lock(store.db_path, legacy_tick=True):
-                if ensure_current_factory is not None:
-                    ensure_current_factory()
-                store.record_chair_ruling(
-                    run_id=run_dir.name, item=parent.item, stage=STAGE, spec_sha256=parent.spec_sha256,
-                    chair_pool=pool, chair_model=model, chair_effort=effort,
-                    final_verdict=decision.final_verdict, rejection_reason=decision.rejection_reason,
-                    upheld=[entry.to_dict() for entry in decision.upheld],
-                    out_of_bounds=[{"topic": o.topic, "finding": o.finding, "why_out_of_bounds": o.why_out_of_bounds}
-                                   for o in decision.out_of_bounds],
-                    escalate_question=decision.escalation.question_for_doug if decision.escalation else None,
-                    escalate_recommendation=decision.escalation.recommendation if decision.escalation else None,
-                    chair_summary=decision.summary, duration_sec=time.time() - started,
-                    input_tokens=usage.uncached_input_tokens, cached_tokens=usage.cached_tokens,
-                    output_tokens=usage.output_tokens, est_cost_usd=usage.est_cost_usd,
-                    cost_reliable=usage.cost_reliable,
-                )
-            ledger = format_out_of_bounds_ledger(store.settled_out_of_bounds_topics(
-                parent.item, spec_sha256=parent.spec_sha256))
-            return decision, findings
+        if recovered:
+            context += f"Accepted execution evidence review: {json.dumps(evidence)}\n"
 
         def review_part(number, *, reasked=False):
             offset, location, body = chunks[number - 1]
@@ -1094,7 +1204,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 raise ValueError(f"A failed required suite cannot be approved: {review['notes']}")
             decision, findings = adjudicate("suite-failure", [{**review, "findings": findings}], False,
                                             settled=[], guidance=_SUITE_CHAIR_GUIDANCE)
-            upheld = {int(number) for entry in decision.upheld for number in _FINDING_ID.findall(entry.finding)}
+            upheld = set().union(*(_disposition_ids(entry) for entry in decision.upheld))
             declined = not decision.escalation and upheld != set(range(1, len(findings) + 1))
             ruling = ("[Chair ruled a required suite repair out of scope; a sealed-scope decision is required] "
                       f"{decision.summary}" if declined else _chair_notes(decision))
@@ -1198,12 +1308,14 @@ def cargo_recovery_notice_is_current(store, parent, event):
     return bool(head and event["summary"] == _cargo_recovery_summary(head))
 
 
-def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None):
+def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, result, cargo_evidence=None, in_transaction=False):
     pool, model, effort = result["reviewer"].split(":", 2)
     detail = f"Sealed spec {parent.spec_sha256}\n{result['notes']}"
     if cargo_evidence:
         detail += f"\nSource-matched Cargo evidence: {cargo_evidence}"
-    with store.review_application():
+    with nullcontext() if in_transaction else store.review_application():
+        if plan := result.get("suite_plan"):
+            store.set_flag(f"{STAGE}:required-suites:{parent.item}:{parent.spec_sha256}", json.dumps(plan["requirements"]))
         diverted = _diverted_repair(store, parent.item)
         if not diverted and store._conn.execute(
             "SELECT 1 FROM split_completion_repairs WHERE parent=? AND spec_sha=? AND rejected_head=?",
@@ -1237,16 +1349,16 @@ def _record_rejection(store, repo, parent, run_id, *, head, base, diff_sha, resu
         _resolve_unavailable(store, parent.item, head)
 
 
-def _record_scope_decision(store, parent, *, head, result):
+def _record_scope_decision(store, parent, *, head, result, in_transaction=False):
     """Surface a Chair escalation, or a dispute it keeps ruling out of bounds, for the owner. No repair is minted."""
     summary = f"{COMPLETION_SCOPE_DECISION} {head}"
-    with store.review_application():
+    with nullcontext() if in_transaction else store.review_application():
         if not store._conn.execute(
             "SELECT 1 FROM inbox_events WHERE item=? AND summary=? AND resolved=0", (parent.item, summary),
         ).fetchone():
             store.add_inbox_event(
                 category="needs_you", item=parent.item, summary=summary,
-                detail=f"Sealed spec {parent.spec_sha256}\n{result['notes']}", push_notify=True,
+                detail=f"Sealed spec {parent.spec_sha256}\n{result['notes']}\n{json.dumps(result['scope_decision'])}", push_notify=True,
             )
         _resolve_unavailable(store, parent.item, head)
 
@@ -1330,6 +1442,8 @@ def run_claimed_split_review(
             decision = _review(dispatcher, parent, chain, run_dir, prior=prior, factory_revision=factory_revision,
                                ensure_current_factory=ensure_current_factory)
 
+            if decision.get("execution_published"):
+                return
             with dispatch_lock(store.db_path, legacy_tick=True):
                 current = next(_pending(dispatcher, time.time(), parent_id=parent_id), None)
                 if current != target:

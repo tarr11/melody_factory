@@ -5108,6 +5108,128 @@ class RetrospectiveSplitTests(unittest.TestCase):
                                     (*lib, lib_names[38])])
         self.assertNotIn("wrong-source", {result["job"] for result in results})
 
+    def execution_rejection_reviewer(self, findings):
+        approve = self.suite_reviewer()
+        def reviewer(**kwargs):
+            pool, model, effort, raw = approve(**kwargs)
+            reply = json.loads(raw)
+            if kwargs["suffix"] == "_execution-evidence":
+                reply.update(verdict="reject", rejection_reason="bug", notes="Candidate defects remain.")
+                if findings is not None:
+                    reply["findings"] = findings
+            return pool, model, effort, json.dumps(reply)
+        return reviewer
+
+    def retry_execution_review(self, parent, head, reviewer, ruling=None):
+        self.store.set_flag(f"{STAGE}:{parent}:{self.store.get_item(parent).spec_sha256}:{head}", "0")
+        self.run_split_review(self.dispatcher, head, reviewer, ruling, parent=parent)
+
+    def test_first_mixed_execution_rejection_creates_one_scoped_repair(self):
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "Active constructor planning and argument admission recurse before checked evaluation.",
+                     "cases": None},
+                    {"requires": "execution_evidence", "finding": "Verify the complete compiled boundary.",
+                     "cases": ["admitted::witness"]}]
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(findings), parent=parent)
+        repairs = self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()
+        self.assertEqual(len(repairs), 1)
+        brief = slice_scope_context(self.store, repairs[0]["item"])
+        self.assertIn("Active constructor planning and argument admission", brief)
+        self.assertIn("admitted::witness", brief)
+        self.assertEqual(self.store.get_item(parent).park_reason, COMPLETION_HOLD)
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+        required = json.loads(self.store.get_flag(f"{STAGE}:required-suites:{parent}:{self.store.get_item(parent).spec_sha256}"))
+        self.assertTrue(any(r["harness"] != "lib" for r in required))
+        self.retry_execution_review(parent, head, lambda **kw: self.fail("Duplicate adjudication"))
+        self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_execution_rejection_survives_atomic_publication_failure_before_cargo(self):
+        from factory.split_review import _execution_key
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "Argument validation bypasses the checked boundary."}]
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            with patch("factory.split_review._record_rejection", side_effect=ValueError("publication failed")):
+                self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(findings), parent=parent)
+        self.assertFalse([r for r in self.store.list_chair_rulings(item=parent) if r["stage"] == STAGE])
+        pending = self.store.get_flag(_execution_key(parent, self.store.get_item(parent).spec_sha256, head))
+        self.assertTrue(pending)
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Collection before disposition")):
+            self.retry_execution_review(parent, head, lambda **kw: self.fail("Discarded original finding"))
+        self.assertEqual([label for label, _ in self.call_log], ["_chair-execution-evidence"])
+        self.assertEqual(len([r for r in self.store.list_chair_rulings(item=parent) if r["stage"] == STAGE]), 1)
+        self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_pending_execution_rejection_blocks_manual_completion_and_replay(self):
+        from factory.split_review import replay_split_rejection
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "Incorrect validation."}]
+        def interrupted(reports, count):
+            raise ValueError("Chair interrupted")
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(findings), interrupted, parent=parent)
+        with self.assertRaisesRegex(ValueError, "awaits Chair"):
+            validate_split_approval(self.store, self.cfg, parent, self.store.get_item(parent).spec_sha256,
+                                    landed_chain(self.store, self.repo, parent), {})
+        with self.assertRaises(ValueError):
+            replay_split_rejection(self.dispatcher, parent, head, {})
+
+    def test_interrupted_execution_reask_resumes_reviewer_then_chair(self):
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "Incorrect argument validation."}]
+        reject = self.execution_rejection_reviewer(findings)
+        count = 0
+        def interrupted(**kwargs):
+            nonlocal count
+            if kwargs["suffix"] == "_execution-evidence":
+                count += 1
+                if count == 2:
+                    raise ValueError("Reviewer reask interrupted")
+            return reject(**kwargs)
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, interrupted, self.oob_ruling, parent=parent)
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Unexpected collection")):
+            self.retry_execution_review(parent, head, reject)
+        self.assertEqual([label for label, _ in self.call_log], ["_execution-evidence", "_chair-execution-evidence-reasked"])
+        self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_interrupted_reasked_execution_chair_keeps_the_new_rejection(self):
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "Incorrect argument validation."}]
+        def ruling(reports, count):
+            if count == 1:
+                return self.oob_ruling(reports, count)
+            raise ValueError("Reasked Chair interrupted")
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(findings), ruling, parent=parent)
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Unexpected collection")):
+            self.retry_execution_review(parent, head, lambda **kw: self.fail("Saved rejection replaced"))
+        self.assertEqual([label for label, _ in self.call_log], ["_chair-execution-evidence-reasked"])
+        self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_reviewer_approval_after_resolved_execution_scope_resumes_full_validation(self):
+        parent, _, head = self.landed_flat_parent()
+        findings = [{"requires": "tracked_change", "finding": "An additional guarantee outside the sealed scope."}]
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(findings), self.oob_ruling, parent=parent)
+        event = self.store._conn.execute("SELECT id FROM inbox_events WHERE item=? AND summary=? AND resolved=0",
+            (parent, f"{COMPLETION_SCOPE_DECISION} {head}")).fetchone()
+        self.assertIsNotNone(event)
+        self.store.resolve_inbox_event(event[0], "Scope guidance supplied")
+        with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Unnecessary recollection")):
+            self.retry_execution_review(parent, head, self.suite_reviewer())
+        self.assertEqual(self.store.get_item(parent).status, "landed")
+        self.assertFalse(self.chair_calls)
+        self.assertIn("Accepted execution evidence review:", self.call_log[-1][1])
+
+    def test_notes_only_execution_rejection_never_mints_a_code_repair(self):
+        parent, _, head = self.landed_flat_parent()
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, self.execution_rejection_reviewer(None), parent=parent)
+        self.assertFalse(self.chair_calls)
+        self.assertFalse(self.store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE parent=?", (parent,)).fetchone())
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
+
     def test_stack_config_receipt_matches_only_the_requested_filter(self):
         case = ("canonical::accepted_context::source_closure::hook_bindings::tests::"
                 "hook_bindings_cannot_construct_source_occurrence_issuer")
