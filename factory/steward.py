@@ -14,6 +14,7 @@ Inspects logs, reviews, Chair rulings, and worktree state READ-ONLY (routed via 
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import json
 import os
@@ -27,7 +28,8 @@ from .bandit import BanditRouter, PoolQuotaSnapshot
 from .cargo_placement import find_local_cargo_bypass
 from .config import FactoryConfig
 from .prompts import render_prompt
-from .reviewer import _invoke_one_cli_reviewer
+from .pool_slots import NoPoolSlot
+from .reviewer import _invoke_one_cli_reviewer, _model_routes
 from .score_gaps import COMPLETION_NOTE, paused_gap_completion
 from .state import FactoryStore, WorkItemRow
 from .usage import UsageMetrics, unwrap_cli_output_and_usage
@@ -38,6 +40,8 @@ VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
 )
 FLAT_PATCH_CHECKPOINT = "flat_patch_checkpoint"
 PROGRESS_CHECKPOINT_SECONDS = 900
+PAUSED_DIAGNOSIS_TIMEOUT_SECONDS = 120
+STEWARD_COOLDOWN_SECONDS = 120
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,7 @@ class StewardIncident:
     severity_round: int = 2
     elapsed_min: float = 0.0
     sibling_items: tuple[str, ...] = ()
+    failed_route: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -238,7 +243,7 @@ def detect_steward_incidents(
     recently_handled_items = {
         (str(a["item"]), str(a["incident_kind"]))
         for a in recent_actions
-        if (ts - float(a.get("created_at") or 0.0)) < 120.0
+        if (ts - float(a.get("created_at") or 0.0)) < STEWARD_COOLDOWN_SECONDS
     }
 
     # 1. Runaway / wedged active lanes (inactivity-based for build + hard ceiling backstop)
@@ -304,11 +309,22 @@ def detect_steward_incidents(
         if it.group_id:
             by_group.setdefault(it.group_id, []).append(it)
 
-    already_diagnosed_paused_runs = {
-        str(a["run_id"])
-        for a in recent_actions
-        if a.get("run_id") and str(a.get("incident_kind")) == "paused_diagnosis"
-    }
+    # The fleet's 40-action window can roll over during a single cooldown.
+    # Keep both decisions and the one retry per pause durable across sweeps.
+    already_diagnosed_paused_runs = set()
+    last_attempt = {}
+    if any(row.status == "paused_diagnosis" for row in all_items):
+        for a in store._conn.execute(
+            """SELECT item, run_id, action, steward_pool, steward_model, created_at
+               FROM steward_actions WHERE incident_kind='paused_diagnosis'
+               AND item IN (SELECT item FROM work_items WHERE status='paused_diagnosis')
+               ORDER BY id"""
+        ):
+            if ts - a["created_at"] < STEWARD_COOLDOWN_SECONDS:
+                recently_handled_items.add((a["item"], "paused_diagnosis"))
+            if a["run_id"] and a["action"] not in {"steward_error", "steward_exhausted"}:
+                already_diagnosed_paused_runs.add(a["run_id"])
+            last_attempt[a["item"], a["run_id"]] = a
 
     already_diagnosed_coupled_items = {
         str(a["item"])
@@ -341,16 +357,19 @@ def detect_steward_incidents(
 
         # 2. Paused whole-path diagnosis (2nd+ consecutive failure)
         # Never re-run Steward on an item already parked for `[Factory Plumbing]` or whose latest run_id was already diagnosed.
-        if (
-            row.status == "paused_diagnosis"
-            and row.item not in reviewing_items
-            and not (row.park_reason or "").startswith("[Factory Plumbing]")
-            and (row.item, "paused_diagnosis") not in recently_handled_items
-        ):
+        if row.status == "paused_diagnosis":
+            if (row.item in reviewing_items or (row.park_reason or "").startswith("[Factory Plumbing]")
+                    or (row.item, "paused_diagnosis") in recently_handled_items):
+                continue  # Do not fall through to a coupled gate diagnosis during cooldown.
             latest_runs = store.list_runs_for_item(row.item, limit=1)
             last_rid = str(latest_runs[0]["run_id"]) if latest_runs else None
-            if (last_rid and last_rid in already_diagnosed_paused_runs
-                    and not (row.diagnosis_note or "").startswith(("[Duty Officer]", COMPLETION_NOTE))):
+            reopened = (row.diagnosis_note or "").startswith(("[Duty Officer]", COMPLETION_NOTE))
+            if last_rid in already_diagnosed_paused_runs and not reopened:
+                continue
+            prior = last_attempt.get((row.item, last_rid))
+            if prior and (reopened or not last_rid) and row.updated_at > prior["created_at"]:
+                prior = None
+            if prior and prior["action"] == "steward_exhausted":
                 continue
             if paused_gap_completion(store, config, row.item) is not None:
                 continue  # An independent completion review is due and will decide this pause.
@@ -362,6 +381,8 @@ def detect_steward_incidents(
                     summary=(f"{row.item} paused after {row.consecutive_failures} failures ({row.last_failure_sig or 'unknown'}). "
                              f"Retained diagnosis and intervention evidence: {row.diagnosis_note or 'none'}"),
                     severity_round=max(2, row.round_count),
+                    failed_route=((prior["steward_pool"], prior["steward_model"])
+                                  if prior and prior["action"] == "steward_error" else None),
                 )
             )
             seen_items.add(row.item)
@@ -369,7 +390,7 @@ def detect_steward_incidents(
 
         # 3. Coupled push-gate failure with unfinished siblings in the same group
         if (
-            row.status in {"queued", "paused_diagnosis"}
+            row.status == "queued"
             and not (row.diagnosis_note or "").startswith("[Duty Officer]")
             and not (row.park_reason or "").startswith("[Factory Plumbing]")
             and row.item not in already_diagnosed_coupled_items
@@ -568,12 +589,13 @@ def select_steward_arm(
     quotas: dict[str, PoolQuotaSnapshot] | None = None,
     round_number: int = 2,
     exclude_pools: set[str] | None = None,
+    tried: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     from .reviewer import select_cross_vendor_reviewer
 
     return select_cross_vendor_reviewer(
         config, None, router=router, quotas=quotas, review_stage="diagnosis",
-        avoid_pools=(exclude_pools or set(),),
+        avoid_pools=(exclude_pools or set(),), tried=tried,
     )
 
 
@@ -778,8 +800,6 @@ def assess_flat_patch_checkpoint(dispatcher, row, run, worktree, *, review, ruli
         f"Include receipt {receipt} verbatim in the JSON receipt field.\n"
     )
     started = time.monotonic()
-    from .pool_slots import NoPoolSlot
-
     avoid = {run["pool"]} if run["pool"] else set()
     selected = select_steward_arm(cfg, router=dispatcher.router, quotas=quotas,
                                   round_number=incident.severity_round, exclude_pools=avoid)
@@ -811,6 +831,29 @@ def assess_flat_patch_checkpoint(dispatcher, row, run, worktree, *, review, ruli
         unwrapped, incident=incident, steward_pool=pool, steward_model=model, steward_effort=effort,
         checkpoint_receipt=receipt,
     ), usage
+
+
+def _record_steward_failure(
+    store: FactoryStore, row: WorkItemRow, inc: StewardIncident, failure: str, *,
+    now: float | None, pool: str = "mechanical", model: str = "unavailable",
+    effort: str = "", duration_sec: float = 0.0,
+) -> None:
+    """Publish exhaustion and its notice together, without authorizing worker recovery."""
+    with store.review_application():
+        if inc.failed_route:
+            if store.get_item(row.item) != row or store.recovery_stop(row.item) is not None:
+                return
+            failure = (f"Steward could not diagnose {inc.run_id or inc.item}. "
+                       f"The first attempt failed on {':'.join(inc.failed_route)}. {failure}")
+            store.add_inbox_event(category="factory_plumbing", item=row.item,
+                summary=f"Steward diagnosis retries exhausted for {row.item}",
+                detail=failure, now=now)
+        store.record_steward_action(
+            item=row.item, run_id=inc.run_id, incident_kind=inc.kind,
+            action="steward_exhausted" if inc.failed_route else "steward_error",
+            diagnosis=failure, steward_pool=pool, steward_model=model,
+            steward_effort=effort, duration_sec=duration_sec, now=now,
+        )
 
 
 def run_steward_sweep(
@@ -910,6 +953,15 @@ def run_steward_sweep(
         activity = json.dumps({"item": row.item, "title": row.human_summary or row.title,
             "kind": inc.kind, "started_at": t0, "pid": os.getpid(),
             "proc_start_ticks": read_proc_start_ticks(os.getpid())})
+        sel = None
+
+        @contextmanager
+        def track_attempt(route, _started):
+            # Slot contention or a quota response can change the route after selection.
+            nonlocal sel
+            sel = route
+            yield
+
         store.set_flag("steward_activity", activity)
         try:
             if steward_fn is not None:
@@ -922,14 +974,24 @@ def run_steward_sweep(
                 )
                 decision = parse_steward_json(unwrapped, incident=inc)
             else:
+                tried = _model_routes(cfg, {inc.failed_route[1]}) if inc.failed_route else set()
                 sel = select_steward_arm(
                     cfg,
                     router=router,
                     quotas=quotas,
                     round_number=inc.severity_round,
                     exclude_pools=wedged_pool,
+                    tried=tried,
                 )
                 if sel is None:
+                    # Temporary quota or slot pressure must not spend the retry.
+                    pools = cfg.runner_pools(review=True)
+                    if inc.failed_route and not any(
+                        arm.task_class == "diagnosis" and arm.pool in pools
+                        and f"{arm.pool}:{arm.model}" not in tried for arm in cfg.arms
+                    ):
+                        _record_steward_failure(store, row, inc,
+                            "No alternative Steward diagnosis model is configured.", now=now)
                     continue
                 s_dir = cfg.effective_runs_dir / (inc.run_id or f"steward-{row.item}-{int(t0)}")
                 s_dir.mkdir(parents=True, exist_ok=True)
@@ -956,13 +1018,17 @@ def run_steward_sweep(
                     git_common=git_common,
                     run_id=inc.run_id or f"steward-{row.item}",
                     item_id=row.item,
-                    suffix="_steward",
+                    suffix="_steward_retry" if inc.failed_route else "_steward",
                     config=cfg,
                     store=store,
                     router=router,
                     quotas=quotas,
                     now=now,
                     codex_log=codex_log,
+                    _tried=tried,
+                    track_attempt=track_attempt,
+                    deadline=(time.monotonic() + PAUSED_DIAGNOSIS_TIMEOUT_SECONDS
+                              if inc.kind == "paused_diagnosis" else None),
                 )
                 unwrapped, usage = unwrap_cli_output_and_usage(
                     raw_out,
@@ -981,8 +1047,10 @@ def run_steward_sweep(
                     steward_effort=s_eff,
                 )
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
+            if inc.kind == "paused_diagnosis" and isinstance(exc, NoPoolSlot):
+                continue  # The slot was claimed between selection and launch.
             dur_err = max(0.01, time.time() - t0)
-            if steward_fn is None and "sel" in locals() and sel is not None:
+            if sel is not None:
                 store.record_role_arm_outcome(
                     run_id=inc.run_id or f"steward-{row.item}",
                     item=row.item,
@@ -995,18 +1063,10 @@ def run_steward_sweep(
                     detail=f"steward_error:{type(exc).__name__}",
                     now=now,
                 )
-            store.record_steward_action(
-                item=row.item,
-                run_id=inc.run_id,
-                incident_kind=inc.kind,
-                action="steward_error",
-                diagnosis=f"Steward failed ({type(exc).__name__}): {exc}",
-                steward_pool=sel[0] if (steward_fn is None and "sel" in locals() and sel is not None) else "steward",
-                steward_model=sel[1] if (steward_fn is None and "sel" in locals() and sel is not None) else "steward",
-                steward_effort=sel[3] if (steward_fn is None and "sel" in locals() and sel is not None) else "medium",
-                duration_sec=dur_err,
-                now=now,
-            )
+            pool, model, effort = (sel[0], sel[1], sel[3]) if sel else ("steward", "steward", "medium")
+            _record_steward_failure(store, row, inc,
+                f"Steward failed on {pool}:{model} ({type(exc).__name__}). {exc}",
+                pool=pool, model=model, effort=effort, duration_sec=dur_err, now=now)
             continue
 
         finally:
