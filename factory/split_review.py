@@ -767,6 +767,14 @@ def _adjudicate_split_findings(dispatcher, parent, run_dir, checkout, base, head
     return decision, findings
 
 
+def _record_execution_receipt_refusal(store, prior, key, review):
+    """Join the caller's transaction; receipt refusals do not mint completion reviews."""
+    if prior and evidence_cases(store, prior["id"]):
+        store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
+                            (review["receipt"], prior["id"], json.dumps(review)))
+    store.set_flag(key, "")
+
+
 def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pin, key, saved, ask, adjudicate, check_claim, check_capture):
     if saved["pin"] != pin:
         raise ValueError("Pending execution rejection does not match the sealed comparison")
@@ -788,6 +796,11 @@ def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pi
             saved = {**saved, "phase": "review", "reasked": True}
             store.set_flag(key, json.dumps(saved))
             _record_scope_decision(store, parent, head=head, result=result, in_transaction=True)
+        elif prior and evidence_cases(store, prior["id"]) and not any(
+                f["requires"] == "tracked_change" for f in result["findings"]):
+            if saved["plan"]:
+                store.set_flag(f"{STAGE}:required-suites:{parent.item}:{parent.spec_sha256}", json.dumps(saved["plan"]["requirements"]))
+            _record_execution_receipt_refusal(store, prior, key, result)
         else:
             _record_rejection(store, repo, parent, run_dir.name, head=head, base=base, diff_sha=diff_sha,
                               result=result, cargo_evidence=json.dumps(saved["results"]), in_transaction=True)
@@ -816,10 +829,7 @@ def _continue_execution_rejection(store, repo, parent, chain, prior, run_dir, pi
             check_capture()
             if not any(f["requires"] == "tracked_change" for f in reply["findings"]):
                 with store.review_application():
-                    if prior and evidence_cases(store, prior["id"]):
-                        store._conn.execute("INSERT INTO split_evidence_rejections VALUES (?,?,?)",
-                                            (reply["receipt"], prior["id"], json.dumps(reply)))
-                    store.set_flag(key, "")
+                    _record_execution_receipt_refusal(store, prior, key, reply)
                 raise ValueError(f"Execution evidence rejected: {reply['notes']}")
             saved = {**saved, "phase": "chair", "review": reply}
             store.set_flag(key, json.dumps(saved))
@@ -977,7 +987,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 "SELECT id FROM reviews WHERE item=? AND stage=? AND spec_sha256=? AND review_head_sha=? ORDER BY id DESC LIMIT 1",
                 (parent.item, STAGE, parent.spec_sha256, head),
             ).fetchone()
-            if (store.get_item(parent.item) != parent or not seals_current(store, parent.item)
+            current = store.get_item(parent.item)
+            if (current is None or (current.spec_sha256, current.spec_text) != (parent.spec_sha256, parent.spec_text)
+                    or not seals_current(store, parent.item)
                     or landed_chain(store, repo, parent.item) != chain
                     or list(_gate_ranges(store, repo, chain)) != gates
                     or (latest["id"] if latest else None) != (prior["id"] if prior else None)):

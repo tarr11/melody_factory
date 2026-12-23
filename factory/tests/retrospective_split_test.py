@@ -5266,7 +5266,7 @@ class RetrospectiveSplitTests(unittest.TestCase):
     def test_named_execution_reask_does_not_mint_second_completion_rejection(self):
         self.check_execution_reask_receipt_refusal(named=True)
 
-    def check_hold_preserves_execution_rejection(self, *, reask):
+    def check_hold_preserves_execution_rejection(self, *, reask, item_hold=False):
         from factory.split_review import _execution_key
         parent, _, head = self.landed_flat_parent()
         first = self.execution_rejection_reviewer([{"requires": "tracked_change", "finding": "First defect."}])
@@ -5277,7 +5277,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
             if kwargs["suffix"] == "_execution-evidence":
                 seen += 1
                 if seen == (2 if reask else 1):
-                    self.dispatcher.set_global_hold(True)
+                    if item_hold:
+                        self.store.set_item_hold_landing(parent, True)
+                    else:
+                        self.dispatcher.set_global_hold(True)
             return (second if seen > 1 else first)(**kwargs)
         with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
             self.run_split_review(self.dispatcher, head, reviewer, self.oob_ruling if reask else None, parent=parent)
@@ -5286,6 +5289,8 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertEqual(len(self.chair_calls), int(reask))
         self.assertFalse(self.store._conn.execute("SELECT 1 FROM split_completion_repairs WHERE parent=?", (parent,)).fetchone())
         self.dispatcher.set_global_hold(False)
+        if item_hold:
+            self.store.set_item_hold_landing(parent, False)
         with patch("factory.split_review.ensure_required_cargo_checks", side_effect=AssertionError("Recollected rejected evidence")):
             self.retry_execution_review(parent, head, lambda **kw: self.fail("Lost returned rejection"))
         self.assertEqual([label for label, _ in self.call_log], ["_chair-execution-evidence-reasked" if reask else "_chair-execution-evidence"])
@@ -5296,6 +5301,33 @@ class RetrospectiveSplitTests(unittest.TestCase):
 
     def test_hold_preserves_reasked_execution_rejection_before_chair(self):
         self.check_hold_preserves_execution_rejection(reask=True)
+
+    def test_item_hold_preserves_first_execution_rejection(self):
+        self.check_hold_preserves_execution_rejection(reask=False, item_hold=True)
+
+    def test_item_hold_preserves_reasked_execution_rejection(self):
+        self.check_hold_preserves_execution_rejection(reask=True, item_hold=True)
+
+    def test_chair_receipt_only_uphold_preserves_fresh_evidence_retry(self):
+        from factory.split_review import _execution_key, _pending
+        parent, base, head = self.landed_flat_parent()
+        evidence = {"requires": "execution_evidence", "finding": "Verify named evidence.", "cases": ["admitted::witness"]}
+        _record_rejection(self.store, self.repo, self.store.get_item(parent), "prior-evidence", head=head, base=base,
+            diff_sha=_patch_parts(self.repo, base, head)[0], result={"reviewer": "agy:reviewer:high",
+                "rejection_reason": "bug", "notes": "Verify named evidence.", "findings": [evidence]})
+        findings = [{"requires": "tracked_change", "finding": "Unsealed extra guarantee."}, evidence]
+        def ruling(reports, count):
+            return {"upheld": [{"finding": "[F2] Missing receipt", "directive": "Verify the named evidence.", "criterion": "Acceptance"}],
+                "out_of_bounds": [{"topic": "extra-guarantee", "finding": "[F1] Extra guarantee", "why_out_of_bounds": "Unsealed."}],
+                "escalate": None, "rejection_reason": "bug", "summary": "Only the receipt is required."}
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.retry_execution_review(parent, head, self.execution_rejection_reviewer(findings), ruling)
+        self.assertEqual(len(self.chair_calls), 1)
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM reviews WHERE item=? AND stage=?", (parent, STAGE)).fetchone()[0], 1)
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM split_evidence_rejections").fetchone()[0], 1)
+        self.assertFalse(self.store.get_flag(_execution_key(parent, self.store.get_item(parent).spec_sha256, head)))
+        self.assertIsNotNone(next(_pending(self.dispatcher, time.time(), parent_id=parent), None))
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
 
     def test_chair_grouped_prefix_ids_exclude_prose_cross_references(self):
         from factory.split_review import _disposition_ids, _require_every_finding
