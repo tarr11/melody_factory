@@ -780,18 +780,27 @@ def _run_owned_audit(
             item_round=_target_for_key.round_count if _target_for_key is not None else None,
             evidence_id=int(_latest_rev["id"]) if _latest_rev is not None else None,
         )
+        exception_summary = f"Duty Officer automatic repair cannot continue ({bug_key})"
+
+        def resolve_exception_notices(resolution="Factory repair successfully promoted"):
+            for notice in store.list_inbox_events(unresolved_only=True):
+                if notice["summary"] == exception_summary:
+                    store.resolve_inbox_event(notice["id"], resolution)
+
         if external_host_bug:
             applied_note = f"[External Host Bug — outside factory repo] {decision.diagnosis}"
         elif self_repair_fn is not None or (audit_fn is None and bool(cfg.reviewer_commands)):
             from .self_repair import MAX_SELF_REPAIR_ATTEMPTS, execute_factory_self_repair
 
             prior_rows = store._conn.execute(
-                "SELECT status, commit_sha FROM self_repairs WHERE retro_id=? ORDER BY attempt ASC",
+                "SELECT status, commit_sha, review_notes, error FROM self_repairs WHERE retro_id=? ORDER BY attempt ASC",
                 (bug_key,),
             ).fetchall()
             already_handled = any(str(r["status"]) in {"landed", "staged"} for r in prior_rows)
             attempts_so_far = len(prior_rows)
             if already_handled:
+                if any(r["status"] == "landed" for r in prior_rows):
+                    resolve_exception_notices()
                 applied_note = f"[Factory Bug already self-repaired or staged ({bug_key})] {decision.diagnosis}"
             elif attempts_so_far < MAX_SELF_REPAIR_ATTEMPTS:
                 from .split_review import factory_promotion_claim
@@ -807,20 +816,58 @@ def _run_owned_audit(
                         {"category": "prevention", "description": decision.fix_scope or decision.diagnosis}
                     ]),
                 }
-                with factory_promotion_claim(
-                    dispatcher, enabled=cfg.self_repair_auto_merge or self_repair_fn is not None,
-                    target_item=decision.item,
-                ) as (allowed, review_target):
-                    if allowed:
-                        if self_repair_fn is not None:
-                            self_repair_result = self_repair_fn(cfg, store, retro_record)
-                        else:
-                            self_repair_result = execute_factory_self_repair(
-                                cfg, store, retro_record, quotas=quotas, now=ts,
-                            )
-                        if (review_target is not None and event_id is not None
-                                and (self_repair_result or {}).get("status") == "landed"):
-                            track_incident(store, review_target, event_id=event_id)
+                attempts_used = attempts_so_far
+                repair_target = _target_for_key
+                named_target = bool(decision.item and decision.item != "_fleet")
+                repair_pin = (repair_target.spec_sha256, repair_target.round_count) if repair_target else None
+                feedback = [f"Prior attempt {i}: {r['status']}; review: {r['review_notes']}; error: {r['error']}"
+                            for i, r in enumerate(prior_rows, 1)]
+                try:
+                    with factory_promotion_claim(
+                        dispatcher, enabled=cfg.self_repair_auto_merge or self_repair_fn is not None,
+                        target_item=decision.item,
+                    ) as (allowed, review_target):
+                        if allowed:
+                            # Retry within the existing owner and promotion claim. No new audit,
+                            # trigger identity, or cooldown separates the bounded attempts.
+                            while attempts_used < MAX_SELF_REPAIR_ATTEMPTS:
+                                cfg.ensure_current_source()
+                                current = store.get_item(decision.item) if named_target else None
+                                current_pin = (current.spec_sha256, current.round_count) if current else None
+                                if not duty_owner.is_current(store, token):
+                                    raise RuntimeError("Repair owner was superseded before the next attempt")
+                                if current_pin != repair_pin:
+                                    raise RuntimeError("Repair target spec or round changed before the next attempt")
+                                if dispatcher.is_sleep_active():
+                                    raise RuntimeError("Repair continuation stopped by deliberate sleep")
+                                brief = dict(retro_record)
+                                if feedback:
+                                    brief["disposition_note"] += "\nAddress prior attempt findings:\n" + "\n".join(feedback)
+                                attempts_used += 1
+                                if self_repair_fn is not None:
+                                    self_repair_result = self_repair_fn(cfg, store, brief)
+                                else:
+                                    self_repair_result = execute_factory_self_repair(
+                                        cfg, store, brief,
+                                        quotas=quotas if attempts_used == attempts_so_far + 1 else None,
+                                        now=ts if attempts_used == attempts_so_far + 1 else time.time(),
+                                    )
+                                status = str((self_repair_result or {}).get("status") or "failed")
+                                if status in {"landed", "staged", "escalated"}:
+                                    break
+                                feedback.append(
+                                    f"Prior attempt {attempts_used}: {status}; review: "
+                                    f"{(self_repair_result or {}).get('review_notes', '')}; error: "
+                                    f"{(self_repair_result or {}).get('error', '')}")
+                            if (review_target is not None and event_id is not None
+                                    and (self_repair_result or {}).get("status") == "landed"):
+                                track_incident(store, review_target, event_id=event_id)
+                except Exception as exc:
+                    if duty_owner.is_current(store, token) and not any(
+                            e["summary"] == exception_summary for e in store.list_inbox_events(unresolved_only=True)):
+                        store.add_inbox_event(category="needs_you", item="_fleet", summary=exception_summary,
+                                              detail=f"{detail_txt}\n\n{exc}", push_notify=True, now=time.time())
+                    raise
                 r_status = str((self_repair_result or {}).get("status") or "failed")
                 r_sha = str((self_repair_result or {}).get("commit_sha") or "")[:12]
                 r_err = str((self_repair_result or {}).get("error") or "")[:240]
@@ -828,6 +875,7 @@ def _run_owned_audit(
                     applied_action = SELF_REPAIR_DEFERRED
                     applied_note = "Factory self-repair deferred until split review releases its claim"
                 elif r_status == "landed":
+                    resolve_exception_notices()
                     target_row = store.get_item(decision.item) if decision.item and decision.item != "_fleet" else None
                     if review_target is not None:
                         applied_note = f"[Factory Bug -> Self-Repair Promoted {r_sha}, awaiting review handoff] {decision.diagnosis}"
@@ -856,26 +904,30 @@ def _run_owned_audit(
                             store.resolve_inbox_event(event_id, f"duty_self_repair_landed:{r_sha or bug_key}", now=time.time())
                 elif r_status == "staged":
                     applied_note = f"[Factory Bug -> Self-Repair Staged {r_sha} for promotion] {decision.diagnosis}"
-                    store.add_inbox_event(
-                        category="needs_you",
-                        item="_fleet",
-                        summary=f"Duty Officer staged Factory self-repair ({r_sha}) for promotion: {decision.diagnosis[:110]}",
-                        detail=f"{detail_txt}\n\nSelf-repair staged (not auto-merged).\n{r_err}",
-                        push_notify=True,
-                        now=ts,
-                    )
-                else:
-                    new_attempts = attempts_so_far + 1
-                    if new_attempts >= MAX_SELF_REPAIR_ATTEMPTS or r_status == "escalated":
-                        applied_note = f"[Factory Bug -> Self-Repair Escalated ({new_attempts} attempts)] {decision.diagnosis}"
+                    with store.review_application():
+                        resolve_exception_notices("Superseded by staged repair awaiting promotion")
                         store.add_inbox_event(
                             category="needs_you",
                             item="_fleet",
-                            summary=f"Duty Officer Factory self-repair failed ({new_attempts} attempts): {decision.diagnosis[:120]}",
-                            detail=f"{detail_txt}\n\nSelf-repair status: {r_status}\nError: {r_err}",
+                            summary=f"Duty Officer staged Factory self-repair ({r_sha}) for promotion: {decision.diagnosis[:110]}",
+                            detail=f"{detail_txt}\n\nSelf-repair staged (not auto-merged).\n{r_err}",
                             push_notify=True,
                             now=ts,
                         )
+                else:
+                    new_attempts = attempts_used
+                    if new_attempts >= MAX_SELF_REPAIR_ATTEMPTS or r_status == "escalated":
+                        applied_note = f"[Factory Bug -> Self-Repair Escalated ({new_attempts} attempts)] {decision.diagnosis}"
+                        with store.review_application():
+                            resolve_exception_notices("Superseded by exhausted automatic repair")
+                            store.add_inbox_event(
+                                category="needs_you",
+                                item="_fleet",
+                                summary=f"Duty Officer Factory self-repair failed ({new_attempts} attempts): {decision.diagnosis[:120]}",
+                                detail=f"{detail_txt}\n\nSelf-repair status: {r_status}\nError: {r_err}",
+                                push_notify=True,
+                                now=ts,
+                            )
                     else:
                         applied_note = f"[Factory Bug -> Self-Repair Attempt {new_attempts} failed ({r_status}): {r_err}] {decision.diagnosis}"
 

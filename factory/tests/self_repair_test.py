@@ -399,14 +399,11 @@ class SelfRepairAndSplitTests(unittest.TestCase):
             return {"status": "failed_tests", "error": "boom"}
 
         run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=1000.0)
-        self.assertEqual(calls, 1)
-        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "1000.0")
-        needs_you = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
-        self.assertEqual(len(needs_you), 0)
-
-        res2 = run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=2000.0)
         self.assertEqual(calls, 2)
-        self.assertIn("Self-Repair Escalated", res2["applied_note"])
+        self.assertEqual(self.store.get_flag("last_duty_audit_at"), "1000.0")
+        # Both bounded attempts happen under one audit; a later audit cannot add a third.
+        run_duty_audit(disp, force=True, audit_fn=fake_audit, self_repair_fn=failing_repair, now=2000.0)
+        self.assertEqual(calls, 2)
         needs_you2 = [e for e in self.store.list_inbox_events(unresolved_only=True) if e["category"] == "needs_you"]
         self.assertEqual(len(needs_you2), 1)
         self.assertTrue(needs_you2[0]["push_notify"])
