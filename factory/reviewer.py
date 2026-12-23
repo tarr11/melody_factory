@@ -12,7 +12,7 @@ Enforces three independent layers before any worker branch can reach `ready_to_l
 from __future__ import annotations
 
 import ast
-from collections import Counter, deque
+from collections import defaultdict, deque
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -776,56 +776,88 @@ def _vendor_family_pools(pool: str | None) -> set[str]:
     return {pool}
 
 
-_ROLE_TIMEOUT_WINDOW_SECONDS = 60 * 60
+# Two distinct timed-out runs start the cooldown. A failed probe doubles it
+# up to eight hours. Leave time for the 900s CLI call before reusing a claim.
+_ROLE_TIMEOUT_COOLDOWNS = (3600, 7200, 14400, 28800)
+_ROLE_PROBE_SECONDS = 20 * 60
 
 
-def _recent_role_timeouts(config: FactoryConfig, role: str, now: float | None) -> set[str]:
-    """Routes with timeouts on two distinct runs in the last hour since their last success."""
+def _role_timeout_deadlines(config: FactoryConfig, role: str, now: float) -> dict[str, float]:
+    """Earliest probe time per route, including elapsed cooldowns awaiting verified recovery."""
     if not config.state_db_path.is_file():
-        return set()
-    ts = time.time() if now is None else now
-    since = ts - _ROLE_TIMEOUT_WINDOW_SECONDS
+        return {}
     timeout = "steward_error:TimeoutExpired" if role == "diagnosis" else "error:TimeoutExpired"
-    params = dict(role=role, since=since, now=ts, timeout=timeout)
+    params = dict(role=role, now=now, timeout=timeout, runs=len(_ROLE_TIMEOUT_COOLDOWNS) + 1)
     # Detached reviews and concurrent part retries cannot share the owner's connection.
     uri = config.state_db_path.resolve().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as conn:
-        # Multiple parts, effort levels or retries on one run count only once.
+        # Bound the history by the number of distinct runs needed to hit the
+        # cap. Quiet periods between batches say nothing about recovery.
         failures = conn.execute("""
-            SELECT pool, model, MAX(created_at) FROM role_arm_outcomes
-            WHERE melody_class = :role AND succeeded = 0 AND run_id != ''
-              AND created_at > :since AND created_at <= :now
-              AND (detail = :timeout OR (:role = 'diff_review' AND detail GLOB 'error:TimeoutExpired:?*'))
-            GROUP BY pool, model, run_id
+            WITH ranked AS (
+                SELECT pool, model, MAX(created_at) AS at,
+                       ROW_NUMBER() OVER (PARTITION BY pool, model ORDER BY MAX(created_at) DESC) AS n
+                FROM role_arm_outcomes
+                WHERE melody_class = :role AND succeeded = 0 AND run_id != '' AND created_at <= :now
+                  AND (detail = :timeout OR (:role = 'diff_review' AND detail GLOB 'error:TimeoutExpired:?*'))
+                GROUP BY pool, model, run_id
+            )
+            SELECT pool, model, at FROM ranked WHERE n <= :runs
         """, params).fetchall()
         if len(failures) < 2:
-            return set()
+            return {}
+        params["since"] = min(at for _, _, at in failures)
         if role == "diagnosis":
             # Duty audits and retrospective calls also use diagnosis arms.
             successes = conn.execute("""
-                SELECT steward_pool, steward_model, created_at FROM steward_actions
-                WHERE created_at > :since AND created_at <= :now AND incident_kind != 'duty_audit'
+                SELECT steward_pool, steward_model, MAX(created_at) FROM steward_actions
+                WHERE created_at BETWEEN :since AND :now AND incident_kind != 'duty_audit'
                   AND action NOT IN ('steward_error', 'steward_exhausted')
+                GROUP BY steward_pool, steward_model
             """, params)
         else:
             # Pinned approvals and Chair-verified findings are recorded separately.
             successes = conn.execute("""
-                SELECT reviewer_pool, reviewer_model, created_at FROM reviews
-                WHERE created_at > :since AND created_at <= :now AND stage = :role AND verdict = 'approve'
+                SELECT reviewer_pool, reviewer_model, MAX(created_at) FROM reviews
+                WHERE created_at BETWEEN :since AND :now AND stage = :role AND verdict = 'approve'
                   AND review_base_sha IS NOT NULL AND review_head_sha IS NOT NULL
+                GROUP BY reviewer_pool, reviewer_model
                 UNION ALL
-                SELECT pool, model, created_at FROM role_arm_outcomes
-                WHERE created_at > :since AND created_at <= :now AND melody_class = :role
+                SELECT pool, model, MAX(created_at) FROM role_arm_outcomes
+                WHERE created_at BETWEEN :since AND :now AND melody_class = :role
                   AND succeeded = 1 AND detail = 'chair_upheld'
+                GROUP BY pool, model
             """, params)
         recovered: dict[tuple[str, str], float] = {}
         for pools, models, at in successes:
             # Dual design verdicts join the two pool and model lists in the same order.
             routes = zip(pools.split("+"), models.split("+")) if role == "design_review" else [(pools, models)]
             for route in routes:
-                recovered[route] = max(at, recovered.get(route, since))
-    counts = Counter((p, m) for p, m, at in failures if at > recovered.get((p, m), since))
-    return {f"{pool}:{model}" for (pool, model), count in counts.items() if count >= 2}
+                recovered[route] = max(at, recovered.get(route, at))
+    streaks: dict[str, list[float]] = defaultdict(list)
+    for pool, model, at in failures:
+        if (pool, model) not in recovered or at > recovered[pool, model]:
+            streaks[f"{pool}:{model}"].append(at)
+    return {key: max(times) + _ROLE_TIMEOUT_COOLDOWNS[len(times) - 2]
+            for key, times in streaks.items() if len(times) >= 2}
+
+
+def _claim_role_probe(config: FactoryConfig, role: str, key: str, now: float) -> bool:
+    """Only one detached selector may promote this route until the claim expires."""
+    uri = config.state_db_path.resolve().as_uri() + "?mode=rw"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
+            return conn.execute("""
+                INSERT INTO factory_flags (key, value, updated_at) VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                WHERE CAST(factory_flags.value AS REAL) <= excluded.updated_at
+            """, (f"role_timeout_probe:{role}:{key}", str(now + _ROLE_PROBE_SECONDS), now)).rowcount == 1
+    except sqlite3.OperationalError as exc:
+        # The low byte also covers SQLITE_BUSY_RECOVERY when detached
+        # processes open the WAL concurrently.
+        if exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+            return False  # Defer the optional probe without waiting on another writer.
+        raise
 
 
 def select_cross_vendor_reviewer(
@@ -848,19 +880,28 @@ def select_cross_vendor_reviewer(
         from .quota import collect_live_quotas
         quotas = collect_live_quotas(config)
     router = router or BanditRouter(config.arms)
-    avoid_models = set()
+    ts = time.time() if now is None else now
+    deadlines = {}
     if review_stage in {"diff_review", "design_review"} or (review_stage == "diagnosis" and steward):
-        avoid_models = _recent_role_timeouts(config, review_stage, now)
-    choice = router.choose(
-        review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
-        saturated_pools=saturated_pools(config),
-        exclude_pools=exclude_pools | auth_excluded_pools(config), tried=tried,
-        avoid_models=avoid_models,
-        avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
-    )
-    if choice is None:
-        return None
-    arm = choice.arm
+        deadlines = _role_timeout_deadlines(config, review_stage, ts)
+    avoid_models = {key for key, deadline in deadlines.items() if ts < deadline}
+    saturated = saturated_pools(config)
+    excluded = exclude_pools | auth_excluded_pools(config)
+    while True:
+        choice = router.choose(
+            review_stage, quotas, allowed_pools=config.runner_pools(review=True), level=level,
+            saturated_pools=saturated, exclude_pools=excluded, tried=tried,
+            avoid_models=avoid_models,
+            avoid_pools=(*avoid_pools, _vendor_family_pools(worker_pool)),
+        )
+        if choice is None:
+            return None
+        arm = choice.arm
+        key = f"{arm.pool}:{arm.model}"
+        if key not in deadlines or key in avoid_models or _claim_role_probe(config, review_stage, key, ts):
+            break
+        # The probe couldn't be claimed. Keep the route as a qualified fallback.
+        avoid_models.add(key)
     cli = config.resolve_cli_model(arm.model, arm.effort, pool=arm.pool)
     return arm.pool, arm.model, cli, arm.effort, config.reviewer_commands[arm.pool]
 

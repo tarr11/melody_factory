@@ -1,11 +1,13 @@
 """Cold review timeouts on a large but untruncated, pinned worker diff."""
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -102,6 +104,85 @@ class ColdReviewTimeoutTest(unittest.TestCase):
             pool="agy", model="carbon", effort="medium", succeeded=False, duration_sec=900,
             detail=detail, now=now)
 
+    def pick(self, now, **kwargs):
+        return select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas, level=3, now=now, **kwargs)
+
+    def test_sparse_batches_1258_through_1260_keep_the_healthy_reviewer_first(self):
+        self.quotas.pop("pi")
+        # Twelve timeouts on nine runs. Use synthetic offsets so the old
+        # rolling hour contains two runs at 1258, one at 1259 and only 1259 at 1260.
+        for review in range(1251, 1258):
+            end = (review - 1250) * 1800
+            if review <= 1253:
+                self.prior_timeout(str(review), end - 900)
+            self.prior_timeout(str(review), end)
+        last = 7 * 1800
+        self.assertEqual(self.pick(last + 300)[:2], ("codex", "astra"))  # 1258
+        for run, start, duration in (("1259", last + 2400, 157), ("1260", last + 4200, 181)):
+            self.restart()
+            self.assertEqual(self.pick(start)[:2], ("codex", "astra"), run)
+            # Replay the original failure and fallback after checking the new choice.
+            latest = start + 900
+            self.prior_timeout(run, latest, detail="error:TimeoutExpired:" + "b" * 64)
+            self.store.record_role_arm_outcome(run_id=run, item=f"item-{run}", melody_class="diff_review",
+                pool="codex", model="astra", effort="high", succeeded=True, duration_sec=duration,
+                detail="chair_upheld", now=latest + duration)
+        self.assertEqual(self.pick(latest + 8 * 3600 - 1)[:2], ("codex", "astra"))
+        self.assertEqual(self.pick(latest + 8 * 3600)[:2], ("agy", "carbon"))
+
+    def test_one_probe_per_role_across_concurrent_selections_and_restart(self):
+        self.quotas.pop("pi")
+        for role in ("diff_review", "design_review"):
+            self.prior_timeout("a", 10, role=role)
+            self.prior_timeout("b", 20, role=role)
+        ready = Barrier(8)
+
+        def choose(_):
+            ready.wait(timeout=10)
+            return self.pick(3620)[:2]
+
+        with ThreadPoolExecutor(max_workers=ready.parties) as executor:
+            choices = list(executor.map(choose, range(ready.parties)))
+        self.assertCountEqual(choices, [("agy", "carbon")] + [("codex", "astra")] * 7)
+        self.restart()
+        self.assertEqual(self.pick(3621)[:2], ("codex", "astra"))
+        self.assertEqual(self.pick(3621, review_stage="design_review")[:2], ("agy", "carbon"))
+        self.assertEqual(self.pick(3622, review_stage="design_review")[:2], ("codex", "astra"))
+        self.assertEqual(self.pick(3622, tried={"codex:astra"})[:2], ("agy", "carbon"))
+        # An abandoned claim expires. A published success ends the streak immediately.
+        self.assertEqual(self.pick(3620 + 1199)[:2], ("codex", "astra"))
+        self.responses = ["fresh"]
+        self.assertEqual(self.poll(3620 + 1200)[0]["review_verdict"], "approve")
+        self.assertEqual([pool for pool, _ in self.calls], ["agy"])
+        self.restart()
+        self.assertEqual(self.pick(4821)[:2], ("agy", "carbon"))
+        self.assertEqual(self.pick(4822)[:2], ("agy", "carbon"))
+        self.assertFalse(self.store.active_model_cooldowns(now=4822))
+
+    def test_failed_probe_extends_cooldown_from_latest_timeout_across_sparse_runs(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10)
+        self.prior_timeout("b", 7210)
+        self.assertEqual(self.pick(10809)[:2], ("codex", "astra"))
+        self.responses = ["timeout", "fresh"]
+        self.assertEqual(self.poll(10810)[0]["review_verdict"], "approve")
+        self.assertEqual([pool for pool, _ in self.calls], ["agy", "codex"])
+        self.restart()
+        self.assertEqual(self.pick(10810 + 7199)[:2], ("codex", "astra"))
+        self.assertEqual(self.pick(10810 + 7200)[:2], ("agy", "carbon"))
+
+    def test_probe_contention_and_candidate_exclusions_do_not_spend_a_probe(self):
+        self.quotas.pop("pi")
+        self.prior_timeout("a", 10)
+        self.prior_timeout("b", 20)
+        self.assertEqual(self.pick(3620, tried={"agy:carbon"})[:2], ("codex", "astra"))
+        with self.store._conn:
+            self.store._conn.execute("BEGIN IMMEDIATE")
+            self.assertEqual(self.pick(3621)[:2], ("codex", "astra"))
+            self.assertEqual(self.pick(3621, tried={"codex:astra"})[:2], ("agy", "carbon"))
+        self.assertEqual(self.pick(3622)[:2], ("agy", "carbon"))
+        self.assertEqual(self.pick(3623)[:2], ("codex", "astra"))
+
     def test_repeated_timeouts_across_runs_precede_vendor_preference_after_restart(self):
         self.quotas.pop("pi")
         self.prior_timeout("a", 10)
@@ -117,10 +198,7 @@ class ColdReviewTimeoutTest(unittest.TestCase):
 
     def test_distinct_runs_expiry_and_role_and_route_isolation(self):
         self.quotas.pop("pi")
-
-        def pick(now, **kwargs):
-            return select_cross_vendor_reviewer(self.cfg, "codex", quotas=self.quotas, level=3, now=now, **kwargs)
-
+        pick = self.pick
         self.prior_timeout("a", 10)
         self.prior_timeout("a", 11, detail="error:TimeoutExpired:" + "a" * 64)
         self.prior_timeout("b", 12, role="review_chair")
@@ -132,8 +210,8 @@ class ColdReviewTimeoutTest(unittest.TestCase):
         self.assertEqual(pick(30, review_stage="design_review")[:2], ("agy", "carbon"))
         self.assertEqual(pick(30, tried={"codex:astra"})[:2], ("agy", "carbon"))
         self.assertIsNone(pick(30, tried={"codex:astra", "agy:carbon"}))
-        self.assertEqual(pick(3610)[:2], ("codex", "astra"))
-        self.assertEqual(pick(3611)[:2], ("agy", "carbon"))
+        self.assertEqual(pick(3629)[:2], ("codex", "astra"))
+        self.assertEqual(pick(3630)[:2], ("agy", "carbon"))
         self.quotas["pi"] = PoolQuotaSnapshot("pi", 80, 4)
         self.assertEqual(pick(30)[:2], ("pi", "carbon"))
 
