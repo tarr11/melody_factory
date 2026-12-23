@@ -14,7 +14,7 @@ from __future__ import annotations
 import ast
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 import hashlib
@@ -100,6 +100,14 @@ _SPOT_CHECK_RE = re.compile(r"\bspot[- ]check(?:ed|ing|s)?\b", re.I)
 _UNATTESTED_FINDING = "[unattested part finding] "
 _PART_REFUSED = "[incomplete part review] "
 _ReviewEntry = tuple[str, str, str, str, str, str, UsageMetrics, float]
+_Reviewer = tuple[str, str, str, str, tuple[str, ...]]
+
+
+class ColdReviewExhausted(RuntimeError):
+    """A whole-patch review ran out of alternatives after a reviewer timeout."""
+
+    def __init__(self, models: set[str]):
+        super().__init__(f"Cold review incomplete after reviewer timeout ({', '.join(sorted(models))})")
 
 
 def _extended_quality_exec_failure(exc: BaseException) -> str:
@@ -884,9 +892,20 @@ def _cli_auth_failed(replies: tuple[str, ...], stderr: str, returncode: int) -> 
     return _cli_auth_failure(replies, stderr, returncode) is not None
 
 
+def _model_routes(config: FactoryConfig, models: set[str]) -> set[str]:
+    """A card's model name is shared across CLI routes and effort levels."""
+    if models and config.model_cli_ids:
+        # A local alias can also resolve to the same concrete CLI model.
+        routes = {(arm.model, config.resolve_cli_model(arm.model, arm.effort, pool=arm.pool))
+                  for arm in config.arms}
+        ids = {cli for model, cli in routes if model in models}
+        models = models | {model for model, cli in routes if cli in ids}
+    return {card.card_key for card in config.model_cards if card.model in models}
+
+
 def _invoke_one_cli_reviewer(
     *,
-    selected: tuple[str, str, str, str, tuple[str, ...]],
+    selected: _Reviewer,
     run_dir: Path,
     prompt_path: Path,
     worktree_path: Path,
@@ -908,6 +927,7 @@ def _invoke_one_cli_reviewer(
     pending_cooldowns: deque[tuple[str, str, float, float]] | None = None,
     require_success: bool = False,
     retry_on_timeout: bool = False,
+    track_attempt: Callable[[_Reviewer, float], AbstractContextManager[None]] | None = None,
     _timeout_error: subprocess.TimeoutExpired | None = None,
     deadline: float | None = None,
     codex_log: list[str] | None = None,
@@ -933,7 +953,8 @@ def _invoke_one_cli_reviewer(
                 if timeout_error is not None:
                     raise timeout_error
                 raise NoPoolSlot(f"no qualified {review_stage} runner with available capacity")
-        reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = selected
+        route = selected
+        reviewer_pool, reviewer_model, cli_model, reviewer_effort, argv_template = route
         selected = None
         model_key = f"{reviewer_pool}:{reviewer_model}"
         # A caller may reuse one selection across parts, after its login has since failed.
@@ -973,8 +994,11 @@ def _invoke_one_cli_reviewer(
                 raise subprocess.TimeoutExpired(argv, 900)
             call_started = time.time()
             try:
-                with (prompt_path.open("rb") if should_pipe_prompt_on_stdin(argv_template)
-                      else nullcontext(subprocess.DEVNULL)) as stdin:
+                with (
+                    track_attempt(route, call_started) if track_attempt else nullcontext(),
+                    (prompt_path.open("rb") if should_pipe_prompt_on_stdin(argv_template)
+                     else nullcontext(subprocess.DEVNULL)) as stdin,
+                ):
                     proc = subprocess.run(argv, cwd=str(run_dir), stdin=stdin,
                                           capture_output=True, timeout=timeout, check=False)
             except subprocess.TimeoutExpired as exc:
@@ -985,8 +1009,7 @@ def _invoke_one_cli_reviewer(
                     raise
                 timeout_error = exc
                 if config is not None:
-                    # The same model can be available through multiple CLIs.
-                    tried.update(card.card_key for card in config.model_cards if card.model == reviewer_model)
+                    tried.update(_model_routes(config, {reviewer_model}))
                 busy = set(exclude_pools)
             else:
                 break
@@ -1058,7 +1081,7 @@ def _invoke_one_cli_reviewer(
                 review_stage=review_stage, level=level, avoid_pools=avoid_pools,
                 exclude_pools=exclude_pools, _tried=tried, pending_cooldowns=pending_cooldowns,
                 require_success=require_success, retry_on_timeout=retry_on_timeout,
-                _timeout_error=timeout_error, deadline=deadline,
+                track_attempt=track_attempt, _timeout_error=timeout_error, deadline=deadline,
                 codex_log=codex_log, before_attempt=before_attempt,
             )
         raise RuntimeError(f"cold adversarial reviewer ({reviewer_pool}:{reviewer_model}) {failure}")
@@ -2244,6 +2267,18 @@ def review_completed_run(
         identity += (f"recovery:{recovery_identity}",)
     # Only a review that could approve on its own is asked to attest the whole patch.
     patch_token = "" if needs_part_review else _coverage_receipt(identity, "patch", review_diff)
+    ordinary_diff = review_stage == "diff_review" and bool(patch_token) and reviewer_fn is None
+    timed_out_models: set[str] = set()
+    timeout_detail = f"error:TimeoutExpired:{patch_token}"
+    if ordinary_diff:
+        # Older single-session reviews logged only the run and role. Accept those
+        # observations only for the original, verified, immutable worker handoff.
+        legacy = "error:TimeoutExpired" if handoff and not handoff["source_review_id"] else None
+        timed_out_models.update(row["model"] for row in store._conn.execute(
+            """SELECT DISTINCT model FROM role_arm_outcomes WHERE run_id=? AND item=?
+               AND melody_class='diff_review' AND succeeded=0 AND detail IN (?, ?)""",
+            (run_id, item.item, timeout_detail, legacy),
+        ))
     prompt = build_cold_review_prompt(
         unified_diff=review_diff, require_split_rationale=large_review, patch_token=patch_token, **prompt_args,
     ) + development_context + slice_context
@@ -2288,26 +2323,28 @@ def review_completed_run(
 
     def _record_role_error(
         role_cls: str,
-        sel: tuple[str, str, str, str, tuple[str, ...]],
+        pool: str,
+        model: str,
+        effort: str,
         dur_s: float,
         exc: Exception,
+        *, detail: str | None = None,
     ) -> None:
-        p_e, m_e, _cli_e, eff_e, _argv_e = sel
         store.record_role_arm_outcome(
             run_id=run_id,
             item=item.item,
             melody_class=role_cls,
-            pool=p_e,
-            model=m_e,
-            effort=eff_e,
+            pool=pool,
+            model=model,
+            effort=effort,
             succeeded=False,
             duration_sec=dur_s,
-            detail=f"error:{type(exc).__name__}",
+            detail=detail or f"error:{type(exc).__name__}",
             now=now,
         )
         if router is not None:
             router.record_outcome(
-                f"{role_cls}:{m_e}:{eff_e}:{p_e}",
+                f"{role_cls}:{model}:{effort}:{pool}",
                 learning_eligible=store.run_in_active_learning_period(run_id),
                 clean_land=False,
                 wall_minutes=max(0.1, dur_s / 60.0),
@@ -2329,7 +2366,7 @@ def review_completed_run(
                 store.record_model_cooldown(pool, model, seconds, now=observed_at)
 
     def _invoke_tracked_reviewer(
-        sel: tuple[str, str, str, str, tuple[str, ...]],
+        sel: _Reviewer,
         *,
         r_dir: Path,
         p_path: Path,
@@ -2342,6 +2379,22 @@ def review_completed_run(
         t_arm0 = time.time()
         in_worker_thread = get_ident() != owner_thread
         codex_log: list[str] = []
+        whole_patch = ordinary_diff and role_cls == "diff_review" and not suffix
+
+        @contextmanager
+        def track_attempt(route: _Reviewer, started: float) -> Iterator[None]:
+            # Attribute failures and elapsed time to the CLI that actually ran.
+            nonlocal sel, t_arm0
+            sel, t_arm0 = route, started
+            try:
+                yield
+            except subprocess.TimeoutExpired as exc:
+                # Commit before failover in case the detached process exits mid-retry.
+                timed_out_models.add(route[1])
+                _record_role_error(role_cls, route[0], route[1], route[3],
+                                   max(0.01, time.time() - started), exc, detail=timeout_detail)
+                raise
+
         try:
             p_i, m_i, eff_i, raw_i = _invoke_one_cli_reviewer(
                 selected=sel,
@@ -2361,10 +2414,12 @@ def review_completed_run(
                 review_stage=role_cls,
                 level=item.routing_level if role_cls == "diff_review" else None,
                 exclude_pools=other_review_pools,
+                _tried=_model_routes(config, timed_out_models) if role_cls == "diff_review" else None,
                 now=now,
                 # Partial verdict output cannot make a failed process authoritative.
                 require_success=True,
                 retry_on_timeout=retry_on_timeout,
+                track_attempt=track_attempt if whole_patch else None,
                 deadline=deadline,
                 codex_log=codex_log,
             )
@@ -2380,8 +2435,10 @@ def review_completed_run(
             )
             return p_i, m_i, eff_i, unwrapped_i, usage_i, dur_s
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-            if not in_worker_thread:
-                _record_role_error(role_cls, sel, max(0.01, time.time() - t_arm0), exc)
+            if not in_worker_thread and not (whole_patch and isinstance(exc, subprocess.TimeoutExpired)):
+                _record_role_error(role_cls, sel[0], sel[1], sel[3], max(0.01, time.time() - t_arm0), exc)
+            if whole_patch and timed_out_models:
+                raise ColdReviewExhausted(timed_out_models) from exc
             raise
 
     if reviewer_fn is None:
@@ -2452,7 +2509,7 @@ def review_completed_run(
                 try:
                     results.append(f_i.result())
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-                    _record_role_error(review_stage, sel_i, max(0.01, time.time() - t_dual0), exc)
+                    _record_role_error(review_stage, sel_i[0], sel_i[1], sel_i[3], max(0.01, time.time() - t_dual0), exc)
                     review_errors.append(exc)
                     results.append(None)
 
@@ -2473,14 +2530,14 @@ def review_completed_run(
 
         tot_in = tot_c = tot_out = 0
         tot_usd = 0.0
-        for idx_r, result in enumerate(results):
+        for result in results:
             if result is None:
                 continue
             r_pool, r_model, r_eff, r_unwrapped, u_i, dur_i = result
             try:
                 v_i, r_i, n_i = parse_reviewer_json(r_unwrapped, require_split_rationale=large_review)
             except ValueError as exc:
-                _record_role_error(review_stage, dual[idx_r], dur_i, exc)
+                _record_role_error(review_stage, r_pool, r_model, r_eff, dur_i, exc)
                 review_errors.append(exc)
                 continue
             eval_entries.append((r_pool, r_model, r_eff, v_i, r_i, n_i, u_i, dur_i))
@@ -2546,8 +2603,11 @@ def review_completed_run(
             quotas=quotas,
             review_stage=review_stage, level=item.routing_level,
             round_number=round_number,
+            tried=_model_routes(config, timed_out_models),
         )
         if selected is None:
+            if timed_out_models:
+                raise ColdReviewExhausted(timed_out_models)
             excluded = auth_excluded_pools(config)
             if excluded:
                 raise NoPoolSlot(f"no cold reviewer while authentication fails for {', '.join(sorted(excluded))}")
@@ -2562,7 +2622,7 @@ def review_completed_run(
             p_path=prompt_path,
             g_common=git_common,
             role_cls=review_stage,
-            retry_on_timeout=needs_part_review,
+            retry_on_timeout=needs_part_review or ordinary_diff,
         )
         post_head = subprocess.run(
             ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -2581,7 +2641,9 @@ def review_completed_run(
         try:
             verdict, reason, notes = parse_reviewer_json(unwrapped_reply, require_split_rationale=large_review)
         except ValueError as exc:
-            _record_role_error(review_stage, selected, dur_single, exc)
+            _record_role_error(review_stage, reviewer_pool, reviewer_model, reviewer_effort, dur_single, exc)
+            if timed_out_models:
+                raise ColdReviewExhausted(timed_out_models) from exc
             raise
         eval_entries.append((reviewer_pool, reviewer_model, reviewer_effort, verdict, reason, notes, rev_usage, dur_single))
         attested.append(_attests_patch(unwrapped_reply, patch_token))
@@ -2660,8 +2722,11 @@ def review_completed_run(
             part_reviewer = select_cross_vendor_reviewer(
                 config, worker_pool, router=router, quotas=quotas, review_stage=review_stage,
                 round_number=round_number, level=item.routing_level,
+                tried=_model_routes(config, timed_out_models),
             )
             if part_reviewer is None:
+                if timed_out_models:
+                    raise ColdReviewExhausted(timed_out_models)
                 raise NoPoolSlot("no independent reviewer for omitted changes")
 
         def _ask_part(part_prompt: str, body: str, label: str) -> tuple[str, str, str, str, UsageMetrics, float]:
@@ -2893,7 +2958,7 @@ def review_completed_run(
                         strict_contract=True,
                     )
                 except ValueError as exc:
-                    _record_role_error("review_chair", chair_sel, dur_chair, exc)
+                    _record_role_error("review_chair", c_pool, c_model, c_eff, dur_chair, exc)
                     raise
                 cost_usd = chair_usage.learning_cost_usd(c_pool)
                 if router is not None and cost_usd is not None:

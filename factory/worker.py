@@ -39,8 +39,8 @@ from .chair import (
     chair_spec_identity, format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger,
 )
 from .reviewer import (
-    ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256, review_waits_for_capacity,
-    sealed_review_spec_identity,
+    ColdReviewExhausted, ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256,
+    review_waits_for_capacity, sealed_review_spec_identity,
 )
 from .review_range import verified_review_base
 from .score_gaps import COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion
@@ -56,6 +56,8 @@ LANDING_WORKTREE = "_batch_land"
 LANDING_DISK_GUARD = re.compile(r"^DISK GUARD: only \d+GB free \(floor ([1-9]\d*)GB\)[^\r\n]*", re.MULTILINE)
 # Review passes on one pinned candidate before a missing part receipt pauses it for diagnosis.
 MAX_RECEIPT_REVIEW_ATTEMPTS = 2
+_TIMEOUT_BACKOFF_SECONDS = (60, 120)
+_TIMEOUT_EXHAUSTED = "review_timeout_exhausted"
 MAX_CONCURRENT_REVIEWS = 4
 
 _JOB_ID_RE = re.compile(
@@ -733,6 +735,20 @@ class ReviewResult:
     ended_at: float
 
 
+def _timeout_retries(store: FactoryStore, claim: ReviewClaim) -> tuple[int, float]:
+    """Count exhausted passes on this verified handoff, separately from individual CLI timeouts."""
+    if claim.review_stage != "diff_review":
+        return 0, 0
+    count, last = store._conn.execute(
+        """SELECT COUNT(*), MAX(ended_at) FROM phase_spans
+           WHERE run_id=? AND item=? AND phase='adversarial_review' AND detail=?""",
+        (claim.run_id, claim.item, f"reviewer_error:{_TIMEOUT_EXHAUSTED}"),
+    ).fetchone()
+    if 0 < count <= len(_TIMEOUT_BACKOFF_SECONDS):
+        return count, last + _TIMEOUT_BACKOFF_SECONDS[count - 1]
+    return count, 0
+
+
 def file_claim_held(path: Path) -> bool:
     try:
         with path.open("rb") as lock:
@@ -1166,6 +1182,12 @@ def poll_and_advance_runs(
         if state is not None:
             outcomes.append({"run_id": run_id, "item": item_id, "state": state})
             continue
+        _, retry_at = _timeout_retries(store, claim)
+        if retry_at > (time.time() if now is None else now):
+            store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
+            outcomes.append({"run_id": run_id, "item": item_id, "state": "reviewing",
+                             "waiting_for": _TIMEOUT_EXHAUSTED, "retry_at": retry_at})
+            continue
         if review_waits_for_capacity(cfg, store, wt_path, claim.review_stage):
             # The pinned run keeps its candidate; no reviewer starts until the floor is met.
             store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
@@ -1340,18 +1362,36 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
 
         if rev_opt is None:
             exc = result.error or RuntimeError("missing review result")
+            exhausted = isinstance(exc, ColdReviewExhausted)
+            ended_at = now if exhausted and now is not None else result.ended_at
             store.record_phase_span(
                 run_id=run_id,
                 item=item_id,
                 phase="adversarial_review",
-                started_at=result.started_at,
-                ended_at=result.ended_at,
-                detail=f"reviewer_error:{type(exc).__name__}",
+                started_at=ended_at - (result.ended_at - result.started_at),
+                ended_at=ended_at,
+                detail=f"reviewer_error:{_TIMEOUT_EXHAUSTED if exhausted else type(exc).__name__}",
             )
-            # Keep the completed candidate owned by this run. A review outage is
-            # not a new implementation round; the next tick retries its review.
+            if exhausted:
+                passes, retry_at = _timeout_retries(store, claim)
+                if passes > len(_TIMEOUT_BACKOFF_SECONDS):
+                    note = (f"{exc}. Exhausted {passes} passes on {head_sha}. "
+                            "Restore reviewer capacity and re-review this pinned candidate without a new worker.")
+                    store.finish_run_record(run_id, status="reviewer_error", exit_code=-2,
+                                            failure_class=_TIMEOUT_EXHAUSTED, now=now)
+                    store.release_worktree_lock(slug, run_id=run_id)
+                    if not any(r["item"] == item_id for r in store.list_active_runs()):
+                        # Keep Steward from turning a review outage into a new implementation round.
+                        store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note,
+                                                park_reason=f"[Factory Plumbing] {row.park_reason or note}", now=now)
+                    store.add_inbox_event(category="factory_plumbing", item=item_id, summary=note,
+                                          detail=f"run={run_id} base={base_sha} diff={claim.diff_sha256}", now=now)
+                    return {"run_id": run_id, "item": item_id, "state": store.get_item(item_id).status,
+                            "reviewer_error": note}
+            # A review outage is not a new implementation round.
             store.update_run_heartbeat(run_id, current_phase="adversarial_review", now=now)
-            return {"run_id": run_id, "item": item_id, "state": "reviewing", "reviewer_error": str(exc)[:200]}
+            return {"run_id": run_id, "item": item_id, "state": "reviewing", "reviewer_error": str(exc)[:200],
+                    **({"retry_at": retry_at} if exhausted else {})}
         rev = rev_opt
         if rev.plumbing_failure:
             # No candidate verdict: keep the pinned run so no new round or worker is spent.
@@ -1657,6 +1697,8 @@ def run_claimed_review(dispatcher, claim: ReviewClaim, claim_fd: int) -> None:
                     return
             elif (_paused_completion_claim(dispatcher, claim.item) != claim if claim.gap_completion
                     else _review_is_stale(dispatcher, claim) is not None):
+                return
+            elif not claim.gap_completion and _timeout_retries(store, claim)[1] > time.time():
                 return
             row = store.get_item(claim.item)
         quotas = {pool: PoolQuotaSnapshot(**snapshot) for pool, snapshot in load_persisted_quotas(store).items()}
