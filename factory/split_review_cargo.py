@@ -66,6 +66,7 @@ _SPEC_TARGET_OPTION = (
     rf"|--lib|--test(?:[ \t]+|=){_CARGO_NAME}|--no-fail-fast"
 )
 _SPEC_TEST_MENTION = re.compile(r"\bcargo[ \t]+test\b")
+_GENERIC_TEST_MENTION_SPAN = re.compile(r"`cargo[ \t]+test(?:[ \t]+--no-fail-fast)?`")
 _SPEC_PROFILE = re.compile(r"(?<![\w-])--profile(?![\w-])(?:\s+|=)?([\w-]*)")
 # A quoted command for another subcommand says how to build or check, not how to run the named tests.
 _QUOTED_OTHER_COMMAND = re.compile(r"`cargo[ \t]+(?![^`\n]*\btest\b)[^`\n]*`")
@@ -73,10 +74,26 @@ _QUOTED_OTHER_COMMAND = re.compile(r"`cargo[ \t]+(?![^`\n]*\btest\b)[^`\n]*`")
 
 def _spec_test_line(option):
     return re.compile(
-        r"(?:[-*][ \t]+)?(?:Acceptance:[ \t]*)?(?:Run[ \t]+)?(?P<quote>`?)cargo[ \t]+test"
+        r"(?:[-*][ \t]+)?(?:(?:Acceptance|Validation|Sketch|Verify):[ \t]*)?(?:Run[ \t]+)?(?:focused[ \t]+)?(?P<quote>`?)cargo[ \t]+test"
         rf"(?P<options>(?:[ \t]+(?:{option}))+)"
-        rf"(?:[ \t]+--(?:[ \t]+--exact(?=[ \t]+{_EXACT_TEST_NAME.pattern}))?(?:[ \t]+{_EXACT_TEST_NAME.pattern})*)?"
+        rf"(?:[ \t]+--(?:[ \t]+--exact(?=[ \t]+(?!via\b|plus\b|with\b){_EXACT_TEST_NAME.pattern}))?(?:[ \t]+(?!via\b|plus\b|with\b){_EXACT_TEST_NAME.pattern})*)?"
         r"(?P=quote)"
+        r"(?:[ \t]+(?:via|plus|with)[ \t]+(?!.*--)[^;&|><$*\n]+|[.,])?"
+    )
+
+
+def _is_generic_test_mention_line(line: str) -> bool:
+    """True when every `cargo test` on the line is a backticked target-free mention."""
+    if not _SPEC_TEST_MENTION.search(line):
+        return False
+    return _SPEC_TEST_MENTION.search(_GENERIC_TEST_MENTION_SPAN.sub("", line)) is None
+
+
+def _has_explicit_test_selector(spec_text: str) -> bool:
+    """True when the spec includes any non-generic `cargo test` invocation."""
+    return any(
+        _SPEC_TEST_MENTION.search(line) and not _is_generic_test_mention_line(line)
+        for line in (spec_text or "").splitlines()
     )
 
 
@@ -873,7 +890,7 @@ def _sealed_test_target(spec_text: str) -> tuple[str, ...] | None:
     """Read a single package and harness from the sealed Cargo test line(s)."""
     targets = set()
     for line in spec_text.split("\n"):
-        if not _SPEC_TEST_MENTION.search(line):
+        if not _SPEC_TEST_MENTION.search(line) or _is_generic_test_mention_line(line):
             continue
         match = _PROFILED_SPEC_TEST_LINE.fullmatch(line.removesuffix("\r").strip(" \t"))
         if match is None:
@@ -954,8 +971,8 @@ def ensure_required_cargo_checks(
     profile = ""
     if cases and not select_suites:
         profile = sealed_test_profile(spec_text)
-        # A `cargo test` line is the spec's own selector. If it is malformed or conflicting, it stays refused.
-        if not _SPEC_TEST_MENTION.search(spec_text):
+        # A non-generic `cargo test` line is the spec's own selector. If it is malformed or conflicting, it stays refused.
+        if not _has_explicit_test_selector(spec_text):
             listing_targets = [_with_profile(target, profile) for target in spec_harnesses(checkout, spec_text)]
     offload_dir = cargo_offload_dir(config)
     fingerprint = _capture_fingerprint(checkout)

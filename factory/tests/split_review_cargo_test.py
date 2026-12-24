@@ -66,6 +66,10 @@ class SplitReviewCargoTargetTests(unittest.TestCase):
             ("- Run `cargo test --lib --package=compiler -- unit::filter another_filter`", TARGET),
             ("Run cargo test --no-fail-fast --test probes --package compiler -- r510258_",
              ("-p", "compiler", "--test", "probes")),
+            ("Validation: focused cargo test -p compiler --lib --profile test-opt --no-fail-fast -- unit::filter via pc_cargo plus scorefmt and check-code-quality.py.",
+             TARGET),
+            ("- Run `cargo test -p compiler --lib -- unit::filter` via pc_cargo plus scorefmt.",
+             TARGET),
         ):
             with self.subTest(spec=spec):
                 self.assertEqual(_named_checks(cases, [], spec_text=spec), [command(*sorted(cases), target=target)])
@@ -91,6 +95,8 @@ class SplitReviewCargoTargetTests(unittest.TestCase):
             "cargo test -p compiler --lib -- filter | other-command",
             "Run `cargo test -p compiler --lib` && other-command",
             "other-command && cargo test -p compiler --lib",
+            "Validation: focused cargo test -p compiler --lib -- unit::filter via pc_cargo --ignored",
+            "Validation: focused cargo test -p compiler --lib -- unit::filter via pc_cargo; other-command",
             "cargo test --package=--lib --lib",
         ):
             with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, "single Cargo test target"):
@@ -400,6 +406,26 @@ class SplitReviewHarnessOwnershipTests(unittest.TestCase):
             with self.subTest(line=line), self.assertRaises(ValueError):
                 self.collect(self.SPEC + line)
         self.assertEqual(self.commands, [])
+
+    def test_generic_backticked_cargo_test_mention_falls_back_to_spec_harnesses(self):
+        spec = (
+            "- Run focused `cargo test --no-fail-fast` via `python3 -B -m factory.pc_cargo` "
+            "on `compiler` (`roles`, `--profile test-opt`), each under 15 minutes.\n"
+        )
+        results = self.collect(spec)
+        batch = ("test", *self.LIB, "--no-fail-fast", "--", "--test-threads=3", "--exact", *self.CASES)
+        self.assertEqual(self.commands, [*self.listings(), batch])
+        self.assertEqual([tuple(result["args"]) for result in results], [batch])
+
+    def test_validation_line_with_trailing_prose_selects_single_target_without_listing(self):
+        spec = (
+            "Validation: focused cargo test -p compiler --lib --profile test-opt --no-fail-fast "
+            "-- roles via pc_cargo plus scorefmt and check-code-quality.py.\n"
+        )
+        results = self.collect(spec)
+        batch = ("test", *self.LIB, "--no-fail-fast", "--", "--test-threads=3", "--exact", *self.CASES)
+        self.assertEqual(self.commands, [batch])
+        self.assertEqual([tuple(result["args"]) for result in results], [batch])
 
     def test_a_default_profile_receipt_cannot_satisfy_a_required_profile(self):
         self.logs.mkdir()

@@ -469,7 +469,7 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         from unittest.mock import patch
         from factory.bandit import PoolQuotaSnapshot
 
-        quota = {p: PoolQuotaSnapshot(p, 80, 4) for p in ("codex", "agy")}
+        quota = {p: PoolQuotaSnapshot(p, 80, 4) for p in ("codex", "pi")}
         limited = subprocess.CalledProcessError(1, ["stub"], stderr="HTTP 429 rate_limit_error")
         with patch.object(sr, "_launch_repair_worker", side_effect=[limited, None]) as launch:
             result = sr._default_run_repair_worker(
@@ -487,7 +487,7 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         brief.write_text("Fix bug\n", encoding="utf-8")
         quotas = {
             "codex": PoolQuotaSnapshot("codex", 80.0, 4.0, 80.0),
-            "agy": PoolQuotaSnapshot("agy", 95.0, 4.0, 95.0),
+            "pi": PoolQuotaSnapshot("pi", 95.0, 4.0, 95.0),
         }
         seen_cmds: list[list[str]] = []
         seen_envs: list[dict[str, str]] = []
@@ -529,7 +529,7 @@ class SelfRepairAndSplitTests(unittest.TestCase):
         self.assertIn(str((self.fake_factory / ".git").resolve()), cmd)
         self.assertIn("--", cmd)
         sep = cmd.index("--")
-        self.assertIn(Path(cmd[sep + 1]).name, {"codex", "claude"})
+        self.assertIn(Path(cmd[sep + 1]).name, {"codex", "claude", "agy"})
         self.assertNotIn("MELODY_FACTORY_CONFIG", seen_envs[0])
         self.assertNotIn("MELODY_FACTORY_STATE_DIR", seen_envs[0])
 
@@ -542,6 +542,51 @@ class SelfRepairAndSplitTests(unittest.TestCase):
                     factory_git_dir=self.fake_factory / ".git",
                     pool="codex",
                 )
+
+    def test_agy_self_repair_worker_runs_sandboxed_when_codex_exhausted(self) -> None:
+        from unittest.mock import patch
+        from factory.bandit import PoolQuotaSnapshot
+
+        brief = self.root / "brief.md"
+        brief.write_text("Fix bug\n", encoding="utf-8")
+        quotas = {
+            "codex": PoolQuotaSnapshot("codex", 0.0, 4.0, weekly_remaining_pct=0.0),
+            "agy": PoolQuotaSnapshot("agy", 95.0, 4.0, weekly_remaining_pct=95.0),
+        }
+        seen_cmds: list[list[str]] = []
+        orig_run = subprocess.run
+
+        def fake_subproc_run(cmd, **kwargs):
+            if cmd and cmd[0] == "git":
+                return orig_run(cmd, **kwargs)
+            seen_cmds.append(list(cmd))
+            class _R:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+            return _R()
+
+        with patch("factory.self_repair.subprocess.run", side_effect=fake_subproc_run):
+            pool, model = sr._default_run_repair_worker(
+                self.cfg,
+                self.store,
+                self.fake_factory,
+                brief,
+                quotas=quotas,
+            )
+        self.assertEqual(pool, "agy")
+        self.assertIn(model, {"neon", "carbon"})
+        self.assertEqual(len(seen_cmds), 1)
+        cmd = seen_cmds[0]
+        self.assertEqual(Path(cmd[0]).name, "bwrap")
+        self.assertIn("--tmpfs", cmd)
+        self.assertIn(str(self.cfg.state_db_path.resolve().parent), cmd)
+        sep = cmd.index("--")
+        self.assertEqual(Path(cmd[sep + 1]).name, "agy")
+        self.assertIn("--output-format", cmd)
+        self.assertIn("--dangerously-skip-permissions", cmd)
+        self.assertIn("--print-timeout", cmd)
+        self.assertIn(str(brief.parent), cmd)
 
     def test_self_repair_bwrap_sandbox_isolates_live_state_and_readonly_host(self) -> None:
         if not shutil.which("bwrap"):

@@ -40,7 +40,7 @@ VALID_STEWARD_ACTIONS: frozenset[str] = frozenset(
 )
 FLAT_PATCH_CHECKPOINT = "flat_patch_checkpoint"
 PROGRESS_CHECKPOINT_SECONDS = 900
-PAUSED_DIAGNOSIS_TIMEOUT_SECONDS = 120
+PAUSED_DIAGNOSIS_TIMEOUT_SECONDS = 900
 STEWARD_COOLDOWN_SECONDS = 120
 
 
@@ -988,12 +988,44 @@ def run_steward_sweep(
                 if sel is None:
                     # Temporary quota or slot pressure must not spend the retry.
                     pools = cfg.runner_pools(review=True)
-                    if inc.failed_route and not any(
-                        arm.task_class == "diagnosis" and arm.pool in pools
-                        and f"{arm.pool}:{arm.model}" not in tried for arm in cfg.arms
-                    ):
+                    alt_arms = [
+                        arm for arm in cfg.arms
+                        if arm.task_class == "diagnosis" and arm.pool in pools
+                        and f"{arm.pool}:{arm.model}" not in tried
+                    ] if inc.failed_route else []
+                    if inc.failed_route and not alt_arms:
                         _record_steward_failure(store, row, inc,
                             "No alternative Steward diagnosis model is configured.", now=now)
+                        continue
+                    # When every configured alternative pool is disabled or weekly-exhausted
+                    # (a multi-day outage, not a short 5h window pause), fall back once to the
+                    # sole quota-eligible model so the single bounded retry can proceed.
+                    def _pool_has_weekly_headroom(pool_id: str) -> bool:
+                        pc = cfg.pools.get(pool_id)
+                        if pc is not None and pc.max_slots <= 0:
+                            return False
+                        q = quotas.get(pool_id) if quotas else None
+                        if q is None:
+                            return True
+                        if q.cancelling and q.exhausted:
+                            return False
+                        floor = 0.0 if q.cancelling else max(0.0, q.reserve_pct)
+                        weekly = q.weekly_remaining_pct if q.weekly_remaining_pct is not None else 100.0
+                        return weekly > floor
+
+                    if inc.failed_route and not any(_pool_has_weekly_headroom(a.pool) for a in alt_arms):
+                        sel = select_steward_arm(
+                            cfg,
+                            router=router,
+                            quotas=quotas,
+                            round_number=inc.severity_round,
+                            exclude_pools=wedged_pool,
+                            tried=set(),
+                            now=now,
+                        )
+                        if sel is not None:
+                            tried = set()
+                if sel is None:
                     continue
                 s_dir = cfg.effective_runs_dir / (inc.run_id or f"steward-{row.item}-{int(t0)}")
                 s_dir.mkdir(parents=True, exist_ok=True)

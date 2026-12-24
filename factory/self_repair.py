@@ -183,7 +183,7 @@ def reconcile_self_repair_recoveries(
 MAX_SELF_REPAIR_FILES = 12
 MAX_SELF_REPAIR_DIFF_CHARS = 80_000
 MAX_SELF_REPAIR_ATTEMPTS = 2
-REPAIR_WORKER_POOLS = frozenset({"codex", "claude"})
+REPAIR_WORKER_POOLS = frozenset({"codex", "claude", "agy"})
 
 _FORBIDDEN_ADDED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unittest skip decorator", re.compile(r"^\+.*@unittest\.skip", re.MULTILINE)),
@@ -275,10 +275,15 @@ def _build_self_repair_bwrap_prefix(
         "--bind", str(wt), str(wt),
         "--bind", str(git_dir), str(git_dir),
     ])
-    for extra in (
-        home / ".cache",
-        home / (".codex" if pool == "codex" else ".claude"),
-    ):
+    pool_auth_dir = {
+        "codex": ".codex",
+        "claude": ".claude",
+        "agy": ".gemini",
+    }.get(pool)
+    extra_binds = [home / ".cache"]
+    if pool_auth_dir:
+        extra_binds.append(home / pool_auth_dir)
+    for extra in extra_binds:
         if extra.exists():
             prefix.extend(["--bind", str(extra), str(extra)])
     if not wt_inside_state:
@@ -379,6 +384,20 @@ def _launch_repair_worker(config: FactoryConfig, worktree: Path, prompt_path: Pa
             "--model", cli_model,
             "--effort", effort,
             "--add-dir", str(factory_git_dir),
+        ]
+        subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=SELF_REPAIR_WORKER_TIMEOUT_SEC, check=True)
+    elif pool == "agy":
+        agy_bin = shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+        cmd = bwrap_prefix + [
+            agy_bin, "-p",
+            f"Read and execute the bounded Factory self-repair brief at {prompt_path} inside {worktree}. Commit your fix to HEAD without pushing.",
+            "--output-format", "json",
+            "--dangerously-skip-permissions",
+            "--model", cli_model,
+            "--add-dir", str(worktree),
+            "--add-dir", str(factory_git_dir),
+            "--add-dir", str(prompt_path.parent),
+            "--print-timeout", "0s",
         ]
         subprocess.run(cmd, cwd=str(worktree), env=clean_env, text=True, capture_output=True, timeout=SELF_REPAIR_WORKER_TIMEOUT_SEC, check=True)
     else:

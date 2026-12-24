@@ -12,7 +12,12 @@ from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.reviewer import select_cross_vendor_reviewer
 from factory.state import FactoryStore
-from factory.steward import detect_steward_incidents, run_steward_sweep, select_steward_arm
+from factory.steward import (
+    PAUSED_DIAGNOSIS_TIMEOUT_SECONDS,
+    detect_steward_incidents,
+    run_steward_sweep,
+    select_steward_arm,
+)
 from factory.tests.recovery_stop_test import PROHIBITION
 
 
@@ -126,7 +131,8 @@ class StewardRetryTests(unittest.TestCase):
         outcome, = self.sweep(220)
         self.assertEqual(outcome["action"], "rerun")
         self.assertEqual([call[0] for call in self.calls], ["primary", "fallback"])
-        self.assertTrue(all(0 < call[2] <= 120 for call in self.calls))
+        self.assertEqual(PAUSED_DIAGNOSIS_TIMEOUT_SECONDS, 900)
+        self.assertTrue(all(0 < call[2] <= PAUSED_DIAGNOSIS_TIMEOUT_SECONDS for call in self.calls))
         after = self.store.get_item(self.item)
         self.assertEqual((after.status, after.round_count, after.max_rounds), ("queued", 1, before.max_rounds))
         self.assertIn("Repair lease expiry", after.diagnosis_note)
@@ -210,3 +216,32 @@ class StewardRetryTests(unittest.TestCase):
         self.assertEqual(self.due(220), [])
         self.assertEqual(self.sweep(220), [])
         self.assertFalse(self.calls)
+
+    def test_weekly_exhausted_alternative_falls_back_once_to_sole_quota_eligible_model(self):
+        self.record("steward_error")
+        self.quotas["other"] = PoolQuotaSnapshot(
+            "other", remaining_pct=0.0, hours_until_reset=4.0,
+            weekly_remaining_pct=0.0, weekly_hours_until_reset=46.7,
+        )
+        self.replies = ['{"action":"rerun","diagnosis":"Retry on sole weekly-eligible model"}']
+        outcome, = self.sweep(220)
+        self.assertEqual(outcome["action"], "rerun")
+        self.assertEqual([call[0] for call in self.calls], ["primary"])
+        self.assertEqual(self.store.get_item(self.item).status, "queued")
+
+    def test_weekly_exhausted_fallback_failure_still_exhausts_without_third_attempt(self):
+        self.record("steward_error")
+        self.quotas["other"] = PoolQuotaSnapshot(
+            "other", remaining_pct=0.0, hours_until_reset=4.0,
+            weekly_remaining_pct=0.0, weekly_hours_until_reset=46.7,
+        )
+        self.replies = ["timeout"]
+        self.assertEqual(self.sweep(220), [])
+        self.assertEqual([call[0] for call in self.calls], ["primary"])
+        self.assertEqual(
+            [a["action"] for a in self.store.list_steward_actions()],
+            ["steward_exhausted", "steward_error"],
+        )
+        self.assertEqual(self.due(500), [])
+        self.assertEqual(self.sweep(500), [])
+        self.assertEqual(len(self.calls), 1)
