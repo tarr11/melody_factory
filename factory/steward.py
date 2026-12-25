@@ -450,32 +450,60 @@ def detect_steward_incidents(
         eff_offload = getattr(config, "cargo_offload_dir", None)
         ssh_specs = [s for s in discover_build_hosts(config, offload_root=eff_offload) if s.mode == "ssh"]
         active_runs = store.list_active_runs()
-
-        # 5a. Configured SSH build host unreachable while workers are running
-        if active_runs and "build_host_unreachable" not in recently_handled_fleet:
-            down_hosts = [
-                f"{s.host_id} ({s.hosts_file or s.ssh_port})"
-                for s in ssh_specs
-                if s.host_id in host_samples and not host_samples[s.host_id].get("reachable")
-            ]
-            if down_hosts:
-                incidents.append(
-                    StewardIncident(
-                        kind="build_host_unreachable",
-                        item="_fleet",
-                        run_id=None,
-                        summary=f"Configured SSH offload host(s) unreachable during active runs: {', '.join(down_hosts)}",
-                        severity_round=2,
-                    )
-                )
-
-        # 5b. Multi-host starvation (e.g. >= 6 jobs in 2h all hitting one host while another reachable 32-core host got 0)
+        live_worker_runs = [
+            r for r in active_runs
+            if not r.get("head_sha")
+            and not (config.effective_runs_dir / str(r["run_id"]) / "exit.json").is_file()
+        ]
         reachable_ssh = [
             s for s in ssh_specs
             if s.hosts_file
             and host_samples.get(s.host_id, {}).get("reachable")
             and not is_any_build_host_overloaded([host_samples[s.host_id]])
         ]
+
+        # 5a. Configured SSH build host unreachable while live workers are running.
+        # Suppress repeat hourly wakes across the same contiguous secondary-host outage epoch
+        # while at least one healthy non-overloaded SSH host continues serving builds.
+        if live_worker_runs and "build_host_unreachable" not in recently_handled_fleet:
+            down_specs = [
+                s for s in ssh_specs
+                if s.host_id in host_samples and not host_samples[s.host_id].get("reachable")
+            ]
+            if down_specs:
+                suppress_repeat = False
+                if reachable_ssh:
+                    last_row = store._conn.execute(
+                        "SELECT MAX(created_at) FROM steward_actions "
+                        "WHERE item='_fleet' AND incident_kind='build_host_unreachable'"
+                    ).fetchone()
+                    last_unreach_ts = float(last_row[0]) if last_row and last_row[0] is not None else 0.0
+                    if last_unreach_ts > 0.0:
+                        def _already_down_continuously(host_id: str) -> bool:
+                            was_down = store._conn.execute(
+                                "SELECT 1 FROM host_samples WHERE host_id=? AND reachable=0 AND sampled_at<=? LIMIT 1",
+                                (host_id, last_unreach_ts),
+                            ).fetchone() is not None
+                            recovered_since = store._conn.execute(
+                                "SELECT 1 FROM host_samples WHERE host_id=? AND reachable=1 AND sampled_at>? LIMIT 1",
+                                (host_id, last_unreach_ts),
+                            ).fetchone() is not None
+                            return was_down and not recovered_since
+
+                        suppress_repeat = all(_already_down_continuously(s.host_id) for s in down_specs)
+                if not suppress_repeat:
+                    down_hosts = [f"{s.host_id} ({s.hosts_file or s.ssh_port})" for s in down_specs]
+                    incidents.append(
+                        StewardIncident(
+                            kind="build_host_unreachable",
+                            item="_fleet",
+                            run_id=None,
+                            summary=f"Configured SSH offload host(s) unreachable during active runs: {', '.join(down_hosts)}",
+                            severity_round=2,
+                        )
+                    )
+
+        # 5b. Multi-host starvation (e.g. >= 6 jobs in 2h all hitting one host while another reachable 32-core host got 0)
         if len(reachable_ssh) >= 2 and "build_host_starvation" not in recently_handled_fleet:
             off_dir = eff_offload or (Path.home() / ".cache" / "melody-cargo-offload")
             req_root = off_dir / "requests"

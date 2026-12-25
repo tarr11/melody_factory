@@ -560,6 +560,88 @@ class FactoryStewardAndDagTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_build_host_unreachable_skips_review_only_runs_and_repeat_secondary_outages(self) -> None:
+        from dataclasses import replace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            offload = root / "offload"
+            offload.mkdir(parents=True, exist_ok=True)
+            (offload / "hosts.json").write_text(
+                json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22022, "host_key_alias": "host-a"}}),
+                encoding="utf-8",
+            )
+            (offload / "hosts-pc2.json").write_text(
+                json.dumps({"pc": {"root": "/srv/db", "runner": "/bin/r", "port": 22023, "host_key_alias": "host-b"}}),
+                encoding="utf-8",
+            )
+            cfg = replace(
+                FactoryConfig(
+                    state_db_path=root / "factory.sqlite3",
+                    worktrees_root=root / "wts",
+                    score_gaps_dir=root / "gaps",
+                    runs_dir=root / "runs",
+                    repo_root=root,
+                    pools={"codex": PoolConfig("codex")},
+                ),
+                cargo_offload_dir=offload,
+            )
+            store = FactoryStore(cfg.state_db_path)
+            try:
+                t0 = 10000.0
+                def sample(ts: float, pc1_ok: bool, pc2_ok: bool) -> None:
+                    store.record_host_samples(
+                        [
+                            {"host_id": "ssh-22022", "label": "SSH (:22022)", "hostname": "box", "sampled_at": ts, "reachable": pc1_ok, "cpus": 32, "cpu_pct": 10.0, "load_1m": 2.0, "mem_total_gib": 120.0, "mem_used_gib": 20.0, "mem_pct": 16.0, "disk_total_gib": 500.0, "disk_free_gib": 250.0, "disk_pct": 50.0},
+                            {"host_id": "ssh-22023", "label": "SSH (:22023)", "hostname": "pc2", "sampled_at": ts, "reachable": pc2_ok, "cpus": 32, "cpu_pct": 0.0, "load_1m": 0.0, "mem_total_gib": 0.0, "mem_used_gib": 0.0, "mem_pct": 0.0, "disk_total_gib": 0.0, "disk_free_gib": 0.0, "disk_pct": 0.0},
+                        ],
+                        now=ts,
+                    )
+
+                store.upsert_item("work-1", "Work", requires_spec=False, now=t0)
+                store.record_run_start(
+                    run_id="run-1", item="work-1", worktree_slug="work-1", round_number=1,
+                    arm_key="single_module_rust:astra:high:codex", pid=11111, pgid=11111,
+                    stage="build", model="astra", effort="high", pool="codex", now=t0,
+                )
+                # Review-only run (head_sha already set) must NOT fire build_host_unreachable
+                store._conn.execute("UPDATE runs SET head_sha=? WHERE run_id='run-1'", ("a" * 40,))
+                sample(t0, pc1_ok=True, pc2_ok=False)
+                self.assertEqual([i.kind for i in detect_steward_incidents(cfg, store, now=t0 + 10)], [])
+
+                # Live executing worker + initial secondary-host drop MUST fire once
+                store._conn.execute("UPDATE runs SET head_sha=NULL WHERE run_id='run-1'")
+                self.assertEqual([i.kind for i in detect_steward_incidents(cfg, store, now=t0 + 20)], ["build_host_unreachable"])
+
+                # Record that initial Steward handled it at t0 + 30; 2h later same contiguous outage -> suppressed
+                store.record_steward_action(
+                    item="_fleet", run_id=None, incident_kind="build_host_unreachable",
+                    action="flag_factory_bug", diagnosis="pc2 offline", fix_scope="",
+                    steward_model="carbon", steward_pool="agy", steward_effort="high", now=t0 + 30,
+                )
+                sample(t0 + 7200, pc1_ok=True, pc2_ok=False)
+                self.assertEqual(
+                    [i.kind for i in detect_steward_incidents(cfg, store, now=t0 + 7210) if i.kind == "build_host_unreachable"],
+                    [],
+                )
+
+                # If primary ALSO drops (zero reachable SSH hosts), MUST fire immediately!
+                sample(t0 + 7300, pc1_ok=False, pc2_ok=False)
+                self.assertEqual(
+                    [i.kind for i in detect_steward_incidents(cfg, store, now=t0 + 7310) if i.kind == "build_host_unreachable"],
+                    ["build_host_unreachable"],
+                )
+
+                # If pc2 recovers then drops again later (new outage epoch), MUST fire again!
+                sample(t0 + 7400, pc1_ok=True, pc2_ok=True)
+                sample(t0 + 7500, pc1_ok=True, pc2_ok=False)
+                self.assertEqual(
+                    [i.kind for i in detect_steward_incidents(cfg, store, now=t0 + 7510) if i.kind == "build_host_unreachable"],
+                    ["build_host_unreachable"],
+                )
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

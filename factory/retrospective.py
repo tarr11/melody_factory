@@ -402,10 +402,10 @@ def validate_retrospective_payload(
         raise ValueError("disposition_note must state a concrete actionable next step")
 
     raw_actions = data.get("actions")
-    if not isinstance(raw_actions, list) or not (1 <= len(raw_actions) <= 8):
+    if not isinstance(raw_actions, list) or len(raw_actions) < 1:
         raise ValueError("actions must contain 1-8 concrete action items")
     actions: list[dict[str, str]] = []
-    for act in raw_actions:
+    for act in raw_actions[:8]:
         if not isinstance(act, dict):
             raise ValueError("each action must be an object")
         cat = str(act.get("category") or "").strip().lower()
@@ -425,11 +425,11 @@ def validate_retrospective_payload(
         g_key = _normalize_pattern_key(g.get("pattern_key"))
         g_role = str(g.get("target_role") or "").strip().lower()
         g_text = str(g.get("rule_text") or "").strip()
-        if g_role not in VALID_GUIDANCE_ROLES or len(g_text) < 12 or len(g_text) > 500:
+        if g_role not in VALID_GUIDANCE_ROLES or len(g_text) < 12:
             raise ValueError(f"invalid guidance_synthesis entry: {g!r}")
         if _FORBIDDEN_GUIDANCE_RE.search(g_text):
             raise ValueError(f"guidance rule cannot weaken gates/tests/security: {g_text!r}")
-        guidance.append({"pattern_key": g_key, "target_role": g_role, "rule_text": g_text})
+        guidance.append({"pattern_key": g_key, "target_role": g_role, "rule_text": g_text[:600].rstrip()})
 
     raw_slices = data.get("split_slices") or []
     if not isinstance(raw_slices, list) or len(raw_slices) > 5:

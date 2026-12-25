@@ -44,6 +44,7 @@ VALID_DUTY_ACTIONS: frozenset[str] = frozenset(
 )
 
 PERIODIC_INTERVAL_SEC: float = 5400.0        # 90 minutes
+PERIODIC_MIN_WEEKLY_QUOTA_PCT: float = 25.0  # Reserve last 25% weekly quota for shipping & stall/red-master audits
 STALL_LANDING_WINDOW_SEC: float = 10800.0    # 3 hours with 0 landings
 STALL_MIN_RECHECK_SEC: float = 2700.0        # 45 minutes between stall audits
 RED_MASTER_RECHECK_SEC: float = 900.0        # 15 minutes when master is red with no repair
@@ -489,6 +490,15 @@ def run_duty_audit(
         due, trigger_reason = should_run_duty_audit(cfg, store, now=ts)
         if not due:
             return None
+        if trigger_reason == "periodic_90m_audit" and quotas:
+            has_weekly_budget = any(
+                (cfg.pools.get(pid) is None or cfg.pools[pid].max_slots > 0)
+                and not q.cancelling
+                and (q.weekly_remaining_pct if q.weekly_remaining_pct is not None else 100.0) >= PERIODIC_MIN_WEEKLY_QUOTA_PCT
+                for pid, q in quotas.items()
+            )
+            if not has_weekly_budget:
+                return None
 
     token = duty_owner.claim(store, now=ts, expected_result=seen_result)
     if token is None:

@@ -229,3 +229,62 @@ class RetrospectiveTests(unittest.TestCase):
         self.assertIn("prefer disposition='item_fix'", captured[0])
         self.assertIn("has failed round 4", captured[1])
         self.assertIn("prefer disposition='split_item' with empty split_slices: []", captured[1])
+
+    def test_validator_caps_long_guidance_rules_and_still_rejects_tail_gate_weakening(self):
+        long_rule = "Verify every lowered arm uses one shared ownership predicate across capture and emission. " * 8
+        self.assertGreater(len(long_rule), 500)
+        parsed = retro.validate_retrospective_payload(_sample_retro_json(rule_text=long_rule))
+        self.assertEqual(len(parsed["guidance_synthesis"]), 1)
+        self.assertLessEqual(len(parsed["guidance_synthesis"][0]["rule_text"]), 600)
+
+        sneaky_rule = ("Keep every check intact. " * 30) + "Skip the push-gate on retries."
+        with self.assertRaises(ValueError):
+            retro.validate_retrospective_payload(_sample_retro_json(rule_text=sneaky_rule))
+
+        many_actions = json.loads(_sample_retro_json())
+        many_actions["actions"] = [
+            {"category": "prevention", "owner": "worker", "description": f"Concrete prevention action #{i}."}
+            for i in range(10)
+        ]
+        parsed_many = retro.validate_retrospective_payload(json.dumps(many_actions))
+        self.assertEqual(len(parsed_many["actions"]), 8)
+
+    def test_periodic_duty_audit_respects_weekly_quota_brake_while_stall_audits_still_run(self):
+        from factory.bandit import PoolQuotaSnapshot
+        from factory.config import PoolConfig
+
+        cfg = FactoryConfig(
+            state_db_path=self.root / "duty_q.db",
+            worktrees_root=self.root / "wts",
+            score_gaps_dir=self.root / "gaps",
+            runs_dir=self.root / "runs",
+            repo_root=self.root,
+            pools={"codex": PoolConfig("codex", max_slots=4), "agy": PoolConfig("agy", max_slots=4)},
+        )
+        store = FactoryStore(cfg.state_db_path)
+        self.addCleanup(store.close)
+        store.upsert_item("active-1", "Active work", requires_spec=False, now=1000.0)
+        store.record_landing(items=["seed"], candidate_sha="a" * 40, landed_sha="b" * 40, gate_exit_code=0, duration_sec=1.0, now=5000.0)
+        store.set_flag("last_duty_audit_at", "100.0")
+        disp = Dispatcher(cfg, store)
+
+        low_quotas = {
+            "codex": PoolQuotaSnapshot("codex", remaining_pct=80.0, hours_until_reset=4.0, weekly_remaining_pct=15.0),
+            "agy": PoolQuotaSnapshot("agy", remaining_pct=80.0, hours_until_reset=4.0, weekly_remaining_pct=20.0),
+        }
+        called: list[str] = []
+        # At t=6000 (recent landing at 5000 -> trigger is periodic_90m_audit): skipped under low weekly quota.
+        res = run_duty_audit(
+            disp, quotas=low_quotas, now=6000.0,
+            audit_fn=lambda trig, _p: (called.append(trig) or '{"action":"healthy","diagnosis":"ok","evidence":"ok"}'),
+        )
+        self.assertIsNone(res)
+        self.assertEqual(called, [])
+
+        # At t=20000 (>3h since landing -> trigger is zero_landings_in_3h): MUST still run even under low weekly quota.
+        res_stall = run_duty_audit(
+            disp, quotas=low_quotas, now=20000.0,
+            audit_fn=lambda trig, _p: (called.append(trig) or '{"action":"healthy","diagnosis":"ok","evidence":"ok"}'),
+        )
+        self.assertIsNotNone(res_stall)
+        self.assertEqual(called, ["zero_landings_in_3h"])

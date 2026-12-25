@@ -884,7 +884,15 @@ class Dispatcher:
         dispatched_ids: list[str] = []
         from .retrospective import needs_retrospective, run_retrospective_for_run
         from .split_review import factory_promotion_claim
-        for row in eligible:
+        ordered = (
+            sorted(
+                eligible,
+                key=lambda r: 1 if needs_retrospective(self.store, r.item, repo=self.config.repo_root) is not None else 0,
+            )
+            if self.config.reviewer_commands
+            else eligible
+        )
+        for row in ordered:
             if row.item in active_items or row.item.lower().replace(".", "-") in review_worktrees:
                 continue
             if self.config.reviewer_commands:
