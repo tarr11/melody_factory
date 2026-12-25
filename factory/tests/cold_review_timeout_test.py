@@ -15,14 +15,19 @@ from factory.bandit import ModelCardSpec, PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
 from factory.pool_slots import pool_counts, reserve_slot
-from factory.reviewer import sealed_review_spec_identity, select_cross_vendor_reviewer
+from factory.reviewer import (
+    REVIEW_PART_CHARS,
+    can_resume_timeout_exhausted_review,
+    sealed_review_spec_identity,
+    select_cross_vendor_reviewer,
+)
 from factory.spec import validate_acceptance_spec
 from factory.state import FactoryStore
 from factory.steward import detect_steward_incidents
 from factory.tests.chair_test import _init_repo, _spec_text
 from factory.tests.multipart_review_resume_test import _start_run
 from factory.tests.review_coverage_test import RECEIPT_RE, attest_patch
-from factory.worker import poll_and_advance_runs, run_claimed_review
+from factory.worker import poll_and_advance_runs, restore_timeout_exhausted_reviews, run_claimed_review
 
 
 class ColdReviewTimeoutTest(unittest.TestCase):
@@ -85,6 +90,18 @@ class ColdReviewTimeoutTest(unittest.TestCase):
             del reply["reviewed_patch"]
         if response == "part":
             reply["reviewed_part"] = RECEIPT_RE.search(prompt)[1]
+        if response == "part missing receipt":
+            pass
+        if response == "part no rationale":
+            reply["reviewed_part"] = RECEIPT_RE.search(prompt)[1]
+            del reply["split_recommendation"]
+        if response == "part reject":
+            reply.update(
+                verdict="reject",
+                rejection_reason="bug",
+                notes="Missed a caller",
+                reviewed_part=RECEIPT_RE.search(prompt)[1],
+            )
         if response == "reject":
             reply.update(verdict="reject", rejection_reason="bug", notes="Missed a caller")
         if response == "chair":
@@ -375,3 +392,156 @@ class ColdReviewTimeoutTest(unittest.TestCase):
         self.assertEqual([pool for pool, _ in self.calls], ["agy", "codex", "codex"])
         self.assertIn(self.diff, self.prompts[-1])
         self.assertIn("approved all 1 raw patch parts", self.store.landing_review(self.store.get_item("s1"))["notes"])
+
+    def grow_diff_above_part_limit(self):
+        repo = self.cfg.repo_root
+        git = ["git", "-C", str(repo)]
+        subprocess.run([*git, "reset", "--hard", self.base], check=True)
+        block = "".join(f"Section line {j}: architectural contract narrative detail.\n" for j in range(60))
+        for i in range(47):
+            (repo / "docs" / f"section-{i}.md").write_text(f"# Section {i}\n{block}")
+        subprocess.run([*git, "add", "docs"], check=True)
+        subprocess.run([*git, "commit", "-qm", "Expand the architectural sections"], check=True)
+        self.head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        self.diff = subprocess.check_output([*git, "diff", "--no-renames", self.base, self.head], text=True)
+        self.assertGreater(len(self.diff), REVIEW_PART_CHARS * 2)
+
+    def test_large_diff_single_pool_whole_patch_timeout_falls_back_to_multipart_review(self):
+        self.grow_diff_above_part_limit()
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+        # Whole-patch times out on sole active pool agy:carbon; fallback reviews 3 parts (including Part 1 reask
+        # that still enforces split_recommendation on large_review).
+        self.responses = ["timeout", "part no rationale"]
+        first = self.poll(100)[0]
+        self.assertEqual(first["state"], "reviewing")
+        self.assertFalse(self.store.list_reviews(item="s1"))
+
+        # Next pass skips whole-patch (carbon is already in timed_out_models) and runs Parts 1..3 directly.
+        self.calls.clear()
+        self.prompts.clear()
+        self.responses = ["part missing receipt", "part", "part", "part"]
+        outcome = self.poll(101)[0]
+        self.assertEqual((outcome["state"], outcome["review_verdict"]), ("ready_to_land", "approve"))
+        self.assertEqual([pool for pool, _ in self.calls], ["agy", "agy", "agy", "agy"])
+        self.assertIn("split_recommendation", self.prompts[0])
+        self.assertIn("split_recommendation", self.prompts[1])
+        self.assertNotIn("split_recommendation", self.prompts[2])
+        review = self.store.landing_review(self.store.get_item("s1"))
+        self.assertEqual((review["reviewer_pool"], review["reviewer_model"]), ("agy", "carbon"))
+        self.assertIn("Split recommendation: One contract.", review["notes"])
+        self.assertIn("approved all 3 raw patch parts", review["notes"])
+        spans = [
+            s for s in self.store._conn.execute(
+                "SELECT phase, detail FROM phase_spans WHERE run_id='run' AND phase='adversarial_review' ORDER BY id"
+            ).fetchall()
+        ]
+        self.assertEqual(spans[-1]["detail"], "agy:carbon:approve:none")
+
+    def test_large_diff_multipart_fallback_handles_chair_rejection_and_bounds_part_timeouts(self):
+        self.grow_diff_above_part_limit()
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+        # Whole-patch timeout -> Part 1 timeout still raises ColdReviewExhausted and bounds retries to 3 passes.
+        self.responses = ["timeout", "timeout"]
+        self.assertEqual(self.poll(100)[0]["retry_at"], 160)
+        self.responses = ["timeout"]
+        self.assertEqual(self.poll(160)[0]["retry_at"], 280)
+        # On Pass 3, parts complete with a rejection and Chair upholds it on the single active pool.
+        self.responses = ["part", "part reject", "part", "chair"]
+        outcome = self.poll(280)[0]
+        self.assertEqual((outcome["review_verdict"], outcome["rejection_reason"]), ("reject", "bug"))
+        ruling, = self.store.list_chair_rulings(run_id="run")
+        self.assertEqual((ruling["chair_pool"], ruling["final_verdict"]), ("agy", "reject"))
+
+    def test_tick_reopens_timeout_exhausted_large_diff_and_resolves_plumbing_event(self):
+        self.grow_diff_above_part_limit()
+        # Exhaust 3 passes while all reviewer pools have 0% quota, parking in paused_diagnosis.
+        self.quotas = {p: PoolQuotaSnapshot(p, 0, 4) for p in ("agy", "codex")}
+        with patch("factory.worker._launch_review", return_value=False):
+            self.poll(90, background_reviews=True)
+        handoff = dict(self.store.review_handoff("run"))
+        for now, expected_state in ((100, "reviewing"), (160, "reviewing"), (280, "paused_diagnosis")):
+            self.store.record_role_arm_outcome(
+                run_id="run", item="s1", melody_class="diff_review",
+                pool="agy", model="carbon", effort="high", succeeded=False, duration_sec=900,
+                detail="error:TimeoutExpired", now=now,
+            )
+            res = self.poll(now)[0]
+            self.assertEqual(res["state"], expected_state)
+        self.assertEqual(self.store.get_item("s1").status, "paused_diagnosis")
+        self.assertFalse(
+            can_resume_timeout_exhausted_review(
+                self.cfg, self.store, None,
+                run=self.store.get_run("run"), row=self.store.get_item("s1"), handoff=handoff,
+                worktree_path=self.cfg.repo_root, quotas=self.quotas, now=300,
+            )
+        )
+        # Restore only agy:carbon (the timed-out whole-patch model); large diff is now eligible via multipart fallback.
+        self.quotas["agy"] = PoolQuotaSnapshot("agy", 55, 4)
+        self.assertTrue(
+            can_resume_timeout_exhausted_review(
+                self.cfg, self.store, None,
+                run=self.store.get_run("run"), row=self.store.get_item("s1"), handoff=handoff,
+                worktree_path=self.cfg.repo_root, quotas=self.quotas, now=310,
+            )
+        )
+        # Standalone poll_and_advance_runs remains unchanged and does not reopen paused_diagnosis items.
+        self.assertFalse(self.poll(315))
+        self.assertEqual(self.store.get_item("s1").status, "paused_diagnosis")
+
+        # Dispatcher.tick atomically reopens the run, executes multipart review, and resolves the timeout inbox event.
+        self.responses = ["part", "part", "part"]
+        summary = Dispatcher(self.cfg, self.store).tick(quotas=self.quotas, host_overloaded=False, now=320)
+        self.assertEqual(summary.reaped[0]["state"], "ready_to_land")
+        item = self.store.get_item("s1")
+        self.assertEqual((item.status, item.round_count, item.consecutive_failures, item.park_reason),
+                         ("ready_to_land", 4, 0, None))
+        reopen_spans = self.store._conn.execute(
+            "SELECT detail FROM phase_spans WHERE run_id='run' AND phase='adversarial_review_reopened'"
+        ).fetchall()
+        self.assertEqual([r["detail"] for r in reopen_spans], ["capacity_restored"])
+        timeout_events = [
+            e for e in self.store.list_inbox_events()
+            if e["summary"].startswith("Cold review incomplete after reviewer timeout")
+        ]
+        self.assertEqual(len(timeout_events), 1)
+        self.assertEqual(timeout_events[0]["resolved"], 1)
+
+    def test_small_diff_reopens_only_when_untried_reviewer_returns_and_caps_at_two_reopens(self):
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+        self.responses = ["timeout"]
+        self.assertEqual(self.poll(100)[0]["retry_at"], 160)
+        self.assertEqual(self.poll(160)[0]["retry_at"], 280)
+        self.assertEqual(self.poll(280)[0]["state"], "paused_diagnosis")
+
+        # Small diff (<= REVIEW_PART_CHARS) stays paused while only the timed-out model has capacity.
+        disp = Dispatcher(self.cfg, self.store)
+        self.assertEqual(restore_timeout_exhausted_reviews(disp, quotas=self.quotas, now=300), [])
+        self.assertEqual(self.store.get_item("s1").status, "paused_diagnosis")
+
+        # Refilling untried codex capacity reopens once; if codex also times out and exhausts 3 passes,
+        # _timeout_retries counts only post-reopen spans and re-parks cleanly.
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 50, 4)
+        self.responses = ["timeout"]
+        first_reopen = disp.tick(quotas=self.quotas, host_overloaded=False, now=400)
+        self.assertEqual((first_reopen.reaped[0]["state"], first_reopen.reaped[0]["retry_at"]), ("reviewing", 460))
+        self.assertEqual(self.poll(460)[0]["retry_at"], 580)
+        self.assertEqual(self.poll(580)[0]["state"], "paused_diagnosis")
+
+        # Refilling claude allows the 2nd reopen; a 3rd reopen is refused once 2 reopen spans exist.
+        self.quotas["claude"] = PoolQuotaSnapshot("claude", 60, 4)
+        self.responses = ["timeout"]
+        second_reopen = disp.tick(quotas=self.quotas, host_overloaded=False, now=700)
+        self.assertEqual((second_reopen.reaped[0]["state"], second_reopen.reaped[0]["retry_at"]), ("reviewing", 760))
+        self.assertEqual(self.poll(760)[0]["retry_at"], 880)
+        self.assertEqual(self.poll(880)[0]["state"], "paused_diagnosis")
+
+        self.quotas["pi"] = PoolQuotaSnapshot("pi", 80, 4)
+        self.assertEqual(restore_timeout_exhausted_reviews(disp, quotas=self.quotas, now=1000), [])
+        self.assertEqual(self.store.get_item("s1").status, "paused_diagnosis")
+        reopen_count = self.store._conn.execute(
+            "SELECT COUNT(*) FROM phase_spans WHERE run_id='run' AND phase='adversarial_review_reopened'"
+        ).fetchone()[0]
+        self.assertEqual(reopen_count, 2)

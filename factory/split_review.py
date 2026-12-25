@@ -237,6 +237,10 @@ def schedule_split_review(dispatcher: Dispatcher, *, config_path: Path | None, n
                             drain_legacy_cargo(store, _FACTORY_ROOT, holder=holder, target=target,
                                                runs=dispatcher.config.effective_runs_dir)
                 return False
+            if store.get_flag("last_duty_audit_at") == "0":
+                last_duty_audit = json.loads(store.get_flag("last_duty_audit_json") or "{}")
+                if isinstance(last_duty_audit, dict) and last_duty_audit.get("action") == "factory_self_repair_deferred":
+                    return False
             ready = None
             for target in incidents:
                 candidate = next(_pending(dispatcher, now, parent_id=target.parent), None)
@@ -1403,7 +1407,14 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
             else:
                 _verify_checkout(base_checkout, base)
                 _verify_checkout(checkout, head)
-                part_paths = [str(run_dir / f"part-{number}.md") for number in range(1, len(parts) + 1)]
+                part_paths = []
+                for number, (offset, location, body) in enumerate(chunks, 1):
+                    patch_path = run_dir / f"part-{number}.patch"
+                    patch_path.write_text(
+                        f"# Raw patch part {number}/{len(chunks)}, offset {offset}. Preceding file and hunk: {location}\n{body}\n",
+                        encoding="utf-8",
+                    )
+                    part_paths.append(str(patch_path))
                 result = ask("full-spec", (
                     "Verify every parent acceptance criterion and non-goal against the slices in combination "
                     "at the landed SHA. Check interactions across parts, and cite the relevant code and tests "

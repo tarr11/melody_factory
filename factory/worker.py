@@ -39,14 +39,14 @@ from .chair import (
     chair_spec_identity, format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger,
 )
 from .reviewer import (
-    ColdReviewExhausted, ReviewOutcome, _cli_auth_failure, review_completed_run, review_diff_sha256,
-    review_waits_for_capacity, sealed_review_spec_identity,
+    ColdReviewExhausted, ReviewOutcome, _cli_auth_failure, can_resume_timeout_exhausted_review,
+    review_completed_run, review_diff_sha256, review_waits_for_capacity, sealed_review_spec_identity,
 )
 from .review_range import predecessor_refusal, verified_review_base
 from .score_gaps import COMPLETION_NOTE, COMPLETION_STAGE, gap_completion_evidence, paused_gap_completion
 from .spec import DESIGN_MAX_BYTES, DESIGN_MAX_NON_EMPTY_LINES, summarize_diff_footprint
 from .usage import CODEX_LOG_HEADER_CHARS, UsageMetrics, unwrap_cli_output_and_usage
-from .state import FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
+from .state import REVIEW_RECEIPT_MISSING, FactoryStore, WorkItemRow, dispatch_lock, is_proc_zombie
 
 if TYPE_CHECKING:
     from .proxy import ProxyDecision
@@ -58,6 +58,9 @@ LANDING_DISK_GUARD = re.compile(r"^DISK GUARD: only \d+GB free \(floor ([1-9]\d*
 MAX_RECEIPT_REVIEW_ATTEMPTS = 2
 _TIMEOUT_BACKOFF_SECONDS = (60, 120)
 _TIMEOUT_EXHAUSTED = "review_timeout_exhausted"
+_TIMEOUT_EXHAUSTED_SUMMARY_PREFIX = "Cold review incomplete after reviewer timeout"
+_TIMEOUT_EXHAUSTED_PARK_PREFIX = f"[Factory Plumbing] {_TIMEOUT_EXHAUSTED_SUMMARY_PREFIX}"
+MAX_TIMEOUT_REVIEW_REOPENS = 2
 MAX_CONCURRENT_REVIEWS = 4
 
 _JOB_ID_RE = re.compile(
@@ -801,8 +804,12 @@ def _timeout_retries(store: FactoryStore, claim: ReviewClaim) -> tuple[int, floa
         return 0, 0
     count, last = store._conn.execute(
         """SELECT COUNT(*), MAX(ended_at) FROM phase_spans
-           WHERE run_id=? AND item=? AND phase='adversarial_review' AND detail=?""",
-        (claim.run_id, claim.item, f"reviewer_error:{_TIMEOUT_EXHAUSTED}"),
+           WHERE run_id=? AND item=? AND phase='adversarial_review' AND detail=?
+             AND id > COALESCE((
+                 SELECT MAX(id) FROM phase_spans
+                 WHERE run_id=? AND item=? AND phase='adversarial_review_reopened'
+             ), 0)""",
+        (claim.run_id, claim.item, f"reviewer_error:{_TIMEOUT_EXHAUSTED}", claim.run_id, claim.item),
     ).fetchone()
     if 0 < count <= len(_TIMEOUT_BACKOFF_SECONDS):
         return count, last + _TIMEOUT_BACKOFF_SECONDS[count - 1]
@@ -966,6 +973,210 @@ def _pause_unverified_range(store, run, head_sha, error, *, now):
                                     park_reason=row.park_reason or f"[Factory Plumbing] {note}",
                                     diagnosis_note=note, now=now)
         return store.get_item(item).status
+
+
+def _resolve_timeout_exhausted_events(
+    store: FactoryStore,
+    item_id: str,
+    review_id: int | None,
+    verdict: str,
+    *,
+    now: float | None = None,
+) -> None:
+    ts = time.time() if now is None else now
+    resolution = (
+        f"Independent review #{review_id} recorded ({verdict})"
+        if review_id is not None
+        else f"Independent review verdict recorded ({verdict})"
+    )
+    store._conn.execute(
+        """UPDATE inbox_events
+           SET resolved=1, resolution=?, resolved_at=?
+           WHERE item=? AND category='factory_plumbing' AND resolved=0 AND instr(summary, ?) = 1""",
+        (resolution, ts, item_id, _TIMEOUT_EXHAUSTED_SUMMARY_PREFIX),
+    )
+
+
+def restore_timeout_exhausted_reviews(
+    dispatcher: Any,
+    *,
+    quotas: dict[str, PoolQuotaSnapshot] | None = None,
+    reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
+    now: float | None = None,
+) -> list[str]:
+    """Atomically reopen pinned timeout-exhausted candidates once whole-patch or multipart review is runnable."""
+    from .reviewed_handoffs import admission_allowed
+
+    cfg, store = dispatcher.config, dispatcher.store
+    if dispatcher.is_global_hold() or dispatcher.is_sleep_active() or not (
+        reviewer_fn is not None or cfg.reviewer_commands
+    ):
+        return []
+    ts = time.time() if now is None else now
+    candidates = [
+        str(r["item"])
+        for r in store._conn.execute(
+            """SELECT item FROM work_items
+               WHERE status='paused_diagnosis' AND instr(COALESCE(park_reason, ''), ?) = 1
+               ORDER BY tier ASC, updated_at ASC, item ASC""",
+            (_TIMEOUT_EXHAUSTED_PARK_PREFIX,),
+        ).fetchall()
+    ]
+    reopened: list[str] = []
+    for item_id in candidates:
+        with store.review_application():
+            row = store.get_item(item_id)
+            if (
+                row is None
+                or row.status != "paused_diagnosis"
+                or not (row.park_reason or "").startswith(_TIMEOUT_EXHAUSTED_PARK_PREFIX)
+                or store.recovery_stop(row.item)
+                or not admission_allowed(store, row.item, landing=False)
+            ):
+                continue
+            run_row = store._conn.execute(
+                "SELECT * FROM runs WHERE item=? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                (row.item,),
+            ).fetchone()
+            if run_row is None:
+                continue
+            run = dict(run_row)
+            run_id = str(run["run_id"])
+            slug = str(run["worktree_slug"])
+            if (
+                (run["status"], run["failure_class"], run["exit_code"])
+                != ("reviewer_error", _TIMEOUT_EXHAUSTED, -2)
+                or (int(run["round_number"]), str(run["stage"])) != (row.round_count, row.pipeline_stage)
+            ):
+                continue
+            prior_reopens = store._conn.execute(
+                """SELECT COUNT(*) FROM phase_spans
+                   WHERE run_id=? AND item=? AND phase='adversarial_review_reopened'""",
+                (run_id, row.item),
+            ).fetchone()[0]
+            if prior_reopens >= MAX_TIMEOUT_REVIEW_REOPENS:
+                continue
+            review_stage = "design_review" if str(run["stage"]) == "design" else "diff_review"
+            handoff_row = store.review_handoff(run_id)
+            if handoff_row is None:
+                continue
+            handoff = dict(handoff_row)
+            seal = sealed_review_spec_identity(row)
+            if (
+                handoff["spec_identity"] != seal
+                or not handoff["base_sha"]
+                or not handoff["head_sha"]
+                or (run.get("base_sha"), run.get("head_sha")) != (handoff["base_sha"], handoff["head_sha"])
+            ):
+                continue
+            if (
+                store._conn.execute(
+                    "SELECT 1 FROM runs WHERE (item=? OR worktree_slug=?) AND status='running'",
+                    (row.item, slug),
+                ).fetchone()
+                or store._conn.execute(
+                    "SELECT 1 FROM worktree_locks WHERE item=? OR worktree_slug=?",
+                    (row.item, slug),
+                ).fetchone()
+                or _review_in_flight(cfg.effective_runs_dir / run_id)
+                or _active_chair_hold(store, row, review_stage) is not None
+                or store._conn.execute(
+                    """SELECT 1 FROM reviews
+                       WHERE run_id=? AND item=? AND stage NOT GLOB '*_coverage' AND instr(notes, ?) != 1""",
+                    (run_id, row.item, f"[{REVIEW_RECEIPT_MISSING}]"),
+                ).fetchone()
+                or predecessor_refusal(store, cfg.repo_root, run_id)
+                or _unchanged_rejection(store, run, row, review_stage, handoff["diff_sha256"]) is not None
+            ):
+                continue
+            exit_file = cfg.effective_runs_dir / run_id / "exit.json"
+            if not exit_file.is_file() or _is_run_still_alive(dispatcher, run, exit_file=exit_file):
+                continue
+            try:
+                exit_data = json.loads(exit_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            raw_exit = exit_data.get("exit_code") if isinstance(exit_data, dict) else None
+            if isinstance(raw_exit, bool) or raw_exit != 0:
+                continue
+            wt_path = cfg.worktrees_root / slug
+            if not (wt_path / ".git").exists():
+                continue
+            head_proc = subprocess.run(
+                ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                capture_output=True, text=True, check=False,
+            )
+            branch_proc = subprocess.run(
+                ["git", "-C", str(wt_path), "symbolic-ref", "-q", "HEAD"],
+                capture_output=True, text=True, check=False,
+            )
+            observed_branch = (
+                branch_proc.stdout.strip() if branch_proc.returncode == 0 else f"refs/heads/factory/{slug}"
+            )
+            status_proc = subprocess.run(
+                ["git", "-C", str(wt_path), "status", "--porcelain"],
+                capture_output=True, text=True, check=False,
+            )
+            if (
+                head_proc.returncode != 0
+                or head_proc.stdout.strip() != handoff["head_sha"]
+                or observed_branch != handoff["branch_ref"]
+                or status_proc.returncode != 0
+                or bool(status_proc.stdout.strip())
+                or review_diff_sha256(wt_path, handoff["base_sha"], handoff["head_sha"]) != handoff["diff_sha256"]
+                or find_fresh_score_gap_receipt(
+                    config=cfg,
+                    item_id=row.item,
+                    started_at=float(run["started_at"]),
+                    worktree_path=wt_path,
+                    head_sha=handoff["head_sha"],
+                )
+                is not None
+            ):
+                continue
+            if review_waits_for_capacity(cfg, store, wt_path, review_stage):
+                continue
+            if not can_resume_timeout_exhausted_review(
+                cfg,
+                store,
+                dispatcher.router,
+                run=run,
+                row=row,
+                handoff=handoff,
+                worktree_path=wt_path,
+                quotas=quotas,
+                reviewer_fn=reviewer_fn,
+                now=ts,
+            ):
+                continue
+            if not store.acquire_worktree_lock(
+                slug,
+                item=row.item,
+                run_id=run_id,
+                pid=int(run["pid"]),
+                pgid=int(run["pgid"]),
+                proc_start_ticks=run.get("proc_start_ticks"),
+                now=ts,
+            ):
+                continue
+            store.record_phase_span(
+                run_id=run_id,
+                item=row.item,
+                phase="adversarial_review_reopened",
+                started_at=ts,
+                ended_at=ts,
+                detail="capacity_restored",
+            )
+            store._conn.execute(
+                """UPDATE runs
+                   SET status='running', current_phase='adversarial_review', failure_class=NULL,
+                       exit_code=NULL, ended_at=NULL, last_heartbeat_at=?
+                   WHERE run_id=?""",
+                (ts, run_id),
+            )
+            store.update_item_state(row.item, status="reviewing", park_reason=None, now=ts)
+            reopened.append(row.item)
+    return reopened
 
 
 def poll_and_advance_runs(
@@ -1421,6 +1632,8 @@ def _apply_review_result(dispatcher, claim: ReviewClaim, result: ReviewResult, *
             state = _pause_unchanged_rejected_patch(store, run, row, claim.review_stage, rev_opt.diff_sha256, now=now)
             return {"run_id": run_id, "item": item_id, "state": state}
         review_id = store.record_review(**final_review) if final_review else None
+        if rev_opt is not None and not rev_opt.plumbing_failure:
+            _resolve_timeout_exhausted_events(store, item_id, review_id, rev_opt.verdict, now=now)
         if approval and rev_opt.completion:
             return _complete_satisfied_parent(dispatcher, run, rev_opt, review_id, now=now)
         w_usage = UsageMetrics(

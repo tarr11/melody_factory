@@ -72,6 +72,7 @@ from .worker import (
     prune_disallowed_paths_in_worktree,
     recover_paused_completions,
     resolve_base_sha,
+    restore_timeout_exhausted_reviews,
     write_worker_brief,
 )
 
@@ -1255,6 +1256,12 @@ class Dispatcher:
             )
 
         # Pass 2: Reap exited runs and hand off cold reviews in CLI ticks.
+        restore_timeout_exhausted_reviews(
+            self,
+            quotas=effective_quotas,
+            reviewer_fn=reviewer_fn,
+            now=now,
+        )
         reaped = poll_and_advance_runs(
             self,
             quotas=effective_quotas,

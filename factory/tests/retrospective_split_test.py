@@ -2772,7 +2772,10 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 self.assertIn(str(base_checkout), prompt)
                 self.assertEqual((base_checkout / "compiler.rs").read_text(), "fn before() {}\n")
                 self.assertFalse((base_checkout / "slice-0-00.rs").exists())
-                self.assertIn(str(run_dir / "part-1.md"), prompt)
+                self.assertIn(str(run_dir / "part-1.patch"), prompt)
+                self.assertNotIn(str(run_dir / "part-1.md"), prompt)
+                self.assertTrue((run_dir / "part-1.md").is_file())
+                self.assertTrue((run_dir / "part-1.patch").is_file())
                 cargo = next(line for line in prompt.splitlines() if line.startswith("Completed Cargo runner results"))
                 self.assertEqual(json.loads(cargo.split(": ", 1)[1]), [
                     {"job": "matched", "head": head, "args": args, "exit_code": 0,
@@ -5895,3 +5898,77 @@ class RetrospectiveSplitTests(unittest.TestCase):
         review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
         self.assertEqual(review["reviewer"], "codex:astra:high")
         self.assertEqual(review["verdict"], "approve")
+
+    def test_full_spec_reads_headerless_patch_files_while_keeping_part_prompts_and_receipts(self):
+        _, last, head = self.landed_review_fixture()
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        _, expected_chunks = _patch_parts(self.repo, self.master, head)
+        self.assertGreaterEqual(len(expected_chunks), 3)
+        full_spec_checked = False
+
+        def reviewer(**kwargs):
+            nonlocal full_spec_checked
+            prompt = kwargs["prompt_path"].read_text()
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            if kwargs["suffix"] == "_full-spec":
+                full_spec_checked = True
+                run_dir = kwargs["prompt_path"].parent
+                listed_paths = json.loads(
+                    re.search(r"Read the complete base-to-landed comparison in these patch files: (.*)", prompt)[1]
+                )
+                self.assertEqual(
+                    listed_paths,
+                    [str(run_dir / f"part-{n}.patch") for n in range(1, len(expected_chunks) + 1)],
+                )
+                for n, (offset, location, body) in enumerate(expected_chunks, 1):
+                    patch_file = run_dir / f"part-{n}.patch"
+                    md_file = run_dir / f"part-{n}.md"
+                    self.assertTrue(patch_file.is_file())
+                    self.assertTrue(md_file.is_file())
+                    patch_text = patch_file.read_text()
+                    md_text = md_file.read_text()
+                    self.assertEqual(
+                        patch_text,
+                        f"# Raw patch part {n}/{len(expected_chunks)}, offset {offset}. "
+                        f"Preceding file and hunk: {location}\n{body}\n",
+                    )
+                    self.assertNotIn("Untouched parent acceptance spec:", patch_text)
+                    self.assertIn("Untouched parent acceptance spec:", md_text)
+            return "agy", "reviewer", "high", json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none",
+                "notes": "Verified full split across headerless patch files.",
+            })
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        self.assertTrue(full_spec_checked)
+        review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(len(review["parts"]), len(expected_chunks))
+        validate_split_approval(
+            self.store, self.cfg, PARENT, self.spec.spec_sha256,
+            landed_chain(self.store, self.repo, PARENT), review, already_recorded=True,
+        )
+
+    def test_schedule_split_review_yields_while_deferred_self_repair_wakeup_is_pending(self):
+        cfg = replace(self.cfg, reviewer_commands={"codex": ("unused",), "agy": ("unused",)})
+        dispatcher = Dispatcher(cfg, self.store)
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.store.set_flag("last_duty_audit_at", "0")
+        self.store.set_flag("last_duty_audit_json", json.dumps({
+            "at": 100.0,
+            "action": SELF_REPAIR_DEFERRED,
+            "trigger": "retro_escalation",
+        }))
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertFalse(schedule_split_review(dispatcher, config_path=None, now=200.0))
+            launch.assert_not_called()
+
+        # Once the waking Duty audit records a non-deferred outcome, split review scheduling resumes.
+        self.store.set_flag("last_duty_audit_json", json.dumps({
+            "at": 210.0,
+            "action": "factory_self_repair",
+            "self_repair": {"status": "landed"},
+        }))
+        with patch("factory.split_review.launch_claimed_role", return_value=True) as launch:
+            self.assertTrue(schedule_split_review(dispatcher, config_path=None, now=220.0))
+            launch.assert_called_once()
