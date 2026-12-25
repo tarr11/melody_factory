@@ -455,6 +455,10 @@ def scan_diff_for_production_stubs(
 
 _MD_FENCE_RE = re.compile(r"^\s*(?:```|~~~)")
 _MD_HEADING_RE = re.compile(r"^#{1,6}\s+(.+?)\s*#*\s*$")
+_MD_HR_RE = re.compile(r"^\s*(?:-\s*-\s*-[-\s]*|\*\s*\*\s*\*[\*\s]*|_\s*_\s*_[_\s]*)$")
+_MD_LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+\S")
+_MD_LIST_CONT_RE = re.compile(r"^(?: {2,}|\t+)\S")
+_MD_TABLE_ROW_RE = re.compile(r"^\s*\|")
 _MD_LINK_RE = re.compile(r'(?<!!)\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)')
 _LINE_ANCHOR_RE = re.compile(r"^L(\d+)(?:-L?(\d+))?$")
 _PROSE_REPO_PATH_RE = re.compile(
@@ -465,7 +469,318 @@ _NEW_OR_RETIRED_LINE_RE = re.compile(
     r"declare|declares|implement|implements|retire|retired|remove|removing|removed|drop|dropped|formerly|replaces|superseded)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_NEW_BEFORE_PATH_RE = re.compile(
+    r"\b(?:new|proposed|planned|create|creating)\s+(?:(?:file|module|doc|test|script|path)\s+)?[`*\"']*$",
+    re.IGNORECASE,
+)
+_SAFE_GIT_COMMIT_REV_RE = re.compile(r"^[0-9a-fA-F]{7,40}(?:\^[0-9]*|~[0-9]+)*$")
+_ENGLISH_HEX_WORDS: frozenset[str] = frozenset({"acceded", "defaced", "effaced", "facaded"})
+_COMMIT_MODIFIER_WORDS = r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\s+){0,6}"
+_PARENT_COMMIT_RE = re.compile(
+    r"\b(?:"
+    r"(?:parent|predecessor)\s+(?:(?:commit|revision)\s+)?of\s+(?:" + _COMMIT_MODIFIER_WORDS + r"(?:commit|revision):?\s+)?"
+    r"|(?:before|prior\s+to|preceding)\s+" + _COMMIT_MODIFIER_WORDS + r"(?:commit|revision):?\s+"
+    r")([0-9a-fA-F]{7,40})((?:\^[0-9]*|~[0-9]+)*)(?![0-9a-fA-F])"
+    r"|\b(?:commit|revision):?\s+([0-9a-fA-F]{7,40})'s\s+parent\b",
+    re.IGNORECASE,
+)
+_GIT_SHOW_REV_RE = re.compile(
+    r"\bgit\s+(?:-C\s+\S+\s+)?show\s+(?:-[A-Za-z0-9-]+(?:=\S+)?\s+)*['\"]?"
+    r"([0-9a-fA-F]{7,40}(?:\^[0-9]*|~[0-9]+)*):\S+"
+)
+_GIT_SHOW_CMD_LINE_RE = re.compile(r"^\s*(?:[$>]\s+)?git\s+(?:-C\s+\S+\s+)?show\b")
+_COMMIT_PARENT_REV_RE = re.compile(
+    r"\b(?:commit|revision):?\s+([0-9a-fA-F]{7,40})((?:\^[0-9]*|~[0-9]+)+)(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_BARE_PARENT_REV_RE = re.compile(
+    r"(?<![A-Za-z0-9_./:-])([0-9a-fA-F]{7,40})((?:\^+(?!\d)|~[0-9]+)+)(?![A-Za-z0-9_])"
+)
+_DIRECT_COMMIT_RE = re.compile(
+    r"\b(?:commit|revision):?\s+([0-9a-fA-F]{7,40})(?![0-9a-fA-F^~])",
+    re.IGNORECASE,
+)
+_PINNED_COMMIT_PHRASE_RE = re.compile(
+    r"\b(?:as\s+of|at|pinned\s+to|existed\s+(?:in|at))\s+(?:the\s+)?"
+    r"(?:(?:historical|prior|earlier|previous|cleanup|parent|pre-cleanup)\s+){0,2}"
+    r"(?:commit|revision):?\s+([0-9a-fA-F]{7,40})(?![0-9a-fA-F^~])",
+    re.IGNORECASE,
+)
+_HISTORICAL_SCOPE_CUE_RE = re.compile(
+    r"\b(?:"
+    r"histor(?:y|ical)|archiv(?:e|ed)|archaeolog(?:y|ical)|archeolog(?:y|ical)"
+    r"|delet(?:ed|ing)|remov(?:ed|ing|al)|retir(?:ed|ing|ement)|drop(?:ped|ping)"
+    r"|supersed(?:ed|ing)|obsolete|legacy|former(?:ly)?|prior|previous(?:ly)?|earlier|old|pre-cleanup"
+    r"|snapshot|existed"
+    r"|no\s+longer\s+(?:exist|exists|present|in\b)"
+    r"|(?:absent|missing|gone)\s+from\s+(?:the\s+)?(?:current|working|head\b|tree\b|repo\b)"
+    r"|not\s+in\s+(?:the\s+)?(?:current|working|head\b|tree\b)"
+    r")\b",
+    re.IGNORECASE,
+)
 _EMPTY_FINDING_STRINGS: frozenset[str] = frozenset({"", "none", "n/a", "nil", "null", "[]"})
+
+
+def _normalize_md_inline(text: str) -> str:
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    return re.sub(r"[`*]+", "", cleaned)
+
+
+def _split_commit_rev(rev: str) -> tuple[str, str]:
+    m = re.match(r"^([0-9a-fA-F]{7,40})((?:\^[0-9]*|~[0-9]+)*)$", rev)
+    return (m.group(1), m.group(2)) if m else (rev, "")
+
+
+def _is_valid_sha_token(sha: str) -> bool:
+    return 7 <= len(sha) <= 40 and sha.lower() not in _ENGLISH_HEX_WORDS
+
+
+def _merge_historical_revs(primary: str | None, secondary: str) -> str:
+    """Combine a prose lead-in revision with an illustrative `git show <rev>:<path>` revision."""
+    if primary is None:
+        return secondary
+    b1, s1 = _split_commit_rev(primary)
+    b2, s2 = _split_commit_rev(secondary)
+    if b1.lower().startswith(b2.lower()) or b2.lower().startswith(b1.lower()):
+        base = b1 if len(b1) >= len(b2) else b2
+        return f"{base}{s2 or s1}"
+    return secondary
+
+
+def _extract_historical_rev(text: str, *, allow_heading_cue: bool = False) -> str | None:
+    """Extract a git revision (`<sha>` or `<sha>^`/`<sha>~N`) from an explicit historical commit attribution."""
+    norm = _normalize_md_inline(text)
+    parent_rev: str | None = None
+    pm = _PARENT_COMMIT_RE.search(norm)
+    if pm:
+        sha = pm.group(1) or pm.group(3) or ""
+        suffix = pm.group(2) or ""
+        if _is_valid_sha_token(sha):
+            parent_rev = f"{sha}{suffix or '^'}"
+
+    sm = _GIT_SHOW_REV_RE.search(norm)
+    if sm:
+        show_rev = sm.group(1)
+        show_base, _ = _split_commit_rev(show_rev)
+        if _is_valid_sha_token(show_base):
+            return _merge_historical_revs(parent_rev, show_rev)
+
+    if parent_rev is not None:
+        return parent_rev
+
+    for pat in (_COMMIT_PARENT_REV_RE, _BARE_PARENT_REV_RE):
+        em = pat.search(norm)
+        if em and _is_valid_sha_token(em.group(1)):
+            return f"{em.group(1)}{em.group(2)}"
+
+    pin_m = _PINNED_COMMIT_PHRASE_RE.search(norm)
+    if pin_m and _is_valid_sha_token(pin_m.group(1)):
+        return pin_m.group(1)
+
+    dm = _DIRECT_COMMIT_RE.search(norm)
+    if dm and _is_valid_sha_token(dm.group(1)):
+        if allow_heading_cue or _HISTORICAL_SCOPE_CUE_RE.search(norm):
+            return dm.group(1)
+    return None
+
+
+def _extract_git_show_fence_rev(fence_lines: list[str]) -> str | None:
+    """Return `<rev>` when a fenced block is an illustrative `git show <rev>:<path>` snippet, else None."""
+    merged: str | None = None
+    saw_cmd = False
+    for raw in fence_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _GIT_SHOW_CMD_LINE_RE.match(stripped):
+            return None
+        saw_cmd = True
+        norm = re.sub(r"[`*]+", "", stripped)
+        sm = _GIT_SHOW_REV_RE.search(norm)
+        if not sm:
+            return None
+        cand = sm.group(1)
+        cand_base, cand_suf = _split_commit_rev(cand)
+        if not _is_valid_sha_token(cand_base):
+            return None
+        if merged is None:
+            merged = cand
+            continue
+        cur_base, cur_suf = _split_commit_rev(merged)
+        if cur_suf != cand_suf or not (
+            cur_base.lower().startswith(cand_base.lower()) or cand_base.lower().startswith(cur_base.lower())
+        ):
+            return None
+        merged = f"{cur_base if len(cur_base) >= len(cand_base) else cand_base}{cur_suf}"
+    return merged if saw_cmd else None
+
+
+def _compute_historical_line_revs(lines: list[str]) -> tuple[list[str | None], set[int]]:
+    """Map each 0-based line of a `docs/designs/*.md` file to its governing historical git `<rev>`, if any."""
+    revs: list[str | None] = [None] * len(lines)
+    consumed_lead_lines: set[int] = set()
+    in_fence = False
+    fence_lines: list[str] = []
+    para_lines: list[tuple[int, str]] = []
+    heading_hist_cue = False
+    pending_lead_rev: str | None = None
+    pending_lead_indices: list[int] = []
+    in_list = False
+    saw_blank_in_list = False
+    active_list_rev: str | None = None
+    sublist_stack: list[tuple[int, str]] = []
+
+    def reset_list() -> None:
+        nonlocal in_list, saw_blank_in_list, active_list_rev
+        in_list = False
+        saw_blank_in_list = False
+        active_list_rev = None
+        sublist_stack.clear()
+
+    def flush_paragraph() -> None:
+        nonlocal pending_lead_rev, pending_lead_indices, heading_hist_cue
+        if not para_lines:
+            return
+        for p_idx, p_txt in para_lines:
+            line_rev = _extract_historical_rev(p_txt)
+            if line_rev is not None:
+                revs[p_idx] = line_rev
+        joined = " ".join(p_txt.strip() for _, p_txt in para_lines)
+        pending_lead_rev = _extract_historical_rev(joined, allow_heading_cue=heading_hist_cue)
+        pending_lead_indices = [p_idx for p_idx, _ in para_lines] if pending_lead_rev is not None else []
+        heading_hist_cue = False
+        para_lines.clear()
+
+    for idx, raw_line in enumerate(lines):
+        if _MD_FENCE_RE.match(raw_line):
+            flush_paragraph()
+            reset_list()
+            if not in_fence:
+                in_fence = True
+                fence_lines = []
+            else:
+                in_fence = False
+                fence_rev = _extract_git_show_fence_rev(fence_lines)
+                if fence_rev is not None:
+                    pending_lead_rev = _merge_historical_revs(pending_lead_rev, fence_rev)
+                else:
+                    pending_lead_rev = None
+                    pending_lead_indices = []
+                heading_hist_cue = False
+                fence_lines = []
+            continue
+        if in_fence:
+            fence_lines.append(raw_line)
+            continue
+
+        if not raw_line.strip():
+            flush_paragraph()
+            if in_list:
+                saw_blank_in_list = True
+            continue
+
+        m_head = _MD_HEADING_RE.match(raw_line)
+        if m_head:
+            flush_paragraph()
+            reset_list()
+            head_text = m_head.group(1)
+            head_rev = _extract_historical_rev(head_text)
+            if head_rev is not None:
+                revs[idx] = head_rev
+                pending_lead_rev = head_rev
+                pending_lead_indices = [idx]
+                heading_hist_cue = False
+            else:
+                pending_lead_rev = None
+                pending_lead_indices = []
+                heading_hist_cue = bool(_HISTORICAL_SCOPE_CUE_RE.search(_normalize_md_inline(head_text)))
+            continue
+
+        if _MD_HR_RE.match(raw_line):
+            flush_paragraph()
+            reset_list()
+            pending_lead_rev = None
+            pending_lead_indices = []
+            heading_hist_cue = False
+            continue
+
+        m_list = _MD_LIST_ITEM_RE.match(raw_line)
+        if m_list:
+            flush_paragraph()
+            indent = len(m_list.group(1).expandtabs(4))
+            if not in_list:
+                in_list = True
+                active_list_rev = pending_lead_rev
+                if pending_lead_rev is not None:
+                    consumed_lead_lines.update(pending_lead_indices)
+                pending_lead_rev = None
+                pending_lead_indices = []
+                heading_hist_cue = False
+            else:
+                while sublist_stack and indent <= sublist_stack[-1][0]:
+                    sublist_stack.pop()
+            saw_blank_in_list = False
+            own_rev = _extract_historical_rev(raw_line)
+            inherited_rev = sublist_stack[-1][1] if sublist_stack else active_list_rev
+            revs[idx] = own_rev or inherited_rev
+            if own_rev is not None:
+                sublist_stack.append((indent, own_rev))
+            continue
+
+        if in_list and not saw_blank_in_list and not _MD_TABLE_ROW_RE.match(raw_line) and _MD_LIST_CONT_RE.match(raw_line):
+            own_rev = _extract_historical_rev(raw_line)
+            inherited_rev = sublist_stack[-1][1] if sublist_stack else active_list_rev
+            revs[idx] = own_rev or inherited_rev
+            continue
+
+        if in_list:
+            reset_list()
+
+        if _MD_TABLE_ROW_RE.match(raw_line):
+            flush_paragraph()
+            pending_lead_rev = None
+            pending_lead_indices = []
+            heading_hist_cue = False
+            revs[idx] = _extract_historical_rev(raw_line)
+            continue
+
+        para_lines.append((idx, raw_line))
+
+    flush_paragraph()
+    return revs, consumed_lead_lines
+
+
+def _git_path_exists_at_rev(
+    worktree_root: Path,
+    rev: str,
+    rel_path: str,
+    cache: dict[tuple[str, str], bool],
+) -> bool:
+    """True only when `<rev>:<rel_path>` exists as a `blob` or `tree` in git object storage."""
+    key = (rev, rel_path)
+    if key in cache:
+        return cache[key]
+    if (
+        not _SAFE_GIT_COMMIT_REV_RE.fullmatch(rev)
+        or not rel_path
+        or rel_path.startswith("/")
+        or ".." in PurePosixPath(rel_path).parts
+    ):
+        cache[key] = False
+        return False
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(worktree_root), "cat-file", "-t", f"{rev}:{rel_path}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        ok = proc.returncode == 0 and proc.stdout.strip() in {"blob", "tree"}
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    cache[key] = ok
+    return ok
 
 
 def _github_heading_slugs(raw_heading: str) -> tuple[str, str]:
@@ -544,6 +859,7 @@ def verify_changed_markdown_citations(
     errors: list[str] = []
     anchor_cache: dict[Path, set[str]] = {}
     line_count_cache: dict[Path, int] = {}
+    git_obj_cache: dict[tuple[str, str], bool] = {}
     root = worktree_path.resolve()
 
     for rel_path in changed_paths:
@@ -555,22 +871,28 @@ def verify_changed_markdown_citations(
         lines = doc_file.read_text(encoding="utf-8", errors="replace").splitlines()
         in_fence = False
         check_prose_paths = rel_path.startswith("docs/designs/")
+        historical_revs, consumed_lead_lines = (
+            _compute_historical_line_revs(lines) if check_prose_paths else ([], set())
+        )
         declared_planned_paths: set[str] = set()
         declared_planned_dirs: set[str] = set()
         if check_prose_paths:
             scan_fence = False
-            for s_ln in lines:
+            for s_idx, s_ln in enumerate(lines):
                 if _MD_FENCE_RE.match(s_ln):
                     scan_fence = not scan_fence
                     continue
                 if scan_fence or not _NEW_OR_RETIRED_LINE_RE.search(s_ln):
                     continue
+                line_is_hist = historical_revs[s_idx] is not None or s_idx in consumed_lead_lines
                 for pm_pre in _PROSE_REPO_PATH_RE.finditer(s_ln):
-                    declared_planned_paths.add(pm_pre.group(1))
-                for dm_pre in re.finditer(r"(?<![A-Za-z0-9_./:-])((?:open|demos|dev|docs)/[A-Za-z0-9_/-]+)", s_ln):
-                    d_cand = dm_pre.group(1).rstrip("/")
-                    if d_cand and not (root / d_cand).exists():
-                        declared_planned_dirs.add(d_cand + "/")
+                    if not line_is_hist or _EXPLICIT_NEW_BEFORE_PATH_RE.search(s_ln[:pm_pre.start()]):
+                        declared_planned_paths.add(pm_pre.group(1))
+                if not line_is_hist:
+                    for dm_pre in re.finditer(r"(?<![A-Za-z0-9_./:-])((?:open|demos|dev|docs)/[A-Za-z0-9_/-]+)", s_ln):
+                        d_cand = dm_pre.group(1).rstrip("/")
+                        if d_cand and not (root / d_cand).exists():
+                            declared_planned_dirs.add(d_cand + "/")
 
         for line_no, raw_line in enumerate(lines, 1):
             if _MD_FENCE_RE.match(raw_line):
@@ -620,20 +942,38 @@ def verify_changed_markdown_citations(
                                 f"{rel_path}:{line_no}: broken heading anchor `{raw_target}`"
                             )
 
-            if check_prose_paths and not _NEW_OR_RETIRED_LINE_RE.search(raw_line):
-                for pm in _PROSE_REPO_PATH_RE.finditer(raw_line):
-                    cand_rel = pm.group(1)
-                    if (
-                        cand_rel.startswith("docs/plan-reviews/")
-                        or cand_rel in declared_planned_paths
-                        or any(cand_rel.startswith(dp) for dp in declared_planned_dirs)
-                    ):
-                        continue
-                    if not (root / cand_rel).exists():
+            if check_prose_paths:
+                hist_rev = historical_revs[line_no - 1]
+                if hist_rev is not None:
+                    for pm in _PROSE_REPO_PATH_RE.finditer(raw_line):
+                        cand_rel = pm.group(1)
+                        if (
+                            cand_rel.startswith("docs/plan-reviews/")
+                            or cand_rel in declared_planned_paths
+                            or any(cand_rel.startswith(dp) for dp in declared_planned_dirs)
+                            or _EXPLICIT_NEW_BEFORE_PATH_RE.search(raw_line[:pm.start()])
+                            or (root / cand_rel).exists()
+                            or _git_path_exists_at_rev(root, hist_rev, cand_rel, git_obj_cache)
+                        ):
+                            continue
                         errors.append(
-                            f"{rel_path}:{line_no}: cited existing path `{cand_rel}` does not exist "
-                            "(mark explicitly as `new` if proposed)"
+                            f"{rel_path}:{line_no}: cited historical path `{cand_rel}` does not exist at `{hist_rev}` "
+                            "(and is absent from HEAD)"
                         )
+                elif not _NEW_OR_RETIRED_LINE_RE.search(raw_line):
+                    for pm in _PROSE_REPO_PATH_RE.finditer(raw_line):
+                        cand_rel = pm.group(1)
+                        if (
+                            cand_rel.startswith("docs/plan-reviews/")
+                            or cand_rel in declared_planned_paths
+                            or any(cand_rel.startswith(dp) for dp in declared_planned_dirs)
+                        ):
+                            continue
+                        if not (root / cand_rel).exists():
+                            errors.append(
+                                f"{rel_path}:{line_no}: cited existing path `{cand_rel}` does not exist "
+                                "(mark explicitly as `new` if proposed)"
+                            )
     return errors
 
 

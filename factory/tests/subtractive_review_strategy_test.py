@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 from pathlib import Path
 import unittest
@@ -53,6 +54,140 @@ class SubtractiveReviewStrategyTests(unittest.TestCase):
             self.assertTrue(any("broken heading anchor" in e for e in errs))
             self.assertTrue(any("out-of-range line anchor" in e for e in errs))
             self.assertTrue(any("ghost.rs" in e for e in errs))
+
+    def test_citation_gate_verifies_commit_attributed_historical_paths_in_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git("init")
+            (root / "docs" / "designs").mkdir(parents=True)
+            (root / "docs" / "development-plans").mkdir(parents=True)
+            (root / "open" / "melody" / "src").mkdir(parents=True)
+            (root / "open" / "melody" / "tests").mkdir(parents=True)
+
+            (root / "open" / "melody" / "src" / "lib.rs").write_text("pub fn live() {}\n", encoding="utf-8")
+            p_h1 = "docs/development-plans/prior-engine-plan.md"
+            p_h2 = "docs/development-plans/score-relational-dataflow-001-consistency-recovery.md"
+            p_h3 = "open/melody/tests/recipe_bounds.rs"
+            p_h4 = "open/melody/tests/extra_historical.rs"
+            (root / p_h1).write_text("# Old plan\n", encoding="utf-8")
+            (root / p_h2).write_text("# Consistency recovery\n", encoding="utf-8")
+            (root / p_h3).write_text("// historical bounds test\n", encoding="utf-8")
+            (root / p_h4).write_text("// extra historical test\n", encoding="utf-8")
+
+            git("add", ".")
+            git("commit", "-m", "Initial tree with historical plans and tests")
+            initial_sha = git("rev-parse", "HEAD")
+
+            git("rm", p_h1, p_h2, p_h3, p_h4)
+            git("commit", "-m", "Cleanup retired plans and tests")
+            cleanup_sha = git("rev-parse", "HEAD")
+            short_cleanup = cleanup_sha[:9]
+
+            # 1. Valid commit-attributed historical scopes (parent-of-commit + git show fence,
+            #    before-commit numbered list, direct historical commit list, and same-line attributions).
+            valid_doc = root / "docs" / "designs" / "historical-ok.md"
+            valid_doc.write_text(
+                "# Engine Interface Design\n\n"
+                "- Current owner: `open/melody/src/lib.rs`.\n"
+                "- Add **new** `open/melody/src/future_engine.rs` (replaces loop retired in commit `"
+                f"{cleanup_sha}`).\n\n"
+                "## Historical Sources\n\n"
+                f"Historical sources from the parent of cleanup commit `{cleanup_sha}` "
+                "(these paths no longer exist in the current tree):\n\n"
+                "```sh\n"
+                f"git show {short_cleanup}^:{p_h2}\n"
+                "```\n\n"
+                f"- **H1**: `{p_h1}` (superseded by `{p_h2}` at that revision and `open/melody/src/lib.rs`)\n"
+                f"- **H2**: `{p_h2}` — consistency recovery contract\n"
+                f"- **H3**: `{p_h3}` — recipe bounds suite\n"
+                f"  covering `{p_h4}` invariants\n\n"
+                f"Numbered references before cleanup commit `{cleanup_sha}`:\n"
+                f"1. `{p_h2}`\n"
+                f"2. `{p_h3}`\n\n"
+                f"Archived snapshot from commit `{initial_sha}`:\n"
+                f"- `{p_h4}`\n\n"
+                "Historical files governed by immediately following `git show` fence:\n\n"
+                "```sh\n"
+                f"git show {short_cleanup}^:{p_h3}\n"
+                "```\n\n"
+                f"- `{p_h2}`\n"
+                f"- `{p_h3}`\n\n"
+                "Current section notes:\n"
+                f"- Same-line parent attribution (`{p_h3}` from the parent of commit `{short_cleanup}`).\n"
+                f"- Same-line direct commit attribution (`{p_h2}` at commit `{initial_sha[:10]}`).\n"
+                "- Planned module `open/melody/src/future_engine.rs` remains valid.\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                verify_changed_markdown_citations(root, ("docs/designs/historical-ok.md",)),
+                [],
+            )
+
+            # 2. Fabricated paths inside a commit-attributed historical block (even with `superseded`)
+            #    MUST be rejected when missing from git at `<sha>^`.
+            fabricated_doc = root / "docs" / "designs" / "historical-fabricated.md"
+            fabricated_doc.write_text(
+                "# Fabricated Historical Citation\n\n"
+                f"Historical sources from the parent of cleanup commit `{cleanup_sha}` "
+                "(paths no longer exist in the current tree):\n\n"
+                "```sh\n"
+                f"git show {short_cleanup}^:{p_h2}\n"
+                "```\n\n"
+                f"- **H1**: `{p_h2}`\n"
+                "- **H2**: `open/melody/tests/fabricated_missing.rs`\n"
+                "- **H3**: `docs/development-plans/fabricated-superseded.md` (superseded)\n",
+                encoding="utf-8",
+            )
+            fab_errs = verify_changed_markdown_citations(root, ("docs/designs/historical-fabricated.md",))
+            self.assertEqual(len(fab_errs), 2, fab_errs)
+            self.assertTrue(any("fabricated_missing.rs" in e for e in fab_errs), fab_errs)
+            self.assertTrue(any("fabricated-superseded.md" in e for e in fab_errs), fab_errs)
+
+            # 3. Stale deleted paths cited OUTSIDE the historical block (after a non-list paragraph
+            #    or next heading), lacking a resolvable revision, or under non-historical commit prose
+            #    MUST still be rejected.
+            outside_doc = root / "docs" / "designs" / "historical-outside.md"
+            outside_doc.write_text(
+                "# Scope Boundary Checks\n\n"
+                f"Historical sources from the parent of cleanup commit `{cleanup_sha}`\n"
+                "(deleted from `docs/development-plans/`):\n\n"
+                "```sh\n"
+                f"git show {short_cleanup}^:{p_h2}\n"
+                "```\n\n"
+                f"- **H1**: `{p_h1}` (superseded)\n"
+                f"- **H2**: `{p_h2}`\n\n"
+                "After the historical list ends, a non-list paragraph closes the scope:\n"
+                f"Stale prose citation `{p_h3}` is not in HEAD.\n\n"
+                "## Current Implementation\n\n"
+                f"- Stale bullet after heading `{p_h1}` is not exempted by the earlier block.\n\n"
+                "Historical sources without any commit SHA (no resolvable revision):\n"
+                f"- `{p_h2}`\n\n"
+                "Historical sources from commit `deadbeefdeadbeef` (unresolvable revision):\n"
+                f"- `{p_h4}`\n\n"
+                f"Building on commit `{initial_sha}`, current active owners:\n"
+                f"- `{p_h3}`\n\n"
+                f"Continuing from the foundation in commit `{initial_sha}`, current active owners:\n"
+                f"- `{p_h4}`\n",
+                encoding="utf-8",
+            )
+            out_errs = verify_changed_markdown_citations(root, ("docs/designs/historical-outside.md",))
+            self.assertEqual(len(out_errs), 6, out_errs)
+            self.assertTrue(any(":14:" in e and p_h3 in e for e in out_errs), out_errs)
+            self.assertTrue(any(":18:" in e and p_h1 in e for e in out_errs), out_errs)
+            self.assertTrue(any(":21:" in e and p_h2 in e for e in out_errs), out_errs)
+            self.assertTrue(any(":24:" in e and p_h4 in e for e in out_errs), out_errs)
+            self.assertTrue(any(":27:" in e and p_h3 in e for e in out_errs), out_errs)
+            self.assertTrue(any(":30:" in e and p_h4 in e for e in out_errs), out_errs)
 
     def test_non_empty_subtractive_or_runtime_findings_mechanically_force_reject(self) -> None:
         # Even if LLM timidly writes "verdict": "approve", non-empty cuttable_machinery flips to reject/overengineering!
