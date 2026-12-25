@@ -409,13 +409,49 @@ def _evidence_receipt(spec, head, review_id, cases, results, suite_plan=None):
 
 _INLINE_CARGO_RESULTS_MAX_CHARS = 32_000
 _INLINE_JOB_TESTS_MAX = 20
+_INLINE_JOB_ARGS_MAX = 8
+_INLINE_JOB_ARGS_CAP = 32
+_INLINE_CARGO_RESULTS_PREFIX = "Completed Cargo runner results matching landed revision and source bytes: "
 _ACCEPTED_EVIDENCE_PREFIX = "Accepted execution evidence review: "
+_EXECUTION_EVIDENCE_STAGE_BOUNDARY = (
+    "STAGE BOUNDARY (execution-evidence sub-stage ONLY): This sub-stage verifies ONLY the source-matched "
+    "Cargo execution receipts (cargo-evidence.json), suite plan, and harness test listings (cargo-listings.json). "
+    "The shared split context below is background reference only — do NOT conduct an open-ended source-tree code "
+    "or production-import audit in this sub-stage (patch, caller-inventory, and full-spec code audits belong to "
+    "the subsequent part-1..N and full-spec sub-stages). Inspect cargo-evidence.json and cargo-listings.json "
+    "directly (e.g. via python3 or targeted reads) and return your JSON verdict immediately once receipt, "
+    "head/source_fingerprint, exit_code, harness, and required suite/case coverage are verified. Report "
+    "tracked_change here only if a defect is directly evident from the test/execution evidence itself.\n"
+)
+
+
+def _compact_inline_cargo_entry_tier2(entry):
+    if not isinstance(entry, dict):
+        return entry
+    item = dict(entry)
+    tests = item.get("tests")
+    if isinstance(tests, list):
+        del item["tests"]
+        item["tests_count"] = len(tests)
+    args = item.get("args")
+    if isinstance(args, (list, tuple)) and len(args) > _INLINE_JOB_ARGS_MAX:
+        args_list = list(args)
+        if "--exact" in args_list:
+            kept_len = args_list.index("--exact") + 1
+            if kept_len > _INLINE_JOB_ARGS_CAP:
+                kept_len = _INLINE_JOB_ARGS_MAX
+        else:
+            kept_len = _INLINE_JOB_ARGS_MAX
+        if kept_len < len(args_list):
+            item["args"] = args_list[:kept_len]
+            item["omitted_args_count"] = len(args_list) - kept_len
+    return item
 
 
 def _format_inline_cargo_results(cargo_results, evidence_path: Path) -> str:
     inline_json = json.dumps(cargo_results)
     if len(inline_json) <= _INLINE_CARGO_RESULTS_MAX_CHARS:
-        return f"Completed Cargo runner results matching landed revision and source bytes: {inline_json}\n"
+        return f"{_INLINE_CARGO_RESULTS_PREFIX}{inline_json}\n"
     compacted = []
     for entry in cargo_results:
         tests = entry.get("tests") if isinstance(entry, dict) else None
@@ -426,8 +462,44 @@ def _format_inline_cargo_results(cargo_results, evidence_path: Path) -> str:
             })
         else:
             compacted.append(entry)
+    compacted_json = json.dumps(compacted)
+    if len(compacted_json) <= _INLINE_CARGO_RESULTS_MAX_CHARS:
+        return (
+            f"{_INLINE_CARGO_RESULTS_PREFIX}{compacted_json}\n"
+            f"Complete per-job test lists: {evidence_path}\n"
+        )
+    tier2 = [_compact_inline_cargo_entry_tier2(entry) for entry in cargo_results]
+    max_json_chars = _INLINE_CARGO_RESULTS_MAX_CHARS - len(_INLINE_CARGO_RESULTS_PREFIX) - 1
+    tier2_json = json.dumps(tier2)
+    if len(tier2_json) > max_json_chars:
+        evidence_str = str(evidence_path)
+        total = len(tier2)
+        lo, hi = 0, total
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = [
+                *tier2[:mid],
+                {"omitted_jobs_count": total - mid, "complete_evidence_path": evidence_str},
+            ]
+            if len(json.dumps(candidate)) <= max_json_chars:
+                lo = mid
+            else:
+                hi = mid - 1
+        while lo > 0:
+            candidate = [
+                *tier2[:lo],
+                {"omitted_jobs_count": total - lo, "complete_evidence_path": evidence_str},
+            ]
+            tier2_json = json.dumps(candidate)
+            if len(tier2_json) <= max_json_chars:
+                break
+            lo -= 1
+        else:
+            tier2_json = json.dumps([
+                {"omitted_jobs_count": total, "complete_evidence_path": evidence_str},
+            ])
     return (
-        f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(compacted)}\n"
+        f"{_INLINE_CARGO_RESULTS_PREFIX}{tier2_json}\n"
         f"Complete per-job test lists: {evidence_path}\n"
     )
 
@@ -955,8 +1027,13 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
 
         def ask(label, prompt, receipt, *, full=False, reviewed_files=None, part=False, reasked=False):
             path = run_dir / f"{label}.md"
+            notes_hint = (
+                "concrete execution receipt and suite/case coverage evidence or actionable findings"
+                if label == "execution-evidence"
+                else "concrete code and test evidence or actionable findings"
+            )
             schema = {"verdict": "approve or reject", "rejection_reason": "none or bug",
-                      "notes": "concrete code and test evidence or actionable findings", "receipt": receipt}
+                      "notes": notes_hint, "receipt": receipt}
             if label == "suite-selection":
                 schema["suite_requirements"] = [{"package": "package", "harness": "lib"}]
             if reviewed_files is not None:
@@ -968,7 +1045,8 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 prompt += "\nSet full_spec_verified to false if any criterion remains unverified.\n"
                 if flat_context:
                     schema["production_import_audit"] = "concrete production paths, checks performed, and results"
-            prompt = context + ("" if label in _SUITE_GATE_STAGES else ledger) + prompt
+            stage_prefix = _EXECUTION_EVIDENCE_STAGE_BOUNDARY if label == "execution-evidence" else ""
+            prompt = stage_prefix + context + ("" if label in _SUITE_GATE_STAGES else ledger) + prompt
             schema_text = f"\nReturn JSON with this schema: {json.dumps(schema)}\n"
             path.write_text(prompt + schema_text, encoding="utf-8")
 
@@ -1222,6 +1300,16 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 "SELECT findings_json FROM split_review_findings WHERE review_id=?", (prior["id"],),
             ).fetchone()[0] if cases else ""
             evidence = ask("execution-evidence", (
+                f"Sub-stage scope: this execution-evidence sub-stage verifies ONLY the source-matched Cargo "
+                f"execution receipts ({cargo_evidence_path})"
+                + (f", suite plan, and harness test listings ({inventory_path})"
+                   if suite_plan or case_listings else "")
+                + ". Inspect those JSON files directly (e.g. via python3 or targeted reads) and return your JSON "
+                "verdict immediately once receipt, head/source_fingerprint, exit_code, harness, and required "
+                "suite/case coverage are verified, without conducting an open-ended source-tree code or "
+                "production-import audit (which belong to the subsequent part-1..N and full-spec sub-stages; "
+                "report tracked_change here only if a defect is directly evident from the test/execution "
+                "evidence itself).\n"
                 "Verify the source-matched execution receipts and each named pass in its correct harness.\n"
                 + ("Check every required suite against the pinned inventory and verify nonempty completion.\n"
                    if suite_plan else "")

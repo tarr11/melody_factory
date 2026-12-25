@@ -3201,6 +3201,119 @@ class RetrospectiveSplitTests(unittest.TestCase):
                 {**verdict, "cargo_results": tampered},
             )
 
+    def test_partitioned_exact_cargo_jobs_tier2_compact_inline_line_under_32k_and_preserve_approval(self):
+        from factory.split_review import _format_inline_cargo_results
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("check-workspace", head, fingerprint, list(WORKSPACE_CHECK))
+
+        # 135 partitioned Cargo jobs, each with <=20 tests (12 per job) and large '--exact' CLI args lists,
+        # so Tier-1 (>20 tests) compacts 0 bytes and Tier-2 compaction + job truncation must engage.
+        job_cases = {}
+        for idx in range(135):
+            job = f"partition-{idx:03d}"
+            names = [
+                f"canonical::nominal_equality::vocabulary_partition_{idx:03d}::"
+                f"verifies_canonical_member_projection_witness_case_{case_idx:02d}"
+                for case_idx in range(12)
+            ]
+            args = [
+                "test", "--profile", "test-opt", "-p", "compiler", "--lib",
+                "--no-fail-fast", "--", "--test-threads=3", "--exact", *names,
+            ]
+            self.cargo_receipt(job, head, fingerprint, args)
+            log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("".join(f"test {name} ... ok\n" for name in names))
+            job_cases[job] = names
+
+        # Require one witness from the first job and one from the last (truncated-inline) job.
+        self.reject_for_execution(head, cases=(job_cases["partition-000"][0], job_cases["partition-134"][-1]))
+
+        # Also directly check Tier-2 without job truncation (e.g. 20 jobs + non-'--exact' >8 args) does not mutate input.
+        medium_input = [
+            {
+                "job": f"med-{i:02d}",
+                "head": head,
+                "args": (
+                    ["test", "-p", "compiler", "--lib", "--no-fail-fast", "--", *(f"filter_{k}_long_path" for k in range(12))]
+                    if i == 0 else
+                    ["test", "--profile", "test-opt", "-p", "compiler", "--lib", "--no-fail-fast", "--",
+                     "--test-threads=3", "--exact", *(f"med_mod_{i:02d}::long_exact_test_case_{k:02d}" for k in range(15))]
+                ),
+                "exit_code": 0,
+                "source_fingerprint": fingerprint,
+                "tests": [{"name": f"med_mod_{i:02d}::long_exact_test_case_{k:02d}", "status": "ok"} for k in range(15)],
+            }
+            for i in range(20)
+        ]
+        medium_snapshot = json.loads(json.dumps(medium_input))
+        medium_formatted = _format_inline_cargo_results(medium_input, Path("/tmp/cargo-evidence.json"))
+        self.assertEqual(medium_input, medium_snapshot)
+        medium_line = medium_formatted.splitlines()[0]
+        self.assertLessEqual(len(medium_line), 32_000)
+        medium_inline = json.loads(medium_line.split(": ", 1)[1])
+        self.assertEqual(len(medium_inline), 20)
+        self.assertEqual(len(medium_inline[0]["args"]), 8)
+        self.assertEqual(medium_inline[0]["omitted_args_count"], 10)
+        self.assertEqual(medium_inline[1]["args"][-1], "--exact")
+        self.assertEqual(medium_inline[1]["omitted_args_count"], 15)
+        self.assertEqual(medium_inline[1]["tests_count"], 15)
+        self.assertNotIn("tests", medium_inline[1])
+
+        disk_snapshots = []
+        inline_snapshots = []
+        approve = self.completion_reviewer({})
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            run_dir = kwargs["prompt_path"].parent
+            evidence_file = run_dir / "cargo-evidence.json"
+            self.assertIn(f"Complete per-job test lists: {evidence_file}\n", prompt)
+            cargo_line = next(
+                line for line in prompt.splitlines()
+                if line.startswith("Completed Cargo runner results matching landed revision and source bytes: ")
+            )
+            self.assertLessEqual(len(cargo_line), 32_000)
+            inline_results = json.loads(cargo_line.split(": ", 1)[1])
+            self.assertGreater(len(inline_results), 2)
+            summary = inline_results[-1]
+            self.assertEqual(summary["complete_evidence_path"], str(evidence_file))
+            self.assertEqual(summary["omitted_jobs_count"], 136 - (len(inline_results) - 1))
+            self.assertGreater(summary["omitted_jobs_count"], 0)
+            partition_entries = [entry for entry in inline_results[:-1] if entry.get("job", "").startswith("partition-")]
+            self.assertTrue(partition_entries)
+            for entry in partition_entries:
+                self.assertNotIn("tests", entry)
+                self.assertEqual(entry["tests_count"], 12)
+                self.assertEqual(entry["args"][-1], "--exact")
+                self.assertEqual(entry["omitted_args_count"], 12)
+
+            disk_results = json.loads(evidence_file.read_text())
+            self.assertEqual(len(disk_results), 136)
+            self.assertGreater(len(json.dumps(disk_results)), 300_000)
+            inline_snapshots.append(inline_results)
+            disk_snapshots.append(disk_results)
+            return approve(**kwargs)
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        self.assertGreaterEqual(len(disk_snapshots), 3)
+        verdict = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(verdict["verdict"], "approve")
+        self.assertEqual(verdict["cargo_results"], disk_snapshots[0])
+        last_saved = next(entry for entry in verdict["cargo_results"] if entry["job"] == "partition-134")
+        self.assertEqual(len(last_saved["tests"]), 12)
+        self.assertEqual(len(last_saved["args"]), 22)
+
+        chain = landed_chain(self.store, self.repo, PARENT)
+        validate_split_approval(self.store, self.cfg, PARENT, self.spec.spec_sha256, chain, verdict)
+        with self.assertRaisesRegex(ValueError, "Invalid Cargo evidence"):
+            validate_split_approval(
+                self.store, self.cfg, PARENT, self.spec.spec_sha256, chain,
+                {**verdict, "cargo_results": inline_snapshots[0]},
+            )
+
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)
@@ -5320,6 +5433,47 @@ class RetrospectiveSplitTests(unittest.TestCase):
         self.assertTrue(any(r["harness"] != "lib" for r in required))
         self.retry_execution_review(parent, head, lambda **kw: self.fail("Duplicate adjudication"))
         self.assertEqual(len(self.store._conn.execute("SELECT * FROM split_completion_repairs WHERE parent=?", (parent,)).fetchall()), 1)
+
+    def test_execution_evidence_prompt_enforces_stage_boundary_and_preserves_mixed_rejection(self):
+        parent, _, head = self.landed_flat_parent()
+        findings = [
+            {"requires": "tracked_change",
+             "finding": "Test receipt log shows constructor admission panicked before checked evaluation.",
+             "cases": None},
+            {"requires": "execution_evidence",
+             "finding": "Verify the complete compiled boundary.",
+             "cases": ["admitted::witness"]},
+        ]
+        base_reviewer = self.execution_rejection_reviewer(findings)
+        prompts_by_stage = {}
+
+        def reviewer(**kwargs):
+            prompts_by_stage[kwargs["suffix"]] = kwargs["prompt_path"].read_text()
+            return base_reviewer(**kwargs)
+
+        with patch("factory.split_review_cargo.subprocess.run", side_effect=self.suite_runner([], {})):
+            self.run_split_review(self.dispatcher, head, reviewer, parent=parent)
+
+        self.assertNotIn("STAGE BOUNDARY (execution-evidence sub-stage ONLY)", prompts_by_stage["_suite-selection"])
+        exec_prompt = prompts_by_stage["_execution-evidence"]
+        self.assertTrue(exec_prompt.startswith("STAGE BOUNDARY (execution-evidence sub-stage ONLY):"))
+        self.assertIn("cargo-evidence.json", exec_prompt)
+        self.assertIn("cargo-listings.json", exec_prompt)
+        self.assertIn("python3 or targeted reads", exec_prompt)
+        self.assertIn("return your JSON verdict immediately", exec_prompt)
+        self.assertIn("open-ended source-tree code or production-import audit", exec_prompt)
+        self.assertIn("part-1..N and full-spec", exec_prompt)
+        self.assertIn("report tracked_change here only if a defect is directly evident", exec_prompt)
+
+        repairs = self.store._conn.execute(
+            "SELECT * FROM split_completion_repairs WHERE parent=?", (parent,),
+        ).fetchall()
+        self.assertEqual(len(repairs), 1)
+        brief = slice_scope_context(self.store, repairs[0]["item"])
+        self.assertIn("constructor admission panicked before checked evaluation", brief)
+        self.assertIn("admitted::witness", brief)
+        self.assertEqual(self.store.get_item(parent).park_reason, COMPLETION_HOLD)
+        self.assertIsNone(get_split(self.store, parent)["completion_review_json"])
 
     def test_execution_rejection_survives_atomic_publication_failure_before_cargo(self):
         from factory.split_review import _execution_key
