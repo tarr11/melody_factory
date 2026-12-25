@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Callable
 from .bandit import PoolQuotaSnapshot, RoutingChoice
 from .config import FactoryConfig
 from .offload_archive import prune_stale_requests, recover_space
-from .pool_slots import exclude_for_auth, resolve_sign_in_notice
+from .pool_slots import auth_excluded_pools, exclude_for_auth, pool_counts, resolve_sign_in_notice
 from .prompts import render_prompt
 from .chair import (
     chair_spec_identity, format_out_of_bounds_ledger, format_proxy_decisions_context, format_superseded_rulings_ledger,
@@ -1013,6 +1013,36 @@ def restore_timeout_exhausted_reviews(
     ):
         return []
     ts = time.time() if now is None else now
+    free_by_pool: dict[str, int] | None = None
+    effective_quotas = quotas
+    if reviewer_fn is None and cfg.pools:
+        if effective_quotas is None:
+            from .quota import collect_live_quotas
+            effective_quotas = collect_live_quotas(cfg)
+        review_pools = cfg.runner_pools(review=True) - auth_excluded_pools(cfg)
+        if cfg.arms:
+            cooled = dispatcher.router.cooled_models() if dispatcher.router is not None else frozenset()
+            review_pools = {
+                arm.pool for arm in cfg.arms
+                if arm.pool in review_pools
+                and arm.task_class in {"diff_review", "design_review"}
+                and f"{arm.pool}:{arm.model}" not in cooled
+            }
+        if effective_quotas:
+            eligible_pools = {
+                p for p in review_pools
+                if (snap := effective_quotas.get(p)) is not None and not snap.exhausted
+            }
+        else:
+            eligible_pools = review_pools
+        counts = pool_counts(cfg)
+        free_by_pool = {
+            p: max(0, cfg.pools[p].max_slots - counts.get(p, 0))
+            for p in eligible_pools
+            if p in cfg.pools
+        }
+        if sum(free_by_pool.values()) <= 0:
+            return []
     candidates = [
         str(r["item"])
         for r in store._conn.execute(
@@ -1024,6 +1054,8 @@ def restore_timeout_exhausted_reviews(
     ]
     reopened: list[str] = []
     for item_id in candidates:
+        if free_by_pool is not None and sum(free_by_pool.values()) <= 0:
+            break
         with store.review_application():
             row = store.get_item(item_id)
             if (
@@ -1050,8 +1082,22 @@ def restore_timeout_exhausted_reviews(
             ):
                 continue
             prior_reopens = store._conn.execute(
-                """SELECT COUNT(*) FROM phase_spans
-                   WHERE run_id=? AND item=? AND phase='adversarial_review_reopened'""",
+                """SELECT COUNT(*) FROM phase_spans s1
+                   WHERE s1.run_id=? AND s1.item=? AND s1.phase='adversarial_review_reopened'
+                     AND EXISTS (
+                         SELECT 1 FROM role_arm_outcomes o
+                         WHERE o.run_id=s1.run_id
+                           AND o.item=s1.item
+                           AND o.melody_class IN ('diff_review', 'design_review')
+                           AND o.created_at >= s1.started_at
+                           AND o.created_at < COALESCE((
+                               SELECT MIN(s2.started_at) FROM phase_spans s2
+                               WHERE s2.run_id=s1.run_id
+                                 AND s2.item=s1.item
+                                 AND s2.phase='adversarial_review_reopened'
+                                 AND s2.id > s1.id
+                           ), 1e99)
+                     )""",
                 (run_id, row.item),
             ).fetchone()[0]
             if prior_reopens >= MAX_TIMEOUT_REVIEW_REOPENS:
@@ -1136,6 +1182,12 @@ def restore_timeout_exhausted_reviews(
                 continue
             if review_waits_for_capacity(cfg, store, wt_path, review_stage):
                 continue
+            exhausted_slot_pools = (
+                frozenset(p for p, rem in free_by_pool.items() if rem <= 0)
+                if free_by_pool is not None
+                else frozenset()
+            )
+            picked_pool: list[str] = []
             if not can_resume_timeout_exhausted_review(
                 cfg,
                 store,
@@ -1144,9 +1196,11 @@ def restore_timeout_exhausted_reviews(
                 row=row,
                 handoff=handoff,
                 worktree_path=wt_path,
-                quotas=quotas,
+                quotas=effective_quotas,
                 reviewer_fn=reviewer_fn,
                 now=ts,
+                exclude_pools=exhausted_slot_pools,
+                chosen_pool=picked_pool,
             ):
                 continue
             if not store.acquire_worktree_lock(
@@ -1176,6 +1230,14 @@ def restore_timeout_exhausted_reviews(
             )
             store.update_item_state(row.item, status="reviewing", park_reason=None, now=ts)
             reopened.append(row.item)
+            if free_by_pool is not None:
+                pool_key = (
+                    picked_pool[0]
+                    if picked_pool and picked_pool[0] in free_by_pool
+                    else next((p for p, rem in free_by_pool.items() if rem > 0), None)
+                )
+                if pool_key is not None:
+                    free_by_pool[pool_key] = max(0, free_by_pool[pool_key] - 1)
     return reopened
 
 

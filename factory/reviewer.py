@@ -1214,6 +1214,7 @@ def select_cross_vendor_reviewer(
     tried: set[str] | frozenset[str] = frozenset(),
     now: float | None = None,
     steward: bool = False,
+    ignore_saturation: bool = False,
 ) -> tuple[str, str, str, str, tuple[str, ...]] | None:
     """Select a qualified read-only runner. Diversity is a preference after eligibility."""
     if quotas is None:
@@ -1225,7 +1226,7 @@ def select_cross_vendor_reviewer(
     if review_stage in {"diff_review", "design_review"} or (review_stage == "diagnosis" and steward):
         deadlines = _role_timeout_deadlines(config, review_stage, ts)
     avoid_models = {key for key, deadline in deadlines.items() if ts < deadline}
-    saturated = saturated_pools(config)
+    saturated = frozenset() if ignore_saturation else saturated_pools(config)
     excluded = exclude_pools | auth_excluded_pools(config)
     while True:
         choice = router.choose(
@@ -1238,7 +1239,12 @@ def select_cross_vendor_reviewer(
             return None
         arm = choice.arm
         key = f"{arm.pool}:{arm.model}"
-        if key not in deadlines or key in avoid_models or _claim_role_probe(config, review_stage, key, ts):
+        if (
+            ignore_saturation
+            or key not in deadlines
+            or key in avoid_models
+            or _claim_role_probe(config, review_stage, key, ts)
+        ):
             break
         # The probe couldn't be claimed. Keep the route as a qualified fallback.
         avoid_models.add(key)
@@ -2025,6 +2031,8 @@ def can_resume_timeout_exhausted_review(
     quotas: dict[str, PoolQuotaSnapshot] | None,
     reviewer_fn: Callable[[str, WorkItemRow, str], str] | None = None,
     now: float | None = None,
+    exclude_pools: set[str] | frozenset[str] = frozenset(),
+    chosen_pool: list[str] | None = None,
 ) -> bool:
     """Return True when a timeout-exhausted candidate can resume via whole-patch or multipart review."""
     if reviewer_fn is not None:
@@ -2066,9 +2074,16 @@ def can_resume_timeout_exhausted_review(
     if active_sups:
         identity += (json.dumps(active_sups, sort_keys=True),)
     patch_token = "" if needs_part_review else _coverage_receipt(identity, "patch", review_diff)
+    overview_receipt = _coverage_receipt(identity, f"overview:0:{MAX_REVIEW_DIFF_CHARS}", review_diff)
+    has_saved_overview = store._conn.execute(
+        """SELECT 1 FROM reviews WHERE run_id=? AND item=? AND stage=? AND spec_sha256=?
+           AND review_base_sha=? AND review_head_sha=? AND diff_sha256=? LIMIT 1""",
+        (run_id, row.item, f"{review_stage}_coverage", spec_sha, base_sha, head_sha, overview_receipt),
+    ).fetchone() is not None
     timed_out_models: set[str] = set()
-    if review_stage == "diff_review" and patch_token:
-        timeout_detail = f"error:TimeoutExpired:{patch_token}"
+    if review_stage == "diff_review" and (bool(patch_token) or not has_saved_overview):
+        timeout_token = patch_token or overview_receipt
+        timeout_detail = f"error:TimeoutExpired:{timeout_token}"
         legacy = "error:TimeoutExpired" if not handoff.get("source_review_id") else None
         timed_out_models.update(r["model"] for r in store._conn.execute(
             """SELECT DISTINCT model FROM role_arm_outcomes WHERE run_id=? AND item=?
@@ -2078,7 +2093,7 @@ def can_resume_timeout_exhausted_review(
     worker_pool = run.get("pool") or None
     round_number = int(run.get("round_number") or row.round_count or 1)
     tried = _model_routes(config, timed_out_models) if review_stage == "diff_review" else frozenset()
-    if select_cross_vendor_reviewer(
+    selected = select_cross_vendor_reviewer(
         config,
         worker_pool,
         router=router,
@@ -2086,25 +2101,31 @@ def can_resume_timeout_exhausted_review(
         review_stage=review_stage,
         level=row.routing_level,
         round_number=round_number,
+        exclude_pools=exclude_pools,
         now=now,
         tried=tried,
-    ) is not None:
+    )
+    if selected is not None:
+        if chosen_pool is not None:
+            chosen_pool.append(selected[0])
         return True
-    if review_stage == "diff_review" and len(review_diff) > REVIEW_PART_CHARS:
-        return (
-            select_cross_vendor_reviewer(
-                config,
-                worker_pool,
-                router=router,
-                quotas=quotas,
-                review_stage=review_stage,
-                level=row.routing_level,
-                round_number=round_number,
-                now=now,
-                tried=frozenset(),
-            )
-            is not None
+    if review_stage == "diff_review" and len(review_diff) > REVIEW_PART_CHARS and not has_saved_overview:
+        fallback_selected = select_cross_vendor_reviewer(
+            config,
+            worker_pool,
+            router=router,
+            quotas=quotas,
+            review_stage=review_stage,
+            level=row.routing_level,
+            round_number=round_number,
+            exclude_pools=exclude_pools,
+            now=now,
+            tried=frozenset(),
         )
+        if fallback_selected is not None:
+            if chosen_pool is not None:
+                chosen_pool.append(fallback_selected[0])
+            return True
     return False
 
 
@@ -2802,12 +2823,6 @@ def review_completed_run(
     slice_context = slice_scope_context(store, item.item)
     needs_part_review = recovering or review_diff != rename_compacted or len(review_diff) > MAX_REVIEW_DIFF_CHARS
     large_review = bool(reconciliation) or _large_review(distinct_paths, len(unified_diff), len(review_diff))
-    can_part_fallback = (
-        review_stage == "diff_review"
-        and not needs_part_review
-        and reviewer_fn is None
-        and len(review_diff) > REVIEW_PART_CHARS
-    )
     part_only_fallback = False
     part_fallback: _Reviewer | None = None
 
@@ -2823,18 +2838,6 @@ def review_completed_run(
         identity += (f"recovery:{recovery_identity}",)
     # Only a review that could approve on its own is asked to attest the whole patch.
     patch_token = "" if needs_part_review else _coverage_receipt(identity, "patch", review_diff)
-    ordinary_diff = review_stage == "diff_review" and bool(patch_token) and reviewer_fn is None
-    timed_out_models: set[str] = set()
-    timeout_detail = f"error:TimeoutExpired:{patch_token}"
-    if ordinary_diff:
-        # Older single-session reviews logged only the run and role. Accept those
-        # observations only for the original, verified, immutable worker handoff.
-        legacy = "error:TimeoutExpired" if handoff and not handoff["source_review_id"] else None
-        timed_out_models.update(row["model"] for row in store._conn.execute(
-            """SELECT DISTINCT model FROM role_arm_outcomes WHERE run_id=? AND item=?
-               AND melody_class='diff_review' AND succeeded=0 AND detail IN (?, ?)""",
-            (run_id, item.item, timeout_detail, legacy),
-        ))
     prompt = build_cold_review_prompt(
         unified_diff=review_diff, require_split_rationale=large_review, patch_token=patch_token, **prompt_args,
     ) + development_context + slice_context
@@ -2873,6 +2876,31 @@ def review_completed_run(
         _coverage_receipt(identity, f"overview:{i}:{MAX_REVIEW_DIFF_CHARS}", review_diff)
         for i in range(2)
     ]
+    can_part_fallback = (
+        review_stage == "diff_review"
+        and not recovering
+        and reviewer_fn is None
+        and len(review_diff) > REVIEW_PART_CHARS
+        and overview_receipts[0] not in saved
+    )
+    overview_timeout_tracked = (
+        review_stage == "diff_review"
+        and not recovering
+        and reviewer_fn is None
+        and (bool(patch_token) or overview_receipts[0] not in saved)
+    )
+    timeout_token = patch_token or overview_receipts[0]
+    timeout_detail = f"error:TimeoutExpired:{timeout_token}"
+    timed_out_models: set[str] = set()
+    if overview_timeout_tracked:
+        # Older single-session reviews logged only the run and role. Accept those
+        # observations only for the original, verified, immutable worker handoff.
+        legacy = "error:TimeoutExpired" if handoff and not handoff["source_review_id"] else None
+        timed_out_models.update(row["model"] for row in store._conn.execute(
+            """SELECT DISTINCT model FROM role_arm_outcomes WHERE run_id=? AND item=?
+               AND melody_class='diff_review' AND succeeded=0 AND detail IN (?, ?)""",
+            (run_id, item.item, timeout_detail, legacy),
+        ))
     attempt = uuid4().hex
 
     codex_sdir = config.pools["codex"].session_dir if "codex" in config.pools else None
@@ -2910,6 +2938,7 @@ def review_completed_run(
     # shared router, then the owner persists their observations even on error.
     owner_thread = get_ident()
     pending_cooldowns: deque[tuple[str, str, float, float]] = deque()
+    pending_role_errors: deque[tuple[str, str, str, str, float, Exception]] = deque()
 
     @contextmanager
     def _review_threads(count: int) -> Iterator[ThreadPoolExecutor]:
@@ -2920,6 +2949,9 @@ def review_completed_run(
             while pending_cooldowns:
                 pool, model, seconds, observed_at = pending_cooldowns.popleft()
                 store.record_model_cooldown(pool, model, seconds, now=observed_at)
+            while pending_role_errors:
+                err_role, err_pool, err_model, err_effort, err_dur, err_exc = pending_role_errors.popleft()
+                _record_role_error(err_role, err_pool, err_model, err_effort, err_dur, err_exc)
 
     def _invoke_tracked_reviewer(
         sel: _Reviewer,
@@ -2935,7 +2967,7 @@ def review_completed_run(
         t_arm0 = time.time()
         in_worker_thread = get_ident() != owner_thread
         codex_log: list[str] = []
-        whole_patch = ordinary_diff and role_cls == "diff_review" and not suffix
+        whole_patch = overview_timeout_tracked and role_cls == "diff_review" and not suffix
 
         @contextmanager
         def track_attempt(route: _Reviewer, started: float) -> Iterator[None]:
@@ -2994,9 +3026,16 @@ def review_completed_run(
                 started_at=t_arm0,
             )
             return p_i, m_i, eff_i, unwrapped_i, usage_i, dur_s
+        except NoPoolSlot:
+            raise
         except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-            if not in_worker_thread and not (whole_patch and isinstance(exc, subprocess.TimeoutExpired)):
-                _record_role_error(role_cls, sel[0], sel[1], sel[3], max(0.01, time.time() - t_arm0), exc)
+            if not (whole_patch and isinstance(exc, subprocess.TimeoutExpired)):
+                dur_err = max(0.01, time.time() - t_arm0)
+                if in_worker_thread:
+                    if role_cls != "design_review":
+                        pending_role_errors.append((role_cls, sel[0], sel[1], sel[3], dur_err, exc))
+                else:
+                    _record_role_error(role_cls, sel[0], sel[1], sel[3], dur_err, exc)
             if whole_patch and timed_out_models:
                 raise ColdReviewExhausted(timed_out_models) from exc
             if part_only_fallback and suffix and role_cls == "diff_review" and isinstance(exc, subprocess.TimeoutExpired):
@@ -3048,6 +3087,22 @@ def review_completed_run(
             now=now,
         )
         if not dual:
+            if config.reviewer_commands and (
+                auth_excluded_pools(config)
+                or select_cross_vendor_reviewer(
+                    config,
+                    worker_pool,
+                    router=router,
+                    quotas=quotas,
+                    review_stage=review_stage,
+                    round_number=round_number,
+                    now=now,
+                    tried=frozenset(),
+                    ignore_saturation=True,
+                )
+                is not None
+            ):
+                raise NoPoolSlot("no cold reviewer slot currently available")
             raise RuntimeError("no cold adversarial reviewer configured")
         prompt_path = run_dir / "review_prompt.md"
         prompt_path.write_text(prompt, encoding="utf-8")
@@ -3072,7 +3127,8 @@ def review_completed_run(
                 try:
                     results.append(f_i.result())
                 except (subprocess.TimeoutExpired, RuntimeError, ValueError, OSError) as exc:
-                    _record_role_error(review_stage, sel_i[0], sel_i[1], sel_i[3], max(0.01, time.time() - t_dual0), exc)
+                    if not isinstance(exc, NoPoolSlot):
+                        _record_role_error(review_stage, sel_i[0], sel_i[1], sel_i[3], max(0.01, time.time() - t_dual0), exc)
                     review_errors.append(exc)
                     results.append(None)
 
@@ -3191,13 +3247,60 @@ def review_completed_run(
             tried=_model_routes(config, timed_out_models),
         )
         if selected is None:
-            if timed_out_models:
+            if (
+                select_cross_vendor_reviewer(
+                    config,
+                    worker_pool,
+                    router=router,
+                    quotas=quotas,
+                    review_stage=review_stage,
+                    level=item.routing_level,
+                    round_number=round_number,
+                    now=now,
+                    tried=_model_routes(config, timed_out_models),
+                    ignore_saturation=True,
+                )
+                is not None
+            ):
+                raise NoPoolSlot("all eligible review pool slots are busy")
+            elif timed_out_models:
                 if not _try_part_only_fallback():
+                    if (
+                        can_part_fallback
+                        and select_cross_vendor_reviewer(
+                            config,
+                            worker_pool,
+                            router=router,
+                            quotas=quotas,
+                            review_stage=review_stage,
+                            level=item.routing_level,
+                            round_number=round_number,
+                            now=now,
+                            tried=frozenset(),
+                            ignore_saturation=True,
+                        )
+                        is not None
+                    ):
+                        raise NoPoolSlot("all eligible multipart review pool slots are busy")
                     raise ColdReviewExhausted(timed_out_models)
             else:
-                excluded = auth_excluded_pools(config)
-                if excluded:
-                    raise NoPoolSlot(f"no cold reviewer while authentication fails for {', '.join(sorted(excluded))}")
+                if config.reviewer_commands and (
+                    auth_excluded_pools(config)
+                    or select_cross_vendor_reviewer(
+                        config,
+                        worker_pool,
+                        router=router,
+                        quotas=quotas,
+                        review_stage=review_stage,
+                        level=item.routing_level,
+                        round_number=round_number,
+                        now=now,
+                        tried=frozenset(),
+                        ignore_saturation=True,
+                    )
+                    is not None
+                ):
+                    raise NoPoolSlot("no cold reviewer slot currently available")
                 raise RuntimeError(
                     "no cold adversarial reviewer configured (set reviewer_commands in factory config)"
                 )
@@ -3211,10 +3314,27 @@ def review_completed_run(
                     p_path=prompt_path,
                     g_common=git_common,
                     role_cls=review_stage,
-                    retry_on_timeout=needs_part_review or ordinary_diff,
+                    retry_on_timeout=needs_part_review or overview_timeout_tracked,
                 )
             except ColdReviewExhausted:
                 if not _try_part_only_fallback():
+                    if (
+                        can_part_fallback
+                        and select_cross_vendor_reviewer(
+                            config,
+                            worker_pool,
+                            router=router,
+                            quotas=quotas,
+                            review_stage=review_stage,
+                            level=item.routing_level,
+                            round_number=round_number,
+                            now=now,
+                            tried=frozenset(),
+                            ignore_saturation=True,
+                        )
+                        is not None
+                    ):
+                        raise NoPoolSlot("all eligible multipart review pool slots are busy")
                     raise
             post_head = subprocess.run(
                 ["git", "-C", str(worktree_path), "rev-parse", "HEAD"],
@@ -3321,6 +3441,23 @@ def review_completed_run(
             if part_reviewer is None and part_only_fallback:
                 part_reviewer = part_fallback
             if part_reviewer is None:
+                part_tried = frozenset() if part_only_fallback else _model_routes(config, timed_out_models)
+                if (
+                    select_cross_vendor_reviewer(
+                        config,
+                        worker_pool,
+                        router=router,
+                        quotas=quotas,
+                        review_stage=review_stage,
+                        round_number=round_number,
+                        level=item.routing_level,
+                        now=now,
+                        tried=part_tried,
+                        ignore_saturation=True,
+                    )
+                    is not None
+                ):
+                    raise NoPoolSlot("all eligible multipart review pool slots are busy")
                 if timed_out_models:
                     raise ColdReviewExhausted(timed_out_models)
                 raise NoPoolSlot("no independent reviewer for omitted changes")
@@ -3343,23 +3480,72 @@ def review_completed_run(
         batch_size = 1
         if part_reviewer is not None:
             pool = part_reviewer[0]
-            limit = config.pools[pool].max_slots if pool in config.pools else 4
-            batch_size = max(1, min(4, limit - pool_counts(config)[pool]))
+            pool_cfg = config.pools.get(pool)
+            limit = pool_cfg.max_slots if pool_cfg is not None else 4
+            free = limit - pool_counts(config)[pool]
+            all_review_pools = config.runner_pools(review=True)
+            review_pools = all_review_pools - auth_excluded_pools(config)
+            if config.arms:
+                cooled = router.cooled_models() if router is not None else frozenset()
+                review_pools = {
+                    arm.pool for arm in config.arms
+                    if arm.pool in review_pools
+                    and arm.task_class == review_stage
+                    and f"{arm.pool}:{arm.model}" not in cooled
+                }
+            if quotas:
+                active_review_pools = {
+                    p for p in review_pools
+                    if (snap := quotas.get(p)) is not None and not snap.exhausted
+                }
+            else:
+                active_review_pools = review_pools
+            pool_snap = quotas.get(pool) if quotas else None
+            metered_or_degraded = (
+                len(all_review_pools) > 1
+                or (
+                    pool_cfg is not None
+                    and bool(
+                        pool_cfg.quota_command
+                        or pool_cfg.session_dir
+                        or (pool_cfg.usage_tsv_key and config.usage_history_tsv)
+                    )
+                )
+                or (
+                    pool_snap is not None
+                    and (pool_snap.remaining_pct < 100.0 or pool_snap.weekly_remaining_pct < 100.0)
+                )
+            )
+            if metered_or_degraded and len(active_review_pools) <= 1 and limit > 1:
+                batch_size = max(1, min(2, free - 1))
+            else:
+                batch_size = max(1, min(4, free))
 
         def _eval_part(
             index: int, offset: int, location: str, body: str, receipt: str,
         ) -> _ReviewEntry:
             need_split_rationale = part_only_fallback and large_review and index == 1
-            part_prompt = build_cold_review_prompt(
-                unified_diff=body, receipt=receipt, require_split_rationale=need_split_rationale, **prompt_args
-            ) + development_context + slice_context + (
-                f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
-                "Review only the changes present in this assigned raw patch part, including deleted lines in "
-                "this part. Consult repository context only as needed to verify those changes. Do not report "
-                "defects solely from files or hunks outside this part; a defect that a change in this part "
-                "causes elsewhere is still in scope. `reviewed_part` is a required key "
-                "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
-                'If you only sampled or partly read it, set it to "" and do not report that as a finding.'
+            part_header = (
+                f"[MULTIPART SUB-STAGE: Raw patch part {index} of {len(parts)}, offset {offset}] "
+                "Review only the changes in this assigned patch part (consulting repository files only as "
+                "needed for callers/contracts of these changes) and populate reviewed_part.\n\n"
+            )
+            part_prompt = (
+                part_header
+                + build_cold_review_prompt(
+                    unified_diff=body, receipt=receipt, require_split_rationale=need_split_rationale, **prompt_args
+                )
+                + development_context
+                + slice_context
+                + (
+                    f"\nRaw patch part {index}, character offset {offset}. Preceding file/hunk: {location}\n"
+                    "Review only the changes present in this assigned raw patch part, including deleted lines in "
+                    "this part. Consult repository context only as needed to verify those changes. Do not report "
+                    "defects solely from files or hunks outside this part; a defect that a change in this part "
+                    "causes elsewhere is still in scope. `reviewed_part` is a required key "
+                    "of the verdict JSON schema above: copy its value only after inspecting the entire part. "
+                    'If you only sampled or partly read it, set it to "" and do not report that as a finding.'
+                )
             )
             pool, model, effort, reply, usage, duration = _ask_part(part_prompt, body, f"part_{index}")
             part_verdict, part_reason, part_notes = parse_reviewer_json(

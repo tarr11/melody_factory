@@ -1,23 +1,29 @@
 """Cold review timeouts on a large but untruncated, pinned worker diff."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
-from threading import Barrier
+from threading import Barrier, Lock
+import time
 import unittest
 from unittest.mock import patch
 
-from factory.bandit import ModelCardSpec, PoolQuotaSnapshot
+from factory.bandit import BanditRouter, ModelCardSpec, PoolQuotaSnapshot
 from factory.config import FactoryConfig, PoolConfig
 from factory.dispatcher import Dispatcher
-from factory.pool_slots import pool_counts, reserve_slot
+from factory.pool_slots import NoPoolSlot, pool_counts, reserve_slot
 from factory.reviewer import (
+    MAX_REVIEW_DIFF_CHARS,
     REVIEW_PART_CHARS,
+    _review_parts,
     can_resume_timeout_exhausted_review,
+    review_completed_run,
+    review_diff_sha256,
     sealed_review_spec_identity,
     select_cross_vendor_reviewer,
 )
@@ -545,3 +551,365 @@ class ColdReviewTimeoutTest(unittest.TestCase):
             "SELECT COUNT(*) FROM phase_spans WHERE run_id='run' AND phase='adversarial_review_reopened'"
         ).fetchone()[0]
         self.assertEqual(reopen_count, 2)
+
+    def grow_diff_above_overview_truncation_limit(self) -> str:
+        repo = self.cfg.repo_root
+        git = ["git", "-C", str(repo)]
+        subprocess.run([*git, "reset", "--hard", self.base], check=True)
+        sentinel = "Tail contract sentinel beyond overview truncation window."
+        block = "".join(
+            f"Section line {j}: extended architectural invariant and caller contract narrative.\n"
+            for j in range(115)
+        )
+        for i in range(50):
+            tail = f"{sentinel}\n" if i == 49 else ""
+            (repo / "docs" / f"section-{i:02d}.md").write_text(f"# Section {i}\n{block}{tail}")
+        subprocess.run([*git, "add", "docs"], check=True)
+        subprocess.run([*git, "commit", "-qm", "Expand architectural sections past overview cap"], check=True)
+        self.head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        self.diff = subprocess.check_output([*git, "diff", "--no-renames", self.base, self.head], text=True)
+        self.assertGreater(len(self.diff), MAX_REVIEW_DIFF_CHARS + 15_000)
+        return sentinel
+
+    def test_truncated_diff_above_max_review_chars_falls_back_to_lossless_multipart_review(self):
+        sentinel = self.grow_diff_above_overview_truncation_limit()
+        part_count = len(list(_review_parts(self.diff, REVIEW_PART_CHARS)))
+        self.assertGreaterEqual(part_count, 7)
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+
+        # Single active pool times out on the >400k overview prompt and falls back in the same pass
+        # to lossless <=64k multipart review instead of looping on the truncated overview prompt.
+        self.responses = ["timeout", *(["part"] * part_count)]
+        outcome = self.poll(100)[0]
+        self.assertEqual((outcome["state"], outcome["review_verdict"]), ("ready_to_land", "approve"))
+        self.assertEqual(len(self.calls), 1 + part_count)
+        self.assertNotIn(sentinel, self.prompts[0])
+        self.assertNotIn("reviewed_patch", self.prompts[0])
+        self.assertIn(sentinel, self.prompts[-1])
+        for idx, part_prompt in enumerate(self.prompts[1:], 1):
+            self.assertTrue(
+                part_prompt.startswith(f"[MULTIPART SUB-STAGE: Raw patch part {idx} of {part_count}, offset "),
+                part_prompt[:140],
+            )
+            self.assertIn(f"\nRaw patch part {idx}, character offset ", part_prompt)
+        self.assertIn("split_recommendation", self.prompts[1])
+        self.assertNotIn("split_recommendation", self.prompts[2])
+        timeout_rows = self.store._conn.execute(
+            "SELECT detail FROM role_arm_outcomes WHERE run_id='run' AND succeeded=0"
+        ).fetchall()
+        self.assertEqual(len(timeout_rows), 1)
+        self.assertRegex(timeout_rows[0]["detail"], r"^error:TimeoutExpired:[0-9a-f]{64}$")
+        review = self.store.landing_review(self.store.get_item("s1"))
+        self.assertIn("Split recommendation: One contract.", review["notes"])
+        self.assertIn(f"approved all {part_count} raw patch parts", review["notes"])
+
+    def test_truncated_diff_preserves_overview_plus_parts_when_untried_reviewer_succeeds(self):
+        sentinel = self.grow_diff_above_overview_truncation_limit()
+        part_count = len(list(_review_parts(self.diff, REVIEW_PART_CHARS)))
+        self.quotas.pop("pi")
+
+        # When a second untried reviewer has capacity, overview fails over to it first and preserves
+        # existing overview + lossless parts coverage.
+        self.responses = ["timeout", "fresh", *(["part"] * part_count)]
+        outcome = self.poll(100)[0]
+        self.assertEqual((outcome["state"], outcome["review_verdict"]), ("ready_to_land", "approve"))
+        self.assertEqual([pool for pool, _ in self.calls], ["agy", *(["codex"] * (1 + part_count))])
+        self.assertIn(sentinel, self.prompts[-1])
+        coverage_rows = self.store._conn.execute(
+            "SELECT COUNT(*) FROM reviews WHERE run_id='run' AND stage='diff_review_coverage'"
+        ).fetchone()[0]
+        self.assertEqual(coverage_rows, 1 + part_count)
+
+    def test_pool_saturation_raises_no_pool_slot_without_burning_timeout_passes_or_penalizing_router(self):
+        self.grow_diff_above_part_limit()
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+
+        # ignore_saturation sees eligible capacity without claiming a role timeout probe.
+        self.prior_timeout("p1", 10)
+        self.prior_timeout("p2", 20)
+        with reserve_slot(self.cfg, "agy") as acquired:
+            self.assertTrue(acquired)
+            self.assertIsNone(self.pick(3620))
+            self.assertEqual(self.pick(3620, ignore_saturation=True)[:2], ("agy", "carbon"))
+            self.assertEqual(self.store.get_flag("role_timeout_probe:diff_review:agy:carbon", ""), "")
+
+            # Saturated pool before any timeout on this run stays reviewing with zero arm errors.
+            first_sat = self.poll(3625)[0]
+            self.assertEqual(first_sat["state"], "reviewing")
+            self.assertNotIn("retry_at", first_sat)
+            self.assertIn("busy", first_sat["reviewer_error"])
+        self.assertEqual(
+            self.store._conn.execute("SELECT COUNT(*) FROM role_arm_outcomes WHERE run_id='run'").fetchone()[0],
+            0,
+        )
+
+        # Pass 1 times out on overview and blocks on missing part receipt so carbon is in timed_out_models.
+        self.responses = ["timeout", "part missing receipt", "part missing receipt", "part", "part"]
+        after_overview = self.poll(3700)[0]
+        self.assertEqual(after_overview["state"], "reviewing")
+        outcomes_after_timeout = self.store._conn.execute(
+            "SELECT COUNT(*) FROM role_arm_outcomes WHERE run_id='run'"
+        ).fetchone()[0]
+        self.assertEqual(outcomes_after_timeout, 1)
+
+        # Four consecutive slot-saturated ticks (> 3 timeout passes) must raise NoPoolSlot every time,
+        # never recording role_arm_outcomes errors, never burning timeout passes, and never parking.
+        with reserve_slot(self.cfg, "agy") as acquired:
+            self.assertTrue(acquired)
+            for tick_ts in (3705, 3710, 3715, 3720):
+                sat = self.poll(tick_ts)[0]
+                self.assertEqual(sat["state"], "reviewing")
+                self.assertNotIn("retry_at", sat)
+                self.assertIn("busy", sat["reviewer_error"])
+                self.assertEqual(self.store.get_run("run")["status"], "running")
+                self.assertNotEqual(self.store.get_item("s1").status, "paused_diagnosis")
+
+            # Also verify _invoke_tracked_reviewer never converts a late slot-race NoPoolSlot into
+            # ColdReviewExhausted or a bandit/role_arm_outcomes failure.
+            router = BanditRouter(self.cfg.arms)
+            agy_route = ("agy", "carbon", "gemini-4-carbon-high", "high", self.cfg.reviewer_commands["agy"])
+            with patch.object(router, "record_outcome") as record_router, patch(
+                "factory.reviewer.select_cross_vendor_reviewer",
+                side_effect=[agy_route, None],
+            ):
+                with self.assertRaises(NoPoolSlot):
+                    review_completed_run(
+                        config=self.cfg,
+                        store=self.store,
+                        run_id="run",
+                        item=self.store.get_item("s1"),
+                        base_sha=self.base,
+                        head_sha=self.head,
+                        worktree_path=self.cfg.repo_root,
+                        worker_pool="codex",
+                        router=router,
+                        quotas=self.quotas,
+                        now=3722,
+                    )
+                record_router.assert_not_called()
+
+        self.assertEqual(
+            self.store._conn.execute("SELECT COUNT(*) FROM role_arm_outcomes WHERE run_id='run'").fetchone()[0],
+            outcomes_after_timeout,
+        )
+        exhausted_spans = self.store._conn.execute(
+            """SELECT COUNT(*) FROM phase_spans
+               WHERE run_id='run' AND phase='adversarial_review'
+                 AND detail='reviewer_error:review_timeout_exhausted'"""
+        ).fetchone()[0]
+        self.assertEqual(exhausted_spans, 0)
+
+        # Once the pool slot opens, the pending part completes cleanly and lands.
+        self.responses = ["part"]
+        final = self.poll(3730)[0]
+        self.assertEqual((final["state"], final["review_verdict"]), ("ready_to_land", "approve"))
+
+    def test_zero_cli_reopens_do_not_consume_reopen_cap_and_reopens_bound_to_free_slots(self):
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+        self.responses = ["timeout"]
+        self.assertEqual(self.poll(100)[0]["retry_at"], 160)
+        self.assertEqual(self.poll(160)[0]["retry_at"], 280)
+        self.assertEqual(self.poll(280)[0]["state"], "paused_diagnosis")
+
+        # Two historical 0-CLI reopen spans (no role_arm_outcomes after started_at) must not consume
+        # MAX_TIMEOUT_REVIEW_REOPENS=2.
+        for empty_ts in (300, 340):
+            self.store.record_phase_span(
+                run_id="run",
+                item="s1",
+                phase="adversarial_review_reopened",
+                started_at=empty_ts,
+                ended_at=empty_ts,
+                detail="capacity_restored",
+            )
+        disp = Dispatcher(self.cfg, self.store)
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 50, 4)
+        self.responses = ["timeout"]
+        first_real = disp.tick(quotas=self.quotas, host_overloaded=False, now=400)
+        self.assertEqual((first_real.reaped[0]["state"], first_real.reaped[0]["retry_at"]), ("reviewing", 460))
+        self.assertEqual(self.poll(460)[0]["retry_at"], 580)
+        self.assertEqual(self.poll(580)[0]["state"], "paused_diagnosis")
+
+        self.quotas["claude"] = PoolQuotaSnapshot("claude", 60, 4)
+        self.responses = ["timeout"]
+        second_real = disp.tick(quotas=self.quotas, host_overloaded=False, now=700)
+        self.assertEqual((second_real.reaped[0]["state"], second_real.reaped[0]["retry_at"]), ("reviewing", 760))
+        self.assertEqual(self.poll(760)[0]["retry_at"], 880)
+        self.assertEqual(self.poll(880)[0]["state"], "paused_diagnosis")
+
+        # Third real CLI-backed reopen is still capped once 2 CLI-backed reopens have executed.
+        self.quotas["pi"] = PoolQuotaSnapshot("pi", 80, 4)
+        self.assertEqual(restore_timeout_exhausted_reviews(disp, quotas=self.quotas, now=1000), [])
+
+        # Verify per-tick reopen count is bounded to available free slots across eligible review pools.
+        self.grow_diff_above_part_limit()
+        multi_cfg = replace(
+            self.cfg,
+            pools={p: PoolConfig(p, max_slots=2, disabled_models=("fable",)) for p in self.cfg.pools},
+        )
+        single_pool_quotas = {"agy": PoolQuotaSnapshot("agy", 70, 4), "codex": PoolQuotaSnapshot("codex", 0, 4)}
+        root = multi_cfg.worktrees_root
+        diff_sha = review_diff_sha256(multi_cfg.repo_root, self.base, self.head)
+        for idx, tier in ((1, 1), (2, 2), (3, 3)):
+            cid = f"cand-{idx}"
+            slug = f"wt-cand-{idx}"
+            wt = root / slug
+            subprocess.run(
+                ["git", "-C", str(multi_cfg.repo_root), "worktree", "add", "-q", "-b", f"factory/{slug}", str(wt), self.head],
+                check=True,
+            )
+            self.store.upsert_item(cid, f"Candidate {idx}", tier=tier, hold_landing=True)
+            self.store.attach_spec(
+                validate_acceptance_spec(_spec_text().replace("item: eng", f"item: {cid}"), approved_by="Doug")
+            )
+            row = self.store.get_item(cid)
+            run_id = f"run-{cid}"
+            self.store.record_run_start(
+                run_id=run_id, item=cid, worktree_slug=slug, stage="build", round_number=1,
+                arm_key="standard:terra:high:codex", pool="codex", pid=999999, pgid=999999,
+                proc_start_ticks=1, base_sha=self.base,
+            )
+            run_dir = multi_cfg.effective_runs_dir / run_id
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "exit.json").write_text('{"exit_code": 0}')
+            self.store.record_review_handoff(
+                run_id,
+                head_sha=self.head,
+                quota_delta_pct=0.0,
+                input_tokens=0,
+                cached_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=0,
+                est_cost_usd=0.0,
+                now=1100 + idx,
+            )
+            self.store.bind_review_range_tx(
+                run_id,
+                dispatch_base_sha=self.base,
+                base_sha=self.base,
+                head_sha=self.head,
+                branch_ref=f"refs/heads/factory/{slug}",
+                spec_identity=sealed_review_spec_identity(row),
+                diff_sha256=diff_sha,
+            )
+            self.store.record_role_arm_outcome(
+                run_id=run_id, item=cid, melody_class="diff_review", pool="agy", model="carbon",
+                effort="high", succeeded=False, duration_sec=900, detail="error:TimeoutExpired", now=1100 + idx,
+            )
+            self.store.finish_run_record(
+                run_id, status="reviewer_error", exit_code=-2, head_sha=self.head,
+                failure_class="review_timeout_exhausted", now=1110 + idx,
+            )
+            self.store.update_item_state(
+                cid,
+                status="paused_diagnosis",
+                round_count=1,
+                park_reason="[Factory Plumbing] Cold review incomplete after reviewer timeout on pinned head",
+                now=1110 + idx,
+            )
+
+        multi_disp = Dispatcher(multi_cfg, self.store)
+        with ExitStack() as stack:
+            s_a = stack.enter_context(reserve_slot(multi_cfg, "agy"))
+            s_b = stack.enter_context(reserve_slot(multi_cfg, "agy"))
+            self.assertTrue(s_a and s_b)
+            self.assertEqual(restore_timeout_exhausted_reviews(multi_disp, quotas=single_pool_quotas, now=1200), [])
+
+        with reserve_slot(multi_cfg, "agy") as held_one:
+            self.assertTrue(held_one)
+            # Only 1 of 2 agy slots is free -> only highest-priority cand-1 is reopened in this tick.
+            self.assertEqual(
+                restore_timeout_exhausted_reviews(multi_disp, quotas=single_pool_quotas, now=1210),
+                ["cand-1"],
+            )
+        self.assertEqual(self.store.get_item("cand-2").status, "paused_diagnosis")
+        self.assertEqual(self.store.get_item("cand-3").status, "paused_diagnosis")
+
+    def test_single_pool_multipart_batch_size_caps_at_two_and_leaves_slot_headroom(self):
+        repo = self.cfg.repo_root
+        git = ["git", "-C", str(repo)]
+        subprocess.run([*git, "reset", "--hard", self.base], check=True)
+        block = "".join(f"Line {j}: bounded concurrency multipart review fixture.\n" for j in range(110))
+        for i in range(52):
+            (repo / "docs" / f"part-cap-{i:02d}.md").write_text(f"# Part Cap {i}\n{block}")
+        subprocess.run([*git, "add", "docs"], check=True)
+        subprocess.run([*git, "commit", "-qm", "Create five-part diff"], check=True)
+        self.head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        self.diff = subprocess.check_output([*git, "diff", "--no-renames", self.base, self.head], text=True)
+        part_count = len(list(_review_parts(self.diff, REVIEW_PART_CHARS)))
+        self.assertGreaterEqual(part_count, 5)
+
+        self.cfg = replace(
+            self.cfg,
+            pools={p: PoolConfig(p, max_slots=6, disabled_models=("fable",)) for p in self.cfg.pools},
+        )
+        self.quotas.pop("pi")
+        self.quotas["codex"] = PoolQuotaSnapshot("codex", 0, 4)
+
+        lock = Lock()
+        in_flight = 0
+        peak_in_flight = 0
+        peak_slots = 0
+        base_launch = self.launch
+
+        def tracked_launch(argv, **kwargs):
+            nonlocal in_flight, peak_in_flight, peak_slots
+            if argv[0] != "fixture":
+                return base_launch(argv, **kwargs)
+            with lock:
+                in_flight += 1
+                peak_in_flight = max(peak_in_flight, in_flight)
+                peak_slots = max(peak_slots, pool_counts(self.cfg)["agy"])
+            try:
+                time.sleep(0.03)
+                return base_launch(argv, **kwargs)
+            finally:
+                with lock:
+                    in_flight -= 1
+
+        with patch("factory.reviewer.subprocess.run", side_effect=tracked_launch):
+            # 0 pre-held slots on 6-slot single active pool -> free=6 -> batch_size=max(1, min(2, 5))=2.
+            self.responses = ["timeout", *(["part"] * part_count)]
+            outcome = self.poll(100)[0]
+            self.assertEqual((outcome["state"], outcome["review_verdict"]), ("ready_to_land", "approve"))
+            self.assertEqual(peak_in_flight, 2)
+            self.assertEqual(peak_slots, 2)
+
+            # With 4 of 6 slots already busy (free=2) -> batch_size=max(1, min(2, 1))=1, leaving 1 slot free.
+            peak_in_flight = 0
+            peak_slots = 0
+            wt2 = self.cfg.worktrees_root / "repo-2"
+            subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "-q", "-b", "factory/repo-2", str(wt2), self.head],
+                check=True,
+            )
+            self.store.upsert_item("s2", "Second candidate", hold_landing=True)
+            self.store.attach_spec(
+                validate_acceptance_spec(_spec_text().replace("item: eng", "item: s2"), approved_by="Doug")
+            )
+            self.store.record_run_start(
+                run_id="run-2", item="s2", worktree_slug="repo-2", stage="build", round_number=1,
+                arm_key="standard:terra:high:codex", pool="codex", pid=999999, pgid=999999,
+                proc_start_ticks=1, base_sha=self.base,
+            )
+            self.store.acquire_worktree_lock(
+                worktree_slug="repo-2", item="s2", run_id="run-2", pid=999999, pgid=999999, proc_start_ticks=1,
+            )
+            run2_dir = self.cfg.effective_runs_dir / "run-2"
+            run2_dir.mkdir(parents=True, exist_ok=True)
+            (run2_dir / "exit.json").write_text('{"exit_code": 0}')
+            self.store.record_role_arm_outcome(
+                run_id="run-2", item="s2", melody_class="diff_review", pool="agy", model="carbon",
+                effort="high", succeeded=False, duration_sec=900, detail="error:TimeoutExpired", now=150,
+            )
+            self.responses = ["part"] * part_count
+            with ExitStack() as stack:
+                for _ in range(4):
+                    self.assertTrue(stack.enter_context(reserve_slot(self.cfg, "agy")))
+                second = self.poll(200)[0]
+                self.assertEqual((second["state"], second["review_verdict"]), ("ready_to_land", "approve"))
+                self.assertEqual(peak_in_flight, 1)
+                self.assertEqual(peak_slots, 5)
