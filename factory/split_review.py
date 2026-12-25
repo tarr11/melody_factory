@@ -407,6 +407,54 @@ def _evidence_receipt(spec, head, review_id, cases, results, suite_plan=None):
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
+_INLINE_CARGO_RESULTS_MAX_CHARS = 32_000
+_INLINE_JOB_TESTS_MAX = 20
+_ACCEPTED_EVIDENCE_PREFIX = "Accepted execution evidence review: "
+
+
+def _format_inline_cargo_results(cargo_results, evidence_path: Path) -> str:
+    inline_json = json.dumps(cargo_results)
+    if len(inline_json) <= _INLINE_CARGO_RESULTS_MAX_CHARS:
+        return f"Completed Cargo runner results matching landed revision and source bytes: {inline_json}\n"
+    compacted = []
+    for entry in cargo_results:
+        tests = entry.get("tests") if isinstance(entry, dict) else None
+        if isinstance(tests, list) and len(tests) > _INLINE_JOB_TESTS_MAX:
+            compacted.append({
+                **{key: value for key, value in entry.items() if key != "tests"},
+                "tests_count": len(tests),
+            })
+        else:
+            compacted.append(entry)
+    return (
+        f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(compacted)}\n"
+        f"Complete per-job test lists: {evidence_path}\n"
+    )
+
+
+def _normalize_checkpoint_prompt(prompt: str) -> str:
+    if _ACCEPTED_EVIDENCE_PREFIX not in prompt:
+        return prompt
+    normalized = []
+    for line in prompt.splitlines(keepends=True):
+        if line.startswith(_ACCEPTED_EVIDENCE_PREFIX):
+            suffix = "\n" if line.endswith("\n") else ""
+            raw_json = line[len(_ACCEPTED_EVIDENCE_PREFIX):].rstrip("\r\n")
+            try:
+                parsed = json.loads(raw_json)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and "verdict" in parsed and "receipt" in parsed:
+                bound = json.dumps(
+                    {"receipt": parsed["receipt"], "verdict": parsed["verdict"]},
+                    sort_keys=True,
+                )
+                normalized.append(f"{_ACCEPTED_EVIDENCE_PREFIX}{bound}{suffix}")
+                continue
+        normalized.append(line)
+    return "".join(normalized)
+
+
 def _part_checkpoint_receipt(inputs, result):
     return hashlib.sha256(json.dumps([inputs, result], sort_keys=True).encode()).hexdigest()
 
@@ -929,17 +977,20 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                                     reviewed_files=reviewed_files, audit=full and bool(flat_context))
 
             # Only the claimed review writes checkpoints. Chair re-asks always take a fresh read.
-            checkpoint = part and factory_revision is not None and not reasked
+            checkpoint = (part or label == "execution-evidence") and factory_revision is not None and not reasked
             if checkpoint:
                 key = f"{STAGE}:part:{parent.item}:{run_dir.name}:{label}"
-                inputs = (key, factory_revision, git_common, required, part_files, prompt, schema_text,
+                inputs = (key, factory_revision, git_common, required, part_files,
+                          _normalize_checkpoint_prompt(prompt), schema_text,
                           cfg._source_sha256, cfg.reviewer_commands, cfg.model_cli_ids,
                           sorted(cfg.runner_pools(review=True)), sorted(used))
                 check_part_pins()
                 # Evidence comes from Factory state, never reviewer-writable transcript files.
                 try:
                     checksum, saved = json.loads(store.get_flag(key, "[]"))
-                    if isinstance(saved, dict) and checksum == _part_checkpoint_receipt(inputs, saved):
+                    if (isinstance(saved, dict)
+                            and (label != "execution-evidence" or saved.get("verdict") == "approve")
+                            and checksum == _part_checkpoint_receipt(inputs, saved)):
                         return validate(saved.get("reviewer"), json.dumps(saved))
                 except (TypeError, ValueError):
                     pass  # An absent or invalid checkpoint leaves this part pending.
@@ -955,9 +1006,10 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                     review_stage="design_review", avoid_pools=avoid, exclude_pools=excluded, _tried=tried,
                     run_dir=run_dir, prompt_path=path, worktree_path=checkout, git_common=git_common,
                     run_id=run_dir.name, item_id=parent.item, suffix=f"_{label}{retry}", require_success=True,
-                    retry_on_timeout=part or full, before_attempt=ensure_current_factory,
+                    retry_on_timeout=part or full or label == "execution-evidence",
+                    before_attempt=ensure_current_factory,
                 )
-                if part or label == "suite-selection":
+                if part or label in ("suite-selection", "execution-evidence"):
                     check_part_pins()
                 try:
                     result = validate(f"{pool}:{model}:{effort}", raw)
@@ -976,7 +1028,7 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                         route = (pool, model, cfg.resolve_cli_model(model, effort, pool=pool), effort,
                                  cfg.reviewer_commands[pool])
                     continue
-                if checkpoint:
+                if checkpoint and (label != "execution-evidence" or result.get("verdict") == "approve"):
                     store.set_flag(key, json.dumps([_part_checkpoint_receipt(inputs, result), result]))
                 return result
 
@@ -1145,8 +1197,9 @@ def _review(dispatcher, parent, chain, run_dir, *, prior=None, factory_revision=
                 raise CargoRunnerGateBlocked(f"Cargo recovery did not produce the required evidence: {exc}") from exc
             raise
         _verify_checkout(checkout, head)
-        (run_dir / "cargo-evidence.json").write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
-        context += f"Completed Cargo runner results matching landed revision and source bytes: {json.dumps(cargo_results)}\n"
+        cargo_evidence_path = run_dir / "cargo-evidence.json"
+        cargo_evidence_path.write_text(json.dumps(cargo_results, indent=2), encoding="utf-8")
+        context += _format_inline_cargo_results(cargo_results, cargo_evidence_path)
         if suite_plan:
             suite_plan["cargo_results_sha256"] = digest(cargo_results)
             store.set_flag(key, json.dumps(suite_plan))

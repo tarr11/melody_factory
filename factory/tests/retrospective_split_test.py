@@ -3025,6 +3025,182 @@ class RetrospectiveSplitTests(unittest.TestCase):
         outer = json.loads(get_split(self.store, PARENT)["completion_review_json"])
         self.assertEqual((outer["spec_sha256"], outer["landed_sha"]), (self.spec.spec_sha256, final))
 
+    def test_late_part_timeout_with_execution_evidence_reuses_checkpoints_and_normalizes_notes(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(7, 7, 7))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        self.reject_for_execution(head, cases=("closure::accept",))
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("closure", head, fingerprint, ["test", "-p", "compiler", "--lib"])
+        log = self.cfg.cargo_offload_dir / "jobs" / "caller" / "closure" / "evidence.log"
+        log.parent.mkdir(parents=True)
+        log.write_text("test closure::accept ... ok\n")
+        cfg = replace(
+            self.cfg,
+            arms=(ArmSpec("design_review", "carbon", "high", "agy", 3),
+                  ArmSpec("design_review", "astra", "high", "codex", 3)),
+            reviewer_commands={pool: ("review-cli", pool, "{model}", "{prompt_path}",
+                                      "{worktree}", "{result_path}") for pool in self.quotas},
+        )
+        dispatcher = Dispatcher(cfg, self.store)
+        real_run = subprocess.run
+        attempts = []
+        attempt = 1
+        run_name = None
+
+        def invoke(argv, **kwargs):
+            nonlocal run_name
+            if argv[0] != "review-cli":
+                return real_run(argv, **kwargs)
+            _, pool, _model, prompt_path, checkout, result_path = argv
+            prompt_file = Path(prompt_path)
+            run_name = prompt_file.parent.name
+            stage = prompt_file.stem
+            prompt = prompt_file.read_text()
+            attempts.append((stage, pool))
+            self.assertEqual(self.git("-C", checkout, "rev-parse", "HEAD"), head)
+            self.assertFalse(Path(result_path).exists())
+            schema = json.loads(prompt.rsplit("Return JSON with this schema: ", 1)[1])
+            notes = (
+                f"Verified execution evidence in attempt {attempt} via {pool}."
+                if stage == "execution-evidence"
+                else f"Verified {stage} against sealed criteria."
+            )
+            output = json.dumps({
+                **schema, "verdict": "approve", "rejection_reason": "none", "notes": notes,
+            }).encode()
+            if (
+                (attempt == 1 and ((stage == "execution-evidence" and pool == "agy") or stage == "part-3"))
+                or (attempt == 2 and stage == "part-4")
+            ):
+                Path(result_path).write_bytes(output)
+                raise subprocess.TimeoutExpired(argv, 900, output=output)
+            return subprocess.CompletedProcess(argv, 0, output, b"")
+
+        def review():
+            with _claim_path(self.store).open("a") as lock:
+                run_claimed_split_review(dispatcher, PARENT, head, os.dup(lock.fileno()))
+
+        retry_flag = f"{STAGE}:{PARENT}:{self.spec.spec_sha256}:{head}"
+        with (patch("factory.reviewer.subprocess.run", side_effect=invoke),
+              patch("factory.split_review.REVIEW_PART_CHARS", 16_000)):
+            # Attempt 1: execution-evidence fails over on timeout (agy -> codex) and checkpoints;
+            # part-1..2 checkpoint; late part-3 times out on both pools.
+            review()
+            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+            self.assertEqual(attempts, [
+                ("execution-evidence", "agy"), ("execution-evidence", "codex"),
+                ("part-1", "agy"), ("part-2", "agy"),
+                ("part-3", "agy"), ("part-3", "codex"),
+            ])
+
+            # Attempt 2: execution-evidence and part-1..2 checkpoints are reused without invalidation;
+            # part-3 checkpoints and part-4 times out.
+            attempt = 2
+            attempts.clear()
+            self.store.set_flag(retry_flag, "0")
+            review()
+            self.assertIsNone(get_split(self.store, PARENT)["completion_review_json"])
+            self.assertEqual(attempts, [
+                ("part-3", "agy"), ("part-4", "agy"), ("part-4", "codex"),
+            ])
+
+            # Attempt 3: even if execution-evidence re-runs and emits different free-form notes
+            # (and reviewer pool), part-1..3 checkpoints remain valid because prompt hashing binds
+            # only (verdict, receipt) on the Accepted execution evidence review line.
+            attempt = 3
+            attempts.clear()
+            self.assertIsNotNone(run_name)
+            self.store.set_flag(f"{STAGE}:part:{PARENT}:{run_name}:execution-evidence", "")
+            self.store.set_flag(retry_flag, "0")
+            review()
+            verdict = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+            chain = landed_chain(self.store, self.repo, PARENT)
+            validate_split_approval(self.store, cfg, PARENT, self.spec.spec_sha256, chain, verdict)
+
+        self.assertEqual(attempts, [
+            ("execution-evidence", "agy"), ("part-4", "agy"), ("full-spec", "agy"),
+        ])
+        self.assertEqual(verdict["verdict"], "approve")
+        self.assertEqual(
+            verdict["evidence_review"]["notes"],
+            "Verified execution evidence in attempt 3 via agy.",
+        )
+        self.assertEqual(verdict["evidence_review"]["reviewer"], "agy:carbon:high")
+        self.assertIn("successor", self.eligible())
+
+    def test_large_cargo_results_compact_inline_prompt_while_preserving_receipt_verification(self):
+        _, last, head = self.landed_review_fixture(files_per_slice=(1, 1, 1))
+        self.store.update_item_state(last, status="landed", head_sha=head)
+        big_names = [f"big_suite::module_verification_path::case_{i:03d}" for i in range(500)]
+        small_names = [f"small_suite::case_{i:02d}" for i in range(20)]
+        self.reject_for_execution(head, cases=(big_names[0], small_names[0]))
+        fingerprint = _capture_fingerprint(self.repo)
+        self.cargo_receipt("check-workspace", head, fingerprint, list(WORKSPACE_CHECK))
+        for job, args, names in (
+            ("big-harness", ["test", "-p", "compiler", "--lib"], big_names),
+            ("small-harness", ["test", "-p", "compiler", "--test", "small"], small_names),
+        ):
+            self.cargo_receipt(job, head, fingerprint, args)
+            log = self.cfg.cargo_offload_dir / "jobs" / "caller" / job / "evidence.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("".join(f"test {name} ... ok\n" for name in names))
+
+        disk_snapshots = []
+        inline_snapshots = []
+        approve = self.completion_reviewer({})
+
+        def reviewer(**kwargs):
+            prompt = kwargs["prompt_path"].read_text()
+            run_dir = kwargs["prompt_path"].parent
+            evidence_file = run_dir / "cargo-evidence.json"
+            self.assertIn(f"Complete per-job test lists: {evidence_file}\n", prompt)
+            cargo_line = next(
+                line for line in prompt.splitlines()
+                if line.startswith("Completed Cargo runner results matching landed revision and source bytes: ")
+            )
+            self.assertLess(len(cargo_line), 5_000)
+            inline_results = json.loads(cargo_line.split(": ", 1)[1])
+            by_job = {entry["job"]: entry for entry in inline_results}
+            self.assertNotIn("tests", by_job["big-harness"])
+            self.assertEqual(by_job["big-harness"]["tests_count"], 500)
+            self.assertNotIn("tests_count", by_job["small-harness"])
+            self.assertEqual(len(by_job["small-harness"]["tests"]), 20)
+            self.assertNotIn("tests", by_job["check-workspace"])
+            self.assertNotIn("tests_count", by_job["check-workspace"])
+            disk_results = json.loads(evidence_file.read_text())
+            self.assertGreater(len(json.dumps(disk_results)), 32_000)
+            inline_snapshots.append(inline_results)
+            disk_snapshots.append(disk_results)
+            return approve(**kwargs)
+
+        self.run_split_review(self.dispatcher, head, reviewer)
+        self.assertGreaterEqual(len(disk_snapshots), 3)
+        verdict = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(verdict["verdict"], "approve")
+        self.assertIn("successor", self.eligible())
+        self.assertEqual(verdict["cargo_results"], disk_snapshots[0])
+        self.assertGreater(len(json.dumps(verdict["cargo_results"])), 32_000)
+        big_saved = next(entry for entry in verdict["cargo_results"] if entry["job"] == "big-harness")
+        self.assertEqual(len(big_saved["tests"]), 500)
+
+        chain = landed_chain(self.store, self.repo, PARENT)
+        validate_split_approval(self.store, self.cfg, PARENT, self.spec.spec_sha256, chain, verdict)
+        with self.assertRaisesRegex(ValueError, "Missing named test evidence"):
+            validate_split_approval(
+                self.store, self.cfg, PARENT, self.spec.spec_sha256, chain,
+                {**verdict, "cargo_results": inline_snapshots[0]},
+            )
+        tampered = [
+            {**entry, "tests": [*entry["tests"][:-1], {"name": "big_suite::tampered", "status": "ok"}]}
+            if entry["job"] == "big-harness" else entry
+            for entry in verdict["cargo_results"]
+        ]
+        with self.assertRaisesRegex(ValueError, "Missing bound approval receipt for execution evidence"):
+            validate_split_approval(
+                self.store, self.cfg, PARENT, self.spec.spec_sha256, chain,
+                {**verdict, "cargo_results": tampered},
+            )
+
     def test_rejection_routes_precise_finding_and_keeps_parent_held(self):
         holds, last, head = self.landed_review_fixture()
         self.store.update_item_state(last, status="landed", head_sha=head)
@@ -4760,8 +4936,9 @@ class RetrospectiveSplitTests(unittest.TestCase):
         stages.clear()
         self.run_split_review(self.dispatcher, head, approve)
         parts = ["_part-1", "_part-2"] if legacy else ["_part-1"]
-        self.assertEqual(stages, ["_execution-evidence", *parts, "_full-spec"])
+        self.assertEqual(stages, [*parts, "_full-spec"])
         review = json.loads(get_split(self.store, PARENT)["completion_review_json"])
+        self.assertEqual(review["evidence_review"]["verdict"], "approve")
         self.assertEqual(len(review["reviewed_files"]), 28 if legacy else 3)
         self.assertEqual(set(review["reviewed_files"]),
                          {name for part in review["parts"] for name in part["reviewed_files"]})
