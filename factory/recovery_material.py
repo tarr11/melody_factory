@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Any, Callable
 
 from .spec import check_diff_against_sealed_languages
 
@@ -37,16 +38,27 @@ def pin_worktree_head(worktree: Path, run_id: str) -> str:
     return ref
 
 
+def pinned_recovery_material(repo_root: Path, run_id: str) -> tuple[str, str] | None:
+    """Return `(ref, commit_sha)` if `run_id` already has pinned uncommitted edits, else `None`."""
+    ref = f"refs/factory/recovery/{run_id}"
+    pinned = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+        capture_output=True, text=True, check=False,
+    )
+    if pinned.returncode == 0:
+        return ref, pinned.stdout.strip()
+    return None
+
+
 def capture_uncommitted(repo_root: Path, worktree: Path, run_id: str) -> tuple[str, str] | None:
     """Pin the uncommitted edits as a commit on the worktree's HEAD and return (ref, sha).
 
     A pinned ref is never recaptured: after a failed launch the worktree holds only a partial restore.
     """
+    existing = pinned_recovery_material(repo_root, run_id)
+    if existing is not None:
+        return existing
     ref = f"refs/factory/recovery/{run_id}"
-    pinned = subprocess.run(["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
-                            capture_output=True, text=True, check=False)
-    if pinned.returncode == 0:
-        return ref, pinned.stdout.strip()
     if not (worktree / ".git").exists():
         return None
     with tempfile.TemporaryDirectory() as tmp:
@@ -121,11 +133,63 @@ def restore_uncommitted(
     return outcome
 
 
-def recovery_note(run_id: str, ref: str, evidence: str | None, outcome: dict[str, list[str]]) -> str:
+def trailing_quota_exhausted_chain(store: Any, item: str, stage: str, slug: str) -> list[str]:
+    """Return chronological `quota_exhausted` run IDs in an uninterrupted trailing chain for `(item, stage, slug)`."""
+    rows = store._conn.execute(
+        "SELECT run_id, status FROM runs WHERE item=? AND stage=? AND worktree_slug=? "
+        "ORDER BY started_at DESC, rowid DESC",
+        (item, stage, slug),
+    ).fetchall()
+    quota_runs_rev: list[str] = []
+    for r in rows:
+        st = str(r["status"] or "")
+        if st == "quota_exhausted":
+            quota_runs_rev.append(str(r["run_id"]))
+        elif st == "auth_failed":
+            continue
+        else:
+            break
+    quota_runs_rev.reverse()
+    return quota_runs_rev
+
+
+def capture_quota_chain_uncommitted(
+    repo_root: Path,
+    worktree: Path,
+    quota_run_ids: list[str],
+    *,
+    capture_fn: Callable[[Path, Path, str], tuple[str, str] | None] = capture_uncommitted,
+) -> tuple[str, tuple[str, str]] | None:
+    """Reuse the earliest existing recovery pin in a trailing `quota_exhausted` chain, else capture the latest."""
+    if not quota_run_ids:
+        return None
+    for rid in quota_run_ids:
+        existing = pinned_recovery_material(repo_root, rid)
+        if existing is not None:
+            return rid, existing
+    latest_rid = quota_run_ids[-1]
+    captured = capture_fn(repo_root, worktree, latest_rid)
+    if captured is None:
+        return None
+    return latest_rid, captured
+
+
+def recovery_note(
+    run_id: str,
+    ref: str,
+    evidence: str | None,
+    outcome: dict[str, list[str]],
+    *,
+    quota_interrupted: bool = False,
+) -> str:
     """Worker packet appendix: what was reapplied, and that none of it has been verified."""
     listed = {key: json.dumps(paths) if paths else "(none)" for key, paths in outcome.items()}
-    reason = (f"A landed prerequisite resolved the failure of run `{run_id}` ({evidence})."
-              if evidence else f"The Product Proxy authorized resumption after run `{run_id}`.")
+    if quota_interrupted:
+        reason = f"Run `{run_id}` exited on a provider HTTP 429 / quota limit before committing its worktree changes."
+    elif evidence:
+        reason = f"A landed prerequisite resolved the failure of run `{run_id}` ({evidence})."
+    else:
+        reason = f"The Product Proxy authorized resumption after run `{run_id}`."
     return (
         "\n--- BEGIN UNVERIFIED RECOVERY MATERIAL ---\n"
         f"{reason}\n"

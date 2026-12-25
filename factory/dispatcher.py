@@ -44,7 +44,13 @@ from .pool_slots import NoPoolSlot, auth_excluded_pools, pool_counts, reserve_sl
 from .predecessor_recovery import prepare_reconciliation, restore_predecessor_pauses
 from .quota import collect_live_quotas
 from .recovery_material import (
-    RecoveryMaterialError, capture_uncommitted, pin_worktree_head, recovery_note, restore_uncommitted,
+    RecoveryMaterialError,
+    capture_quota_chain_uncommitted,
+    capture_uncommitted,
+    pin_worktree_head,
+    recovery_note,
+    restore_uncommitted,
+    trailing_quota_exhausted_chain,
 )
 from .retrospective_split import (
     dispatch_base as split_dispatch_base, get_slice, reconcile_persisted_repairs, reconcile_unrecorded_splits,
@@ -68,6 +74,18 @@ from .worker import (
     resolve_base_sha,
     write_worker_brief,
 )
+
+
+def reconcile_worker_quota_429_runs(
+    store: FactoryStore,
+    config: FactoryConfig | None = None,
+    *,
+    router: Any = None,
+    now: float | None = None,
+) -> list[str]:
+    from .retrospective import reconcile_worker_quota_429_runs as _reconcile
+
+    return _reconcile(store, config, router=router, now=now)
 
 
 def _default_is_pgid_alive(pgid: int) -> bool:
@@ -686,6 +704,7 @@ class Dispatcher:
                                    capture_output=True, check=True)
                     clean_base_recovery_note += f"The rejected commit is preserved at `{ref}` for evidence.\n"
             material = evidence = None
+            quota_interrupted = False
             source = fleet_source
             if source:
                 # Even a resumable checkout is hard-reset before rebase. A transient retry
@@ -703,6 +722,20 @@ class Dispatcher:
                     self.config.worktrees_root / str(superseded["worktree_slug"]),
                     source,
                 )
+            elif not clean_base:
+                quota_chain = trailing_quota_exhausted_chain(
+                    self.store, item_id, row.pipeline_stage, slug,
+                )
+                if quota_chain:
+                    pinned_or_new = capture_quota_chain_uncommitted(
+                        self.config.repo_root,
+                        worktree_path,
+                        quota_chain,
+                        capture_fn=capture_uncommitted,
+                    )
+                    if pinned_or_new is not None:
+                        source, material = pinned_or_new
+                        quota_interrupted = True
             if reconciliation is None:
                 prepare_git_worktree(
                     repo_root=self.config.repo_root,
@@ -723,7 +756,9 @@ class Dispatcher:
             elif material:
                 ref, commit = material
                 outcome = restore_uncommitted(worktree_path, commit, allowed_languages=row.allowed_languages)
-                worker_packet += recovery_note(source, ref, evidence, outcome)
+                worker_packet += recovery_note(
+                    source, ref, evidence, outcome, quota_interrupted=quota_interrupted,
+                )
             t_wt1 = time.time()
             wt_setup_span = (t_wt0, t_wt1)
             from .retrospective import format_active_guidance
@@ -853,6 +888,7 @@ class Dispatcher:
         now: float | None,
     ) -> list[str]:
         reconcile_persisted_repairs(self.store, now)
+        reconcile_worker_quota_429_runs(self.store, self.config, router=self.router, now=now)
         from .patch_recovery import restore_superseded_recoveries
         restore_superseded_recoveries(self.store, self.config.repo_root, now=now)
         from .retrospective import restore_gap_superseded_pauses
@@ -1176,6 +1212,7 @@ class Dispatcher:
         reconcile_completions(self.store, now=now)
         reconcile_gap_prerequisites(self.store, now=now)
         reconcile_unrecorded_splits(self.store, self.config.repo_root, now=now)
+        reconcile_worker_quota_429_runs(self.store, self.config, router=self.router, now=now)
         effective_quotas = quotas or collect_live_quotas(self.config, self.store, now=now)
         self.store.prune_refilled_pool_cooldowns(effective_quotas, now=now)
         self.router.set_model_cooldowns(self.store.active_model_cooldowns(now=now))

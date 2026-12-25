@@ -101,6 +101,7 @@ VALID_ACTION_CATEGORIES = frozenset({"mitigation", "prevention", "detection"})
 VALID_GUIDANCE_ROLES = frozenset({"worker", "reviewer", "spec_author", "factory"})
 TRANSIENT_FAILURE_CLASSES = frozenset({"worker_quota_429", "worker_infra", "score_gap"})
 TRANSIENT_EXIT_CODES = frozenset({-15, 137, 143, 42})
+MISCLASSIFIED_QUOTA_429_PATTERN = "provider_quota_429_misclassified_as_worker_exit"
 
 _PATTERN_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{2,63}$")
 _FORBIDDEN_GUIDANCE_RE = re.compile(
@@ -247,6 +248,317 @@ def _restore_gap_superseded_pause(store: FactoryStore, item: str, now: float) ->
     record_supersession(store, run["run_id"], evidence, now=now)
     store.resolve_inbox_event(alert, evidence, now=now)
     return True
+
+
+_CANDIDATE_429_RUNS_WHERE = """
+    FROM runs r
+    LEFT JOIN retrospectives t ON t.run_id = r.run_id
+    WHERE r.status = 'failed'
+      AND r.ended_at IS NOT NULL
+      AND r.failure_class LIKE 'worker_exit:%'
+      AND (
+          t.retro_id IS NULL
+          OR (t.status = 'concluded' AND t.disposition = 'factory_or_harness_fix' AND t.pattern_key = ?)
+      )
+"""
+
+
+def _ahead_worktree_head_sha(wt_path: Path, base_sha: str | None) -> str | None:
+    """Return `wt_path`'s `HEAD` SHA when it exists and is strictly ahead of `base_sha`, else `None`."""
+    base = (base_sha or "").strip()
+    if not base or not (wt_path / ".git").exists():
+        return None
+    head_proc = subprocess.run(
+        ["git", "-C", str(wt_path), "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        capture_output=True, text=True, check=False,
+    )
+    wt_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    if not wt_head or wt_head == base:
+        return None
+    anc = subprocess.run(
+        ["git", "-C", str(wt_path), "merge-base", "--is-ancestor", base, wt_head],
+        capture_output=True, check=False,
+    )
+    return wt_head if anc.returncode == 0 else None
+
+
+def _read_run_429_probe(cr: Any, config: FactoryConfig | None) -> str:
+    from .worker import build_worker_429_probe
+
+    rid = str(cr["run_id"])
+    run_dir = (
+        (config.effective_runs_dir / rid)
+        if config is not None
+        else (Path(str(cr["log_path"])).parent if cr["log_path"] else None)
+    )
+    res_txt = ""
+    if run_dir is not None and (run_dir / "worker_result.txt").is_file():
+        try:
+            res_txt = (run_dir / "worker_result.txt").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            res_txt = ""
+    log_txt = ""
+    for lp in (
+        *( [Path(str(cr["log_path"]))] if cr["log_path"] else [] ),
+        *( [run_dir / "worker.log"] if run_dir is not None else [] ),
+    ):
+        if lp.is_file():
+            try:
+                log_txt = lp.read_text(encoding="utf-8", errors="replace")
+                break
+            except OSError:
+                continue
+    return build_worker_429_probe(res_txt, log_txt)
+
+
+def _reconcile_item_quota_429_tx(
+    store: FactoryStore,
+    config: FactoryConfig | None,
+    router: Any,
+    item_id: str,
+    item_sql: str,
+    cooldown_by_run: dict[str, float],
+    ts: float,
+) -> list[str]:
+    from .chair import chair_spec_identity
+    from .reviewed_handoffs import admission_allowed
+    from .worker import _run_pool_and_model
+
+    matched = [
+        dict(r)
+        for r in store._conn.execute(item_sql, (MISCLASSIFIED_QUOTA_429_PATTERN, item_id)).fetchall()
+        if str(r["run_id"]) in cooldown_by_run
+    ]
+    if not matched:
+        return []
+    matched_ids = {str(m["run_id"]) for m in matched}
+    orig_sig = {str(m["run_id"]): str(m.get("failure_class") or "") for m in matched}
+    reconciled: list[str] = []
+
+    # 1. Flip matched runs to quota_exhausted/worker_quota_429 FIRST and record ahead worktree HEAD.
+    for m in matched:
+        rid = str(m["run_id"])
+        ahead_sha: str | None = m.get("head_sha") or None
+        slug = str(m.get("worktree_slug") or "")
+        if ahead_sha is None and config is not None and slug:
+            m_pos = (float(m["started_at"]), int(m["_rowid"]))
+            slug_busy = store._conn.execute(
+                "SELECT 1 FROM worktree_locks WHERE worktree_slug=?", (slug,),
+            ).fetchone() is not None or any(
+                (float(sr["started_at"]), int(sr["_rowid"])) > m_pos
+                and str(sr["run_id"]) not in matched_ids
+                and str(sr["status"] or "") not in {"quota_exhausted", "auth_failed"}
+                for sr in store._conn.execute(
+                    "SELECT run_id, status, started_at, rowid AS _rowid FROM runs WHERE worktree_slug=?", (slug,),
+                ).fetchall()
+            )
+            if not slug_busy:
+                ahead_sha = _ahead_worktree_head_sha(config.worktrees_root / slug, str(m.get("base_sha") or ""))
+        updated = store._conn.execute(
+            "UPDATE runs SET status='quota_exhausted', failure_class='worker_quota_429', "
+            "head_sha=COALESCE(head_sha, ?) WHERE run_id=? AND status='failed'",
+            (ahead_sha, rid),
+        )
+        if not updated.rowcount:
+            matched_ids.discard(rid)
+            continue
+        reconciled.append(rid)
+        rem_cd = (float(m["ended_at"] or ts) + cooldown_by_run[rid]) - ts
+        if rem_cd > 0:
+            pool_id, model_id = _run_pool_and_model(m)
+            if pool_id and model_id:
+                store.record_model_cooldown(pool_id, model_id, rem_cd, now=ts)
+                if router is not None:
+                    router.mark_model_cooled_down(pool_id, model_id)
+
+    if not matched_ids:
+        return reconciled
+    row = store.get_item(item_id)
+    if row is None or row.status in {"landed", "cancelled"}:
+        return reconciled
+
+    stage_runs = [
+        dict(r)
+        for r in store._conn.execute(
+            "SELECT rowid AS _rowid, * FROM runs WHERE item=? AND stage=? ORDER BY started_at ASC, rowid ASC",
+            (item_id, row.pipeline_stage),
+        ).fetchall()
+    ]
+    matched_stage = [r for r in stage_runs if str(r["run_id"]) in matched_ids]
+    non_uncharged = [r for r in stage_runs if str(r.get("status") or "") not in {"quota_exhausted", "auth_failed"}]
+    pos = lambda r: (float(r["started_at"]), int(r["_rowid"]))
+
+    # 2. Recompute round_count without decrementing past later real runs or shared race rounds.
+    new_round = row.round_count
+    if matched_stage:
+        by_round: dict[int, list[dict[str, Any]]] = {}
+        for mr in matched_stage:
+            by_round.setdefault(int(mr.get("round_number") or 0), []).append(mr)
+        for rnd, grp in sorted(by_round.items(), reverse=True):
+            if rnd <= 0:
+                continue
+            m_first, m_last = grp[0], grp[-1]
+            has_later_real = any(pos(r) > pos(m_last) for r in non_uncharged)
+            has_shared_race = any(
+                int(r.get("round_number") or 0) == rnd
+                and (
+                    str(r.get("status") or "") not in {"stopped", "score_gap"}
+                    or str(r.get("worktree_slug") or "") != str(m_first.get("worktree_slug") or "")
+                    or r.get("ended_at") is None
+                    or float(r["ended_at"]) > float(m_first["started_at"])
+                )
+                for r in non_uncharged
+            )
+            if not has_later_real and not has_shared_race and new_round >= rnd:
+                new_round = max(0, new_round - 1)
+        charged_floor = max(
+            (int(r.get("round_number") or 0) for r in non_uncharged if str(r.get("status") or "") not in {"stopped", "score_gap"}),
+            default=0,
+        )
+        new_round = max(charged_floor, new_round)
+
+    # 3. Recompute consecutive_failures >= trailing later failed runs in (item, stage).
+    new_cf, new_sig = row.consecutive_failures, row.last_failure_sig
+    if matched_stage:
+        last_reset = max((pos(r) for r in stage_runs if str(r.get("status") or "") in {"succeeded", "plumbing_ready"}), default=(-1.0, -1))
+        matched_since = [r for r in matched_stage if pos(r) > last_reset]
+        if matched_since:
+            first_m = min(pos(r) for r in matched_since)
+            later_failed = [r for r in stage_runs if str(r.get("status") or "") == "failed" and pos(r) > max(last_reset, first_m)]
+            rem_failed = [r for r in stage_runs if str(r.get("status") or "") == "failed" and pos(r) > last_reset]
+            streak = 0
+            for r in reversed(stage_runs):
+                st = str(r.get("status") or "")
+                if st in {"quota_exhausted", "auth_failed", "stopped", "score_gap", "running", "reviewing"}:
+                    continue
+                if st != "failed":
+                    break
+                streak += 1
+            new_cf = min(row.consecutive_failures, max(len(later_failed), streak, row.consecutive_failures - len(matched_since)))
+            if new_cf == 0 and str(new_sig or "").startswith("worker_exit:"):
+                new_sig = None
+            elif new_cf > 0 and rem_failed and str(new_sig or "") in {orig_sig.get(str(m["run_id"]), "") for m in matched_since}:
+                new_sig = str(rem_failed[-1].get("failure_class") or "") or None
+
+    # 4. Resolve pause/failed-self-repair alerts solely from this pattern when no other hold applies.
+    matched_retros = [
+        dict(rt)
+        for rt in store._conn.execute(
+            "SELECT * FROM retrospectives WHERE item=? AND status='concluded' "
+            "AND disposition='factory_or_harness_fix' AND pattern_key=? ORDER BY created_at ASC",
+            (item_id, MISCLASSIFIED_QUOTA_429_PATTERN),
+        ).fetchall()
+        if str(rt["run_id"]) in matched_ids
+    ]
+    unreconciled_same = store._conn.execute(
+        "SELECT 1 FROM retrospectives t JOIN runs r ON r.run_id=t.run_id WHERE t.item=? AND t.pattern_key=? AND r.status='failed' LIMIT 1",
+        (item_id, MISCLASSIFIED_QUOTA_429_PATTERN),
+    ).fetchone()
+    open_needs_you = store._conn.execute(
+        "SELECT id, summary FROM inbox_events WHERE item=? AND category='needs_you' AND resolved=0 ORDER BY id ASC",
+        (item_id,),
+    ).fetchall()
+    pattern_alert_ids: list[int] = []
+    if matched_retros and unreconciled_same is None:
+        latest_rt_at = max(float(rt["created_at"]) for rt in matched_retros)
+        later_other_rt = store._conn.execute(
+            "SELECT 1 FROM retrospectives WHERE item=? AND (pattern_key<>? OR disposition<>'factory_or_harness_fix') AND created_at>? LIMIT 1",
+            (item_id, MISCLASSIFIED_QUOTA_429_PATTERN, latest_rt_at),
+        ).fetchone()
+        if later_other_rt is None:
+            for ev in open_needs_you:
+                s = str(ev["summary"] or "")
+                if is_pause_summary(s, "factory_or_harness_fix", MISCLASSIFIED_QUOTA_429_PATTERN) or (
+                    s.startswith("Duty Officer ") and MISCLASSIFIED_QUOTA_429_PATTERN in s
+                ):
+                    pattern_alert_ids.append(int(ev["id"]))
+
+    other_alerts = [int(ev["id"]) for ev in open_needs_you if int(ev["id"]) not in set(pattern_alert_ids)]
+    rev_stage = "design_review" if row.pipeline_stage == "design" else "diff_review"
+    chair_row = store._conn.execute(
+        "SELECT final_verdict FROM chair_rulings WHERE item=? AND stage=? AND spec_sha256=? ORDER BY id DESC LIMIT 1",
+        (item_id, rev_stage, chair_spec_identity(row)),
+    ).fetchone()
+    active_run_or_lock = bool(
+        store._conn.execute("SELECT 1 FROM worktree_locks WHERE item=?", (item_id,)).fetchone()
+        or store._conn.execute("SELECT 1 FROM runs WHERE item=? AND (status IN ('running','reviewing') OR ended_at IS NULL)", (item_id,)).fetchone()
+    )
+    diag_threshold = config.diagnosis_pause_failures if config is not None else 2
+    other_hold = bool(
+        row.park_reason
+        or store.recovery_stop(item_id) is not None
+        or (chair_row and chair_row[0] == "hold")
+        or not admission_allowed(store, item_id, landing=False)
+        or other_alerts
+    )
+    no_later_real = bool(matched_stage and not any(pos(r) > pos(matched_stage[-1]) for r in non_uncharged))
+    retro_paused = any(pause_in_force(row, rt) for rt in matched_retros)
+    pre_retro_paused = not matched_retros and new_cf < diag_threshold and not (row.diagnosis_note or "").strip() and not open_needs_you
+
+    last_rid = str((matched_stage[-1] if matched_stage else matched[-1])["run_id"])
+    if (
+        row.status == "paused_diagnosis"
+        and not other_hold
+        and not active_run_or_lock
+        and no_later_real
+        and (row.on_milestone or new_round < row.max_rounds)
+        and (retro_paused or pre_retro_paused)
+    ):
+        note = f"Reconciled misclassified HTTP 429 worker exit ({last_rid}) as quota_exhausted."
+        if store.update_item_state(
+            item_id, status="queued", round_count=new_round,
+            consecutive_failures=new_cf, last_failure_sig=new_sig, diagnosis_note=note, now=ts,
+        ):
+            for aid in pattern_alert_ids:
+                store.resolve_inbox_event(aid, f"reconciled_worker_quota_429:{last_rid}", now=ts)
+    else:
+        if (new_round, new_cf, new_sig) != (row.round_count, row.consecutive_failures, row.last_failure_sig):
+            store._conn.execute(
+                "UPDATE work_items SET round_count=?, consecutive_failures=?, last_failure_sig=?, updated_at=? WHERE item=?",
+                (new_round, new_cf, new_sig, ts, item_id),
+            )
+        if pattern_alert_ids and not other_hold and row.status in {"queued", "running", "reviewing", "ready_to_land"}:
+            for aid in pattern_alert_ids:
+                store.resolve_inbox_event(aid, f"reconciled_worker_quota_429:{last_rid}", now=ts)
+    return reconciled
+
+
+def reconcile_worker_quota_429_runs(
+    store: FactoryStore,
+    config: FactoryConfig | None = None,
+    *,
+    router: Any = None,
+    now: float | None = None,
+) -> list[str]:
+    """Reconcile `status='failed'` `worker_exit:*` runs caused by HTTP 429 / provider quota exhaustion."""
+    from .bandit import parse_429_cooldown_seconds
+
+    ts = time.time() if now is None else float(now)
+    cand_items = [
+        str(r[0])
+        for r in store._conn.execute(
+            f"SELECT DISTINCT r.item {_CANDIDATE_429_RUNS_WHERE} ORDER BY r.item ASC",
+            (MISCLASSIFIED_QUOTA_429_PATTERN,),
+        ).fetchall()
+    ]
+    if not cand_items:
+        return []
+    item_sql = f"SELECT r.rowid AS _rowid, r.* {_CANDIDATE_429_RUNS_WHERE} AND r.item = ? ORDER BY r.started_at ASC, r.rowid ASC"
+    reconciled_run_ids: list[str] = []
+    for item_id in cand_items:
+        cooldown_by_run: dict[str, float] = {}
+        for cr in store._conn.execute(item_sql, (MISCLASSIFIED_QUOTA_429_PATTERN, item_id)).fetchall():
+            probe = _read_run_429_probe(cr, config)
+            if probe.strip():
+                cd = parse_429_cooldown_seconds(probe, now=float(cr["ended_at"] or ts))
+                if cd is not None:
+                    cooldown_by_run[str(cr["run_id"])] = cd
+        if cooldown_by_run:
+            with store.review_application():
+                reconciled_run_ids.extend(
+                    _reconcile_item_quota_429_tx(store, config, router, item_id, item_sql, cooldown_by_run, ts)
+                )
+    return reconciled_run_ids
 
 
 def list_retrospectives(
@@ -829,15 +1141,16 @@ def run_retrospective_for_run(
             store._conn.execute("UPDATE retrospectives SET status='concluded' WHERE retro_id=?", (retro_id,))
         elif disp == "item_fix":
             merged_note = f"{row.diagnosis_note}\n{note}".strip() if row.diagnosis_note else note
-            store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000])
+            store.update_item_state(item_id, status=row.status, diagnosis_note=merged_note[:4000], now=ts)
         elif not splitting and not repairing:
-            store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note[:4000])
+            store.update_item_state(item_id, status="paused_diagnosis", diagnosis_note=note[:4000], now=ts)
             store.add_inbox_event(
                 category="needs_you",
                 item=item_id,
                 summary=f"Retrospective stopped retries ({disp}): {parsed['pattern_key']}",
                 detail=pause_detail(parsed["root_cause_class"], parsed["disposition_note"], parsed["whys"]),
                 push_notify=True,
+                now=ts,
             )
     if splitting and not superseded:
         try:
@@ -901,6 +1214,7 @@ def run_retrospective_for_run(
                     item_id,
                     status="paused_diagnosis",
                     diagnosis_note=f"{note} (self-repair {sr.get('status')}: {sr.get('error')})"[:4000],
+                    now=ts,
                 )
                 store.add_inbox_event(
                     category="needs_you",
@@ -908,6 +1222,7 @@ def run_retrospective_for_run(
                     summary=f"Factory self-repair did not land ({sr.get('status')}): {parsed['pattern_key']}",
                     detail=f"{sr.get('error')}\n\n{note}",
                     push_notify=True,
+                    now=ts,
                 )
 
     rec = store._conn.execute("SELECT * FROM retrospectives WHERE retro_id=?", (retro_id,)).fetchone()

@@ -659,6 +659,66 @@ def _is_run_still_alive(dispatcher: Any, run: dict[str, Any], *, exit_file: Path
     return bool(dispatcher._is_pgid_alive(pgid))
 
 
+def _run_pool_and_model(run: dict[str, Any]) -> tuple[str, str]:
+    """Resolve `(pool, model)` from a run row, falling back to `arm_key` (`class:model:effort:pool`)."""
+    pool_id = str(run.get("pool") or "").strip()
+    model_id = str(run.get("model") or "").strip()
+    if not (pool_id and model_id):
+        parts = [p.strip() for p in str(run.get("arm_key") or "").split(":")]
+        if len(parts) >= 4:
+            if not model_id:
+                model_id = parts[1]
+            if not pool_id:
+                pool_id = parts[3]
+    return pool_id, model_id
+
+
+_WORKER_AGY_ERR_RE = re.compile(
+    r"^(?:\[?\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\]?\s+)?(?:(?:ERROR|FATAL)\s*[:\-]?\s*)?\[?AGY_ERROR\]?(?:\s*[:\-]|\s+)",
+    re.IGNORECASE,
+)
+
+
+def build_worker_429_probe(worker_result_text: str, log_text: str) -> str:
+    """Build a 429 probe from `worker_result.txt` plus leading CLI error lines and the full trailing JSON envelope.
+
+    Avoids raw `log_text[-16_000:]` slicing that truncates leading `AGY_ERROR` lines and cuts >16 KB JSON envelopes
+    in half, while skipping fenced code blocks in `worker.log` so quoted examples stay excluded.
+    """
+    parts: list[str] = []
+    if worker_result_text and worker_result_text.strip():
+        parts.append(worker_result_text.strip())
+    if log_text and log_text.strip():
+        clean_lines: list[str] = []
+        in_fence = False
+        for ln in log_text.splitlines():
+            if ln.lstrip().startswith(("```", "~~~")):
+                in_fence = not in_fence
+                continue
+            if not in_fence:
+                clean_lines.append(ln)
+        if len(clean_lines) <= 80:
+            parts.append("\n".join(clean_lines))
+        else:
+            head_end = 35
+            tail_start = max(head_end, len(clean_lines) - 45)
+            last_nonempty = next((i for i in range(len(clean_lines) - 1, -1, -1) if clean_lines[i].strip()), -1)
+            if last_nonempty >= head_end:
+                last_s = clean_lines[last_nonempty].strip()
+                if last_s.endswith("}") and not last_s.startswith("{"):
+                    search_floor = max(head_end, last_nonempty - 400)
+                    for idx in range(last_nonempty - 1, search_floor - 1, -1):
+                        if clean_lines[idx].strip().startswith("{"):
+                            tail_start = min(tail_start, max(head_end, idx - 10))
+                            break
+            mid_agy = [
+                ln for ln in clean_lines[head_end:tail_start]
+                if _WORKER_AGY_ERR_RE.match(ln.strip())
+            ]
+            parts.append("\n".join(clean_lines[:head_end] + mid_agy + clean_lines[tail_start:]))
+    return "\n".join(parts)
+
+
 def _requeue_uncharged_run(
     store: FactoryStore, run: dict[str, Any], *, status: str, failure_class: str,
     exit_code: int, head_sha: str | None, quota_delta: float, now: float | None,
@@ -1106,21 +1166,28 @@ def poll_and_advance_runs(
             outcomes.append({"run_id": run_id, "item": item_id, "state": new_state})
             continue
 
-        if exit_code != 0:
-            from .bandit import parse_429_cooldown_seconds
+        if not run.get("head_sha") and exit_code != 42 and (exit_code != 0 or head_sha == base_sha):
+            from .bandit import is_cli_error_output, parse_429_cooldown_seconds
 
-            probe_q = f"{w_res_txt}\n{w_log_txt}"
-            cooldown_s = parse_429_cooldown_seconds(probe_q, now=now) if exit_code != 0 else None
+            probe_q = build_worker_429_probe(w_res_txt, log_text)
+            cooldown_s = (
+                parse_429_cooldown_seconds(probe_q, now=now)
+                if (exit_code != 0 or is_cli_error_output(probe_q))
+                else None
+            )
             if cooldown_s is not None:
-                if pool_id and model_id:
-                    store.record_model_cooldown(pool_id, model_id, cooldown_s, now=now)
+                cool_pool, cool_model = _run_pool_and_model(run)
+                if cool_pool and cool_model:
+                    store.record_model_cooldown(cool_pool, cool_model, cooldown_s, now=now)
                     if dispatcher.router is not None:
-                        dispatcher.router.mark_model_cooled_down(pool_id, model_id)
+                        dispatcher.router.mark_model_cooled_down(cool_pool, cool_model)
                 state = _requeue_uncharged_run(store, run, status="quota_exhausted",
                     failure_class="worker_quota_429", exit_code=exit_code, head_sha=head_sha,
                     quota_delta=quota_delta, now=now)
                 outcomes.append({"run_id": run_id, "item": item_id, "state": state, "quota_429": True})
                 continue
+
+        if exit_code != 0:
             new_state = dispatcher.complete_run(
                 run_id,
                 exit_code=exit_code,

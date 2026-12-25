@@ -31,7 +31,7 @@ from threading import get_ident
 from typing import Any, Callable
 from uuid import uuid4
 
-from .bandit import BanditRouter, PoolQuotaSnapshot, parse_429_cooldown_seconds
+from .bandit import BanditRouter, PoolQuotaSnapshot, is_cli_error_output, parse_429_cooldown_seconds
 from .chair import (
     ChairDecision,
     build_chair_prompt,
@@ -1466,11 +1466,14 @@ def _invoke_one_cli_reviewer(
     if proc.stderr:
         (run_dir / f"review_stderr{tag}.txt").write_bytes(proc.stderr)
     stderr_text = proc.stderr.decode("utf-8", errors="replace") if proc.stderr else ""
+    outer_cli_error = is_cli_error_output(raw_reply) or (bool(stderr_text) and is_cli_error_output(stderr_text))
     valid_json_reply = False
-    if proc.returncode == 0 and raw_reply.strip():
+    if proc.returncode == 0 and raw_reply.strip() and not outer_cli_error:
         try:
+            cards = config.model_cards if config is not None else ()
             unwrapped_probe, _ = unwrap_cli_output_and_usage(
-                raw_reply, pool=reviewer_pool, model=reviewer_model, cards=config.model_cards,
+                raw_reply, pool=reviewer_pool, model=reviewer_model,
+                **({"cards": cards} if cards else {}),
             )
             probe_text = unwrapped_probe.strip()
             try:

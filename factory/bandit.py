@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 import math
 import re
 import threading
@@ -412,55 +413,341 @@ _MONTH_MAP: dict[str, int] = {
     "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
 }
 _REL_RESET_RE = re.compile(
-    r"(?:resets?\s+in|try\s+again\s+in|retry\s+after)\s*"
-    r"(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:ute)?s?)?\s*)?(?:(\d+)\s*s(?:ec(?:ond)?s?)?)?",
+    r"(?:resets?\s+(?:in|after)|try\s+again\s+in|retry\s+(?:in|after))\s*"
+    r"(?:(\d+)\s*d(?:ays?)?\s*)?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?"
+    r"(?:(\d+)\s*m(?:in(?:ute)?s?)?(?!s)\s*)?(?:(\d+(?:\.\d+)?)\s*ms\b\s*)?"
+    r"(?:(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?)?",
+    re.IGNORECASE,
+)
+_RETRY_DELAY_RE = re.compile(
+    r'"?retry_?delay"?\s*[:=]\s*"?(?:(\d+)\s*h(?:ours?|rs?)?\s*)?'
+    r"(?:(\d+)\s*m(?:in(?:ute)?s?)?(?!s)\s*)?(\d+(?:\.\d+)?)\s*(ms|s(?:ec(?:ond)?s?)?)?\"?",
     re.IGNORECASE,
 )
 _CAL_RESET_RE = re.compile(
     r"resets?\s+([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*|\s+)(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?",
     re.IGNORECASE,
 )
+_MODEL_REPLY_KEYS: frozenset[str] = frozenset({"verdict", "upheld", "timeline", "split_slices"})
+_STATUS_429_TOKENS: frozenset[str] = frozenset({
+    "resource_exhausted", "rate_limit_error", "rate_limit_exceeded", "usage_limit_reached",
+})
+_AGY_ERROR_PREFIX_RE = re.compile(
+    r"^(?:\[?\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\]?\s+)?(?:(?:ERROR|FATAL)\s*[:\-]?\s*)?"
+    r"\[?AGY_ERROR\]?(?:\s*[:\-]\s*|\s+|$)",
+    re.IGNORECASE,
+)
+_ERROR_FIELD_429_RE = re.compile(
+    r"(?:\busage_limit_reached\b|\brate_limit_(?:error|exceeded)\b|\bresource_exhausted\b"
+    r"|\bindividual\s+quota\s+reached\b|\bquota\s+exceeded\b|\bexhausted\s+your\s+(?:quota|capacity)\b"
+    r"|\bhit\s+your\s+[^\n]{0,80}?\blimit\b|\bhttp[/ ]?(?:1\.[01]|2)?\s*429\b|\b429\s+too\s+many\s+requests\b"
+    r"|\(code\s*[:=]?\s*429\)"
+    r"|\b(?:api_error_status|error_code|status_code|http_status|unexpected\s+status|api\s+error|status|code)\s*[:= ]\s*429\b)",
+    re.IGNORECASE,
+)
+_QUOTED_OR_CODE_SPAN_RE = re.compile(r"`[^`\n]*`|\"[^\"\n]*\"|(?<![A-Za-z0-9])'[^'\n]*'(?![A-Za-z0-9])")
+_FILE_LINE_DIAG_RE = re.compile(r"^[A-Za-z0-9_./-]+:\d+:")
+_CLI_TS_PREFIX = r"^(?:\[?\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\]?\s+)?(?:(?:⚠|✕|✖|❌)\s*)?"
+_PLAIN_CLI_ERROR_PREFIX_RE = re.compile(
+    _CLI_TS_PREFIX
+    + r"(?:\[?AGY_ERROR\]?(?:\s*[:\-]|\s+)"
+    + r"|(?:(?:fatal|stream|api|cli|gemini(?:\s+cli)?|codex|claude)\s+error|error|fatal"
+    + r"|[A-Za-z0-9_.]*(?:Error|Exception|Exhausted))\s*(?:\([^)\n]*\)\s*)?[:\-]"
+    + r"|(?:is_error|api_error|api_error_status|status|error_code)\s*="
+    + r"|(?:request|api\s+request|turn)\s+failed\b)",
+    re.IGNORECASE,
+)
+_PLAIN_CLI_DIRECT_429_RE = re.compile(
+    _CLI_TS_PREFIX
+    + r"(?:RESOURCE_EXHAUSTED\b|Individual\s+quota\s+reached\b|Quota\s+exceeded\b"
+    + r"|(?:You(?:'ve|\s+have)\s+)?hit\s+your\s+[^\n]{0,80}?\blimit\b"
+    + r"|HTTP[/ ]?(?:1\.[01]|2)?\s*429\b|429\s+Too\s+Many\s+Requests\b"
+    + r"|(?:usage_limit_reached|rate_limit_error|rate_limit_exceeded)\b)",
+    re.IGNORECASE,
+)
+_PROSE_QUOTE_INTRO_RE = re.compile(r"^[A-Z][A-Za-z0-9 ,()'\"_-]{2,80}:\s*$")
 
 
-def parse_429_cooldown_seconds(text: str, *, now: float | None = None) -> float | None:
-    """Return cooldown duration in seconds when CLI output indicates a 429 / quota limit, else `None`."""
-    low = text.lower()
-    is_429 = (
-        "usage_limit_reached" in low
-        or "rate_limit_error" in low
-        or '"api_error_status": 429' in low
-        or '"api_error_status":429' in low
-        or "api_error_status=429" in low
-        or "http 429" in low
-        or ("hit your " in low and " limit" in low)
+def _is_model_reply_dict(obj: dict[str, Any]) -> bool:
+    return any(k in obj for k in _MODEL_REPLY_KEYS) or (
+        "action" in obj and ("diagnosis" in obj or "decision_made" in obj)
     )
-    if not is_429:
-        return None
 
-    ts = time.time() if now is None else float(now)
 
-    rel_m = _REL_RESET_RE.search(text)
-    if rel_m and any(rel_m.groups()):
-        days = int(rel_m.group(1) or 0)
-        hours = int(rel_m.group(2) or 0)
-        mins = int(rel_m.group(3) or 0)
-        secs = int(rel_m.group(4) or 0)
-        total = days * 86400.0 + hours * 3600.0 + mins * 60.0 + secs
+def _is_cli_error_dict(obj: dict[str, Any], *, agy_error: bool = False) -> bool:
+    if _is_model_reply_dict(obj):
+        return False
+    status_up = str(obj.get("status") or "").strip().upper()
+    type_low = str(obj.get("type") or "").strip().lower()
+    err_val = obj.get("error")
+    if (
+        agy_error
+        or obj.get("is_error") is True
+        or status_up in {"ERROR", "RESOURCE_EXHAUSTED"}
+        or type_low in {"error", "turn.failed"}
+        or obj.get("error_code") in (429, "429")
+        or obj.get("api_error_status") in (429, "429")
+        or (isinstance(err_val, dict) and bool(err_val))
+    ):
+        return True
+    return (
+        isinstance(err_val, str)
+        and bool(err_val.strip())
+        and status_up not in {"OK", "SUCCESS"}
+        and obj.get("is_error") is not False
+        and set(obj.keys()) <= {"error", "message", "code", "status", "details", "error_code", "type"}
+    )
+
+
+def _parse_retry_delay_value(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val) if float(val) > 0 else None
+    if isinstance(val, dict) and ("seconds" in val or "nanos" in val):
+        try:
+            secs = float(val.get("seconds") or 0.0) + float(val.get("nanos") or 0.0) / 1_000_000_000.0
+            return secs if secs > 0 else None
+        except (TypeError, ValueError):
+            return None
+    if isinstance(val, str) and val.strip():
+        m = re.fullmatch(r"(?:(\d+)\s*h\s*)?(?:(\d+)\s*m(?!s)\s*)?(?:(\d+(?:\.\d+)?)\s*(ms|s)?)?", val.strip(), re.I)
+        if m and any(m.groups()):
+            num, unit = float(m.group(3) or 0.0), (m.group(4) or "s").lower()
+            total = int(m.group(1) or 0) * 3600.0 + int(m.group(2) or 0) * 60.0 + (num / 1000.0 if unit == "ms" else num)
+            return total if total > 0 else None
+    return None
+
+
+def _is_plain_cli_429_line(raw_line: str) -> bool:
+    s = raw_line.strip()
+    if not s or s[0] in "+->#*|" or s.startswith(("diff --git ", "@@ ", "index ")) or _FILE_LINE_DIAG_RE.match(s):
+        return False
+    unquoted = _QUOTED_OR_CODE_SPAN_RE.sub(" ", s).strip()
+    if not unquoted:
+        return False
+    return bool(
+        _PLAIN_CLI_DIRECT_429_RE.match(unquoted)
+        or (_PLAIN_CLI_ERROR_PREFIX_RE.match(unquoted) and _ERROR_FIELD_429_RE.search(unquoted))
+    )
+
+
+def _has_dict_429_code(d: dict[str, Any]) -> bool:
+    if str(d.get("status") or "").strip().upper() == "RESOURCE_EXHAUSTED":
+        return True
+    if str(d.get("type") or "").strip().lower() in _STATUS_429_TOKENS:
+        return True
+    for k in ("error_code", "api_error_status", "code", "status_code", "http_status"):
+        cv = d.get(k)
+        if cv in (429, "429") or (isinstance(cv, str) and cv.strip().lower() in _STATUS_429_TOKENS):
+            return True
+    return False
+
+
+def _extract_429_from_error_dict(
+    obj: dict[str, Any], *, agy_error: bool = False,
+) -> tuple[bool, list[str], float | None]:
+    """Inspect a CLI error dict for 429/quota signals without scanning model response/verdict fields."""
+    if not _is_cli_error_dict(obj, agy_error=agy_error):
+        return (False, [], None)
+    matched = _has_dict_429_code(obj)
+    diag_texts: list[str] = []
+    explicit_delay: float | None = None
+
+    def _collect_delay(d: dict[str, Any]) -> None:
+        nonlocal explicit_delay
+        for k in ("retryDelay", "retry_delay", "retry_after_sec", "retry_after"):
+            if k in d and explicit_delay is None:
+                explicit_delay = _parse_retry_delay_value(d[k])
+        if "retry_after_ms" in d and explicit_delay is None:
+            try:
+                if float(d["retry_after_ms"]) > 0:
+                    explicit_delay = float(d["retry_after_ms"]) / 1000.0
+            except (TypeError, ValueError):
+                pass
+
+    def _inspect_details(details: Any) -> None:
+        nonlocal matched
+        if isinstance(details, str) and details.strip():
+            diag_texts.append(details)
+        elif isinstance(details, list):
+            for item in details:
+                if isinstance(item, str) and item.strip():
+                    diag_texts.append(item)
+                elif isinstance(item, dict):
+                    _collect_delay(item)
+                    for dk in ("reason", "message", "detail", "description", "@type", "type"):
+                        dv = item.get(dk)
+                        if isinstance(dv, str) and dv.strip():
+                            diag_texts.append(dv)
+                            if any(t in dv.upper() for t in ("RESOURCE_EXHAUSTED", "RATE_LIMIT", "QUOTAFAILURE", "QUOTA_EXCEEDED")):
+                                matched = True
+
+    _collect_delay(obj)
+    err_val = obj.get("error")
+    if isinstance(err_val, dict):
+        _collect_delay(err_val)
+        matched = matched or _has_dict_429_code(err_val)
+        for ek in ("message", "error", "detail", "reason"):
+            if isinstance(err_val.get(ek), str) and err_val[ek].strip():
+                diag_texts.append(err_val[ek])
+        _inspect_details(err_val.get("details"))
+    elif isinstance(err_val, str) and err_val.strip():
+        diag_texts.append(err_val)
+
+    for key in ("message", "error_message", "detail", "reason", "terminal_reason", "api_error"):
+        if isinstance(obj.get(key), str) and obj[key].strip():
+            diag_texts.append(obj[key])
+    _inspect_details(obj.get("details"))
+
+    if obj.get("is_error") is True and isinstance(obj.get("result"), str) and "response" not in obj and obj["result"].strip():
+        diag_texts.append(obj["result"])
+
+    status_up = str(obj.get("status") or "").strip().upper()
+    if not diag_texts and status_up in {"ERROR", "RESOURCE_EXHAUSTED"} and isinstance(obj.get("response"), str):
+        resp_s = obj["response"].strip()
+        if len(resp_s) < 400 and "\n" not in resp_s and "{" not in resp_s and _is_plain_cli_429_line(resp_s):
+            diag_texts.append(resp_s)
+
+    if any(_ERROR_FIELD_429_RE.search(seg) for seg in diag_texts):
+        matched = True
+    return (matched, diag_texts, explicit_delay)
+
+
+def _try_parse_multiline_json(lines: list[str], start: int, first_json_str: str) -> tuple[dict[str, Any] | None, int]:
+    if first_json_str.endswith("}"):
+        try:
+            parsed = json.loads(first_json_str)
+            if isinstance(parsed, dict):
+                return parsed, start + 1
+        except json.JSONDecodeError:
+            pass
+    acc = [first_json_str]
+    for j in range(start + 1, min(len(lines), start + 120)):
+        acc.append(lines[j])
+        if lines[j].rstrip().endswith("}"):
+            try:
+                parsed = json.loads("\n".join(acc))
+                if isinstance(parsed, dict):
+                    return parsed, j + 1
+            except json.JSONDecodeError:
+                continue
+    return None, start + 1
+
+
+def _scan_cli_errors(text: str) -> tuple[bool, bool, list[str], float | None]:
+    """Return `(saw_outer_cli_error, matched_429, diag_segments, explicit_delay)`."""
+    stripped = text.strip()
+    if not stripped:
+        return (False, False, [], None)
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            single = json.loads(stripped)
+        except json.JSONDecodeError:
+            single = None
+        if isinstance(single, dict):
+            if not _is_cli_error_dict(single):
+                return (False, False, [], None)
+            ok, segs, delay = _extract_429_from_error_dict(single)
+            return (True, ok, segs, delay)
+
+    active_lines: list[str] = []
+    in_fence = False
+    for ln in text.splitlines():
+        if ln.lstrip().startswith(("```", "~~~")):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            active_lines.append(ln)
+
+    saw_cli_err = matched_429 = saw_verdict_reply = prose_after_verdict = quoted_next = False
+    diag_segments: list[str] = []
+    explicit_delay: float | None = None
+    i = 0
+    while i < len(active_lines):
+        s = active_lines[i].strip()
+        if not s:
+            i += 1
+            continue
+        suppressed = quoted_next or (saw_verdict_reply and prose_after_verdict)
+        m_agy = _AGY_ERROR_PREFIX_RE.match(s)
+        if m_agy and not suppressed:
+            saw_cli_err = True
+            rest = s[m_agy.end():].strip()
+            if rest.startswith("{"):
+                obj, nxt = _try_parse_multiline_json(active_lines, i, rest)
+                if obj is not None:
+                    ok, segs, delay = _extract_429_from_error_dict(obj, agy_error=True)
+                    if ok:
+                        matched_429 = True
+                        diag_segments.extend(segs)
+                        explicit_delay = explicit_delay if explicit_delay is not None else delay
+                    i = nxt
+                    continue
+            if _is_plain_cli_429_line(s):
+                matched_429 = True
+                diag_segments.append(s)
+            i += 1
+            continue
+        if s.startswith("{"):
+            obj, nxt = _try_parse_multiline_json(active_lines, i, s)
+            if obj is not None:
+                if "verdict" in obj or "upheld" in obj:
+                    saw_verdict_reply = True
+                elif not suppressed and _is_cli_error_dict(obj):
+                    saw_cli_err = True
+                    ok, segs, delay = _extract_429_from_error_dict(obj)
+                    if ok:
+                        matched_429 = True
+                        diag_segments.extend(segs)
+                        explicit_delay = explicit_delay if explicit_delay is not None else delay
+                quoted_next = False
+                i = nxt
+                continue
+        if not suppressed and _is_plain_cli_429_line(s):
+            matched_429 = True
+            diag_segments.append(s)
+            quoted_next = False
+        else:
+            if saw_verdict_reply:
+                prose_after_verdict = True
+            quoted_next = bool(_PROSE_QUOTE_INTRO_RE.match(s) and not _PLAIN_CLI_ERROR_PREFIX_RE.match(s))
+        i += 1
+    return (saw_cli_err, matched_429, diag_segments, explicit_delay)
+
+
+def is_cli_error_output(raw_text: str) -> bool:
+    """Return True if `raw_text` is an outer CLI error envelope or contains unquoted AGY_ERROR diagnostics."""
+    return _scan_cli_errors(raw_text)[0]
+
+
+def _extract_cooldown_duration(segments: list[str], explicit_delay: float | None, ts: float) -> float:
+    if explicit_delay is not None and explicit_delay > 0:
+        return max(60.0, min(7 * 86400.0, explicit_delay))
+    joined = "\n".join(segments)
+    rd_m = _RETRY_DELAY_RE.search(joined)
+    if rd_m:
+        num, unit = float(rd_m.group(3) or 0.0), (rd_m.group(4) or "s").lower()
+        total = int(rd_m.group(1) or 0) * 3600.0 + int(rd_m.group(2) or 0) * 60.0 + (num / 1000.0 if unit.startswith("ms") else num)
         if total > 0:
             return max(60.0, min(7 * 86400.0, total))
-
-    cal_m = _CAL_RESET_RE.search(text)
+    rel_m = _REL_RESET_RE.search(joined)
+    if rel_m and any(rel_m.groups()):
+        total = (
+            int(rel_m.group(1) or 0) * 86400.0
+            + int(rel_m.group(2) or 0) * 3600.0
+            + int(rel_m.group(3) or 0) * 60.0
+            + float(rel_m.group(4) or 0.0) / 1000.0
+            + float(rel_m.group(5) or 0.0)
+        )
+        if total > 0:
+            return max(60.0, min(7 * 86400.0, total))
+    cal_m = _CAL_RESET_RE.search(joined)
     if cal_m:
         from datetime import datetime, timezone
         from zoneinfo import ZoneInfo
 
-        mon_key = cal_m.group(1)[:3].lower()
-        month = _MONTH_MAP.get(mon_key)
-        day = int(cal_m.group(2))
-        hour = int(cal_m.group(3))
-        minute = int(cal_m.group(4) or 0)
-        ampm = (cal_m.group(5) or "").lower()
-        tz_name = (cal_m.group(6) or "").strip()
+        month = _MONTH_MAP.get(cal_m.group(1)[:3].lower())
+        day, hour, minute = int(cal_m.group(2)), int(cal_m.group(3)), int(cal_m.group(4) or 0)
+        ampm, tz_name = (cal_m.group(5) or "").lower(), (cal_m.group(6) or "").strip()
         if ampm == "pm" and hour < 12:
             hour += 12
         elif ampm == "am" and hour == 12:
@@ -479,8 +766,14 @@ def parse_429_cooldown_seconds(text: str, *, now: float | None = None) -> float 
                 delta = cand.timestamp() - ts
                 if delta > -300.0:
                     return max(60.0, min(7 * 86400.0, max(60.0, delta)))
-
     return 900.0
+
+
+def parse_429_cooldown_seconds(text: str, *, now: float | None = None) -> float | None:
+    """Return cooldown duration in seconds when CLI output indicates a 429 / quota limit, else `None`."""
+    ts = time.time() if now is None else float(now)
+    _, matched_429, segs, delay = _scan_cli_errors(text)
+    return _extract_cooldown_duration(segs, delay, ts) if matched_429 else None
 
 
 @dataclass(frozen=True)
